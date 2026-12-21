@@ -891,13 +891,29 @@ void test_dendron_synth_profile_sealed_bundle() {
         CHECK(parsed["$schema"] == "https://json-schema.org/draft/2020-12/schema");
         CHECK(parsed.contains("properties"));
         CHECK(parsed["properties"].contains("ir_version"));
+        CHECK(parsed["properties"]["ir_version"].contains("enum"));
+        CHECK(parsed["properties"]["ir_version"]["enum"] == nlohmann::json::array({1, 2}));
         CHECK(parsed["properties"].contains("module_name"));
         CHECK(parsed["properties"].contains("externs"));
         CHECK(parsed["properties"].contains("functions"));
+        CHECK(parsed["properties"].contains("tests"));
         CHECK(parsed.contains("$defs"));
         CHECK(parsed["$defs"].contains("TelosType"));
+        CHECK(parsed["$defs"].contains("ExternFuncDecl"));
+        CHECK(parsed["$defs"]["ExternFuncDecl"]["properties"].contains("requires"));
+        CHECK(parsed["$defs"]["ExternFuncDecl"]["properties"].contains("ensures"));
+        CHECK(parsed["$defs"].contains("TestDecl"));
         CHECK(parsed["$defs"].contains("Stmt"));
         CHECK(parsed["$defs"].contains("Expr"));
+        bool has_while_variant = false;
+        for (const auto& variant : parsed["$defs"]["Stmt"]["oneOf"]) {
+            if (variant.contains("properties") && variant["properties"].contains("kind") &&
+                variant["properties"]["kind"].contains("const") &&
+                variant["properties"]["kind"]["const"] == "while") {
+                has_while_variant = true;
+            }
+        }
+        CHECK(has_while_variant);
     }
 
     const TelosModule hw = make_hello_world_module();
@@ -1102,6 +1118,276 @@ void test_dendron_synth_profile_sealed_bundle() {
     }
 }
 
+// ============================================================================
+// Test 7: TelosIR v0.2 Stmt::While Graph Lowering, IFDS, SMT & Test Patching
+// ============================================================================
+
+void test_graph_lower_while_and_ifds_uninit_across_loop() {
+    using namespace telos;
+
+    // 7a. let x i32 (uninit) assigned ONLY inside while body -> caught as UninitializedUse after loop
+    {
+        FuncDecl fn;
+        fn.id = "fn:uninit_in_while";
+        fn.name = "uninit_in_while";
+        fn.export_c = true;
+        fn.params = {ParamDecl{"n", TelosType{TypeKind::I32}}};
+        fn.ret_type = TelosType{TypeKind::I32};
+        fn.body.push_back(Stmt::Let{"i", TelosType{TypeKind::I32}, Expr::make_i32(0)});
+        fn.body.push_back(Stmt::Let{"x", TelosType{TypeKind::I32}, std::nullopt});
+        std::vector<Stmt> wbody;
+        wbody.push_back(Stmt::Assign{"x", Expr::make_var("i")});
+        wbody.push_back(Stmt::Assign{
+            "i", Expr::make_binary(BinaryOp::Add, Expr::make_var("i"), Expr::make_i32(1))});
+        fn.body.push_back(Stmt::make_while(
+            Expr::make_binary(BinaryOp::Lt, Expr::make_var("i"), Expr::make_var("n")),
+            {},
+            std::nullopt,
+            std::move(wbody)));
+        fn.body.push_back(Stmt::Return{Expr::make_var("x")});
+
+        TelosModule mod = make_single_fn_module(std::move(fn));
+        mod.ir_version = 2;
+
+        const auto res = TelosVerifier::verify(mod);
+        CHECK(!res.ok);
+        CHECK(!res.verified.has_value());
+        CHECK(res.report.uninit_warnings >= 1);
+        const auto* d = find_diag_code(res.diagnostics, "UninitializedUse");
+        CHECK(d != nullptr);
+        if (d != nullptr) {
+            CHECK(d->json_path == "$.functions[0].body[3]");
+        }
+    }
+
+    // 7b. Initialized let x i32 = 0 updated inside while (i < n) -> PASSES, and InsightGraph
+    //     contains ControlKind::LoopHeader and ControlKind::LoopExit nodes
+    TelosModule valid_loop_mod;
+    {
+        FuncDecl fn;
+        fn.id = "fn:sum_loop";
+        fn.name = "sum_loop";
+        fn.export_c = true;
+        fn.params = {ParamDecl{"n", TelosType{TypeKind::I32}}};
+        fn.ret_type = TelosType{TypeKind::I32};
+        fn.body.push_back(Stmt::Let{"i", TelosType{TypeKind::I32}, Expr::make_i32(0)});
+        fn.body.push_back(Stmt::Let{"x", TelosType{TypeKind::I32}, Expr::make_i32(0)});
+        std::vector<Expr> invs;
+        invs.push_back(Expr::make_binary(BinaryOp::Gte, Expr::make_var("i"), Expr::make_i32(0)));
+        std::vector<Stmt> wbody;
+        wbody.push_back(Stmt::Assign{
+            "x", Expr::make_binary(BinaryOp::Add, Expr::make_var("x"), Expr::make_var("i"))});
+        wbody.push_back(Stmt::Assign{
+            "i", Expr::make_binary(BinaryOp::Add, Expr::make_var("i"), Expr::make_i32(1))});
+        fn.body.push_back(Stmt::make_while(
+            Expr::make_binary(BinaryOp::Lt, Expr::make_var("i"), Expr::make_var("n")),
+            std::move(invs),
+            Expr::make_binary(BinaryOp::Sub, Expr::make_var("n"), Expr::make_var("i")),
+            std::move(wbody)));
+        fn.body.push_back(Stmt::Return{Expr::make_var("x")});
+
+        valid_loop_mod = make_single_fn_module(std::move(fn));
+        valid_loop_mod.ir_version = 2;
+
+        const auto res = TelosVerifier::verify(valid_loop_mod);
+        CHECK(res.ok);
+        CHECK(res.verified.has_value());
+        CHECK(res.diagnostics.empty());
+        CHECK(res.report.uninit_warnings == 0);
+        CHECK(res.report.dead_branches == 0);
+
+        if (res.verified.has_value()) {
+            bool saw_loop_header = false;
+            bool saw_loop_exit = false;
+            for (const auto& [nid, node] : res.verified->graph().nodes()) {
+                (void)nid;
+                if (node.category == insight::NodeCategory::Control) {
+                    if (node.subkind == static_cast<uint32_t>(insight::ControlKind::LoopHeader)) {
+                        saw_loop_header = true;
+                    } else if (node.subkind == static_cast<uint32_t>(insight::ControlKind::LoopExit)) {
+                        saw_loop_exit = true;
+                    }
+                }
+            }
+            CHECK(saw_loop_header);
+            CHECK(saw_loop_exit);
+        }
+    }
+
+    // 7c. Contradictory while condition while (x > 5 && x < 2) -> caught as DeadBranch
+    {
+        FuncDecl fn;
+        fn.id = "fn:dead_while";
+        fn.name = "dead_while";
+        fn.export_c = true;
+        fn.params = {ParamDecl{"x", TelosType{TypeKind::I32}}};
+        fn.ret_type = TelosType{TypeKind::I32};
+        fn.body.push_back(Stmt::make_while(
+            Expr::make_binary(
+                BinaryOp::And,
+                Expr::make_binary(BinaryOp::Gt, Expr::make_var("x"), Expr::make_i32(5)),
+                Expr::make_binary(BinaryOp::Lt, Expr::make_var("x"), Expr::make_i32(2))),
+            {},
+            std::nullopt,
+            {Stmt::Assign{"x", Expr::make_binary(BinaryOp::Sub, Expr::make_var("x"), Expr::make_i32(1))}}));
+        fn.body.push_back(Stmt::Return{Expr::make_var("x")});
+
+        TelosModule mod = make_single_fn_module(std::move(fn));
+        mod.ir_version = 2;
+
+        const auto res = TelosVerifier::verify(mod);
+        CHECK(!res.ok);
+        CHECK(!res.verified.has_value());
+        CHECK(res.report.dead_branches >= 1);
+        const auto* d = find_diag_code(res.diagnostics, "DeadBranch");
+        CHECK(d != nullptr);
+        if (d != nullptr) {
+            CHECK(d->stage == dendron::synth::SynthStage::FormalProof);
+            CHECK(d->json_path == "$.functions[0].body[0]");
+        }
+    }
+
+    // 7d. Pre-loop constraint + loop modifying x + post-loop branch on x -> PASSES (SSA bumped at entry & exit)
+    //     Also exercises branch inside while body and cycle-safe CFG prefix path DFS across back-edge!
+    {
+        FuncDecl fn;
+        fn.id = "fn:loop_ssa_post";
+        fn.name = "loop_ssa_post";
+        fn.export_c = true;
+        fn.params = {
+            ParamDecl{"x", TelosType{TypeKind::I32}},
+            ParamDecl{"n", TelosType{TypeKind::I32}},
+        };
+        fn.ret_type = TelosType{TypeKind::I32};
+
+        Stmt::If pre_if;
+        pre_if.cond = Expr::make_binary(BinaryOp::Gt, Expr::make_var("x"), Expr::make_i32(5));
+
+        std::vector<Stmt> wbody;
+        Stmt::If inner_if;
+        inner_if.cond = Expr::make_binary(BinaryOp::Gt, Expr::make_var("x"), Expr::make_i32(0));
+        inner_if.then_body.push_back(Stmt::Assign{
+            "x", Expr::make_binary(BinaryOp::Sub, Expr::make_var("x"), Expr::make_i32(1))});
+        inner_if.else_body.push_back(Stmt::Assign{"x", Expr::make_i32(0)});
+        wbody.push_back(std::move(inner_if));
+        wbody.push_back(Stmt::Assign{
+            "n", Expr::make_binary(BinaryOp::Sub, Expr::make_var("n"), Expr::make_i32(1))});
+
+        pre_if.then_body.push_back(Stmt::make_while(
+            Expr::make_binary(BinaryOp::Gt, Expr::make_var("n"), Expr::make_i32(0)),
+            {},
+            std::nullopt,
+            std::move(wbody)));
+
+        Stmt::If post_if;
+        post_if.cond = Expr::make_binary(BinaryOp::Lt, Expr::make_var("x"), Expr::make_i32(2));
+        post_if.then_body.push_back(Stmt::Return{Expr::make_i32(1)});
+        post_if.else_body.push_back(Stmt::Return{Expr::make_i32(2)});
+        pre_if.then_body.push_back(std::move(post_if));
+
+        pre_if.else_body.push_back(Stmt::Return{Expr::make_i32(0)});
+        fn.body.push_back(std::move(pre_if));
+
+        TelosModule mod = make_single_fn_module(std::move(fn));
+        mod.ir_version = 2;
+
+        const auto res = TelosVerifier::verify(mod);
+        CHECK(res.ok);
+        CHECK(res.verified.has_value());
+        CHECK(res.report.dead_branches == 0);
+    }
+
+    // 7e. apply_and_verify_patch with upsert_tests & remove_test_ids succeeds & leaves base untouched
+    {
+        const TelosModule base = valid_loop_mod;
+        const TelosModule base_snapshot = base;
+
+        TelosPatch add_tests_patch;
+        add_tests_patch.upsert_tests.push_back(TestDecl{
+            "test:sum_0",
+            "fn:sum_loop",
+            {Expr::make_i32(0)},
+            Expr::make_i32(0),
+            false,
+        });
+        add_tests_patch.upsert_tests.push_back(TestDecl{
+            "test:sum_4",
+            "fn:sum_loop",
+            {Expr::make_i32(4)},
+            Expr::make_i32(6),
+            true,
+        });
+
+        const PatchOutcome out1 = TelosVerifier::apply_and_verify_patch(base, add_tests_patch);
+        CHECK(out1.ok);
+        CHECK(out1.verified.has_value());
+        CHECK(out1.diagnostics.empty());
+        CHECK(base == base_snapshot);
+        CHECK(base.tests.empty());
+
+        if (out1.verified.has_value()) {
+            const TelosModule with_tests = out1.verified->module();
+            CHECK(with_tests.tests.size() == 2);
+
+            // Update test:sum_4 and remove test:sum_0 in a second patch
+            TelosPatch mod_tests_patch;
+            mod_tests_patch.remove_test_ids = {"test:sum_0"};
+            mod_tests_patch.upsert_tests.push_back(TestDecl{
+                "test:sum_4",
+                "fn:sum_loop",
+                {Expr::make_i32(5)},
+                Expr::make_i32(10),
+                false,
+            });
+            const PatchOutcome out2 =
+                TelosVerifier::apply_and_verify_patch(with_tests, mod_tests_patch);
+            CHECK(out2.ok);
+            CHECK(out2.verified.has_value());
+            CHECK(with_tests.tests.size() == 2);  // base untouched!
+            if (out2.verified.has_value()) {
+                const auto& final_tests = out2.verified->module().tests;
+                CHECK(final_tests.size() == 1);
+                if (final_tests.size() == 1) {
+                    CHECK(final_tests[0].id == "test:sum_4");
+                    CHECK(final_tests[0].expected_ret == Expr::make_i32(10));
+                }
+            }
+
+            // Fail-closed checks: unknown remove_test_id, duplicate remove_test_id, duplicate upsert_test,
+            // and invalid test target
+            TelosPatch bad_rem;
+            bad_rem.remove_test_ids = {"test:does_not_exist"};
+            const auto out_bad_rem = TelosVerifier::apply_and_verify_patch(with_tests, bad_rem);
+            CHECK(!out_bad_rem.ok);
+            CHECK(has_diag_code(out_bad_rem.diagnostics, "UnknownTestId"));
+
+            TelosPatch dup_rem;
+            dup_rem.remove_test_ids = {"test:sum_0", "test:sum_0"};
+            const auto out_dup_rem = TelosVerifier::apply_and_verify_patch(with_tests, dup_rem);
+            CHECK(!out_dup_rem.ok);
+            CHECK(has_diag_code(out_dup_rem.diagnostics, "DuplicateRemoveTest"));
+
+            TelosPatch dup_up;
+            dup_up.upsert_tests = {with_tests.tests[0], with_tests.tests[0]};
+            const auto out_dup_up = TelosVerifier::apply_and_verify_patch(with_tests, dup_up);
+            CHECK(!out_dup_up.ok);
+            CHECK(has_diag_code(out_dup_up.diagnostics, "DuplicateUpsertTest"));
+
+            TelosPatch bad_target;
+            bad_target.upsert_tests.push_back(TestDecl{
+                "test:bad_fn",
+                "fn:nonexistent",
+                {},
+                std::nullopt,
+                false,
+            });
+            const auto out_bad_t = TelosVerifier::apply_and_verify_patch(with_tests, bad_target);
+            CHECK(!out_bad_t.ok);
+            CHECK(has_diag_code(out_bad_t.diagnostics, "UnknownTestTarget"));
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1111,6 +1397,7 @@ int main() {
     test_graph_stats_dead_code();
     test_speculative_patch_rollback_and_blast_radius();
     test_dendron_synth_profile_sealed_bundle();
+    test_graph_lower_while_and_ifds_uninit_across_loop();
 
     std::cout << "test_telos_verify: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

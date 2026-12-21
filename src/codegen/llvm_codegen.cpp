@@ -663,6 +663,10 @@ private:
                             delete merge_bb;
                         }
                         return true;
+                    } else if constexpr (std::is_same_v<T, Stmt::While>) {
+                        (void)node;
+                        set_error("Stmt::While codegen not implemented yet (Task 4)");
+                        return false;
                     } else if constexpr (std::is_same_v<T, Stmt::Return>) {
                         if (node.value.has_value()) {
                             llvm::Value* rv = lower_expr(*node.value, cur_fn, scopes, depth + 1);

@@ -5,6 +5,7 @@
 #include "insight/graph/edge.hpp"
 #include "insight/graph/node.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <cstdint>
 #include <functional>
@@ -174,6 +175,76 @@ private:
         out_.graph.add_edge(fn_sym, bb, insight::EdgeKind::CONTAINS);
         out_.node_id_to_json_path[bb] = json_path;
         return bb;
+    }
+
+    void bump_ssa_version(insight::NodeId var_id) {
+        uint32_t& next_v = var_next_version_[var_id];
+        if (next_v == 0) {
+            next_v = 1;
+        }
+        var_ssa_version_[var_id] = next_v++;
+    }
+
+    static bool is_shadowed(const std::vector<std::unordered_set<std::string>>& inner_scopes,
+                            const std::string& name) {
+        for (const auto& s : inner_scopes) {
+            if (s.contains(name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static void collect_assigned_outer_vars_impl(
+        const std::vector<Stmt>& stmts,
+        const ScopeStack& outer_scopes,
+        std::vector<std::unordered_set<std::string>>& inner_scopes,
+        std::unordered_set<insight::NodeId>& modified_vars,
+        uint32_t depth) {
+        if (depth > kMaxIrDepth) {
+            return;
+        }
+        for (const auto& stmt : stmts) {
+            std::visit(
+                [&](const auto& node) {
+                    using T = std::decay_t<decltype(node)>;
+                    if constexpr (std::is_same_v<T, Stmt::Let>) {
+                        inner_scopes.back().insert(node.name);
+                    } else if constexpr (std::is_same_v<T, Stmt::Assign>) {
+                        if (!is_shadowed(inner_scopes, node.name)) {
+                            if (const auto vid = lookup_var(outer_scopes, node.name); vid.has_value()) {
+                                modified_vars.insert(*vid);
+                            }
+                        }
+                    } else if constexpr (std::is_same_v<T, Stmt::If>) {
+                        inner_scopes.emplace_back();
+                        collect_assigned_outer_vars_impl(
+                            node.then_body, outer_scopes, inner_scopes, modified_vars, depth + 1);
+                        inner_scopes.pop_back();
+                        inner_scopes.emplace_back();
+                        collect_assigned_outer_vars_impl(
+                            node.else_body, outer_scopes, inner_scopes, modified_vars, depth + 1);
+                        inner_scopes.pop_back();
+                    } else if constexpr (std::is_same_v<T, Stmt::While>) {
+                        inner_scopes.emplace_back();
+                        collect_assigned_outer_vars_impl(
+                            node.body, outer_scopes, inner_scopes, modified_vars, depth + 1);
+                        inner_scopes.pop_back();
+                    } else {
+                        (void)node;
+                    }
+                },
+                stmt.node);
+        }
+    }
+
+    static void collect_assigned_outer_vars(const std::vector<Stmt>& stmts,
+                                            const ScopeStack& outer_scopes,
+                                            std::unordered_set<insight::NodeId>& modified_vars,
+                                            uint32_t depth) {
+        std::vector<std::unordered_set<std::string>> inner_scopes;
+        inner_scopes.emplace_back();
+        collect_assigned_outer_vars_impl(stmts, outer_scopes, inner_scopes, modified_vars, depth);
     }
 
     void pass1_create_symbols() {
@@ -557,6 +628,103 @@ private:
                             var_ssa_version_ = pre_versions;
                             curr_tail = std::nullopt;
                         }
+                    } else if constexpr (std::is_same_v<T, Stmt::While>) {
+                        std::unordered_set<insight::NodeId> modified_set;
+                        collect_assigned_outer_vars(node.body, scopes, modified_set, depth + 1);
+                        std::vector<insight::NodeId> modified_vars(modified_set.begin(), modified_set.end());
+                        std::sort(modified_vars.begin(), modified_vars.end());
+
+                        // Loop header is a join point: bump SSA versions for loop-modified outer vars.
+                        for (insight::NodeId vid : modified_vars) {
+                            bump_ssa_version(vid);
+                        }
+
+                        const insight::NodeId cond_bb = add_bb(
+                            fn_sym,
+                            "while_cond_" + std::to_string(block_counter_++),
+                            stmt_path);
+                        out_.graph.add_edge(*curr_tail, cond_bb, insight::EdgeKind::FLOWS_TO);
+
+                        std::unordered_set<insight::NodeId> seen_uses;
+                        std::vector<insight::NodeId> used_nodes;
+                        collect_expr_deps(node.cond, cond_bb, scopes, seen_uses, used_nodes, depth + 1);
+
+                        const auto smt_var_resolver = [&](std::string_view vname) -> std::string {
+                            if (const auto vid = lookup_var(scopes, std::string(vname)); vid.has_value()) {
+                                const auto ver_it = var_ssa_version_.find(*vid);
+                                const uint32_t ver = (ver_it != var_ssa_version_.end()) ? ver_it->second : 0U;
+                                return sanitize_smt_ident(vname) + "__n" + std::to_string(*vid) +
+                                       "_v" + std::to_string(ver);
+                            }
+                            return sanitize_smt_ident(vname);
+                        };
+
+                        const std::string cond_str = format_smt_condition_scoped(node.cond, smt_var_resolver);
+                        const insight::NodeId header_node = out_.graph.add_control(
+                            insight::ControlKind::LoopHeader,
+                            "while_header_" + std::to_string(block_counter_++));
+                        out_.graph.set_node_property(header_node, "condition_expr", cond_str);
+                        out_.graph.add_edge(fn_sym, header_node, insight::EdgeKind::CONTAINS);
+                        out_.node_id_to_json_path[header_node] = stmt_path;
+                        out_.graph.add_edge(cond_bb, header_node, insight::EdgeKind::FLOWS_TO);
+
+                        const insight::NodeId body_entry = add_bb(
+                            fn_sym,
+                            "while_body_" + std::to_string(block_counter_++),
+                            stmt_path + ".body");
+                        const insight::NodeId exit_node = out_.graph.add_control(
+                            insight::ControlKind::LoopExit,
+                            "while_exit_" + std::to_string(block_counter_++));
+                        out_.graph.add_edge(fn_sym, exit_node, insight::EdgeKind::CONTAINS);
+                        out_.node_id_to_json_path[exit_node] = stmt_path;
+
+                        insight::Edge true_edge(header_node, body_entry, insight::EdgeKind::BRANCH_TRUE);
+                        true_edge.set_attribute("condition_expr", cond_str);
+                        out_.graph.add_edge(true_edge);
+
+                        insight::Edge false_edge(header_node, exit_node, insight::EdgeKind::BRANCH_FALSE);
+                        false_edge.set_attribute("condition_expr", cond_str);
+                        out_.graph.add_edge(false_edge);
+
+                        out_.graph.add_edge(header_node, body_entry, insight::EdgeKind::CONTROLS);
+                        out_.graph.add_edge(header_node, exit_node, insight::EdgeKind::CONTROLS);
+
+                        out_.branches.push_back(BranchRecord{
+                            fn.id,
+                            fn_entry,
+                            header_node,
+                            body_entry,
+                            exit_node,
+                            cond_str,
+                            stmt_path,
+                        });
+
+                        const auto header_versions = var_ssa_version_;
+
+                        scopes.emplace_back();
+                        const auto body_tail = lower_stmt_list(
+                            node.body,
+                            stmt_path + ".body",
+                            body_entry,
+                            fn,
+                            fn_sym,
+                            fn_entry,
+                            fn_exit,
+                            scopes,
+                            depth + 1);
+                        scopes.pop_back();
+
+                        if (body_tail.has_value()) {
+                            out_.graph.add_edge(*body_tail, cond_bb, insight::EdgeKind::FLOWS_TO);
+                        }
+
+                        // Bump SSA versions for loop-modified outer vars at exit_node so post-loop
+                        // conditions do not falsely equate pre-loop and post-loop values.
+                        var_ssa_version_ = header_versions;
+                        for (insight::NodeId vid : modified_vars) {
+                            bump_ssa_version(vid);
+                        }
+                        curr_tail = exit_node;
                     } else if constexpr (std::is_same_v<T, Stmt::Return>) {
                         const insight::NodeId ret_bb = add_bb(
                             fn_sym,

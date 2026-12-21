@@ -78,6 +78,21 @@ Stmt::Variant clone_stmt_variant(const Stmt::Variant& v) {
                     copy.else_body.push_back(s.clone());
                 }
                 return copy;
+            } else if constexpr (std::is_same_v<T, Stmt::While>) {
+                Stmt::While copy;
+                copy.cond = node.cond.clone();
+                copy.invariants.reserve(node.invariants.size());
+                for (const auto& inv : node.invariants) {
+                    copy.invariants.push_back(inv.clone());
+                }
+                if (node.decreases.has_value()) {
+                    copy.decreases = node.decreases->clone();
+                }
+                copy.body.reserve(node.body.size());
+                for (const auto& s : node.body) {
+                    copy.body.push_back(s.clone());
+                }
+                return copy;
             } else if constexpr (std::is_same_v<T, Stmt::Return>) {
                 Stmt::Return copy;
                 if (node.value.has_value()) {
@@ -193,6 +208,11 @@ bool Stmt::If::operator==(const If& other) const {
     return cond == other.cond && then_body == other.then_body && else_body == other.else_body;
 }
 
+bool Stmt::While::operator==(const While& other) const {
+    return cond == other.cond && invariants == other.invariants &&
+           decreases == other.decreases && body == other.body;
+}
+
 bool Stmt::Return::operator==(const Return& other) const {
     return value == other.value;
 }
@@ -205,6 +225,7 @@ Stmt::Stmt() = default;
 Stmt::Stmt(Let v) : node(std::move(v)) {}
 Stmt::Stmt(Assign v) : node(std::move(v)) {}
 Stmt::Stmt(If v) : node(std::move(v)) {}
+Stmt::Stmt(While v) : node(std::move(v)) {}
 Stmt::Stmt(Return v) : node(std::move(v)) {}
 Stmt::Stmt(ExprStmt v) : node(std::move(v)) {}
 Stmt::Stmt(Variant v) : node(std::move(v)) {}
@@ -228,6 +249,18 @@ Stmt Stmt::clone() const {
 
 bool Stmt::operator==(const Stmt& other) const {
     return node == other.node;
+}
+
+Stmt Stmt::make_while(Expr cond,
+                      std::vector<Expr> invariants,
+                      std::optional<Expr> decreases,
+                      std::vector<Stmt> body) {
+    return Stmt(While{
+        std::move(cond),
+        std::move(invariants),
+        std::move(decreases),
+        std::move(body),
+    });
 }
 
 // ============================================================================
@@ -351,6 +384,41 @@ std::optional<BinaryOp> string_to_binary_op(std::string_view s) noexcept {
     if (s == "and") return BinaryOp::And;
     if (s == "or")  return BinaryOp::Or;
     return std::nullopt;
+}
+
+namespace {
+
+bool stmts_contain_while(const std::vector<Stmt>& stmts) noexcept {
+    for (const auto& s : stmts) {
+        if (std::holds_alternative<Stmt::While>(s.node)) {
+            return true;
+        }
+        if (const auto* if_s = std::get_if<Stmt::If>(&s.node)) {
+            if (stmts_contain_while(if_s->then_body) || stmts_contain_while(if_s->else_body)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
+bool uses_v2_features(const TelosModule& mod) noexcept {
+    if (!mod.tests.empty()) {
+        return true;
+    }
+    for (const auto& ext : mod.externs) {
+        if (!ext.requires_exprs.empty() || !ext.ensures_exprs.empty()) {
+            return true;
+        }
+    }
+    for (const auto& fn : mod.functions) {
+        if (stmts_contain_while(fn.body)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 TelosModule make_hello_world_module() {

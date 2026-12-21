@@ -54,14 +54,15 @@ std::string build_telos_json_schema() {
     OrderedJson schema = OrderedJson::object();
     schema["$schema"] = "https://json-schema.org/draft/2020-12/schema";
     schema["title"] = "TelosModule";
-    schema["description"] = "Canonical Telos IR v1 module specification (telos.ir.v1)";
+    schema["description"] = "Canonical Telos IR v1/v2 module specification (telos.ir.v1)";
     schema["type"] = "object";
 
     OrderedJson root_props = OrderedJson::object();
-    root_props["ir_version"] = OrderedJson{{"type", "integer"}, {"const", 1}};
+    root_props["ir_version"] = OrderedJson{{"type", "integer"}, {"enum", OrderedJson::array({1, 2})}};
     root_props["module_name"] = OrderedJson{{"type", "string"}, {"minLength", 1}};
     root_props["externs"] = OrderedJson{{"type", "array"}, {"items", make_ref("ExternFuncDecl")}};
     root_props["functions"] = OrderedJson{{"type", "array"}, {"items", make_ref("FuncDecl")}};
+    root_props["tests"] = OrderedJson{{"type", "array"}, {"items", make_ref("TestDecl")}};
     schema["properties"] = std::move(root_props);
     schema["required"] = OrderedJson::array({"ir_version", "module_name", "externs", "functions"});
     schema["additionalProperties"] = false;
@@ -122,10 +123,28 @@ std::string build_telos_json_schema() {
             {"params", OrderedJson{{"type", "array"}, {"items", make_ref("ParamDecl")}}},
             {"ret_type", make_ref("TelosType")},
             {"effects", OrderedJson{{"type", "array"}, {"items", make_ref("EffectName")}}},
+            {"requires", OrderedJson{{"type", "array"}, {"items", make_ref("Expr")}}},
+            {"ensures", OrderedJson{{"type", "array"}, {"items", make_ref("Expr")}}},
         };
         ext["required"] = OrderedJson::array({"id", "c_name", "params", "ret_type"});
         ext["additionalProperties"] = false;
         defs["ExternFuncDecl"] = std::move(ext);
+    }
+
+    // TestDecl
+    {
+        OrderedJson test_decl = OrderedJson::object();
+        test_decl["type"] = "object";
+        test_decl["properties"] = OrderedJson{
+            {"id", OrderedJson{{"type", "string"}, {"minLength", 1}}},
+            {"target_fn_id", OrderedJson{{"type", "string"}, {"minLength", 1}}},
+            {"args", OrderedJson{{"type", "array"}, {"items", make_ref("Expr")}}},
+            {"expected_ret", make_ref("Expr")},
+            {"synthesized", OrderedJson{{"type", "boolean"}}},
+        };
+        test_decl["required"] = OrderedJson::array({"id", "target_fn_id", "args"});
+        test_decl["additionalProperties"] = false;
+        defs["TestDecl"] = std::move(test_decl);
     }
 
     // FuncDecl
@@ -175,6 +194,15 @@ std::string build_telos_json_schema() {
                 {"else_body", OrderedJson{{"type", "array"}, {"items", make_ref("Stmt")}}},
             },
             {"cond", "then_body", "else_body"}));
+        stmt_variants.push_back(make_expr_variant_schema(
+            "while",
+            OrderedJson{
+                {"cond", make_ref("Expr")},
+                {"invariants", OrderedJson{{"type", "array"}, {"items", make_ref("Expr")}}},
+                {"decreases", make_ref("Expr")},
+                {"body", OrderedJson{{"type", "array"}, {"items", make_ref("Stmt")}}},
+            },
+            {"cond", "body"}));
         stmt_variants.push_back(make_expr_variant_schema(
             "return",
             OrderedJson{

@@ -1375,7 +1375,7 @@ void test_typecheck_duplicate_symbols() {
     // 4. Module version, empty module_name, unsupported Milestone 3+ type, invalid effect bits, void/dup params
     {
         TelosModule mod;
-        mod.ir_version = 2;
+        mod.ir_version = 3;
         mod.module_name = "";
         ExternFuncDecl ext;
         ext.id = "extern:bad";
@@ -1821,6 +1821,593 @@ void test_typecheck_identifier_validation() {
     }
 }
 
+void test_v2_while_extern_contracts_and_tests_bijection() {
+    using namespace telos;
+    using dendron::synth::SynthStage;
+
+    // 1. Hello World v1 canonical JSON & S-expr remain 100% byte-for-byte Milestone 1 compatible
+    {
+        const TelosModule hw = make_hello_world_module();
+        CHECK(!uses_v2_features(hw));
+        const std::string hw_json = encode_json(hw);
+        CHECK(hw_json.find("\"tests\"") == std::string::npos);
+        CHECK(hw_json.find("\"requires\"") != std::string::npos);  // FuncDecl has requires:[]
+        const std::string hw_sexpr = encode_sexpr(hw);
+        CHECK(hw_sexpr.find("ir_version") == std::string::npos);
+        const std::string_view expected_m1_sexpr =
+            "(module \"hello\"\n"
+            "  (extern \"extern:puts\" (c_name \"puts\") (params (s str_z)) (ret i32) (effects ffi io))\n"
+            "  (fn \"fn:main\" (name \"main\") (export_c true) (params) (ret i32) (effects ffi io)\n"
+            "    (body\n"
+            "      (expr (call \"extern:puts\" (str_z \"Hello, World!\")))\n"
+            "      (ret (i32 0)))))";
+        CHECK(hw_sexpr == expected_m1_sexpr);
+    }
+
+    // 2. Full v2 module with Stmt::While, ExternFuncDecl contracts, and TestDecls
+    TelosModule v2;
+    v2.ir_version = 2;
+    v2.module_name = "v2_full";
+
+    ExternFuncDecl ext;
+    ext.id = "extern:clamp_pos";
+    ext.c_name = "clamp_pos";
+    ext.params = {ParamDecl{"x", TelosType{TypeKind::I32}}};
+    ext.ret_type = TelosType{TypeKind::I32};
+    ext.effects = EffectBits::Ffi;
+    ext.requires_exprs.push_back(
+        Expr::make_binary(BinaryOp::Gte, Expr::make_var("x"), Expr::make_i32(-1000)));
+    ext.ensures_exprs.push_back(
+        Expr::make_binary(BinaryOp::Gte, Expr::make_var("result"), Expr::make_i32(0)));
+    v2.externs.push_back(std::move(ext));
+
+    FuncDecl sum_fn;
+    sum_fn.id = "fn:sum_to";
+    sum_fn.name = "sum_to";
+    sum_fn.export_c = true;
+    sum_fn.params = {ParamDecl{"n", TelosType{TypeKind::I32}}};
+    sum_fn.ret_type = TelosType{TypeKind::I32};
+    sum_fn.effects = EffectBits::Pure;
+    sum_fn.body.push_back(Stmt::Let{"i", TelosType{TypeKind::I32}, Expr::make_i32(0)});
+    sum_fn.body.push_back(Stmt::Let{"acc", TelosType{TypeKind::I32}, Expr::make_i32(0)});
+    std::vector<Expr> invs;
+    invs.push_back(Expr::make_binary(BinaryOp::Gte, Expr::make_var("i"), Expr::make_i32(0)));
+    invs.push_back(Expr::make_binary(BinaryOp::Gte, Expr::make_var("acc"), Expr::make_i32(0)));
+    std::vector<Stmt> loop_body;
+    loop_body.push_back(Stmt::Assign{
+        "acc",
+        Expr::make_binary(BinaryOp::Add, Expr::make_var("acc"), Expr::make_var("i")),
+    });
+    loop_body.push_back(Stmt::Assign{
+        "i",
+        Expr::make_binary(BinaryOp::Add, Expr::make_var("i"), Expr::make_i32(1)),
+    });
+    sum_fn.body.push_back(Stmt::make_while(
+        Expr::make_binary(BinaryOp::Lt, Expr::make_var("i"), Expr::make_var("n")),
+        std::move(invs),
+        Expr::make_binary(BinaryOp::Sub, Expr::make_var("n"), Expr::make_var("i")),
+        std::move(loop_body)));
+    sum_fn.body.push_back(Stmt::Return{Expr::make_var("acc")});
+    v2.functions.push_back(std::move(sum_fn));
+
+    FuncDecl noop_fn;
+    noop_fn.id = "fn:noop";
+    noop_fn.name = "noop";
+    noop_fn.export_c = true;
+    noop_fn.ret_type = TelosType{TypeKind::Void};
+    noop_fn.body.push_back(Stmt::Return{std::nullopt});
+    v2.functions.push_back(std::move(noop_fn));
+
+    v2.tests.push_back(TestDecl{
+        "test:sum_5",
+        "fn:sum_to",
+        {Expr::make_i32(5)},
+        Expr::make_i32(10),
+        false,
+    });
+    v2.tests.push_back(TestDecl{
+        "test:sum_neg",
+        "fn:sum_to",
+        {Expr::make_unary(UnaryOp::Neg, Expr::make_i32(3))},
+        Expr::make_i32(0),
+        true,
+    });
+    v2.tests.push_back(TestDecl{
+        "test:noop_run",
+        "fn:noop",
+        {},
+        std::nullopt,
+        true,
+    });
+
+    CHECK(uses_v2_features(v2));
+
+    // Deep copy/clone independence on Stmt::While
+    {
+        Stmt cloned = v2.functions[0].body[2].clone();
+        CHECK(cloned == v2.functions[0].body[2]);
+        Stmt copied = cloned;
+        CHECK(copied == cloned);
+        Stmt moved = std::move(copied);
+        CHECK(moved == v2.functions[0].body[2]);
+    }
+
+    // Tri-format bijection check helper
+    auto check_bijection = [](const TelosModule& mod) {
+        const std::string j = encode_json(mod);
+        const auto dj = decode_json(j);
+        CHECK(dj.ok);
+        CHECK(dj.diagnostics.empty());
+        CHECK(dj.value == mod);
+        CHECK(encode_json(dj.value) == j);
+
+        const auto auto_j = decode_telos_auto("  " + j);
+        CHECK(auto_j.ok);
+        CHECK(auto_j.value == mod);
+
+        const auto l3 = encode_lite3(mod);
+        CHECK(l3.ok);
+        CHECK(l3.diagnostics.empty());
+        const auto dl3_buf = decode_lite3(l3.value);
+        CHECK(dl3_buf.ok);
+        CHECK(dl3_buf.value == mod);
+        const auto dl3_span =
+            decode_lite3(std::span<const uint8_t>(l3.value.data(), l3.value.size()));
+        CHECK(dl3_span.ok);
+        CHECK(dl3_span.value == mod);
+
+        const std::string sx = encode_sexpr(mod);
+        const auto dsx = decode_sexpr(sx);
+        CHECK(dsx.ok);
+        CHECK(dsx.diagnostics.empty());
+        CHECK(dsx.value == mod);
+        CHECK(encode_sexpr(dsx.value) == sx);
+
+        const auto auto_sx = decode_telos_auto("\n; comment\n" + sx);
+        CHECK(auto_sx.ok);
+        CHECK(auto_sx.value == mod);
+    };
+
+    // Case A: ir_version == 2 && uses_v2_features == true (S-expr omits ir_version, decodes as 2)
+    check_bijection(v2);
+    CHECK(encode_sexpr(v2).find("(ir_version") == std::string::npos);
+
+    // Case B: ir_version == 2 && uses_v2_features == false (S-expr emits (ir_version 2))
+    {
+        TelosModule v2_plain = make_hello_world_module();
+        v2_plain.ir_version = 2;
+        CHECK(!uses_v2_features(v2_plain));
+        CHECK(encode_sexpr(v2_plain).find("(ir_version 2)") != std::string::npos);
+        check_bijection(v2_plain);
+    }
+
+    // Case C: ir_version == 1 && uses_v2_features == true (S-expr emits (ir_version 1))
+    {
+        TelosModule v1_with_v2 = v2;
+        v1_with_v2.ir_version = 1;
+        CHECK(uses_v2_features(v1_with_v2));
+        CHECK(encode_sexpr(v1_with_v2).find("(ir_version 1)") != std::string::npos);
+        check_bijection(v1_with_v2);
+    }
+
+    // 3. uses_v2_features detects while nested inside If::else_body
+    {
+        TelosModule nested_mod = make_hello_world_module();
+        CHECK(!uses_v2_features(nested_mod));
+        Stmt::If wrap;
+        wrap.cond = Expr::make_bool(true);
+        wrap.else_body.push_back(Stmt::make_while(Expr::make_bool(false), {}, std::nullopt, {}));
+        nested_mod.functions[0].body.insert(nested_mod.functions[0].body.begin(), std::move(wrap));
+        CHECK(uses_v2_features(nested_mod));
+    }
+
+    // 4. 85-deep nested while chain round-trips across JSON, Lite3, and S-expr
+    {
+        Stmt cur = Stmt::Return{Expr::make_i32(0)};
+        for (uint32_t i = 0; i < 85; ++i) {
+            std::vector<Stmt> b;
+            b.push_back(std::move(cur));
+            cur = Stmt::make_while(Expr::make_bool(false), {}, std::nullopt, std::move(b));
+        }
+        TelosModule deep_while;
+        deep_while.ir_version = 2;
+        deep_while.module_name = "while_chain_85";
+        FuncDecl fn;
+        fn.id = "fn:w85";
+        fn.name = "w85";
+        fn.ret_type = TelosType{TypeKind::I32};
+        fn.body.push_back(std::move(cur));
+        deep_while.functions.push_back(std::move(fn));
+        check_bijection(deep_while);
+    }
+
+    // 5. Invalid ir_version (0, 3) & duplicate (ir_version ...) rejected
+    {
+        const auto rj = decode_json(R"({"ir_version":3,"module_name":"bad","externs":[],"functions":[]})");
+        CHECK(!rj.ok);
+        CHECK(!rj.diagnostics.empty());
+        CHECK(rj.diagnostics[0].code == "UnsupportedIrVersion");
+
+        const auto rs3 = decode_sexpr(R"lisp((module "bad" (ir_version 3)))lisp");
+        CHECK(!rs3.ok);
+        CHECK(!rs3.diagnostics.empty());
+        CHECK(rs3.diagnostics[0].code == "UnsupportedIrVersion");
+
+        const auto rs_dup = decode_sexpr(R"lisp((module "bad" (ir_version 2) (ir_version 2)))lisp");
+        CHECK(!rs_dup.ok);
+        CHECK(!rs_dup.diagnostics.empty());
+        CHECK(rs_dup.diagnostics[0].code == "DuplicateClause");
+
+        // Malformed while clauses (missing body, duplicate invariant)
+        const auto rw_missing = decode_sexpr(R"lisp(
+            (module "m"
+              (fn "fn:f" (name "f") (export_c false) (params) (ret void) (effects)
+                (body (while (bool false) (invariant (bool true))))))
+        )lisp");
+        CHECK(!rw_missing.ok);
+        CHECK(!rw_missing.diagnostics.empty());
+        CHECK(rw_missing.diagnostics[0].stage == SynthStage::Decode);
+
+        const auto rw_dup = decode_sexpr(R"lisp(
+            (module "m"
+              (fn "fn:f" (name "f") (export_c false) (params) (ret void) (effects)
+                (body (while (bool false) (decreases (i32 1)) (decreases (i32 2)) (body)))))
+        )lisp");
+        CHECK(!rw_dup.ok);
+        CHECK(!rw_dup.diagnostics.empty());
+        CHECK(rw_dup.diagnostics[0].code == "DuplicateClause");
+    }
+
+    // 6. sexpr_grammar_spec documents v0.2 constructs
+    {
+        const std::string grammar = sexpr_grammar_spec();
+        CHECK(grammar.find("ir_version") != std::string::npos);
+        CHECK(grammar.find("(while") != std::string::npos);
+        CHECK(grammar.find("(invariant") != std::string::npos);
+        CHECK(grammar.find("(decreases") != std::string::npos);
+        CHECK(grammar.find("(test") != std::string::npos);
+    }
+}
+
+void test_v2_patch_tests_json_roundtrip() {
+    using namespace telos;
+
+    TelosPatch patch;
+    patch.upsert_tests.push_back(TestDecl{
+        "test:add_basic",
+        "fn:add",
+        {Expr::make_i32(2), Expr::make_i32(3)},
+        Expr::make_i32(5),
+        false,
+    });
+    patch.upsert_tests.push_back(TestDecl{
+        "test:add_neg_synth",
+        "fn:add",
+        {Expr::make_unary(UnaryOp::Neg, Expr::make_i32(4)), Expr::make_i32(1)},
+        Expr::make_unary(UnaryOp::Neg, Expr::make_i32(3)),
+        true,
+    });
+    patch.upsert_tests.push_back(TestDecl{
+        "test:void_call",
+        "fn:noop",
+        {},
+        std::nullopt,
+        true,
+    });
+    patch.remove_test_ids = {"test:obsolete_1", "test:obsolete_2"};
+
+    const std::string encoded = encode_patch_json(patch);
+    CHECK(encoded.find("\"upsert_tests\"") != std::string::npos);
+    CHECK(encoded.find("\"remove_test_ids\"") != std::string::npos);
+
+    const auto decoded = decode_patch_json(encoded);
+    CHECK(decoded.ok);
+    CHECK(decoded.diagnostics.empty());
+    CHECK(decoded.value == patch);
+    CHECK(encode_patch_json(decoded.value) == encoded);
+
+    // Invalid types for upsert_tests / remove_test_ids fail cleanly
+    const auto bad1 = decode_patch_json(R"({"upsert_tests": "not_an_array"})");
+    CHECK(!bad1.ok);
+    CHECK(!bad1.diagnostics.empty());
+    CHECK(bad1.diagnostics[0].code == "TypeMismatch");
+
+    const auto bad2 = decode_patch_json(R"({"remove_test_ids": [123]})");
+    CHECK(!bad2.ok);
+    CHECK(!bad2.diagnostics.empty());
+    CHECK(bad2.diagnostics[0].code == "TypeMismatch");
+}
+
+void test_typecheck_while_and_tests() {
+    using namespace telos;
+    using dendron::synth::SynthStage;
+
+    TelosTypeChecker tc;
+
+    auto has_diag = [](const TypeCheckResult& r, std::string_view code, std::string_view path) {
+        for (const auto& d : r.diagnostics) {
+            if (d.code == code && d.json_path == path && d.stage == SynthStage::Validate) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // 1. Valid v2 module with while (invariants + decreases), extern contracts, and valid tests
+    {
+        TelosModule mod;
+        mod.ir_version = 2;
+        mod.module_name = "valid_v2";
+
+        ExternFuncDecl ext;
+        ext.id = "extern:io_check";
+        ext.c_name = "io_check";
+        ext.params = {ParamDecl{"n", TelosType{TypeKind::I32}}};
+        ext.ret_type = TelosType{TypeKind::I32};
+        ext.effects = EffectBits::Ffi | EffectBits::Io;
+        ext.requires_exprs.push_back(
+            Expr::make_binary(BinaryOp::Gte, Expr::make_var("n"), Expr::make_i32(0)));
+        ext.ensures_exprs.push_back(
+            Expr::make_binary(BinaryOp::Gte, Expr::make_var("result"), Expr::make_i32(0)));
+        mod.externs.push_back(std::move(ext));
+
+        FuncDecl fn;
+        fn.id = "fn:count_down";
+        fn.name = "count_down";
+        fn.export_c = true;
+        fn.params = {ParamDecl{"n", TelosType{TypeKind::I64}}};
+        fn.ret_type = TelosType{TypeKind::I64};
+        fn.body.push_back(Stmt::Let{"i", TelosType{TypeKind::I64}, Expr::make_var("n")});
+        std::vector<Expr> invs;
+        invs.push_back(Expr::make_binary(BinaryOp::Gte, Expr::make_var("i"), Expr::make_i64(0)));
+        std::vector<Stmt> wbody;
+        wbody.push_back(Stmt::Let{"step", TelosType{TypeKind::I64}, Expr::make_i64(1)});
+        wbody.push_back(Stmt::Assign{
+            "i",
+            Expr::make_binary(BinaryOp::Sub, Expr::make_var("i"), Expr::make_var("step")),
+        });
+        fn.body.push_back(Stmt::make_while(
+            Expr::make_binary(BinaryOp::Gt, Expr::make_var("i"), Expr::make_i64(0)),
+            std::move(invs),
+            Expr::make_var("i"),
+            std::move(wbody)));
+        fn.body.push_back(Stmt::Return{Expr::make_var("i")});
+        mod.functions.push_back(std::move(fn));
+
+        FuncDecl void_fn;
+        void_fn.id = "fn:ping";
+        void_fn.name = "ping";
+        void_fn.params = {ParamDecl{"msg", TelosType{TypeKind::StrZ}},
+                          ParamDecl{"flag", TelosType{TypeKind::Bool}}};
+        void_fn.ret_type = TelosType{TypeKind::Void};
+        void_fn.body.push_back(Stmt::Return{std::nullopt});
+        mod.functions.push_back(std::move(void_fn));
+
+        mod.tests.push_back(TestDecl{
+            "test:neg_i64",
+            "fn:count_down",
+            {Expr::make_unary(UnaryOp::Neg, Expr::make_i64(5))},
+            Expr::make_unary(UnaryOp::Neg, Expr::make_i64(5)),
+            false,
+        });
+        mod.tests.push_back(TestDecl{
+            "test:ping_void",
+            "fn:ping",
+            {Expr::make_str_z("hi"), Expr::make_bool(true)},
+            std::nullopt,
+            true,
+        });
+
+        const auto res = tc.check(mod);
+        CHECK(res.ok);
+        CHECK(res.diagnostics.empty());
+    }
+
+    // 2. While errors: non-bool cond, non-bool invariant, effectful invariant/decreases,
+    //    non-int decreases, body scope escape, and conservative definite_return (MissingReturn)
+    {
+        TelosModule mod;
+        mod.ir_version = 2;
+        mod.module_name = "bad_while";
+
+        ExternFuncDecl ext_bool;
+        ext_bool.id = "extern:impure_bool";
+        ext_bool.c_name = "impure_bool";
+        ext_bool.ret_type = TelosType{TypeKind::Bool};
+        ext_bool.effects = EffectBits::Ffi | EffectBits::Io;
+        mod.externs.push_back(std::move(ext_bool));
+
+        ExternFuncDecl ext_i32;
+        ext_i32.id = "extern:impure_i32";
+        ext_i32.c_name = "impure_i32";
+        ext_i32.ret_type = TelosType{TypeKind::I32};
+        ext_i32.effects = EffectBits::Ffi | EffectBits::Io;
+        mod.externs.push_back(std::move(ext_i32));
+
+        // Function 0: bad cond, bad invariant, effectful invariant, effectful decreases, scope escape
+        FuncDecl f0;
+        f0.id = "fn:bad_w0";
+        f0.name = "bad_w0";
+        f0.ret_type = TelosType{TypeKind::I32};
+        f0.effects = EffectBits::Ffi | EffectBits::Io;
+        std::vector<Expr> invs;
+        invs.push_back(Expr::make_i32(42));                              // non-bool
+        invs.push_back(Expr::make_call("extern:impure_bool", {}));       // effectful
+        std::vector<Stmt> wbody;
+        wbody.push_back(Stmt::Let{"inner_only", TelosType{TypeKind::I32}, Expr::make_i32(7)});
+        f0.body.push_back(Stmt::make_while(
+            Expr::make_i32(1),                                           // non-bool cond
+            std::move(invs),
+            Expr::make_call("extern:impure_i32", {}),                    // effectful decreases
+            std::move(wbody)));
+        f0.body.push_back(Stmt::Return{Expr::make_var("inner_only")});   // scope escape
+        mod.functions.push_back(std::move(f0));
+
+        // Function 1: non-int decreases & return ONLY inside while -> MissingReturn
+        FuncDecl f1;
+        f1.id = "fn:bad_w1";
+        f1.name = "bad_w1";
+        f1.ret_type = TelosType{TypeKind::I32};
+        std::vector<Stmt> wbody1;
+        wbody1.push_back(Stmt::Return{Expr::make_i32(1)});
+        f1.body.push_back(Stmt::make_while(
+            Expr::make_bool(true),
+            {},
+            Expr::make_bool(false),                                      // non-int decreases
+            std::move(wbody1)));
+        mod.functions.push_back(std::move(f1));
+
+        const auto res = tc.check(mod);
+        CHECK(!res.ok);
+        CHECK(has_diag(res, "TypeMismatch", "$.functions[0].body[0].cond"));
+        CHECK(has_diag(res, "TypeMismatch", "$.functions[0].body[0].invariants[0]"));
+        CHECK(has_diag(res, "EffectViolation", "$.functions[0].body[0].invariants[1]"));
+        CHECK(has_diag(res, "EffectViolation", "$.functions[0].body[0].decreases"));
+        CHECK(has_diag(res, "UnknownVariable", "$.functions[0].body[1].value.name"));
+        CHECK(has_diag(res, "TypeMismatch", "$.functions[1].body[0].decreases"));
+        CHECK(has_diag(res, "MissingReturn", "$.functions[1].body"));
+    }
+
+    // 3. Invalid extern contracts (non-bool requires, effectful ensures, 'result' on void extern)
+    {
+        TelosModule mod;
+        mod.ir_version = 2;
+        mod.module_name = "bad_ext_contracts";
+
+        ExternFuncDecl ext_io;
+        ext_io.id = "extern:side_eff";
+        ext_io.c_name = "side_eff";
+        ext_io.ret_type = TelosType{TypeKind::Bool};
+        ext_io.effects = EffectBits::Ffi | EffectBits::Io;
+        mod.externs.push_back(std::move(ext_io));
+
+        ExternFuncDecl ext_bad;
+        ext_bad.id = "extern:bad_c";
+        ext_bad.c_name = "bad_c";
+        ext_bad.params = {ParamDecl{"x", TelosType{TypeKind::I32}}};
+        ext_bad.ret_type = TelosType{TypeKind::Void};
+        ext_bad.effects = EffectBits::Ffi;
+        ext_bad.requires_exprs.push_back(Expr::make_var("x"));  // i32, not bool
+        ext_bad.ensures_exprs.push_back(Expr::make_call("extern:side_eff", {}));  // effectful
+        ext_bad.ensures_exprs.push_back(
+            Expr::make_binary(BinaryOp::Eq, Expr::make_var("result"), Expr::make_i32(0)));  // void has no result
+        mod.externs.push_back(std::move(ext_bad));
+
+        const auto res = tc.check(mod);
+        CHECK(!res.ok);
+        CHECK(has_diag(res, "TypeMismatch", "$.externs[1].requires[0]"));
+        CHECK(has_diag(res, "EffectViolation", "$.externs[1].ensures[0]"));
+        CHECK(has_diag(res, "UnknownVariable", "$.externs[1].ensures[1].lhs.name"));
+    }
+
+    // 4. TestDecl validation cases + ranked UnknownTestTarget over functions ONLY (not externs!)
+    {
+        TelosModule mod;
+        mod.ir_version = 2;
+        mod.module_name = "bad_tests";
+
+        ExternFuncDecl ext;
+        ext.id = "extern:add_ext";
+        ext.c_name = "add_ext";
+        ext.params = {ParamDecl{"a", TelosType{TypeKind::I32}}};
+        ext.ret_type = TelosType{TypeKind::I32};
+        ext.effects = EffectBits::Ffi;
+        mod.externs.push_back(std::move(ext));
+
+        FuncDecl fn_add;
+        fn_add.id = "fn:add_nums";
+        fn_add.name = "add_nums";
+        fn_add.params = {
+            ParamDecl{"a", TelosType{TypeKind::I32}},
+            ParamDecl{"b", TelosType{TypeKind::I32}},
+        };
+        fn_add.ret_type = TelosType{TypeKind::I32};
+        fn_add.body.push_back(Stmt::Return{
+            Expr::make_binary(BinaryOp::Add, Expr::make_var("a"), Expr::make_var("b"))});
+        mod.functions.push_back(std::move(fn_add));
+
+        FuncDecl fn_void;
+        fn_void.id = "fn:do_nothing";
+        fn_void.name = "do_nothing";
+        fn_void.ret_type = TelosType{TypeKind::Void};
+        fn_void.body.push_back(Stmt::Return{std::nullopt});
+        mod.functions.push_back(std::move(fn_void));
+
+        // tests[0]: empty id + typo target_fn_id ("fn:add_numz") -> ranked candidates must include fn:add_nums and NOT extern:add_ext
+        mod.tests.push_back(TestDecl{"", "fn:add_numz", {}, std::nullopt, false});
+        // tests[1]: targeting extern -> UnknownTestTarget
+        mod.tests.push_back(TestDecl{"t1", "extern:add_ext", {Expr::make_i32(1)}, Expr::make_i32(1), false});
+        // tests[2]: duplicate id ("t1") + arg count mismatch + non-literal arg + missing expected_ret
+        mod.tests.push_back(TestDecl{
+            "t1",
+            "fn:add_nums",
+            {Expr::make_binary(BinaryOp::Add, Expr::make_i32(1), Expr::make_i32(2))},
+            std::nullopt,
+            false,
+        });
+        // tests[3]: wrong arg type + non-literal expected_ret
+        mod.tests.push_back(TestDecl{
+            "t3",
+            "fn:add_nums",
+            {Expr::make_bool(true), Expr::make_i32(2)},
+            Expr::make_binary(BinaryOp::Add, Expr::make_i32(1), Expr::make_i32(2)),
+            false,
+        });
+        // tests[4]: wrong expected_ret literal type
+        mod.tests.push_back(TestDecl{
+            "t4",
+            "fn:add_nums",
+            {Expr::make_i32(1), Expr::make_i32(2)},
+            Expr::make_bool(true),
+            false,
+        });
+        // tests[5]: void function with unexpected expected_ret
+        mod.tests.push_back(TestDecl{
+            "t5",
+            "fn:do_nothing",
+            {},
+            Expr::make_i32(0),
+            false,
+        });
+
+        const auto res = tc.check(mod);
+        CHECK(!res.ok);
+        CHECK(has_diag(res, "EmptyTestId", "$.tests[0].id"));
+        CHECK(has_diag(res, "UnknownTestTarget", "$.tests[0].target_fn_id"));
+        CHECK(has_diag(res, "UnknownTestTarget", "$.tests[1].target_fn_id"));
+        CHECK(has_diag(res, "DuplicateTestId", "$.tests[2].id"));
+        CHECK(has_diag(res, "ArgCountMismatch", "$.tests[2].args"));
+        CHECK(has_diag(res, "NonLiteralTestArg", "$.tests[2].args[0]"));
+        CHECK(has_diag(res, "TypeMismatch", "$.tests[2].expected_ret"));
+        CHECK(has_diag(res, "TypeMismatch", "$.tests[3].args[0]"));
+        CHECK(has_diag(res, "NonLiteralTestExpected", "$.tests[3].expected_ret"));
+        CHECK(has_diag(res, "TypeMismatch", "$.tests[4].expected_ret"));
+        CHECK(has_diag(res, "TypeMismatch", "$.tests[5].expected_ret"));
+
+        // Verify ranked candidates on $.tests[0].target_fn_id contain fn:add_nums and exclude externs
+        bool checked_candidates = false;
+        bool checked_void_expected_msg = false;
+        for (const auto& d : res.diagnostics) {
+            if (d.code == "UnknownTestTarget" && d.json_path == "$.tests[0].target_fn_id") {
+                checked_candidates = true;
+                CHECK(!d.candidates.empty());
+                if (!d.candidates.empty()) {
+                    CHECK(d.candidates[0] == "fn:add_nums");
+                }
+                for (const auto& cand : d.candidates) {
+                    CHECK(cand != "extern:add_ext");
+                }
+            }
+            if (d.code == "TypeMismatch" && d.json_path == "$.tests[5].expected_ret") {
+                checked_void_expected_msg = true;
+                CHECK(d.expected == "no expected_ret for void function");
+            }
+        }
+        CHECK(checked_candidates);
+        CHECK(checked_void_expected_msg);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1845,6 +2432,9 @@ int main() {
     test_typecheck_duplicate_symbols();
     test_typecheck_scoping_and_uninit_let();
     test_typecheck_identifier_validation();
+    test_v2_while_extern_contracts_and_tests_bijection();
+    test_v2_patch_tests_json_roundtrip();
+    test_typecheck_while_and_tests();
 
     std::cout << "test_telos_ir: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

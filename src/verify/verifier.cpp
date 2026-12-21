@@ -105,11 +105,43 @@ struct PrefixPathSearchResult {
     bool truncated = false;
 };
 
+bool can_reach_avoiding(const insight::InsightGraph& graph,
+                        insight::NodeId start,
+                        insight::NodeId target,
+                        const std::unordered_set<insight::NodeId>& blocked) {
+    if (start == target) {
+        return true;
+    }
+    std::queue<insight::NodeId> q;
+    std::unordered_set<insight::NodeId> visited = blocked;
+    if (!visited.insert(start).second) {
+        return false;
+    }
+    q.push(start);
+    while (!q.empty()) {
+        const insight::NodeId curr = q.front();
+        q.pop();
+        for (const auto& edge : graph.get_outgoing_edges(curr)) {
+            if (!is_cfg_edge(edge.kind)) {
+                continue;
+            }
+            if (edge.target == target) {
+                return true;
+            }
+            if (visited.insert(edge.target).second) {
+                q.push(edge.target);
+            }
+        }
+    }
+    return false;
+}
+
 PrefixPathSearchResult find_cfg_prefix_paths(const insight::InsightGraph& graph,
                                              insight::NodeId start,
                                              insight::NodeId target,
                                              size_t max_paths = 16,
-                                             size_t max_depth = 512) {
+                                             size_t max_depth = 512,
+                                             size_t max_steps = 8192) {
     PrefixPathSearchResult result;
     if (start == target) {
         result.paths.push_back({start});
@@ -118,6 +150,7 @@ PrefixPathSearchResult find_cfg_prefix_paths(const insight::InsightGraph& graph,
 
     std::vector<insight::NodeId> current = {start};
     std::unordered_set<insight::NodeId> on_path = {start};
+    size_t steps = 0;
 
     std::function<void(insight::NodeId)> dfs = [&](insight::NodeId u) {
         if (u == target) {
@@ -132,22 +165,35 @@ PrefixPathSearchResult find_cfg_prefix_paths(const insight::InsightGraph& graph,
             result.truncated = true;
             return;
         }
-        if (current.size() >= max_depth) {
+        if (current.size() >= max_depth || ++steps > max_steps) {
             result.truncated = true;
             return;
         }
+        const insight::Node* u_node = graph.get_node(u);
+        const bool is_loop_header =
+            u_node != nullptr &&
+            u_node->category == insight::NodeCategory::Control &&
+            u_node->subkind == static_cast<uint32_t>(insight::ControlKind::LoopHeader);
+
         for (const auto& edge : graph.get_outgoing_edges(u)) {
             if (!is_cfg_edge(edge.kind)) {
                 continue;
             }
-            if (on_path.insert(edge.target).second) {
-                current.push_back(edge.target);
-                dfs(edge.target);
-                current.pop_back();
-                on_path.erase(edge.target);
-                if (result.truncated && result.paths.size() >= max_paths) {
-                    return;
-                }
+            if (on_path.contains(edge.target)) {
+                continue;
+            }
+            // At loop headers, prune arms (such as loop bodies with back-edges only) that
+            // cannot reach `target` without revisiting a node already on the simple path.
+            if (is_loop_header && !can_reach_avoiding(graph, edge.target, target, on_path)) {
+                continue;
+            }
+            on_path.insert(edge.target);
+            current.push_back(edge.target);
+            dfs(edge.target);
+            current.pop_back();
+            on_path.erase(edge.target);
+            if (result.truncated && (result.paths.size() >= max_paths || steps > max_steps)) {
+                return;
             }
         }
     };
@@ -719,6 +765,89 @@ PatchOutcome TelosVerifier::apply_and_verify_patch(const TelosModule& base,
                     r.id));
             } else {
                 out.blast_radius.renamed_symbols.push_back(r.id);
+            }
+        }
+    }
+
+    // 4b. Validate and apply remove_test_ids
+    {
+        std::unordered_set<std::string> seen_test_removals;
+        for (size_t i = 0; i < patch.remove_test_ids.size(); ++i) {
+            const std::string& id = patch.remove_test_ids[i];
+            const std::string path = "$.remove_test_ids[" + std::to_string(i) + "]";
+            if (id.empty()) {
+                out.diagnostics.push_back(make_diag(
+                    SynthStage::Validate,
+                    ErrorCode::MissingRequiredAttr,
+                    "EmptyTestId",
+                    path,
+                    "remove_test_ids entry must not be empty",
+                    "non-empty test id",
+                    ""));
+                continue;
+            }
+            if (!seen_test_removals.insert(id).second) {
+                out.diagnostics.push_back(make_diag(
+                    SynthStage::Validate,
+                    ErrorCode::DuplicateDefinition,
+                    "DuplicateRemoveTest",
+                    path,
+                    "Duplicate test id '" + id + "' in remove_test_ids",
+                    "unique test id",
+                    id));
+                continue;
+            }
+            auto it = std::find_if(staged.tests.begin(), staged.tests.end(),
+                                   [&](const TestDecl& t) { return t.id == id; });
+            if (it != staged.tests.end()) {
+                staged.tests.erase(it);
+            } else {
+                out.diagnostics.push_back(make_diag(
+                    SynthStage::Validate,
+                    ErrorCode::DomainValidationFailed,
+                    "UnknownTestId",
+                    path,
+                    "Cannot remove unknown test id '" + id + "'",
+                    "existing test id",
+                    id));
+            }
+        }
+    }
+
+    // 4c. Validate and apply upsert_tests
+    {
+        std::unordered_set<std::string> seen_test_upserts;
+        for (size_t i = 0; i < patch.upsert_tests.size(); ++i) {
+            const auto& t = patch.upsert_tests[i];
+            const std::string path = "$.upsert_tests[" + std::to_string(i) + "]";
+            if (t.id.empty()) {
+                out.diagnostics.push_back(make_diag(
+                    SynthStage::Validate,
+                    ErrorCode::MissingRequiredAttr,
+                    "EmptyTestId",
+                    path + ".id",
+                    "Upserted test id must not be empty",
+                    "non-empty test id",
+                    ""));
+                continue;
+            }
+            if (!seen_test_upserts.insert(t.id).second) {
+                out.diagnostics.push_back(make_diag(
+                    SynthStage::Validate,
+                    ErrorCode::DuplicateDefinition,
+                    "DuplicateUpsertTest",
+                    path + ".id",
+                    "Duplicate test id '" + t.id + "' in upsert_tests",
+                    "unique test id",
+                    t.id));
+                continue;
+            }
+            auto it = std::find_if(staged.tests.begin(), staged.tests.end(),
+                                   [&](const TestDecl& existing) { return existing.id == t.id; });
+            if (it != staged.tests.end()) {
+                *it = t;
+            } else {
+                staged.tests.push_back(t);
             }
         }
     }

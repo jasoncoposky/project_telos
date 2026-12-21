@@ -178,6 +178,15 @@ struct Stmt {
         bool operator==(const If& other) const;
     };
 
+    struct While {
+        Expr cond;
+        std::vector<Expr> invariants;
+        std::optional<Expr> decreases;
+        std::vector<Stmt> body;
+
+        bool operator==(const While& other) const;
+    };
+
     struct Return {
         std::optional<Expr> value;
 
@@ -190,7 +199,7 @@ struct Stmt {
         bool operator==(const ExprStmt& other) const;
     };
 
-    using Variant = std::variant<Let, Assign, If, Return, ExprStmt>;
+    using Variant = std::variant<Let, Assign, If, While, Return, ExprStmt>;
 
     Variant node = Return{std::nullopt};
 
@@ -198,6 +207,7 @@ struct Stmt {
     Stmt(Let v);
     Stmt(Assign v);
     Stmt(If v);
+    Stmt(While v);
     Stmt(Return v);
     Stmt(ExprStmt v);
     explicit Stmt(Variant v);
@@ -210,6 +220,11 @@ struct Stmt {
 
     [[nodiscard]] Stmt clone() const;
     bool operator==(const Stmt& other) const;
+
+    static Stmt make_while(Expr cond,
+                           std::vector<Expr> invariants = {},
+                           std::optional<Expr> decreases = std::nullopt,
+                           std::vector<Stmt> body = {});
 };
 
 struct ParamDecl {
@@ -225,6 +240,8 @@ struct ExternFuncDecl {
     std::vector<ParamDecl> params;
     TelosType ret_type{};
     uint32_t effects = EffectBits::Pure;
+    std::vector<Expr> requires_exprs{};
+    std::vector<Expr> ensures_exprs{};
 
     bool operator==(const ExternFuncDecl&) const = default;
 };
@@ -244,11 +261,22 @@ struct FuncDecl {
     bool operator==(const FuncDecl&) const = default;
 };
 
+struct TestDecl {
+    std::string id;
+    std::string target_fn_id;
+    std::vector<Expr> args;
+    std::optional<Expr> expected_ret;
+    bool synthesized = false;
+
+    bool operator==(const TestDecl&) const = default;
+};
+
 struct TelosModule {
     uint32_t ir_version = 1;
     std::string module_name;
     std::vector<ExternFuncDecl> externs;
     std::vector<FuncDecl> functions;
+    std::vector<TestDecl> tests{};
 
     bool operator==(const TelosModule&) const = default;
 };
@@ -265,6 +293,8 @@ struct TelosPatch {
     std::vector<FuncDecl> upsert_functions;
     std::vector<std::string> remove_symbol_ids;
     std::vector<SymbolRename> rename_symbols;
+    std::vector<TestDecl> upsert_tests{};
+    std::vector<std::string> remove_test_ids{};
 
     bool operator==(const TelosPatch&) const = default;
 };
@@ -282,6 +312,8 @@ struct TelosPatch {
 
 [[nodiscard]] std::string_view binary_op_to_string(BinaryOp op) noexcept;
 [[nodiscard]] std::optional<BinaryOp> string_to_binary_op(std::string_view s) noexcept;
+
+[[nodiscard]] bool uses_v2_features(const TelosModule& mod) noexcept;
 
 [[nodiscard]] TelosModule make_hello_world_module();
 

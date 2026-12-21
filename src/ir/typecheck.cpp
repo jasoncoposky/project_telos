@@ -141,6 +141,23 @@ bool stmt_definitely_returns(const Stmt& stmt, uint32_t depth) {
         return block_definitely_returns(if_s->then_body, depth + 1) &&
                block_definitely_returns(if_s->else_body, depth + 1);
     }
+    // Stmt::While may execute 0 times, so it conservatively does not definitely return.
+    return false;
+}
+
+bool is_test_literal(const Expr& expr) noexcept {
+    if (std::holds_alternative<Expr::LitBool>(expr.node) ||
+        std::holds_alternative<Expr::LitI32>(expr.node) ||
+        std::holds_alternative<Expr::LitI64>(expr.node) ||
+        std::holds_alternative<Expr::LitStrZ>(expr.node)) {
+        return true;
+    }
+    if (const auto* unary = std::get_if<Expr::Unary>(&expr.node)) {
+        if (unary->op == UnaryOp::Neg && unary->operand != nullptr) {
+            return std::holds_alternative<Expr::LitI32>(unary->operand->node) ||
+                   std::holds_alternative<Expr::LitI64>(unary->operand->node);
+        }
+    }
     return false;
 }
 
@@ -158,7 +175,9 @@ public:
 
     TypeCheckResult run() {
         validate_module_and_build_symbols();
+        check_extern_contracts();
         check_functions();
+        check_tests();
 
         TypeCheckResult res;
         res.ok = diags_.empty();
@@ -241,13 +260,13 @@ private:
     }
 
     void validate_module_and_build_symbols() {
-        if (mod_.ir_version != 1) {
+        if (mod_.ir_version != 1 && mod_.ir_version != 2) {
             diags_.push_back(make_diag(
                 ErrorCode::EnumConstraintViolation,
                 "InvalidIrVersion",
                 "$.ir_version",
                 "Unsupported Telos IR version " + std::to_string(mod_.ir_version),
-                "1",
+                "1 | 2",
                 std::to_string(mod_.ir_version)));
         }
         if (mod_.module_name.empty()) {
@@ -359,6 +378,8 @@ private:
                                      false,
                                  });
                 symbol_id_order_.push_back(fn.id);
+                fn_index_by_id_.emplace(fn.id, i);
+                fn_id_order_.push_back(fn.id);
             }
 
             if (fn.name.empty()) {
@@ -405,6 +426,12 @@ private:
         for (const auto& id : symbol_id_order_) {
             symbol_id_vocab_.emplace_back(id);
         }
+
+        std::sort(fn_id_order_.begin(), fn_id_order_.end());
+        fn_id_vocab_.reserve(fn_id_order_.size());
+        for (const auto& id : fn_id_order_) {
+            fn_id_vocab_.emplace_back(id);
+        }
     }
 
     std::optional<TelosType> lookup_var(const std::string& name) const {
@@ -434,6 +461,198 @@ private:
             vocab.emplace_back(n);
         }
         return dendron::synth::rank_candidates(query, vocab, 5);
+    }
+
+    void check_extern_contracts() {
+        for (size_t i = 0; i < mod_.externs.size(); ++i) {
+            const auto& ext = mod_.externs[i];
+            if (ext.requires_exprs.empty() && ext.ensures_exprs.empty()) {
+                continue;
+            }
+            const std::string ext_path = "$.externs[" + std::to_string(i) + "]";
+
+            scopes_.clear();
+            scopes_.emplace_back();
+            for (const auto& p : ext.params) {
+                if (!p.name.empty() && is_valid_value_type(p.type) && !scopes_.back().contains(p.name)) {
+                    scopes_.back().emplace(p.name, p.type);
+                }
+            }
+
+            for (size_t k = 0; k < ext.requires_exprs.size(); ++k) {
+                const std::string r_path = ext_path + ".requires[" + std::to_string(k) + "]";
+                const auto ty = check_expr(ext.requires_exprs[k], r_path, 1, EffectBits::Pure);
+                if (ty.has_value() && ty->kind != TypeKind::Bool) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::TypeMismatch,
+                        "TypeMismatch",
+                        r_path,
+                        "Precondition expression in extern 'requires' must have type 'bool'",
+                        "bool",
+                        std::string(type_to_string(*ty))));
+                }
+            }
+
+            if (!ext.ensures_exprs.empty()) {
+                bool pushed_result_scope = false;
+                if (is_valid_value_type(ext.ret_type) && !scopes_.back().contains("result")) {
+                    scopes_.emplace_back();
+                    scopes_.back().emplace("result", ext.ret_type);
+                    pushed_result_scope = true;
+                }
+                for (size_t k = 0; k < ext.ensures_exprs.size(); ++k) {
+                    const std::string e_path = ext_path + ".ensures[" + std::to_string(k) + "]";
+                    const auto ty = check_expr(ext.ensures_exprs[k], e_path, 1, EffectBits::Pure);
+                    if (ty.has_value() && ty->kind != TypeKind::Bool) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::TypeMismatch,
+                            "TypeMismatch",
+                            e_path,
+                            "Postcondition expression in extern 'ensures' must have type 'bool'",
+                            "bool",
+                            std::string(type_to_string(*ty))));
+                    }
+                }
+                if (pushed_result_scope) {
+                    scopes_.pop_back();
+                }
+            }
+
+            scopes_.clear();
+        }
+    }
+
+    void check_tests() {
+        std::unordered_set<std::string> seen_test_ids;
+        for (size_t i = 0; i < mod_.tests.size(); ++i) {
+            const auto& test = mod_.tests[i];
+            const std::string t_path = "$.tests[" + std::to_string(i) + "]";
+
+            if (test.id.empty()) {
+                diags_.push_back(make_diag(
+                    ErrorCode::MissingRequiredAttr,
+                    "EmptyTestId",
+                    t_path + ".id",
+                    "Test declaration id must not be empty",
+                    "non-empty test id",
+                    ""));
+            } else if (!seen_test_ids.insert(test.id).second) {
+                diags_.push_back(make_diag(
+                    ErrorCode::DuplicateDefinition,
+                    "DuplicateTestId",
+                    t_path + ".id",
+                    "Duplicate test id '" + test.id + "'",
+                    "unique test id",
+                    test.id));
+            }
+
+            const auto fn_it = fn_index_by_id_.find(test.target_fn_id);
+            if (fn_it == fn_index_by_id_.end()) {
+                diags_.push_back(make_diag(
+                    ErrorCode::UnknownOp,
+                    "UnknownTestTarget",
+                    t_path + ".target_fn_id",
+                    "Test '" + test.id + "' targets unknown function symbol '" + test.target_fn_id + "'",
+                    "declared function symbol id",
+                    test.target_fn_id,
+                    dendron::synth::rank_candidates(test.target_fn_id, fn_id_vocab_, 5)));
+                continue;
+            }
+
+            const FuncDecl& target = mod_.functions[fn_it->second];
+            scopes_.clear();
+
+            if (test.args.size() != target.params.size()) {
+                diags_.push_back(make_diag(
+                    ErrorCode::ArityMismatch,
+                    "ArgCountMismatch",
+                    t_path + ".args",
+                    "Test '" + test.id + "' for '" + target.id + "' expects " +
+                        std::to_string(target.params.size()) + " argument(s), got " +
+                        std::to_string(test.args.size()),
+                    std::to_string(target.params.size()),
+                    std::to_string(test.args.size())));
+            }
+
+            for (size_t k = 0; k < test.args.size(); ++k) {
+                const std::string arg_path = t_path + ".args[" + std::to_string(k) + "]";
+                if (!is_test_literal(test.args[k])) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::DomainValidationFailed,
+                        "NonLiteralTestArg",
+                        arg_path,
+                        "Test argument " + std::to_string(k) + " in test '" + test.id +
+                            "' must be a literal expression",
+                        "literal (bool, i32, i64, str_z, or negated int literal)"));
+                    continue;
+                }
+                const auto arg_ty = check_expr(test.args[k], arg_path, 1, EffectBits::Pure);
+                if (k < target.params.size() && arg_ty.has_value() &&
+                    is_valid_value_type(target.params[k].type) &&
+                    *arg_ty != target.params[k].type) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::TypeMismatch,
+                        "TypeMismatch",
+                        arg_path,
+                        "Test argument " + std::to_string(k) + " ('" + target.params[k].name +
+                            "') does not match parameter type",
+                        std::string(type_to_string(target.params[k].type)),
+                        std::string(type_to_string(*arg_ty))));
+                }
+            }
+
+            if (target.ret_type.kind == TypeKind::Void) {
+                if (test.expected_ret.has_value()) {
+                    std::string actual_desc = "expression";
+                    if (is_test_literal(*test.expected_ret)) {
+                        const auto ret_ty =
+                            check_expr(*test.expected_ret, t_path + ".expected_ret", 1, EffectBits::Pure);
+                        if (ret_ty.has_value()) {
+                            actual_desc = std::string(type_to_string(*ret_ty));
+                        }
+                    }
+                    diags_.push_back(make_diag(
+                        ErrorCode::TypeMismatch,
+                        "TypeMismatch",
+                        t_path + ".expected_ret",
+                        "Test '" + test.id + "' targeting void function '" + target.name +
+                            "' must not specify expected_ret",
+                        "no expected_ret for void function",
+                        actual_desc));
+                }
+            } else if (is_valid_value_type(target.ret_type)) {
+                if (!test.expected_ret.has_value()) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::TypeMismatch,
+                        "TypeMismatch",
+                        t_path + ".expected_ret",
+                        "Test '" + test.id + "' targeting non-void function '" + target.name +
+                            "' must specify expected_ret",
+                        std::string(type_to_string(target.ret_type)),
+                        "missing"));
+                } else if (!is_test_literal(*test.expected_ret)) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::DomainValidationFailed,
+                        "NonLiteralTestExpected",
+                        t_path + ".expected_ret",
+                        "Test expected_ret in test '" + test.id + "' must be a literal expression",
+                        "literal (bool, i32, i64, str_z, or negated int literal)"));
+                } else {
+                    const auto ret_ty =
+                        check_expr(*test.expected_ret, t_path + ".expected_ret", 1, EffectBits::Pure);
+                    if (ret_ty.has_value() && *ret_ty != target.ret_type) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::TypeMismatch,
+                            "TypeMismatch",
+                            t_path + ".expected_ret",
+                            "Test expected_ret type does not match function '" + target.name +
+                                "' return type",
+                            std::string(type_to_string(target.ret_type)),
+                            std::string(type_to_string(*ret_ty))));
+                    }
+                }
+            }
+        }
     }
 
     void check_functions() {
@@ -643,6 +862,59 @@ private:
                     for (size_t i = 0; i < node.else_body.size(); ++i) {
                         check_stmt(node.else_body[i],
                                    path + ".else_body[" + std::to_string(i) + "]",
+                                   depth + 1,
+                                   fn,
+                                   allowed_effects);
+                    }
+                    scopes_.pop_back();
+                } else if constexpr (std::is_same_v<T, Stmt::While>) {
+                    const auto cond_ty =
+                        check_expr(node.cond, path + ".cond", depth + 1, allowed_effects);
+                    if (cond_ty.has_value() && cond_ty->kind != TypeKind::Bool) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::TypeMismatch,
+                            "TypeMismatch",
+                            path + ".cond",
+                            "Condition of 'while' statement must have type 'bool'",
+                            "bool",
+                            std::string(type_to_string(*cond_ty))));
+                    }
+
+                    for (size_t k = 0; k < node.invariants.size(); ++k) {
+                        const std::string inv_path =
+                            path + ".invariants[" + std::to_string(k) + "]";
+                        const auto inv_ty =
+                            check_expr(node.invariants[k], inv_path, depth + 1, EffectBits::Pure);
+                        if (inv_ty.has_value() && inv_ty->kind != TypeKind::Bool) {
+                            diags_.push_back(make_diag(
+                                ErrorCode::TypeMismatch,
+                                "TypeMismatch",
+                                inv_path,
+                                "Loop invariant expression must have type 'bool'",
+                                "bool",
+                                std::string(type_to_string(*inv_ty))));
+                        }
+                    }
+
+                    if (node.decreases.has_value()) {
+                        const std::string dec_path = path + ".decreases";
+                        const auto dec_ty =
+                            check_expr(*node.decreases, dec_path, depth + 1, EffectBits::Pure);
+                        if (dec_ty.has_value() && !is_signed_int(dec_ty->kind)) {
+                            diags_.push_back(make_diag(
+                                ErrorCode::TypeMismatch,
+                                "TypeMismatch",
+                                dec_path,
+                                "Loop 'decreases' measure must have type 'i32' or 'i64'",
+                                "i32 | i64",
+                                std::string(type_to_string(*dec_ty))));
+                        }
+                    }
+
+                    scopes_.emplace_back();
+                    for (size_t j = 0; j < node.body.size(); ++j) {
+                        check_stmt(node.body[j],
+                                   path + ".body[" + std::to_string(j) + "]",
                                    depth + 1,
                                    fn,
                                    allowed_effects);
@@ -1077,6 +1349,9 @@ private:
     std::unordered_map<std::string, SymbolInfo> symbols_;
     std::vector<std::string> symbol_id_order_;
     std::vector<std::string_view> symbol_id_vocab_;
+    std::unordered_map<std::string, size_t> fn_index_by_id_;
+    std::vector<std::string> fn_id_order_;
+    std::vector<std::string_view> fn_id_vocab_;
     std::unordered_map<std::string, std::string> c_symbols_;
     std::vector<std::unordered_map<std::string, TelosType>> scopes_;
 };

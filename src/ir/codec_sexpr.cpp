@@ -34,16 +34,28 @@ inline constexpr std::array<std::string_view, 20> kExprHeadVocab = {{
     "call",
 }};
 
-inline constexpr std::array<std::string_view, 5> kStmtHeadVocab = {{
-    "let", "set", "if", "ret", "expr",
+inline constexpr std::array<std::string_view, 6> kStmtHeadVocab = {{
+    "let", "set", "if", "while", "ret", "expr",
 }};
 
-inline constexpr std::array<std::string_view, 4> kExternClauseVocab = {{
-    "c_name", "params", "ret", "effects",
+inline constexpr std::array<std::string_view, 6> kExternClauseVocab = {{
+    "c_name", "params", "ret", "effects", "requires", "ensures",
 }};
 
 inline constexpr std::array<std::string_view, 9> kFnClauseVocab = {{
     "name", "export_c", "origin", "params", "ret", "effects", "requires", "ensures", "body",
+}};
+
+inline constexpr std::array<std::string_view, 3> kWhileClauseVocab = {{
+    "invariant", "decreases", "body",
+}};
+
+inline constexpr std::array<std::string_view, 4> kTestClauseVocab = {{
+    "target", "synthesized", "args", "expect",
+}};
+
+inline constexpr std::array<std::string_view, 4> kTopLevelDeclVocab = {{
+    "ir_version", "extern", "fn", "test",
 }};
 
 RepairDiagnostic make_diag(ErrorCode err_code,
@@ -199,6 +211,34 @@ void encode_stmt_sexpr(const Stmt& stmt, size_t indent, std::string& out) {
                     out.push_back(')');
                 }
                 out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Stmt::While>) {
+                out.append("(while ");
+                encode_expr_sexpr(node.cond, out);
+                if (!node.invariants.empty()) {
+                    out.push_back('\n');
+                    append_indent(out, indent + 2);
+                    out.append("(invariant");
+                    for (const auto& inv : node.invariants) {
+                        out.push_back(' ');
+                        encode_expr_sexpr(inv, out);
+                    }
+                    out.push_back(')');
+                }
+                if (node.decreases.has_value()) {
+                    out.push_back('\n');
+                    append_indent(out, indent + 2);
+                    out.append("(decreases ");
+                    encode_expr_sexpr(*node.decreases, out);
+                    out.push_back(')');
+                }
+                out.push_back('\n');
+                append_indent(out, indent + 2);
+                out.append("(body");
+                for (const auto& s : node.body) {
+                    out.push_back('\n');
+                    encode_stmt_sexpr(s, indent + 4, out);
+                }
+                out.append("))");
             } else if constexpr (std::is_same_v<T, Stmt::Return>) {
                 out.append("(ret");
                 if (node.value.has_value()) {
@@ -325,7 +365,7 @@ private:
         const size_t start_col = col_;
         const char c = peek();
         if (c == '(') {
-            if (raw_depth > kMaxIrDepth * 2 + 32) {
+            if (raw_depth > kMaxIrDepth * 3 + 32) {
                 diags.push_back(make_diag(
                     ErrorCode::DepthLimitExceeded,
                     "DepthLimitExceeded",
@@ -767,7 +807,7 @@ bool decode_stmt_sexpr(const SExpr& node,
             path,
             "Statement must be a non-empty list starting with a statement keyword at line " +
                 std::to_string(node.line),
-            "(let|set|if|ret|expr ...)"));
+            "(let|set|if|while|ret|expr ...)"));
         return false;
     }
 
@@ -885,6 +925,121 @@ bool decode_stmt_sexpr(const SExpr& node,
         return true;
     }
 
+    if (head == "while") {
+        if (node.items.size() < 3) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(while <cond> [(invariant ...)] [(decreases ...)] (body ...)) requires cond and body",
+                ">= 2", std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        Stmt::While stmt;
+        bool ok = decode_expr_sexpr(node.items[1], path + ".cond", depth + 1, stmt.cond, diags);
+        bool seen_invariant = false;
+        bool seen_decreases = false;
+        bool seen_body = false;
+
+        for (size_t i = 2; i < node.items.size(); ++i) {
+            const auto& clause = node.items[i];
+            if (clause.kind != SExpr::Kind::List || clause.items.empty() ||
+                clause.items[0].kind != SExpr::Kind::Atom) {
+                diags.push_back(make_diag(
+                    ErrorCode::WireDecodeError, "InvalidClause", path,
+                    "While clause must be a list starting with invariant, decreases, or body",
+                    "(invariant|decreases|body ...)"));
+                ok = false;
+                continue;
+            }
+            const std::string& cname = clause.items[0].text;
+            if (cname == "invariant") {
+                if (seen_invariant) {
+                    diags.push_back(make_diag(
+                        ErrorCode::DuplicateDefinition, "DuplicateClause", path + ".invariants",
+                        "Duplicate (invariant ...) clause in while"));
+                    ok = false;
+                } else {
+                    seen_invariant = true;
+                    stmt.invariants.reserve(clause.items.size() - 1);
+                    for (size_t j = 1; j < clause.items.size(); ++j) {
+                        Expr inv;
+                        if (decode_expr_sexpr(clause.items[j],
+                                              path + ".invariants[" + std::to_string(j - 1) + "]",
+                                              depth + 1,
+                                              inv,
+                                              diags)) {
+                            stmt.invariants.push_back(std::move(inv));
+                        } else {
+                            ok = false;
+                        }
+                    }
+                }
+            } else if (cname == "decreases") {
+                if (seen_decreases) {
+                    diags.push_back(make_diag(
+                        ErrorCode::DuplicateDefinition, "DuplicateClause", path + ".decreases",
+                        "Duplicate (decreases ...) clause in while"));
+                    ok = false;
+                } else if (clause.items.size() != 2) {
+                    diags.push_back(make_diag(
+                        ErrorCode::ArityMismatch, "ArityMismatch", path + ".decreases",
+                        "(decreases <expr>) expects exactly 1 argument", "1",
+                        std::to_string(clause.items.size() - 1)));
+                    ok = false;
+                } else {
+                    seen_decreases = true;
+                    Expr dec;
+                    if (decode_expr_sexpr(clause.items[1], path + ".decreases", depth + 1, dec, diags)) {
+                        stmt.decreases = std::move(dec);
+                    } else {
+                        ok = false;
+                    }
+                }
+            } else if (cname == "body") {
+                if (seen_body) {
+                    diags.push_back(make_diag(
+                        ErrorCode::DuplicateDefinition, "DuplicateClause", path + ".body",
+                        "Duplicate (body ...) clause in while"));
+                    ok = false;
+                } else {
+                    seen_body = true;
+                    stmt.body.reserve(clause.items.size() - 1);
+                    for (size_t j = 1; j < clause.items.size(); ++j) {
+                        Stmt s;
+                        if (decode_stmt_sexpr(clause.items[j],
+                                              path + ".body[" + std::to_string(j - 1) + "]",
+                                              depth + 1,
+                                              s,
+                                              diags)) {
+                            stmt.body.push_back(std::move(s));
+                        } else {
+                            ok = false;
+                        }
+                    }
+                }
+            } else {
+                diags.push_back(make_diag(
+                    ErrorCode::UnknownAttr, "UnknownClause", path + "." + cname,
+                    "Unknown while clause '" + cname + "'",
+                    "invariant | decreases | body",
+                    cname,
+                    kWhileClauseVocab));
+                ok = false;
+            }
+        }
+
+        if (!seen_body) {
+            diags.push_back(make_diag(
+                ErrorCode::MissingRequiredAttr, "MissingField", path + ".body",
+                "While statement requires (body ...)", "(body ...)"));
+            ok = false;
+        }
+        if (!ok) {
+            return false;
+        }
+        out = Stmt(std::move(stmt));
+        return true;
+    }
+
     if (head == "ret") {
         if (node.items.size() > 2) {
             diags.push_back(make_diag(
@@ -926,7 +1081,7 @@ bool decode_stmt_sexpr(const SExpr& node,
         "UnknownStmtOp",
         path,
         "Unknown S-expr statement head '" + head + "' at line " + std::to_string(node.line),
-        "let | set | if | ret | expr",
+        "let | set | if | while | ret | expr",
         head,
         kStmtHeadVocab));
     return false;
@@ -1006,6 +1161,8 @@ bool decode_extern_sexpr(const SExpr& node,
     bool seen_params = false;
     bool seen_ret = false;
     bool seen_effects = false;
+    bool seen_requires = false;
+    bool seen_ensures = false;
 
     for (size_t i = 2; i < node.items.size(); ++i) {
         const auto& clause = node.items[i];
@@ -1014,7 +1171,7 @@ bool decode_extern_sexpr(const SExpr& node,
             diags.push_back(make_diag(
                 ErrorCode::WireDecodeError, "InvalidClause", path,
                 "Extern clause must be a list starting with a clause name",
-                "(c_name|params|ret|effects ...)"));
+                "(c_name|params|ret|effects|requires|ensures ...)"));
             ok = false;
             continue;
         }
@@ -1059,11 +1216,55 @@ bool decode_extern_sexpr(const SExpr& node,
                 seen_effects = true;
                 ok = decode_effects_clause(clause, path, out.effects, diags) && ok;
             }
+        } else if (cname == "requires") {
+            if (seen_requires) {
+                diags.push_back(make_diag(
+                    ErrorCode::DuplicateDefinition, "DuplicateClause", path + ".requires",
+                    "Duplicate (requires ...) clause in extern"));
+                ok = false;
+            } else {
+                seen_requires = true;
+                out.requires_exprs.reserve(clause.items.size() - 1);
+                for (size_t j = 1; j < clause.items.size(); ++j) {
+                    Expr e;
+                    if (decode_expr_sexpr(clause.items[j],
+                                          path + ".requires[" + std::to_string(j - 1) + "]",
+                                          1,
+                                          e,
+                                          diags)) {
+                        out.requires_exprs.push_back(std::move(e));
+                    } else {
+                        ok = false;
+                    }
+                }
+            }
+        } else if (cname == "ensures") {
+            if (seen_ensures) {
+                diags.push_back(make_diag(
+                    ErrorCode::DuplicateDefinition, "DuplicateClause", path + ".ensures",
+                    "Duplicate (ensures ...) clause in extern"));
+                ok = false;
+            } else {
+                seen_ensures = true;
+                out.ensures_exprs.reserve(clause.items.size() - 1);
+                for (size_t j = 1; j < clause.items.size(); ++j) {
+                    Expr e;
+                    if (decode_expr_sexpr(clause.items[j],
+                                          path + ".ensures[" + std::to_string(j - 1) + "]",
+                                          1,
+                                          e,
+                                          diags)) {
+                        out.ensures_exprs.push_back(std::move(e));
+                    } else {
+                        ok = false;
+                    }
+                }
+            }
         } else {
             diags.push_back(make_diag(
                 ErrorCode::UnknownAttr, "UnknownClause", path + "." + cname,
                 "Unknown extern clause '" + cname + "'",
-                "c_name | params | ret | effects",
+                "c_name | params | ret | effects | requires | ensures",
                 cname,
                 kExternClauseVocab));
             ok = false;
@@ -1301,6 +1502,133 @@ bool decode_fn_sexpr(const SExpr& node,
     return ok;
 }
 
+bool decode_test_sexpr(const SExpr& node,
+                       const std::string& path,
+                       TestDecl& out,
+                       std::vector<RepairDiagnostic>& diags) {
+    if (node.items.size() < 2) {
+        diags.push_back(make_diag(
+            ErrorCode::MissingRequiredAttr, "MissingField", path + ".id",
+            "(test \"<id>\" ...) requires test id string", "string"));
+        return false;
+    }
+    bool ok = expect_string(node.items[1], path + ".id", out.id, diags);
+    bool seen_target = false;
+    bool seen_synthesized = false;
+    bool seen_args = false;
+    bool seen_expect = false;
+
+    for (size_t i = 2; i < node.items.size(); ++i) {
+        const auto& clause = node.items[i];
+        if (clause.kind != SExpr::Kind::List || clause.items.empty() ||
+            clause.items[0].kind != SExpr::Kind::Atom) {
+            diags.push_back(make_diag(
+                ErrorCode::WireDecodeError, "InvalidClause", path,
+                "Test clause must be a list starting with a clause name",
+                "(target|synthesized|args|expect ...)"));
+            ok = false;
+            continue;
+        }
+        const std::string& cname = clause.items[0].text;
+        if (cname == "target") {
+            if (seen_target || clause.items.size() != 2) {
+                diags.push_back(make_diag(
+                    ErrorCode::WireDecodeError, "InvalidClause", path + ".target_fn_id",
+                    "(target \"<fn_id>\") must appear once with 1 string argument"));
+                ok = false;
+            } else {
+                seen_target = true;
+                ok = expect_string(clause.items[1], path + ".target_fn_id", out.target_fn_id, diags) && ok;
+            }
+        } else if (cname == "synthesized") {
+            if (seen_synthesized || clause.items.size() != 2) {
+                diags.push_back(make_diag(
+                    ErrorCode::WireDecodeError, "InvalidClause", path + ".synthesized",
+                    "(synthesized true|false) must appear once with 1 boolean argument"));
+                ok = false;
+            } else {
+                seen_synthesized = true;
+                std::string b;
+                if (expect_atom(clause.items[1], path + ".synthesized", b, diags)) {
+                    if (b == "true") {
+                        out.synthesized = true;
+                    } else if (b == "false") {
+                        out.synthesized = false;
+                    } else {
+                        static constexpr std::array<std::string_view, 2> kBoolVocab = {
+                            {"true", "false"}};
+                        diags.push_back(make_diag(
+                            ErrorCode::AttrTypeMismatch, "InvalidBool", path + ".synthesized",
+                            "Expected 'true' or 'false' in synthesized", "true | false", b, kBoolVocab));
+                        ok = false;
+                    }
+                } else {
+                    ok = false;
+                }
+            }
+        } else if (cname == "args") {
+            if (seen_args) {
+                diags.push_back(make_diag(
+                    ErrorCode::DuplicateDefinition, "DuplicateClause", path + ".args",
+                    "Duplicate (args ...) clause in test"));
+                ok = false;
+            } else {
+                seen_args = true;
+                out.args.reserve(clause.items.size() - 1);
+                for (size_t j = 1; j < clause.items.size(); ++j) {
+                    Expr e;
+                    if (decode_expr_sexpr(clause.items[j],
+                                          path + ".args[" + std::to_string(j - 1) + "]",
+                                          1,
+                                          e,
+                                          diags)) {
+                        out.args.push_back(std::move(e));
+                    } else {
+                        ok = false;
+                    }
+                }
+            }
+        } else if (cname == "expect") {
+            if (seen_expect) {
+                diags.push_back(make_diag(
+                    ErrorCode::DuplicateDefinition, "DuplicateClause", path + ".expected_ret",
+                    "Duplicate (expect ...) clause in test"));
+                ok = false;
+            } else if (clause.items.size() != 2) {
+                diags.push_back(make_diag(
+                    ErrorCode::ArityMismatch, "ArityMismatch", path + ".expected_ret",
+                    "(expect <expr>) expects exactly 1 argument", "1",
+                    std::to_string(clause.items.size() - 1)));
+                ok = false;
+            } else {
+                seen_expect = true;
+                Expr exp;
+                if (decode_expr_sexpr(clause.items[1], path + ".expected_ret", 1, exp, diags)) {
+                    out.expected_ret = std::move(exp);
+                } else {
+                    ok = false;
+                }
+            }
+        } else {
+            diags.push_back(make_diag(
+                ErrorCode::UnknownAttr, "UnknownClause", path + "." + cname,
+                "Unknown test clause '" + cname + "'",
+                "target | synthesized | args | expect",
+                cname,
+                kTestClauseVocab));
+            ok = false;
+        }
+    }
+
+    if (!seen_target) {
+        diags.push_back(make_diag(
+            ErrorCode::MissingRequiredAttr, "MissingField", path + ".target_fn_id",
+            "Test declaration requires (target \"...\")", "(target \"...\")"));
+        ok = false;
+    }
+    return ok;
+}
+
 }  // namespace
 
 // ============================================================================
@@ -1313,6 +1641,13 @@ std::string encode_sexpr(const TelosModule& mod) {
     out.append("(module ");
     append_escaped_string(out, mod.module_name);
 
+    const bool has_v2 = uses_v2_features(mod);
+    if ((mod.ir_version == 2 && !has_v2) || (mod.ir_version == 1 && has_v2)) {
+        out.append("\n  (ir_version ");
+        out.append(std::to_string(mod.ir_version));
+        out.push_back(')');
+    }
+
     for (const auto& ext : mod.externs) {
         out.append("\n  (extern ");
         append_escaped_string(out, ext.id);
@@ -1324,6 +1659,22 @@ std::string encode_sexpr(const TelosModule& mod) {
         out.append(type_to_string(ext.ret_type));
         out.append(") ");
         encode_effects_sexpr(ext.effects, out);
+        if (!ext.requires_exprs.empty()) {
+            out.append("\n    (requires");
+            for (const auto& req : ext.requires_exprs) {
+                out.push_back(' ');
+                encode_expr_sexpr(req, out);
+            }
+            out.push_back(')');
+        }
+        if (!ext.ensures_exprs.empty()) {
+            out.append("\n    (ensures");
+            for (const auto& ens : ext.ensures_exprs) {
+                out.push_back(' ');
+                encode_expr_sexpr(ens, out);
+            }
+            out.push_back(')');
+        }
         out.push_back(')');
     }
 
@@ -1375,6 +1726,29 @@ std::string encode_sexpr(const TelosModule& mod) {
         out.append("))");
     }
 
+    for (const auto& t : mod.tests) {
+        out.append("\n  (test ");
+        append_escaped_string(out, t.id);
+        out.append(" (target ");
+        append_escaped_string(out, t.target_fn_id);
+        out.push_back(')');
+        if (t.synthesized) {
+            out.append(" (synthesized true)");
+        }
+        out.append(" (args");
+        for (const auto& arg : t.args) {
+            out.push_back(' ');
+            encode_expr_sexpr(arg, out);
+        }
+        out.push_back(')');
+        if (t.expected_ret.has_value()) {
+            out.append(" (expect ");
+            encode_expr_sexpr(*t.expected_ret, out);
+            out.push_back(')');
+        }
+        out.push_back(')');
+    }
+
     out.push_back(')');
     return out;
 }
@@ -1416,7 +1790,7 @@ CodecResult<TelosModule> decode_sexpr(std::string_view sexpr) {
         return res;
     }
 
-    res.value.ir_version = 1;
+    std::optional<uint32_t> explicit_ir_version;
     expect_string(root.items[1], "$.module_name", res.value.module_name, res.diagnostics);
 
     for (size_t i = 2; i < root.items.size(); ++i) {
@@ -1427,12 +1801,46 @@ CodecResult<TelosModule> decode_sexpr(std::string_view sexpr) {
                 ErrorCode::WireDecodeError,
                 "InvalidTopLevelDecl",
                 "$",
-                "Top-level module entry must be (extern ...) or (fn ...)",
-                "(extern ...) | (fn ...)"));
+                "Top-level module entry must be (ir_version ...), (extern ...), (fn ...), or (test ...)",
+                "(ir_version ...) | (extern ...) | (fn ...) | (test ...)"));
             continue;
         }
         const std::string& head = decl.items[0].text;
-        if (head == "extern") {
+        if (head == "ir_version") {
+            if (explicit_ir_version.has_value()) {
+                res.diagnostics.push_back(make_diag(
+                    ErrorCode::DuplicateDefinition,
+                    "DuplicateClause",
+                    "$.ir_version",
+                    "Duplicate (ir_version ...) clause in module"));
+                continue;
+            }
+            if (decl.items.size() != 2) {
+                res.diagnostics.push_back(make_diag(
+                    ErrorCode::ArityMismatch,
+                    "ArityMismatch",
+                    "$.ir_version",
+                    "(ir_version <1|2>) expects exactly 1 integer argument",
+                    "1",
+                    std::to_string(decl.items.size() - 1)));
+                continue;
+            }
+            int32_t v = 0;
+            if (!parse_signed_int_atom(decl.items[1], "$.ir_version", "ir_version", v, res.diagnostics)) {
+                continue;
+            }
+            if (v != 1 && v != 2) {
+                res.diagnostics.push_back(make_diag(
+                    ErrorCode::EnumConstraintViolation,
+                    "UnsupportedIrVersion",
+                    "$.ir_version",
+                    "Unsupported TelosIR version; expected 1 or 2",
+                    "1 | 2",
+                    std::to_string(v)));
+                continue;
+            }
+            explicit_ir_version = static_cast<uint32_t>(v);
+        } else if (head == "extern") {
             ExternFuncDecl ext;
             const std::string ext_path =
                 "$.externs[" + std::to_string(res.value.externs.size()) + "]";
@@ -1446,17 +1854,29 @@ CodecResult<TelosModule> decode_sexpr(std::string_view sexpr) {
             if (decode_fn_sexpr(decl, fn_path, fn, res.diagnostics)) {
                 res.value.functions.push_back(std::move(fn));
             }
+        } else if (head == "test") {
+            TestDecl td;
+            const std::string test_path =
+                "$.tests[" + std::to_string(res.value.tests.size()) + "]";
+            if (decode_test_sexpr(decl, test_path, td, res.diagnostics)) {
+                res.value.tests.push_back(std::move(td));
+            }
         } else {
-            static constexpr std::array<std::string_view, 2> kDeclVocab = {{"extern", "fn"}};
             res.diagnostics.push_back(make_diag(
                 ErrorCode::UnknownOp,
                 "UnknownTopLevelDecl",
                 "$",
                 "Unknown top-level declaration '" + head + "'",
-                "extern | fn",
+                "ir_version | extern | fn | test",
                 head,
-                kDeclVocab));
+                kTopLevelDeclVocab));
         }
+    }
+
+    if (explicit_ir_version.has_value()) {
+        res.value.ir_version = *explicit_ir_version;
+    } else {
+        res.value.ir_version = uses_v2_features(res.value) ? 2U : 1U;
     }
 
     res.ok = res.diagnostics.empty();
@@ -1511,17 +1931,20 @@ CodecResult<TelosModule> decode_telos_auto(std::string_view text) {
 }
 
 std::string sexpr_grammar_spec() {
-    return R"spec(TelosIR v0.1 Canonical S-Expression Grammar
+    return R"spec(TelosIR v0.2 Canonical S-Expression Grammar
 ===========================================
 
-module   := "(module" STRING decl* ")"
-decl     := extern | fn
+module   := "(module" STRING ir_ver? decl* ")"
+ir_ver   := "(ir_version" ("1" | "2") ")"
+decl     := extern | fn | test
 
 extern   := "(extern" STRING
               "(c_name" STRING ")"
               "(params" param* ")"
               "(ret" type ")"
               "(effects" effect* ")"
+              requires?
+              ensures?
             ")"
 
 fn       := "(fn" STRING
@@ -1536,6 +1959,13 @@ fn       := "(fn" STRING
               "(body" stmt* ")"
             ")"
 
+test     := "(test" STRING
+              "(target" STRING ")"
+              ("(synthesized" BOOL ")")?
+              "(args" expr* ")"
+              ("(expect" expr ")")?
+            ")"
+
 origin   := "(origin" STRING STRING STRING ")"
 requires := "(requires" expr* ")"
 ensures  := "(ensures" expr* ")"
@@ -1544,6 +1974,7 @@ param    := "(" IDENT type ")"
 stmt     := "(let" IDENT type expr? ")"
           | "(set" IDENT expr ")"
           | "(if" expr "(then" stmt* ")" ("(else" stmt* ")")? ")"
+          | "(while" expr ("(invariant" expr* ")")? ("(decreases" expr ")")? "(body" stmt* ")" ")"
           | "(ret" expr? ")"
           | "(expr" expr ")"
 
