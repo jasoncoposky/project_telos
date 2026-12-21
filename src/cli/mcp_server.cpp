@@ -993,6 +993,11 @@ OrderedJson tool_synth_tests(const Json& args) {
         return make_tool_result(out, false);
     }
 
+    if (!fn_id.empty() && !has_matching_function(ver.verified->module(), fn_id)) {
+        return make_tool_error("Unknown function filter '" + fn_id +
+                               "' (no matching function id or name in module)");
+    }
+
     const CapturedTestSynthResult cap =
         synthesize_tests_jit_capturing_stdout(*ver.verified, fn_id, cg_opts);
     if (!cap.capture_ok) {

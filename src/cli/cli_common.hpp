@@ -37,6 +37,7 @@ bool has_text_telos_extension(std::string_view path) noexcept;
 bool has_lite3_module_extension(std::string_view path) noexcept;
 bool looks_like_text_telos(std::span<const uint8_t> bytes) noexcept;
 bool looks_like_sexpr_text(std::string_view text) noexcept;
+bool has_matching_function(const telos::TelosModule& mod, std::string_view fn_filter) noexcept;
 
 struct ReadResult {
     bool ok = false;

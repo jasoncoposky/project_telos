@@ -129,6 +129,15 @@ bool looks_like_sexpr_text(std::string_view text) noexcept {
     return i < text.size() && (text[i] == '(' || text[i] == ';');
 }
 
+bool has_matching_function(const telos::TelosModule& mod, std::string_view fn_filter) noexcept {
+    for (const auto& fn : mod.functions) {
+        if (fn.id == fn_filter || fn.name == fn_filter) {
+            return true;
+        }
+    }
+    return false;
+}
+
 ReadResult read_stdin_bounded(size_t max_bytes) {
     ReadResult res;
     std::array<char, 8192> chunk{};
@@ -553,17 +562,16 @@ bool capture_stdout_during(const std::function<void()>& fn,
 
     std::fflush(stdout);
 
-    int cap_pipe[2] = {-1, -1};
-    if (pipe(cap_pipe) != 0) {
-        capture_err = std::string("pipe() failed: ") + std::strerror(errno);
+    const int saved_stdout = dup(STDOUT_FILENO);
+    if (saved_stdout < 0) {
+        capture_err = std::string("dup(STDOUT_FILENO) failed: ") + std::strerror(errno);
         return false;
     }
 
-    const int saved_stdout = dup(STDOUT_FILENO);
-    if (saved_stdout < 0) {
-        close(cap_pipe[0]);
-        close(cap_pipe[1]);
-        capture_err = std::string("dup(STDOUT_FILENO) failed: ") + std::strerror(errno);
+    int cap_pipe[2] = {-1, -1};
+    if (pipe(cap_pipe) != 0) {
+        close(saved_stdout);
+        capture_err = std::string("pipe() failed: ") + std::strerror(errno);
         return false;
     }
 

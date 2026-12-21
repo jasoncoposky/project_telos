@@ -795,6 +795,7 @@ int cmd_test(int argc, char** argv) {
 
     OrderedJson out = test_suite_result_to_json(cap.run);
     out["ok"] = overall_ok;
+    out["stdout"] = cap.captured_stdout;
     out["report"] = report_to_json(loaded.verified->report());
     out["diagnostics"] = OrderedJson::array();
     std::cout << out.dump(2) << "\n";
@@ -892,6 +893,12 @@ int cmd_synth_tests(int argc, char** argv) {
         return 2;
     }
 
+    if (!fn_filter.empty() && !has_matching_function(ver.verified->module(), fn_filter)) {
+        std::cerr << "Error: Unknown function filter '" << fn_filter
+                  << "' (no matching function id or name in module)\n";
+        return 1;
+    }
+
     const CapturedTestSynthResult cap =
         synthesize_tests_jit_capturing_stdout(*ver.verified, fn_filter, codegen_opts);
     if (!cap.capture_ok) {
@@ -940,6 +947,8 @@ int cmd_synth_tests(int argc, char** argv) {
     out["coverage"] = coverage_to_json(cap.synth.after_coverage);
     out["tests"] = test_decls_to_json(cap.synth.synthesized_tests);
     out["module"] = encoded;
+    out["stdout"] = cap.captured_stdout;
+    out["diagnostics"] = OrderedJson::array();
     std::cout << out.dump(2) << "\n";
     return 0;
 }

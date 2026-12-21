@@ -1494,6 +1494,108 @@ void test_cli_m2_contracts_loops_test_and_synth() {
         CHECK(j["passed_tests"].get<size_t>() >= 2);
         CHECK(j["failed_tests"] == 0);
         CHECK(std::fabs(j["coverage"]["coverage_pct"].get<double>() - 100.0) < 1e-9);
+        CHECK(j.contains("stdout") && j["stdout"].is_string());
+    }
+
+    // 6e. Runtime-failing test case (contract-consistent wrong expected_ret) -> exit 2, failed_tests == 1
+    {
+        const std::string wrong_expected_sexpr = R"sexpr((module "wrong_expected"
+  (ir_version 2)
+  (fn "fn:abs_i32" (name "abs_i32") (export_c true) (params (x i32)) (ret i32) (effects pure)
+    (requires (gt (var x) (i32 -2147483648)))
+    (ensures (gte (var result) (i32 0)))
+    (body
+      (if (lt (var x) (i32 0))
+        (then (ret (neg (var x))))
+        (else (ret (var x))))))
+  (test "test:wrong_abs" (target "fn:abs_i32") (args (i32 -5)) (expect (i32 99))))
+)sexpr";
+        const auto wrong_path = tmp.dir / "wrong_expected.telos";
+        CHECK(write_text_file(wrong_path, wrong_expected_sexpr));
+
+        const ProcResult r = run_telos({"test", "--input", wrong_path.string()});
+        CHECK(r.spawned);
+        CHECK(r.exit_code == 2);
+        const auto j = nlohmann::json::parse(r.stdout_data, nullptr, false);
+        CHECK(!j.is_discarded());
+        CHECK(j["ok"] == false);
+        CHECK(j["failed_tests"] == 1);
+        CHECK(j["passed_tests"] == 0);
+        CHECK(j.contains("stdout") && j["stdout"].is_string());
+    }
+
+    // 6f. telos synth-tests --fn filter: valid filter succeeds (and emits stdout/diagnostics),
+    //     unknown filter fails closed with exit 1!
+    {
+        const ProcResult ok_f = run_telos({"synth-tests", "--input", sum_to_path.string(),
+                                           "--fn", "fn:sum_to", "--to", "sexpr"});
+        CHECK(ok_f.spawned);
+        CHECK(ok_f.exit_code == 0);
+        const auto j = nlohmann::json::parse(ok_f.stdout_data, nullptr, false);
+        CHECK(!j.is_discarded());
+        CHECK(j["ok"] == true);
+        CHECK(j["synthesized_count"].get<size_t>() >= 2);
+        CHECK(j.contains("stdout") && j["stdout"].is_string());
+        CHECK(j.contains("diagnostics") && j["diagnostics"].is_array());
+
+        const ProcResult bad_f = run_telos({"synth-tests", "--input", sum_to_path.string(),
+                                            "--fn", "fn:does_not_exist"});
+        CHECK(bad_f.spawned);
+        CHECK(bad_f.exit_code == 1);
+        CHECK(bad_f.stderr_data.find("fn:does_not_exist") != std::string::npos);
+    }
+
+    // 6g. --strict-overflow-all & --no-strict-tautological-ensures on CLI telos verify
+    {
+        const std::string uncontracted_inc_sexpr = R"sexpr((module "inc_mod"
+  (ir_version 2)
+  (fn "fn:inc" (name "inc") (export_c true) (params (x i32)) (ret i32) (effects pure)
+    (body
+      (ret (add (var x) (i32 1))))))
+)sexpr";
+        const auto inc_path = tmp.dir / "inc.telos";
+        CHECK(write_text_file(inc_path, uncontracted_inc_sexpr));
+
+        const ProcResult r_default =
+            run_telos({"verify", "--input", inc_path.string(), "--allow-unkeyed"});
+        CHECK(r_default.spawned);
+        CHECK(r_default.exit_code == 0);
+
+        const ProcResult r_strict = run_telos({"verify", "--input", inc_path.string(),
+                                               "--strict-overflow-all", "--allow-unkeyed"});
+        CHECK(r_strict.spawned);
+        CHECK(r_strict.exit_code == 2);
+        const auto sj = nlohmann::json::parse(r_strict.stdout_data, nullptr, false);
+        CHECK(!sj.is_discarded());
+        CHECK(sj["ok"] == false);
+        bool saw_overflow = false;
+        for (const auto& d : sj["diagnostics"]) {
+            if (d.contains("code") && d["code"] == "SignedOverflow") {
+                saw_overflow = true;
+            }
+        }
+        CHECK(saw_overflow);
+
+        const std::string taut_sexpr = R"sexpr((module "taut_mod"
+  (ir_version 2)
+  (fn "fn:id" (name "id") (export_c true) (params (x i32)) (ret i32) (effects pure)
+    (ensures (bool true))
+    (body
+      (ret (var x)))))
+)sexpr";
+        const auto taut_path = tmp.dir / "taut.telos";
+        CHECK(write_text_file(taut_path, taut_sexpr));
+
+        const ProcResult r_taut_fail =
+            run_telos({"verify", "--input", taut_path.string(), "--allow-unkeyed"});
+        CHECK(r_taut_fail.spawned);
+        CHECK(r_taut_fail.exit_code == 2);
+
+        const ProcResult r_taut_ok = run_telos({"verify", "--input", taut_path.string(),
+                                                "--no-strict-tautological-ensures",
+                                                "--allow-unkeyed"});
+        CHECK(r_taut_ok.spawned);
+        CHECK(r_taut_ok.exit_code == 0);
     }
 }
 
@@ -1705,6 +1807,117 @@ void test_mcp_m2_agent_proof_repair_and_test_synthesis_loop() {
         if (ping_resp.has_value()) {
             CHECK((*ping_resp)["id"] == 7);
             CHECK((*ping_resp).contains("result"));
+        }
+    }
+
+    // 7f. Runtime-failing test case (contract-consistent wrong expected_ret) via MCP telos_run_tests
+    {
+        const std::string wrong_expected_sexpr = R"sexpr((module "wrong_expected_mcp"
+  (ir_version 2)
+  (fn "fn:abs_i32" (name "abs_i32") (export_c true) (params (x i32)) (ret i32) (effects pure)
+    (requires (gt (var x) (i32 -2147483648)))
+    (ensures (gte (var result) (i32 0)))
+    (body
+      (if (lt (var x) (i32 0))
+        (then (ret (neg (var x))))
+        (else (ret (var x))))))
+  (test "test:wrong_abs" (target "fn:abs_i32") (args (i32 -5)) (expect (i32 99))))
+)sexpr";
+
+        const auto resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 8},
+            {"method", "tools/call"},
+            {"params",
+             {
+                 {"name", "telos_run_tests"},
+                 {"arguments", {{"input", wrong_expected_sexpr}}},
+             }},
+        });
+        CHECK(resp.has_value());
+        if (resp.has_value()) {
+            CHECK((*resp)["result"]["isError"] == false);
+            const auto inner = nlohmann::json::parse(
+                (*resp)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+            CHECK(!inner.is_discarded());
+            CHECK(inner["ok"] == false);
+            CHECK(inner["failed_tests"] == 1);
+            CHECK(inner["passed_tests"] == 0);
+        }
+    }
+
+    // 7g. MCP telos_synth_tests fn_id filter: valid filter succeeds, unknown filter fails closed
+    {
+        const auto ok_f = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 9},
+            {"method", "tools/call"},
+            {"params",
+             {
+                 {"name", "telos_synth_tests"},
+                 {"arguments", {{"input", repaired_module}, {"fn_id", "abs_i32"}}},
+             }},
+        });
+        CHECK(ok_f.has_value());
+        if (ok_f.has_value()) {
+            CHECK((*ok_f)["result"]["isError"] == false);
+            const auto inner = nlohmann::json::parse(
+                (*ok_f)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+            CHECK(!inner.is_discarded());
+            CHECK(inner["ok"] == true);
+            CHECK(inner["synthesized_count"].get<size_t>() >= 2);
+        }
+
+        const auto bad_f = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 10},
+            {"method", "tools/call"},
+            {"params",
+             {
+                 {"name", "telos_synth_tests"},
+                 {"arguments", {{"input", repaired_module}, {"fn_id", "fn:does_not_exist"}}},
+             }},
+        });
+        CHECK(bad_f.has_value());
+        if (bad_f.has_value()) {
+            CHECK((*bad_f)["result"]["isError"] == true);
+        }
+    }
+
+    // 7h. MCP telos_verify strict_overflow_all: true rejects uncontracted overflowing function
+    {
+        const std::string uncontracted_inc_sexpr = R"sexpr((module "inc_mod_mcp"
+  (ir_version 2)
+  (fn "fn:inc" (name "inc") (export_c true) (params (x i32)) (ret i32) (effects pure)
+    (body
+      (ret (add (var x) (i32 1))))))
+)sexpr";
+
+        const auto resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 11},
+            {"method", "tools/call"},
+            {"params",
+             {
+                 {"name", "telos_verify"},
+                 {"arguments",
+                  {{"input", uncontracted_inc_sexpr}, {"strict_overflow_all", true}}},
+             }},
+        });
+        CHECK(resp.has_value());
+        if (resp.has_value()) {
+            CHECK((*resp)["result"]["isError"] == false);
+            const auto inner = nlohmann::json::parse(
+                (*resp)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+            CHECK(!inner.is_discarded());
+            CHECK(inner["ok"] == false);
+            bool saw_overflow = false;
+            for (const auto& d : inner["diagnostics"]) {
+                if (d.contains("code") && d["code"] == "SignedOverflow") {
+                    saw_overflow = true;
+                }
+            }
+            CHECK(saw_overflow);
         }
     }
 
