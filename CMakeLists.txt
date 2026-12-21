@@ -53,6 +53,7 @@ add_test(NAME test_telos_ir COMMAND test_telos_ir)
 
 add_library(telos_verify STATIC
     src/verify/graph_lower.cpp
+    src/verify/vc_prover.cpp
     src/verify/verifier.cpp
     src/verify/synth_profile.cpp
 )
@@ -71,6 +72,11 @@ add_executable(test_telos_verify tests/test_telos_verify.cpp)
 target_link_libraries(test_telos_verify PRIVATE telos_verify)
 target_compile_options(test_telos_verify PRIVATE -Wall -Wextra)
 add_test(NAME test_telos_verify COMMAND test_telos_verify)
+
+add_executable(test_telos_vc tests/test_telos_vc.cpp)
+target_link_libraries(test_telos_vc PRIVATE telos_verify)
+target_compile_options(test_telos_vc PRIVATE -Wall -Wextra)
+add_test(NAME test_telos_vc COMMAND test_telos_vc)
 
 separate_arguments(TELOS_LLVM_DEFINITIONS NATIVE_COMMAND "${LLVM_DEFINITIONS}")
 if(TARGET LLVM)

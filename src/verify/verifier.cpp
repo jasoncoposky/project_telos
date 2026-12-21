@@ -2,6 +2,7 @@
 
 #include "telos/graph_lower.hpp"
 #include "telos/typecheck.hpp"
+#include "telos/vc_prover.hpp"
 
 #include "insight/analysis/graph_stats.hpp"
 #include "insight/analysis/icfg.hpp"
@@ -462,6 +463,42 @@ TelosVerifyOutcome TelosVerifier::verify(const TelosModule& mod, TelosVerifyOpti
             } else {
                 cert.z3_status = ProofCheckStatus::Proven;
             }
+        }
+    }
+
+    // Stage 4b: Modular Z3 Bitvector VC Proof Gate (Contracts, Overflow/Div0 Safety, Inductive Loops)
+    if (opts.verify_contracts) {
+        VcProofOptions vc_opts;
+        vc_opts.check_overflow = opts.strict_overflow_checks;
+        vc_opts.check_all_functions_overflow = opts.verify_all_functions_overflow;
+        vc_opts.strict_tautological_ensures = opts.strict_tautological_ensures;
+        vc_opts.timeout_ms = opts.smt_timeout_ms;
+
+        VcProofSummary vc_res = TelosVcProver::verify_module(mod, vc_opts);
+        outcome.report.vc_checks_passed = vc_res.checks_passed;
+        outcome.report.vc_checks_failed = vc_res.checks_failed;
+        outcome.report.loops_proved = vc_res.loops_proved;
+
+        bool vc_saw_cex = false;
+        bool vc_saw_unknown = false;
+        for (auto& chk : vc_res.proof_checks) {
+            if (chk.status == ProofCheckStatus::Counterexample) {
+                vc_saw_cex = true;
+            } else if (chk.status == ProofCheckStatus::Unknown) {
+                vc_saw_unknown = true;
+            }
+            cert.checks.push_back(std::move(chk));
+        }
+        for (auto& diag : vc_res.diagnostics) {
+            outcome.diagnostics.push_back(std::move(diag));
+        }
+
+        if (vc_saw_cex) {
+            cert.z3_status = ProofCheckStatus::Counterexample;
+        } else if (vc_saw_unknown && cert.z3_status != ProofCheckStatus::Counterexample) {
+            cert.z3_status = ProofCheckStatus::Unknown;
+        } else if (cert.z3_status == ProofCheckStatus::Skipped && !vc_res.proof_checks.empty()) {
+            cert.z3_status = ProofCheckStatus::Proven;
         }
     }
 

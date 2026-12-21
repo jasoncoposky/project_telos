@@ -1170,10 +1170,26 @@ void test_graph_lower_while_and_ifds_uninit_across_loop() {
         fn.export_c = true;
         fn.params = {ParamDecl{"n", TelosType{TypeKind::I32}}};
         fn.ret_type = TelosType{TypeKind::I32};
+        fn.requires_exprs.push_back(Expr::make_binary(
+            BinaryOp::And,
+            Expr::make_binary(BinaryOp::Lte, Expr::make_i32(0), Expr::make_var("n")),
+            Expr::make_binary(BinaryOp::Lte, Expr::make_var("n"), Expr::make_i32(1000))));
         fn.body.push_back(Stmt::Let{"i", TelosType{TypeKind::I32}, Expr::make_i32(0)});
         fn.body.push_back(Stmt::Let{"x", TelosType{TypeKind::I32}, Expr::make_i32(0)});
         std::vector<Expr> invs;
-        invs.push_back(Expr::make_binary(BinaryOp::Gte, Expr::make_var("i"), Expr::make_i32(0)));
+        invs.push_back(Expr::make_binary(
+            BinaryOp::And,
+            Expr::make_binary(
+                BinaryOp::And,
+                Expr::make_binary(BinaryOp::Lte, Expr::make_i32(0), Expr::make_var("i")),
+                Expr::make_binary(BinaryOp::Lte, Expr::make_var("i"), Expr::make_var("n"))),
+            Expr::make_binary(
+                BinaryOp::And,
+                Expr::make_binary(BinaryOp::Lte, Expr::make_i32(0), Expr::make_var("x")),
+                Expr::make_binary(
+                    BinaryOp::Lte,
+                    Expr::make_var("x"),
+                    Expr::make_binary(BinaryOp::Mul, Expr::make_var("i"), Expr::make_i32(1000))))));
         std::vector<Stmt> wbody;
         wbody.push_back(Stmt::Assign{
             "x", Expr::make_binary(BinaryOp::Add, Expr::make_var("x"), Expr::make_var("i"))});
@@ -1259,6 +1275,8 @@ void test_graph_lower_while_and_ifds_uninit_across_loop() {
             ParamDecl{"n", TelosType{TypeKind::I32}},
         };
         fn.ret_type = TelosType{TypeKind::I32};
+        fn.requires_exprs.push_back(
+            Expr::make_binary(BinaryOp::Gte, Expr::make_var("n"), Expr::make_i32(0)));
 
         Stmt::If pre_if;
         pre_if.cond = Expr::make_binary(BinaryOp::Gt, Expr::make_var("x"), Expr::make_i32(5));
@@ -1275,8 +1293,8 @@ void test_graph_lower_while_and_ifds_uninit_across_loop() {
 
         pre_if.then_body.push_back(Stmt::make_while(
             Expr::make_binary(BinaryOp::Gt, Expr::make_var("n"), Expr::make_i32(0)),
-            {},
-            std::nullopt,
+            {Expr::make_binary(BinaryOp::Gte, Expr::make_var("n"), Expr::make_i32(0))},
+            Expr::make_var("n"),
             std::move(wbody)));
 
         Stmt::If post_if;

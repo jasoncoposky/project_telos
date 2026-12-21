@@ -19,6 +19,11 @@ struct TelosVerifyOptions {
     bool strict_dead_branches = true;
     bool strict_dead_code = true;
     unsigned smt_timeout_ms = 5000;
+    bool verify_contracts = true;
+    bool strict_overflow_checks = true;
+    bool verify_all_functions_overflow = false;
+    bool strict_tautological_ensures = true;
+    bool require_path_complete_tests = false;
 };
 
 struct TelosVerificationReport {
@@ -29,6 +34,12 @@ struct TelosVerificationReport {
     size_t unreferenced_internal_symbols = 0;
     std::vector<std::string> checked_branches;
     std::vector<std::string> dead_symbol_names;
+    size_t vc_checks_passed = 0;
+    size_t vc_checks_failed = 0;
+    size_t loops_proved = 0;
+    size_t tests_audited = 0;
+    size_t feasible_paths = 0;
+    size_t covered_paths = 0;
 };
 
 // Type-enforced verification barrier: ONLY TelosVerifier can construct a VerifiedTelosModule!
