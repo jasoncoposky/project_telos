@@ -2,8 +2,10 @@
 #include "telos/ir.hpp"
 
 #include "buffer.hpp"
+#include "node.hpp"
 #include "utils/hash.hpp"
 
+#include <cstring>
 #include <cstdint>
 #include <iostream>
 #include <limits>
@@ -661,6 +663,326 @@ void test_oversized_wire_bytes_and_comment_auto_decode() {
     }
 }
 
+void test_validation_and_edge_cases() {
+    using namespace telos;
+    using dendron::synth::SynthStage;
+
+    // 1. names_to_effects() helper
+    {
+        const std::string_view empty_arr[] = {"pure"};
+        CHECK(names_to_effects(std::span<const std::string_view>{}) == EffectBits::Pure);
+        CHECK(names_to_effects(std::span<const std::string_view>(empty_arr, 1)) == EffectBits::Pure);
+
+        const std::string_view valid[] = {"ffi", "io", "alloc"};
+        CHECK(names_to_effects(std::span<const std::string_view>(valid, 3)) ==
+              (EffectBits::Ffi | EffectBits::Io | EffectBits::Alloc));
+
+        const std::string_view bad[] = {"ffi", "bogus"};
+        CHECK(!names_to_effects(std::span<const std::string_view>(bad, 2)).has_value());
+    }
+
+    // 2. Unknown field rejection (+ ranked candidates) in JSON, Lite3, TelosPatch JSON, and S-expr clauses
+    {
+        // JSON unknown field
+        const std::string bad_field_json = R"({
+            "ir_version": 1,
+            "module_name": "m",
+            "externs": [],
+            "functions": [{
+                "id": "fn:f",
+                "name": "f",
+                "export_c": false,
+                "params": [],
+                "ret_type": "i32",
+                "effects": [],
+                "body": [{"kind": "return", "valeu": {"kind": "lit_i32", "value": 0}}]
+            }]
+        })";
+        const auto rj = decode_json(bad_field_json);
+        CHECK(!rj.ok);
+        CHECK(!rj.diagnostics.empty());
+        CHECK(rj.diagnostics[0].stage == SynthStage::Decode);
+        CHECK(rj.diagnostics[0].code == "UnknownField");
+        CHECK(rj.diagnostics[0].json_path == "$.functions[0].body[0].valeu");
+        CHECK(!rj.diagnostics[0].candidates.empty());
+        CHECK(rj.diagnostics[0].candidates[0] == "value");
+
+        // Lite3 unknown field + semantic diagnostics (unknown type + unknown effect + unknown op)
+        lite3cpp::Buffer bad_l3(1024);
+        bad_l3.init_object();
+        bad_l3.set_i64(0, lite3cpp::HashedKey("ir_version"), 1);
+        bad_l3.set_str(0, lite3cpp::HashedKey("module_name"), "m");
+        bad_l3.set_str(0, lite3cpp::HashedKey("externz"), "oops");  // unknown root field
+        bad_l3.set_arr(0, lite3cpp::HashedKey("externs"));
+        const size_t fns = bad_l3.set_arr(0, lite3cpp::HashedKey("functions"));
+        const size_t f0 = bad_l3.arr_append_obj(fns);
+        bad_l3.set_str(f0, lite3cpp::HashedKey("id"), "fn:f");
+        bad_l3.set_str(f0, lite3cpp::HashedKey("name"), "f");
+        bad_l3.set_str(f0, lite3cpp::HashedKey("ret_type"), "int32");
+        const size_t effs = bad_l3.set_arr(f0, lite3cpp::HashedKey("effects"));
+        bad_l3.arr_append_str(effs, "ioo");
+        const size_t body = bad_l3.set_arr(f0, lite3cpp::HashedKey("body"));
+        const size_t s0 = bad_l3.arr_append_obj(body);
+        bad_l3.set_str(s0, lite3cpp::HashedKey("kind"), "return");
+        const size_t v0 = bad_l3.set_obj(s0, lite3cpp::HashedKey("value"));
+        bad_l3.set_str(v0, lite3cpp::HashedKey("kind"), "binary");
+        bad_l3.set_str(v0, lite3cpp::HashedKey("op"), "adds");
+        const size_t lhs = bad_l3.set_obj(v0, lite3cpp::HashedKey("lhs"));
+        bad_l3.set_str(lhs, lite3cpp::HashedKey("kind"), "lit_i32");
+        bad_l3.set_i64(lhs, lite3cpp::HashedKey("value"), 1);
+        const size_t rhs = bad_l3.set_obj(v0, lite3cpp::HashedKey("rhs"));
+        bad_l3.set_str(rhs, lite3cpp::HashedKey("kind"), "lit_i32");
+        bad_l3.set_i64(rhs, lite3cpp::HashedKey("value"), 2);
+
+        const auto rl3 = decode_lite3(bad_l3);
+        CHECK(!rl3.ok);
+        CHECK(rl3.diagnostics.size() == 4);
+        CHECK(rl3.diagnostics[0].code == "UnknownField");
+        CHECK(rl3.diagnostics[0].json_path == "$.externz");
+        CHECK(!rl3.diagnostics[0].candidates.empty());
+        CHECK(rl3.diagnostics[0].candidates[0] == "externs");
+        CHECK(rl3.diagnostics[1].code == "UnknownType");
+        CHECK(rl3.diagnostics[1].json_path == "$.functions[0].ret_type");
+        CHECK(rl3.diagnostics[1].candidates[0] == "i32");
+        CHECK(rl3.diagnostics[2].code == "UnknownEffect");
+        CHECK(rl3.diagnostics[2].json_path == "$.functions[0].effects[0]");
+        CHECK(rl3.diagnostics[2].candidates[0] == "io");
+        CHECK(rl3.diagnostics[3].code == "UnknownBinaryOp");
+        CHECK(rl3.diagnostics[3].json_path == "$.functions[0].body[0].value.op");
+        CHECK(rl3.diagnostics[3].candidates[0] == "add");
+
+        // TelosPatch unknown field & malformed inputs
+        const auto rp_unknown = decode_patch_json(R"({"rename_symbolz": []})");
+        CHECK(!rp_unknown.ok);
+        CHECK(rp_unknown.diagnostics[0].stage == SynthStage::Decode);
+        CHECK(rp_unknown.diagnostics[0].code == "UnknownField");
+        CHECK(rp_unknown.diagnostics[0].candidates[0] == "rename_symbols");
+
+        const auto rp_parse = decode_patch_json("{bad json");
+        CHECK(!rp_parse.ok);
+        CHECK(rp_parse.diagnostics[0].code == "JsonParseError");
+
+        const auto rp_arr = decode_patch_json("[]");
+        CHECK(!rp_arr.ok);
+        CHECK(rp_arr.diagnostics[0].code == "TypeMismatch");
+
+        const auto rp_bad_ren = decode_patch_json(R"({"rename_symbols": [{"id": "fn:a", "new_name": "b", "extra": 1}]})");
+        CHECK(!rp_bad_ren.ok);
+        CHECK(rp_bad_ren.diagnostics[0].code == "UnknownField");
+
+        // S-expr unknown clause, duplicate clause, and semantic RepairDiagnostics with candidates
+        const auto rs_unknown = decode_sexpr(R"lisp(
+            (module "m"
+              (fn "fn:f" (name "f") (expot_c true) (params) (ret int32) (effects ioo)
+                (body (ret (adds (i32 1) (i32 2))))))
+        )lisp");
+        CHECK(!rs_unknown.ok);
+        CHECK(rs_unknown.diagnostics.size() == 4);
+        CHECK(rs_unknown.diagnostics[0].code == "UnknownClause");
+        CHECK(rs_unknown.diagnostics[0].candidates[0] == "export_c");
+        CHECK(rs_unknown.diagnostics[1].code == "UnknownType");
+        CHECK(rs_unknown.diagnostics[1].json_path == "$.functions[0].ret_type");
+        CHECK(rs_unknown.diagnostics[1].candidates[0] == "i32");
+        CHECK(rs_unknown.diagnostics[2].code == "UnknownEffect");
+        CHECK(rs_unknown.diagnostics[2].json_path == "$.functions[0].effects[0]");
+        CHECK(rs_unknown.diagnostics[2].candidates[0] == "io");
+        CHECK(rs_unknown.diagnostics[3].code == "UnknownExprOp");
+        CHECK(rs_unknown.diagnostics[3].candidates[0] == "add");
+
+        const auto rs_dup = decode_sexpr(R"lisp(
+            (module "m"
+              (fn "fn:f" (name "f") (params) (params) (ret void) (effects) (body (ret))))
+        )lisp");
+        CHECK(!rs_dup.ok);
+        CHECK(rs_dup.diagnostics[0].code == "DuplicateClause");
+    }
+
+    // 3. Integer edge cases & range rejection (INT32_MIN, INT32_MAX, INT32_MAX+1, INT64_MIN, INT64_MAX, floats)
+    {
+        TelosModule int_mod;
+        int_mod.ir_version = 1;
+        int_mod.module_name = "int_bounds";
+        FuncDecl fn;
+        fn.id = "fn:bounds";
+        fn.name = "bounds";
+        fn.ret_type = TelosType{TypeKind::Void};
+        fn.body.push_back(Stmt::ExprStmt{Expr::make_i32(std::numeric_limits<int32_t>::min())});
+        fn.body.push_back(Stmt::ExprStmt{Expr::make_i32(std::numeric_limits<int32_t>::max())});
+        fn.body.push_back(Stmt::ExprStmt{Expr::make_i64(std::numeric_limits<int64_t>::min())});
+        fn.body.push_back(Stmt::ExprStmt{Expr::make_i64(std::numeric_limits<int64_t>::max())});
+        fn.body.push_back(Stmt::Return{std::nullopt});
+        int_mod.functions.push_back(std::move(fn));
+
+        const auto dj = decode_json(encode_json(int_mod));
+        CHECK(dj.ok);
+        CHECK(dj.value == int_mod);
+
+        const auto l3 = encode_lite3(int_mod);
+        CHECK(l3.ok);
+        const auto dl3 = decode_lite3(l3.value);
+        CHECK(dl3.ok);
+        CHECK(dl3.value == int_mod);
+
+        const auto dsx = decode_sexpr(encode_sexpr(int_mod));
+        CHECK(dsx.ok);
+        CHECK(dsx.value == int_mod);
+
+        // i32 overflow (INT32_MAX + 1) and float rejected in JSON
+        const std::string j_over =
+            R"({"ir_version":1,"module_name":"m","externs":[],"functions":[{"id":"fn:f","name":"f","params":[],"ret_type":"i32","effects":[],"body":[{"kind":"return","value":{"kind":"lit_i32","value":2147483648}}]}]})";
+        const auto r_j_over = decode_json(j_over);
+        CHECK(!r_j_over.ok);
+        CHECK(r_j_over.diagnostics[0].code == "IntegerOutOfRange");
+
+        const std::string j_float =
+            R"({"ir_version":1,"module_name":"m","externs":[],"functions":[{"id":"fn:f","name":"f","params":[],"ret_type":"i32","effects":[],"body":[{"kind":"return","value":{"kind":"lit_i32","value":1.5}}]}]})";
+        const auto r_j_float = decode_json(j_float);
+        CHECK(!r_j_float.ok);
+        CHECK(r_j_float.diagnostics[0].code == "TypeMismatch");
+
+        // i32 overflow and float rejected in S-expr
+        const auto r_sx_over = decode_sexpr(
+            R"((module "m" (fn "fn:f" (name "f") (params) (ret i32) (effects) (body (ret (i32 2147483648))))))");
+        CHECK(!r_sx_over.ok);
+        CHECK(r_sx_over.diagnostics[0].code == "InvalidInteger");
+
+        const auto r_sx_float = decode_sexpr(
+            R"((module "m" (fn "fn:f" (name "f") (params) (ret i32) (effects) (body (ret (i32 1.5))))))");
+        CHECK(!r_sx_float.ok);
+        CHECK(r_sx_float.diagnostics[0].code == "InvalidInteger");
+
+        // i32 overflow rejected in Lite3
+        lite3cpp::Buffer over_l3(1024);
+        over_l3.init_object();
+        over_l3.set_i64(0, lite3cpp::HashedKey("ir_version"), 1);
+        over_l3.set_str(0, lite3cpp::HashedKey("module_name"), "m");
+        over_l3.set_arr(0, lite3cpp::HashedKey("externs"));
+        const size_t fns = over_l3.set_arr(0, lite3cpp::HashedKey("functions"));
+        const size_t f0 = over_l3.arr_append_obj(fns);
+        over_l3.set_str(f0, lite3cpp::HashedKey("id"), "fn:f");
+        over_l3.set_str(f0, lite3cpp::HashedKey("name"), "f");
+        over_l3.set_str(f0, lite3cpp::HashedKey("ret_type"), "i32");
+        const size_t body = over_l3.set_arr(f0, lite3cpp::HashedKey("body"));
+        const size_t s0 = over_l3.arr_append_obj(body);
+        over_l3.set_str(s0, lite3cpp::HashedKey("kind"), "return");
+        const size_t v0 = over_l3.set_obj(s0, lite3cpp::HashedKey("value"));
+        over_l3.set_str(v0, lite3cpp::HashedKey("kind"), "lit_i32");
+        over_l3.set_i64(v0, lite3cpp::HashedKey("value"), int64_t{2147483648LL});
+        const auto r_l3_over = decode_lite3(over_l3);
+        CHECK(!r_l3_over.ok);
+        CHECK(r_l3_over.diagnostics[0].code == "IntegerOutOfRange");
+    }
+
+    // 4. Exact depth boundary: depth == kMaxIrDepth ACCEPTED vs depth == kMaxIrDepth + 1 REJECTED
+    {
+        auto make_unary_depth_mod = [](uint32_t target_depth) {
+            Expr e = Expr::make_i32(7);
+            // body[0] = depth 1, ret.value = depth 2, each unary adds +1
+            for (uint32_t i = 0; i < target_depth - 2; ++i) {
+                e = Expr::make_unary(UnaryOp::Neg, std::move(e));
+            }
+            TelosModule mod;
+            mod.ir_version = 1;
+            mod.module_name = "exact_depth";
+            FuncDecl fn;
+            fn.id = "fn:d";
+            fn.name = "d";
+            fn.ret_type = TelosType{TypeKind::I32};
+            fn.body.push_back(Stmt::Return{std::move(e)});
+            mod.functions.push_back(std::move(fn));
+            return mod;
+        };
+
+        // depth == kMaxIrDepth (128): MUST PASS across JSON, Lite3, and S-expr
+        const auto exact_ok = make_unary_depth_mod(kMaxIrDepth);
+        const auto dj_ok = decode_json(encode_json(exact_ok));
+        CHECK(dj_ok.ok);
+        CHECK(dj_ok.value == exact_ok);
+
+        const auto el3_ok = encode_lite3(exact_ok);
+        CHECK(el3_ok.ok);
+        const auto dl3_ok = decode_lite3(el3_ok.value);
+        CHECK(dl3_ok.ok);
+        CHECK(dl3_ok.value == exact_ok);
+
+        const auto dsx_ok = decode_sexpr(encode_sexpr(exact_ok));
+        CHECK(dsx_ok.ok);
+        CHECK(dsx_ok.value == exact_ok);
+
+        // depth == kMaxIrDepth + 1 (129): MUST FAIL across JSON, encode_lite3, and S-expr
+        const auto exact_fail = make_unary_depth_mod(kMaxIrDepth + 1);
+        const auto dj_fail = decode_json(encode_json(exact_fail));
+        CHECK(!dj_fail.ok);
+        CHECK(dj_fail.diagnostics[0].code == "DepthLimitExceeded");
+
+        const auto el3_fail = encode_lite3(exact_fail);
+        CHECK(!el3_fail.ok);
+        CHECK(el3_fail.diagnostics[0].code == "DepthLimitExceeded");
+
+        const auto dsx_fail = decode_sexpr(encode_sexpr(exact_fail));
+        CHECK(!dsx_fail.ok);
+        CHECK(dsx_fail.diagnostics[0].code == "DepthLimitExceeded");
+    }
+
+    // 5. encode_lite3 null-operand & kMaxWireBytes enforcement
+    {
+        TelosModule null_u;
+        null_u.module_name = "null_u";
+        FuncDecl f1;
+        f1.id = "fn:u";
+        f1.name = "u";
+        f1.ret_type = TelosType{TypeKind::I32};
+        f1.body.push_back(Stmt::Return{Expr(Expr::Unary{UnaryOp::Neg, nullptr})});
+        null_u.functions.push_back(std::move(f1));
+        const auto r_null_u = encode_lite3(null_u);
+        CHECK(!r_null_u.ok);
+        CHECK(r_null_u.diagnostics[0].code == "NullOperand");
+
+        TelosModule null_b;
+        null_b.module_name = "null_b";
+        FuncDecl f2;
+        f2.id = "fn:b";
+        f2.name = "b";
+        f2.ret_type = TelosType{TypeKind::I32};
+        f2.body.push_back(Stmt::Return{Expr(Expr::Binary{BinaryOp::Add, nullptr, nullptr})});
+        null_b.functions.push_back(std::move(f2));
+        const auto r_null_b = encode_lite3(null_b);
+        CHECK(!r_null_b.ok);
+        CHECK(r_null_b.diagnostics[0].code == "NullOperand");
+
+        TelosModule huge_mod;
+        huge_mod.module_name = "huge";
+        FuncDecl f3;
+        f3.id = "fn:h";
+        f3.name = "h";
+        f3.ret_type = TelosType{TypeKind::Void};
+        f3.body.push_back(Stmt::ExprStmt{Expr::make_str_z(std::string(kMaxWireBytes + 1, 'A'))});
+        huge_mod.functions.push_back(std::move(f3));
+        const auto r_huge = encode_lite3(huge_mod);
+        CHECK(!r_huge.ok);
+        CHECK(r_huge.diagnostics[0].stage == SynthStage::Decode);
+        CHECK(r_huge.diagnostics[0].code == "InputTooLarge");
+    }
+
+    // 6. Crafted malformed Lite3 buffer with forged huge arr_size fails closed immediately without huge allocation
+    {
+        const auto enc = encode_lite3(make_hello_world_module());
+        CHECK(enc.ok);
+        std::vector<uint8_t> forged(enc.value.data(), enc.value.data() + enc.value.size());
+        const auto fn_arr_ofs = enc.value.view().try_get_arr(0, lite3cpp::HashedKey("functions"));
+        CHECK(fn_arr_ofs.has_value());
+        auto* arr_node = reinterpret_cast<lite3cpp::PackedNodeLayout*>(forged.data() + *fn_arr_ofs);
+        lite3cpp::MutableNodeView mut_arr(arr_node);
+        mut_arr.set_size(0x00FFFFFFu);  // Forge ~16.7M element count!
+
+        const auto r_forged = decode_lite3(std::span<const uint8_t>(forged));
+        CHECK(!r_forged.ok);
+        CHECK(!r_forged.diagnostics.empty());
+        CHECK(r_forged.diagnostics[0].stage == SynthStage::Decode);
+        CHECK(r_forged.diagnostics[0].code == "MalformedLite3");
+    }
+}
+
 void test_conversion_helpers() {
     using namespace telos;
 
@@ -718,6 +1040,7 @@ int main() {
     test_depth_limit_and_malformed_diagnostics();
     test_depth_boundaries_and_bijection();
     test_oversized_wire_bytes_and_comment_auto_decode();
+    test_validation_and_edge_cases();
     test_patch_json_roundtrip();
 
     std::cout << "test_telos_ir: " << g_passed << " passed, " << g_failed << " failed\n";
