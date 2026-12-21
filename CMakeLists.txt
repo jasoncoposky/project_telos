@@ -50,3 +50,24 @@ add_executable(test_telos_ir tests/test_telos_ir.cpp)
 target_link_libraries(test_telos_ir PRIVATE telos_ir)
 target_compile_options(test_telos_ir PRIVATE -Wall -Wextra)
 add_test(NAME test_telos_ir COMMAND test_telos_ir)
+
+add_library(telos_verify STATIC
+    src/verify/graph_lower.cpp
+    src/verify/verifier.cpp
+    src/verify/synth_profile.cpp
+)
+target_include_directories(telos_verify SYSTEM PUBLIC
+    "${INSIGHT_DIR}/include"
+)
+target_link_libraries(telos_verify PUBLIC
+    telos_ir
+    insight_graph
+    insight_analysis
+    dendron_synth
+)
+target_compile_options(telos_verify PRIVATE -Wall -Wextra)
+
+add_executable(test_telos_verify tests/test_telos_verify.cpp)
+target_link_libraries(test_telos_verify PRIVATE telos_verify)
+target_compile_options(test_telos_verify PRIVATE -Wall -Wextra)
+add_test(NAME test_telos_verify COMMAND test_telos_verify)

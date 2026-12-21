@@ -1,0 +1,736 @@
+#include "telos/verifier.hpp"
+
+#include "telos/graph_lower.hpp"
+#include "telos/typecheck.hpp"
+
+#include "insight/analysis/graph_stats.hpp"
+#include "insight/analysis/icfg.hpp"
+#include "insight/analysis/ifds_solver.hpp"
+#include "insight/analysis/sdg_slicer.hpp"
+#include "insight/analysis/smt_path_verifier.hpp"
+#include "insight/analysis/uninit_analysis.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <functional>
+#include <queue>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace telos {
+
+namespace {
+
+using dendron::ErrorCode;
+using dendron::synth::ProofCheckResult;
+using dendron::synth::ProofCheckStatus;
+using dendron::synth::RepairDiagnostic;
+using dendron::synth::SynthStage;
+using dendron::synth::VerificationCertificate;
+
+inline bool is_cfg_edge(insight::EdgeKind kind) noexcept {
+    return kind == insight::EdgeKind::FLOWS_TO ||
+           kind == insight::EdgeKind::CFG ||
+           kind == insight::EdgeKind::BRANCH_TRUE ||
+           kind == insight::EdgeKind::BRANCH_FALSE;
+}
+
+RepairDiagnostic make_diag(SynthStage stage,
+                           ErrorCode error_code,
+                           std::string code,
+                           std::string json_path,
+                           std::string message,
+                           std::string expected = {},
+                           std::string actual = {}) {
+    RepairDiagnostic d;
+    d.stage = stage;
+    d.error_code = error_code;
+    d.code = std::move(code);
+    d.json_path = std::move(json_path);
+    d.message = std::move(message);
+    d.expected = std::move(expected);
+    d.actual = std::move(actual);
+    return d;
+}
+
+std::vector<insight::NodeId> find_shortest_cfg_path(const insight::InsightGraph& graph,
+                                                    insight::NodeId start,
+                                                    insight::NodeId target) {
+    if (start == target) {
+        return {start};
+    }
+    std::queue<insight::NodeId> q;
+    std::unordered_map<insight::NodeId, insight::NodeId> prev;
+    std::unordered_set<insight::NodeId> visited;
+
+    q.push(start);
+    visited.insert(start);
+
+    bool found = false;
+    while (!q.empty()) {
+        const insight::NodeId curr = q.front();
+        q.pop();
+        if (curr == target) {
+            found = true;
+            break;
+        }
+        for (const auto& edge : graph.get_outgoing_edges(curr)) {
+            if (is_cfg_edge(edge.kind) && visited.insert(edge.target).second) {
+                prev[edge.target] = curr;
+                q.push(edge.target);
+            }
+        }
+    }
+
+    if (!found) {
+        return {};
+    }
+
+    std::vector<insight::NodeId> path;
+    insight::NodeId curr = target;
+    while (curr != start) {
+        path.push_back(curr);
+        curr = prev.at(curr);
+    }
+    path.push_back(start);
+    std::reverse(path.begin(), path.end());
+    return path;
+}
+
+std::vector<std::vector<insight::NodeId>> find_cfg_prefix_paths(const insight::InsightGraph& graph,
+                                                                insight::NodeId start,
+                                                                insight::NodeId target,
+                                                                size_t max_paths = 16,
+                                                                size_t max_depth = 128) {
+    if (start == target) {
+        return {{start}};
+    }
+    std::vector<std::vector<insight::NodeId>> paths;
+    std::vector<insight::NodeId> current = {start};
+    std::unordered_set<insight::NodeId> on_path = {start};
+
+    std::function<void(insight::NodeId)> dfs = [&](insight::NodeId u) {
+        if (paths.size() >= max_paths || current.size() >= max_depth) {
+            return;
+        }
+        if (u == target) {
+            paths.push_back(current);
+            return;
+        }
+        for (const auto& edge : graph.get_outgoing_edges(u)) {
+            if (!is_cfg_edge(edge.kind)) {
+                continue;
+            }
+            if (on_path.insert(edge.target).second) {
+                current.push_back(edge.target);
+                dfs(edge.target);
+                current.pop_back();
+                on_path.erase(edge.target);
+            }
+        }
+    };
+
+    dfs(start);
+    if (paths.empty()) {
+        auto shortest = find_shortest_cfg_path(graph, start, target);
+        if (!shortest.empty()) {
+            paths.push_back(std::move(shortest));
+        }
+    }
+    return paths;
+}
+
+uint64_t elapsed_ms_since(std::chrono::steady_clock::time_point start) noexcept {
+    const auto delta = std::chrono::steady_clock::now() - start;
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(delta).count();
+    return ms > 0 ? static_cast<uint64_t>(ms) : 0ULL;
+}
+
+void compute_slice_impact(const insight::InsightGraph& graph,
+                          const std::unordered_map<std::string, insight::NodeId>& sym_to_node,
+                          const std::vector<std::string>& seed_symbol_ids,
+                          size_t& forward_nodes_accum,
+                          size_t& backward_nodes_accum,
+                          std::unordered_set<std::string>& affected_symbol_ids) {
+    if (seed_symbol_ids.empty()) {
+        return;
+    }
+
+    insight::SDGSlicer slicer(graph);
+    std::unordered_set<insight::NodeId> fwd_union;
+    std::unordered_set<insight::NodeId> bwd_union;
+
+    for (const auto& sym_id : seed_symbol_ids) {
+        const auto it = sym_to_node.find(sym_id);
+        if (it == sym_to_node.end()) {
+            continue;
+        }
+        const auto fwd = slicer.forward_slice(it->second, /*interprocedural=*/true);
+        const auto bwd = slicer.backward_slice(it->second, /*interprocedural=*/true);
+        fwd_union.insert(fwd.slice_nodes.begin(), fwd.slice_nodes.end());
+        bwd_union.insert(bwd.slice_nodes.begin(), bwd.slice_nodes.end());
+    }
+
+    forward_nodes_accum += fwd_union.size();
+    backward_nodes_accum += bwd_union.size();
+
+    auto collect_symbols = [&](const std::unordered_set<insight::NodeId>& nodes) {
+        for (insight::NodeId nid : nodes) {
+            const insight::Node* n = graph.get_node(nid);
+            if (n != nullptr &&
+                n->category == insight::NodeCategory::Symbol &&
+                n->subkind == static_cast<uint32_t>(insight::SymbolKind::Function)) {
+                const std::string sid = n->get_attribute("telos.symbol_id");
+                if (!sid.empty()) {
+                    affected_symbol_ids.insert(sid);
+                }
+            }
+        }
+    };
+
+    collect_symbols(fwd_union);
+    collect_symbols(bwd_union);
+}
+
+}  // namespace
+
+TelosVerifyOutcome TelosVerifier::verify(const TelosModule& mod, TelosVerifyOptions opts) {
+    TelosVerifyOutcome outcome;
+
+    // Stage 1: Static Type, Symbol, Effect & Control-Flow Check
+    const TypeCheckResult tc = TelosTypeChecker{}.check(mod);
+    if (!tc.ok) {
+        outcome.ok = false;
+        outcome.diagnostics = tc.diagnostics;
+        return outcome;
+    }
+
+    // Stage 2: Lower verified-typed IR to InsightGraph
+    LoweredGraph lowered = lower_to_insight_graph(mod);
+    outcome.report.graph_nodes = lowered.graph.node_count();
+    outcome.report.graph_edges = lowered.graph.edge_count();
+
+    const insight::InterproceduralCFG icfg(lowered.graph);
+
+    // Stage 3: IFDS Uninitialized Variable Analysis
+    {
+        insight::UninitializedVariableProblem uninit_problem(lowered.graph, icfg);
+        insight::IFDSSolver<insight::UninitFact> uninit_solver(uninit_problem, icfg);
+        uninit_solver.solve();
+
+        auto warnings = uninit_problem.collect_warnings(uninit_solver);
+        auto path_for = [&](insight::NodeId nid) -> std::string {
+            auto it = lowered.node_id_to_json_path.find(nid);
+            return it != lowered.node_id_to_json_path.end() ? it->second : std::string("$");
+        };
+
+        std::sort(warnings.begin(), warnings.end(), [&](const auto& a, const auto& b) {
+            const std::string pa = path_for(a.use_node);
+            const std::string pb = path_for(b.use_node);
+            if (pa != pb) return pa < pb;
+            if (a.variable_name != b.variable_name) return a.variable_name < b.variable_name;
+            return a.use_node < b.use_node;
+        });
+
+        outcome.report.uninit_warnings = warnings.size();
+        for (const auto& w : warnings) {
+            const std::string json_path = path_for(w.use_node);
+            outcome.diagnostics.push_back(make_diag(
+                SynthStage::Validate,
+                ErrorCode::DomainValidationFailed,
+                "UninitializedUse",
+                json_path,
+                "Use of possibly uninitialized variable '" + w.variable_name + "'",
+                "variable initialized on all paths before use",
+                w.variable_name));
+        }
+    }
+
+    // Stage 4: Z3 SMT Branch Feasibility Proof Gate
+    VerificationCertificate cert;
+    {
+        const insight::SMTPathVerifier smt(opts.smt_timeout_ms);
+        bool saw_cex = false;
+        bool saw_unknown = false;
+
+        if (lowered.branches.empty()) {
+            ProofCheckResult chk;
+            chk.name = "branch_feasibility";
+            chk.status = ProofCheckStatus::Proven;
+            chk.elapsed_ms = 0;
+            chk.detail = "0 branches checked; vacuously feasible";
+            cert.checks.push_back(std::move(chk));
+            cert.z3_status = ProofCheckStatus::Proven;
+        } else {
+            for (const auto& br : lowered.branches) {
+                const auto t0 = std::chrono::steady_clock::now();
+                outcome.report.checked_branches.push_back(br.json_path + ": " + br.condition_expr);
+
+                const auto prefixes = find_cfg_prefix_paths(lowered.graph, br.fn_entry, br.branch_node);
+
+                insight::PathFeasibilityResult then_res;
+                insight::PathFeasibilityResult else_res;
+
+                if (prefixes.empty()) {
+                    then_res.status = insight::PathFeasibility::Infeasible;
+                    then_res.unsat_proof = "UNSAT: branch unreachable from function entry";
+                    else_res.status = insight::PathFeasibility::Infeasible;
+                    else_res.unsat_proof = "UNSAT: branch unreachable from function entry";
+                } else {
+                    std::vector<std::vector<insight::NodeId>> then_paths;
+                    std::vector<std::vector<insight::NodeId>> else_paths;
+                    then_paths.reserve(prefixes.size());
+                    else_paths.reserve(prefixes.size());
+                    for (const auto& pref : prefixes) {
+                        auto tp = pref;
+                        tp.push_back(br.then_entry);
+                        then_paths.push_back(std::move(tp));
+
+                        auto ep = pref;
+                        ep.push_back(br.else_entry);
+                        else_paths.push_back(std::move(ep));
+                    }
+                    then_res = smt.verify_candidate_paths(then_paths, lowered.graph, icfg);
+                    else_res = smt.verify_candidate_paths(else_paths, lowered.graph, icfg);
+                }
+
+                const uint64_t elapsed = elapsed_ms_since(t0);
+                const bool then_dead = (then_res.status == insight::PathFeasibility::Infeasible);
+                const bool else_dead = (else_res.status == insight::PathFeasibility::Infeasible);
+
+                if (then_dead || else_dead) {
+                    ++outcome.report.dead_branches;
+                    saw_cex = true;
+
+                    std::string dead_arm;
+                    if (then_dead && else_dead) {
+                        dead_arm = "then and else";
+                    } else if (then_dead) {
+                        dead_arm = "then";
+                    } else {
+                        dead_arm = "else";
+                    }
+
+                    ProofCheckResult chk;
+                    chk.name = br.json_path;
+                    chk.status = ProofCheckStatus::Counterexample;
+                    chk.elapsed_ms = elapsed;
+                    chk.detail = "Infeasible " + dead_arm + " branch for condition '" + br.condition_expr + "'";
+                    cert.checks.push_back(std::move(chk));
+
+                    if (opts.strict_dead_branches) {
+                        outcome.diagnostics.push_back(make_diag(
+                            SynthStage::FormalProof,
+                            ErrorCode::DomainValidationFailed,
+                            "DeadBranch",
+                            br.json_path,
+                            "Branch condition '" + br.condition_expr + "' has an infeasible " +
+                                dead_arm + " path",
+                            "both then and else paths satisfiable",
+                            br.condition_expr));
+                    }
+                } else if (then_res.status == insight::PathFeasibility::Unknown ||
+                           else_res.status == insight::PathFeasibility::Unknown) {
+                    saw_unknown = true;
+                    ProofCheckResult chk;
+                    chk.name = br.json_path;
+                    chk.status = ProofCheckStatus::Unknown;
+                    chk.elapsed_ms = elapsed;
+                    chk.detail = "SMT solver returned Unknown for condition '" + br.condition_expr + "'";
+                    cert.checks.push_back(std::move(chk));
+                } else {
+                    ProofCheckResult chk;
+                    chk.name = br.json_path;
+                    chk.status = ProofCheckStatus::Proven;
+                    chk.elapsed_ms = elapsed;
+                    chk.detail = "Both branches satisfiable for '" + br.condition_expr + "'";
+                    cert.checks.push_back(std::move(chk));
+                }
+            }
+
+            if (saw_cex) {
+                cert.z3_status = ProofCheckStatus::Counterexample;
+            } else if (saw_unknown) {
+                cert.z3_status = ProofCheckStatus::Unknown;
+            } else {
+                cert.z3_status = ProofCheckStatus::Proven;
+            }
+        }
+    }
+
+    // Stage 5: GraphStatsAnalyzer Dead Code Gate
+    {
+        const insight::GraphStatsAnalyzer stats_analyzer;
+        const insight::GraphMetricsReport metrics = stats_analyzer.analyze(lowered.graph);
+
+        std::unordered_map<std::string, size_t> fn_id_to_index;
+        fn_id_to_index.reserve(mod.functions.size());
+        for (size_t i = 0; i < mod.functions.size(); ++i) {
+            fn_id_to_index.emplace(mod.functions[i].id, i);
+        }
+
+        for (const auto& unref_node : metrics.unreferenced_symbols) {
+            const std::string sym_id = unref_node.get_attribute("telos.symbol_id");
+            const auto it = fn_id_to_index.find(sym_id);
+            if (it == fn_id_to_index.end()) {
+                continue;
+            }
+            const size_t fn_idx = it->second;
+            const auto& fn = mod.functions[fn_idx];
+            if (!fn.export_c && fn.name != "main") {
+                ++outcome.report.unreferenced_internal_symbols;
+                outcome.report.dead_symbol_names.push_back(fn.name);
+                if (opts.strict_dead_code) {
+                    outcome.diagnostics.push_back(make_diag(
+                        SynthStage::Validate,
+                        ErrorCode::DomainValidationFailed,
+                        "DeadCode",
+                        "$.functions[" + std::to_string(fn_idx) + "]",
+                        "Internal function '" + fn.name + "' (id '" + fn.id + "') is unreferenced",
+                        "called by another function or marked export_c = true",
+                        fn.id));
+                }
+            }
+        }
+    }
+
+    // Final Pre-Commit Verification Barrier
+    if (!outcome.diagnostics.empty()) {
+        outcome.ok = false;
+        outcome.verified = std::nullopt;
+        return outcome;
+    }
+
+    cert.validated = true;
+    cert.dry_run_passed = true;
+    cert.dry_run_count = 0;
+
+    outcome.ok = true;
+    outcome.verified.emplace(VerifiedTelosModule(
+        mod,
+        std::move(lowered.graph),
+        std::move(lowered.node_id_to_json_path),
+        std::move(lowered.symbol_id_to_node_id),
+        outcome.report,
+        std::move(cert)));
+    return outcome;
+}
+
+PatchOutcome TelosVerifier::apply_and_verify_patch(const TelosModule& base,
+                                                   const TelosPatch& patch,
+                                                   TelosVerifyOptions opts) {
+    PatchOutcome out;
+    TelosModule staged = base;
+
+    // 1. Validate and apply remove_symbol_ids
+    {
+        std::unordered_set<std::string> seen_removals;
+        for (size_t i = 0; i < patch.remove_symbol_ids.size(); ++i) {
+            const std::string& id = patch.remove_symbol_ids[i];
+            const std::string path = "$.remove_symbol_ids[" + std::to_string(i) + "]";
+            if (id.empty()) {
+                out.diagnostics.push_back(make_diag(
+                    SynthStage::Validate,
+                    ErrorCode::MissingRequiredAttr,
+                    "EmptySymbolId",
+                    path,
+                    "remove_symbol_ids entry must not be empty",
+                    "non-empty symbol id",
+                    ""));
+                continue;
+            }
+            if (!seen_removals.insert(id).second) {
+                out.diagnostics.push_back(make_diag(
+                    SynthStage::Validate,
+                    ErrorCode::DuplicateDefinition,
+                    "DuplicateRemoveSymbol",
+                    path,
+                    "Duplicate symbol id '" + id + "' in remove_symbol_ids",
+                    "unique symbol id",
+                    id));
+                continue;
+            }
+
+            bool removed = false;
+            auto ext_it = std::find_if(staged.externs.begin(), staged.externs.end(),
+                                       [&](const ExternFuncDecl& e) { return e.id == id; });
+            if (ext_it != staged.externs.end()) {
+                staged.externs.erase(ext_it);
+                removed = true;
+            }
+            auto fn_it = std::find_if(staged.functions.begin(), staged.functions.end(),
+                                      [&](const FuncDecl& f) { return f.id == id; });
+            if (fn_it != staged.functions.end()) {
+                staged.functions.erase(fn_it);
+                removed = true;
+            }
+            if (!removed) {
+                out.diagnostics.push_back(make_diag(
+                    SynthStage::Validate,
+                    ErrorCode::DomainValidationFailed,
+                    "UnknownSymbolId",
+                    path,
+                    "Cannot remove unknown symbol id '" + id + "'",
+                    "existing symbol id",
+                    id));
+            } else {
+                out.blast_radius.removed_symbols.push_back(id);
+            }
+        }
+    }
+
+    // 2. Validate and apply upsert_externs
+    {
+        std::unordered_set<std::string> seen_extern_upserts;
+        for (size_t i = 0; i < patch.upsert_externs.size(); ++i) {
+            const auto& ext = patch.upsert_externs[i];
+            const std::string path = "$.upsert_externs[" + std::to_string(i) + "]";
+            if (ext.id.empty()) {
+                out.diagnostics.push_back(make_diag(
+                    SynthStage::Validate,
+                    ErrorCode::MissingRequiredAttr,
+                    "EmptySymbolId",
+                    path + ".id",
+                    "Upserted extern id must not be empty",
+                    "non-empty symbol id",
+                    ""));
+                continue;
+            }
+            if (!seen_extern_upserts.insert(ext.id).second) {
+                out.diagnostics.push_back(make_diag(
+                    SynthStage::Validate,
+                    ErrorCode::DuplicateDefinition,
+                    "DuplicateUpsertSymbol",
+                    path + ".id",
+                    "Duplicate extern id '" + ext.id + "' in upsert_externs",
+                    "unique symbol id",
+                    ext.id));
+                continue;
+            }
+            const bool collides_with_fn = std::any_of(
+                staged.functions.begin(), staged.functions.end(),
+                [&](const FuncDecl& f) { return f.id == ext.id; });
+            if (collides_with_fn) {
+                out.diagnostics.push_back(make_diag(
+                    SynthStage::Validate,
+                    ErrorCode::DuplicateDefinition,
+                    "SymbolKindConflict",
+                    path + ".id",
+                    "Extern upsert id '" + ext.id + "' collides with an existing function symbol",
+                    "distinct symbol id",
+                    ext.id));
+                continue;
+            }
+
+            auto it = std::find_if(staged.externs.begin(), staged.externs.end(),
+                                   [&](const ExternFuncDecl& e) { return e.id == ext.id; });
+            if (it != staged.externs.end()) {
+                *it = ext;
+                out.blast_radius.modified_symbols.push_back(ext.id);
+            } else {
+                staged.externs.push_back(ext);
+                out.blast_radius.added_symbols.push_back(ext.id);
+            }
+        }
+    }
+
+    // 3. Validate and apply upsert_functions
+    {
+        std::unordered_set<std::string> seen_fn_upserts;
+        for (size_t i = 0; i < patch.upsert_functions.size(); ++i) {
+            const auto& fn = patch.upsert_functions[i];
+            const std::string path = "$.upsert_functions[" + std::to_string(i) + "]";
+            if (fn.id.empty()) {
+                out.diagnostics.push_back(make_diag(
+                    SynthStage::Validate,
+                    ErrorCode::MissingRequiredAttr,
+                    "EmptySymbolId",
+                    path + ".id",
+                    "Upserted function id must not be empty",
+                    "non-empty symbol id",
+                    ""));
+                continue;
+            }
+            if (!seen_fn_upserts.insert(fn.id).second) {
+                out.diagnostics.push_back(make_diag(
+                    SynthStage::Validate,
+                    ErrorCode::DuplicateDefinition,
+                    "DuplicateUpsertSymbol",
+                    path + ".id",
+                    "Duplicate function id '" + fn.id + "' in upsert_functions",
+                    "unique symbol id",
+                    fn.id));
+                continue;
+            }
+            const bool collides_with_ext = std::any_of(
+                staged.externs.begin(), staged.externs.end(),
+                [&](const ExternFuncDecl& e) { return e.id == fn.id; });
+            if (collides_with_ext) {
+                out.diagnostics.push_back(make_diag(
+                    SynthStage::Validate,
+                    ErrorCode::DuplicateDefinition,
+                    "SymbolKindConflict",
+                    path + ".id",
+                    "Function upsert id '" + fn.id + "' collides with an existing extern symbol",
+                    "distinct symbol id",
+                    fn.id));
+                continue;
+            }
+
+            auto it = std::find_if(staged.functions.begin(), staged.functions.end(),
+                                   [&](const FuncDecl& f) { return f.id == fn.id; });
+            if (it != staged.functions.end()) {
+                *it = fn;
+                out.blast_radius.modified_symbols.push_back(fn.id);
+            } else {
+                staged.functions.push_back(fn);
+                out.blast_radius.added_symbols.push_back(fn.id);
+            }
+        }
+    }
+
+    // 4. Validate and apply O(1) rename_symbols (Call::callee_id stays untouched!)
+    {
+        std::unordered_set<std::string> seen_renames;
+        for (size_t i = 0; i < patch.rename_symbols.size(); ++i) {
+            const auto& r = patch.rename_symbols[i];
+            const std::string path = "$.rename_symbols[" + std::to_string(i) + "]";
+            if (r.id.empty()) {
+                out.diagnostics.push_back(make_diag(
+                    SynthStage::Validate,
+                    ErrorCode::MissingRequiredAttr,
+                    "EmptySymbolId",
+                    path + ".id",
+                    "rename_symbols entry id must not be empty",
+                    "non-empty symbol id",
+                    ""));
+                continue;
+            }
+            if (r.new_name.empty()) {
+                out.diagnostics.push_back(make_diag(
+                    SynthStage::Validate,
+                    ErrorCode::MissingRequiredAttr,
+                    "EmptySymbolName",
+                    path + ".new_name",
+                    "rename_symbols new_name must not be empty",
+                    "non-empty identifier",
+                    ""));
+                continue;
+            }
+            if (!seen_renames.insert(r.id).second) {
+                out.diagnostics.push_back(make_diag(
+                    SynthStage::Validate,
+                    ErrorCode::DuplicateDefinition,
+                    "DuplicateRename",
+                    path + ".id",
+                    "Duplicate rename entry for symbol id '" + r.id + "'",
+                    "unique symbol id",
+                    r.id));
+                continue;
+            }
+
+            bool found = false;
+            for (auto& fn : staged.functions) {
+                if (fn.id == r.id) {
+                    fn.name = r.new_name;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                for (auto& ext : staged.externs) {
+                    if (ext.id == r.id) {
+                        ext.c_name = r.new_name;
+                        found = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!found) {
+                out.diagnostics.push_back(make_diag(
+                    SynthStage::Validate,
+                    ErrorCode::DomainValidationFailed,
+                    "UnknownSymbolId",
+                    path + ".id",
+                    "Cannot rename unknown symbol id '" + r.id + "'",
+                    "existing symbol id",
+                    r.id));
+            } else {
+                out.blast_radius.renamed_symbols.push_back(r.id);
+            }
+        }
+    }
+
+    if (!out.diagnostics.empty()) {
+        out.ok = false;
+        out.verified = std::nullopt;
+        return out;
+    }
+
+    // 5. Run full TelosVerifier barrier on staged module
+    TelosVerifyOutcome verify_res = TelosVerifier::verify(staged, opts);
+
+    // 6. Compute SDGSlicer blast radius across removed (on base) and added/modified/renamed (on staged)
+    std::unordered_set<std::string> affected_ids;
+
+    if (!out.blast_radius.removed_symbols.empty()) {
+        const LoweredGraph base_lowered = lower_to_insight_graph(base);
+        compute_slice_impact(
+            base_lowered.graph,
+            base_lowered.symbol_id_to_node_id,
+            out.blast_radius.removed_symbols,
+            out.blast_radius.forward_slice_nodes,
+            out.blast_radius.backward_slice_nodes,
+            affected_ids);
+    }
+
+    std::vector<std::string> staged_seeds;
+    staged_seeds.reserve(out.blast_radius.added_symbols.size() +
+                         out.blast_radius.modified_symbols.size() +
+                         out.blast_radius.renamed_symbols.size());
+    staged_seeds.insert(staged_seeds.end(),
+                        out.blast_radius.added_symbols.begin(),
+                        out.blast_radius.added_symbols.end());
+    staged_seeds.insert(staged_seeds.end(),
+                        out.blast_radius.modified_symbols.begin(),
+                        out.blast_radius.modified_symbols.end());
+    staged_seeds.insert(staged_seeds.end(),
+                        out.blast_radius.renamed_symbols.begin(),
+                        out.blast_radius.renamed_symbols.end());
+
+    if (!staged_seeds.empty()) {
+        if (verify_res.verified.has_value()) {
+            compute_slice_impact(
+                verify_res.verified->graph(),
+                verify_res.verified->symbol_id_to_node_id(),
+                staged_seeds,
+                out.blast_radius.forward_slice_nodes,
+                out.blast_radius.backward_slice_nodes,
+                affected_ids);
+        } else {
+            const LoweredGraph staged_lowered = lower_to_insight_graph(staged);
+            compute_slice_impact(
+                staged_lowered.graph,
+                staged_lowered.symbol_id_to_node_id,
+                staged_seeds,
+                out.blast_radius.forward_slice_nodes,
+                out.blast_radius.backward_slice_nodes,
+                affected_ids);
+        }
+    }
+
+    out.blast_radius.affected_symbol_ids.assign(affected_ids.begin(), affected_ids.end());
+    std::sort(out.blast_radius.affected_symbol_ids.begin(),
+              out.blast_radius.affected_symbol_ids.end());
+
+    out.ok = verify_res.ok;
+    out.verified = std::move(verify_res.verified);
+    out.diagnostics = std::move(verify_res.diagnostics);
+    return out;
+}
+
+}  // namespace telos

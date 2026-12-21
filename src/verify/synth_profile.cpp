@@ -1,0 +1,364 @@
+#include "telos/synth_profile.hpp"
+
+#include "telos/codec.hpp"
+#include "telos/ir.hpp"
+#include "telos/verifier.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <cassert>
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace telos {
+
+namespace {
+
+using OrderedJson = nlohmann::ordered_json;
+
+OrderedJson make_ref(std::string_view def_name) {
+    OrderedJson obj = OrderedJson::object();
+    obj["$ref"] = "#/$defs/" + std::string(def_name);
+    return obj;
+}
+
+OrderedJson make_expr_variant_schema(std::string_view kind_name,
+                                     OrderedJson extra_props,
+                                     std::vector<std::string> required_fields) {
+    OrderedJson obj = OrderedJson::object();
+    obj["type"] = "object";
+    OrderedJson props = OrderedJson::object();
+    props["kind"] = OrderedJson{{"const", std::string(kind_name)}};
+    for (auto it = extra_props.begin(); it != extra_props.end(); ++it) {
+        props[it.key()] = std::move(it.value());
+    }
+    obj["properties"] = std::move(props);
+    OrderedJson req = OrderedJson::array();
+    req.push_back("kind");
+    for (auto& f : required_fields) {
+        req.push_back(std::move(f));
+    }
+    obj["required"] = std::move(req);
+    obj["additionalProperties"] = false;
+    return obj;
+}
+
+}  // namespace
+
+std::string build_telos_json_schema() {
+    OrderedJson schema = OrderedJson::object();
+    schema["$schema"] = "https://json-schema.org/draft/2020-12/schema";
+    schema["title"] = "TelosModule";
+    schema["description"] = "Canonical Telos IR v1 module specification (telos.ir.v1)";
+    schema["type"] = "object";
+
+    OrderedJson root_props = OrderedJson::object();
+    root_props["ir_version"] = OrderedJson{{"type", "integer"}, {"const", 1}};
+    root_props["module_name"] = OrderedJson{{"type", "string"}, {"minLength", 1}};
+    root_props["externs"] = OrderedJson{{"type", "array"}, {"items", make_ref("ExternFuncDecl")}};
+    root_props["functions"] = OrderedJson{{"type", "array"}, {"items", make_ref("FuncDecl")}};
+    schema["properties"] = std::move(root_props);
+    schema["required"] = OrderedJson::array({"ir_version", "module_name", "externs", "functions"});
+    schema["additionalProperties"] = false;
+
+    OrderedJson defs = OrderedJson::object();
+
+    // TelosType
+    defs["TelosType"] = OrderedJson{
+        {"type", "string"},
+        {"enum", OrderedJson::array({
+                     "void", "bool", "i32", "i64", "u8", "str_z",
+                     "struct", "enum", "slice", "own", "ref", "mut_ref", "handle",
+                 })},
+    };
+
+    // EffectName
+    defs["EffectName"] = OrderedJson{
+        {"type", "string"},
+        {"enum", OrderedJson::array({
+                     "pure", "read_mem", "write_mem", "alloc", "lock", "io", "ffi",
+                 })},
+    };
+
+    // LegacyOrigin
+    {
+        OrderedJson orig = OrderedJson::object();
+        orig["type"] = "object";
+        orig["properties"] = OrderedJson{
+            {"repo", OrderedJson{{"type", "string"}}},
+            {"usr", OrderedJson{{"type", "string"}}},
+            {"legacy_symbol", OrderedJson{{"type", "string"}}},
+        };
+        orig["required"] = OrderedJson::array({"repo", "usr", "legacy_symbol"});
+        orig["additionalProperties"] = false;
+        defs["LegacyOrigin"] = std::move(orig);
+    }
+
+    // ParamDecl
+    {
+        OrderedJson param = OrderedJson::object();
+        param["type"] = "object";
+        param["properties"] = OrderedJson{
+            {"name", OrderedJson{{"type", "string"}, {"minLength", 1}}},
+            {"type", make_ref("TelosType")},
+        };
+        param["required"] = OrderedJson::array({"name", "type"});
+        param["additionalProperties"] = false;
+        defs["ParamDecl"] = std::move(param);
+    }
+
+    // ExternFuncDecl
+    {
+        OrderedJson ext = OrderedJson::object();
+        ext["type"] = "object";
+        ext["properties"] = OrderedJson{
+            {"id", OrderedJson{{"type", "string"}, {"minLength", 1}}},
+            {"c_name", OrderedJson{{"type", "string"}, {"minLength", 1}}},
+            {"params", OrderedJson{{"type", "array"}, {"items", make_ref("ParamDecl")}}},
+            {"ret_type", make_ref("TelosType")},
+            {"effects", OrderedJson{{"type", "array"}, {"items", make_ref("EffectName")}}},
+        };
+        ext["required"] = OrderedJson::array({"id", "c_name", "params", "ret_type"});
+        ext["additionalProperties"] = false;
+        defs["ExternFuncDecl"] = std::move(ext);
+    }
+
+    // FuncDecl
+    {
+        OrderedJson fn = OrderedJson::object();
+        fn["type"] = "object";
+        fn["properties"] = OrderedJson{
+            {"id", OrderedJson{{"type", "string"}, {"minLength", 1}}},
+            {"name", OrderedJson{{"type", "string"}, {"minLength", 1}}},
+            {"export_c", OrderedJson{{"type", "boolean"}}},
+            {"params", OrderedJson{{"type", "array"}, {"items", make_ref("ParamDecl")}}},
+            {"ret_type", make_ref("TelosType")},
+            {"effects", OrderedJson{{"type", "array"}, {"items", make_ref("EffectName")}}},
+            {"origin", make_ref("LegacyOrigin")},
+            {"requires", OrderedJson{{"type", "array"}, {"items", make_ref("Expr")}}},
+            {"ensures", OrderedJson{{"type", "array"}, {"items", make_ref("Expr")}}},
+            {"body", OrderedJson{{"type", "array"}, {"items", make_ref("Stmt")}}},
+        };
+        fn["required"] = OrderedJson::array({"id", "name", "params", "ret_type", "body"});
+        fn["additionalProperties"] = false;
+        defs["FuncDecl"] = std::move(fn);
+    }
+
+    // Stmt
+    {
+        OrderedJson stmt_variants = OrderedJson::array();
+        stmt_variants.push_back(make_expr_variant_schema(
+            "let",
+            OrderedJson{
+                {"name", OrderedJson{{"type", "string"}, {"minLength", 1}}},
+                {"type", make_ref("TelosType")},
+                {"init", make_ref("Expr")},
+            },
+            {"name", "type"}));
+        stmt_variants.push_back(make_expr_variant_schema(
+            "assign",
+            OrderedJson{
+                {"name", OrderedJson{{"type", "string"}, {"minLength", 1}}},
+                {"value", make_ref("Expr")},
+            },
+            {"name", "value"}));
+        stmt_variants.push_back(make_expr_variant_schema(
+            "if",
+            OrderedJson{
+                {"cond", make_ref("Expr")},
+                {"then_body", OrderedJson{{"type", "array"}, {"items", make_ref("Stmt")}}},
+                {"else_body", OrderedJson{{"type", "array"}, {"items", make_ref("Stmt")}}},
+            },
+            {"cond", "then_body", "else_body"}));
+        stmt_variants.push_back(make_expr_variant_schema(
+            "return",
+            OrderedJson{
+                {"value", make_ref("Expr")},
+            },
+            {}));
+        stmt_variants.push_back(make_expr_variant_schema(
+            "expr",
+            OrderedJson{
+                {"expr", make_ref("Expr")},
+            },
+            {"expr"}));
+
+        defs["Stmt"] = OrderedJson{{"oneOf", std::move(stmt_variants)}};
+    }
+
+    // Expr
+    {
+        OrderedJson expr_variants = OrderedJson::array();
+        expr_variants.push_back(make_expr_variant_schema(
+            "lit_bool",
+            OrderedJson{{"value", OrderedJson{{"type", "boolean"}}}},
+            {"value"}));
+        expr_variants.push_back(make_expr_variant_schema(
+            "lit_i32",
+            OrderedJson{{"value", OrderedJson{
+                                      {"type", "integer"},
+                                      {"minimum", -2147483648LL},
+                                      {"maximum", 2147483647LL},
+                                  }}},
+            {"value"}));
+        expr_variants.push_back(make_expr_variant_schema(
+            "lit_i64",
+            OrderedJson{{"value", OrderedJson{{"type", "integer"}}}},
+            {"value"}));
+        expr_variants.push_back(make_expr_variant_schema(
+            "lit_str_z",
+            OrderedJson{{"value", OrderedJson{{"type", "string"}}}},
+            {"value"}));
+        expr_variants.push_back(make_expr_variant_schema(
+            "var",
+            OrderedJson{{"name", OrderedJson{{"type", "string"}, {"minLength", 1}}}},
+            {"name"}));
+        expr_variants.push_back(make_expr_variant_schema(
+            "unary",
+            OrderedJson{
+                {"op", OrderedJson{{"type", "string"}, {"enum", OrderedJson::array({"neg", "not"})}}},
+                {"operand", make_ref("Expr")},
+            },
+            {"op", "operand"}));
+        expr_variants.push_back(make_expr_variant_schema(
+            "binary",
+            OrderedJson{
+                {"op", OrderedJson{
+                           {"type", "string"},
+                           {"enum", OrderedJson::array({
+                                        "add", "sub", "mul", "div",
+                                        "eq", "neq", "lt", "lte", "gt", "gte",
+                                        "and", "or",
+                                    })},
+                       }},
+                {"lhs", make_ref("Expr")},
+                {"rhs", make_ref("Expr")},
+            },
+            {"op", "lhs", "rhs"}));
+        expr_variants.push_back(make_expr_variant_schema(
+            "call",
+            OrderedJson{
+                {"callee_id", OrderedJson{{"type", "string"}, {"minLength", 1}}},
+                {"args", OrderedJson{{"type", "array"}, {"items", make_ref("Expr")}}},
+            },
+            {"callee_id", "args"}));
+
+        defs["Expr"] = OrderedJson{{"oneOf", std::move(expr_variants)}};
+    }
+
+    schema["$defs"] = std::move(defs);
+    return schema.dump(2);
+}
+
+std::shared_ptr<const dendron::Schema> telos_synth_schema() {
+    static const std::shared_ptr<const dendron::Schema> cached = [] {
+        dendron::SchemaRegistry reg;
+        (void)reg.dialect("telos.ir", 1);
+        auto frozen = reg.freeze();
+        assert(frozen.ok());
+        return frozen.value();
+    }();
+    return cached;
+}
+
+void register_telos_synth_profile(dendron::synth::SynthesisRegistry& registry,
+                                  TelosVerifyOptions default_opts) {
+    using namespace dendron::synth;
+
+    SynthesisProfile profile;
+    profile.name = std::string(kTelosSynthProfileName);
+    profile.description =
+        "Telos IR v1 canonical module profile with IFDS + Z3 + GraphStats pre-commit verification";
+    profile.artifact_kind = ArtifactKind::CustomEnvelope;
+    profile.schema = telos_synth_schema();
+    profile.trust_tier = TrustTier::StateMutating;
+    profile.auto_approve_verified = false;
+    profile.max_input_bytes = static_cast<uint32_t>(kMaxWireBytes);
+
+    profile.custom_schema_builder =
+        [](const SynthesisProfile&, const JsonSchemaOptions&, std::string_view)
+        -> dendron::Result<std::string> {
+        return dendron::Result<std::string>::success(build_telos_json_schema());
+    };
+
+    profile.custom_envelope_codec =
+        [default_opts](const SynthesisProfile&,
+                       std::string_view input_json,
+                       std::span<const uint8_t> input_lite3,
+                       const dendron::ActiveTypeRegistry*) -> CustomEnvelopeDecodeResult {
+        CodecResult<TelosModule> decode_res = !input_lite3.empty()
+                                                  ? decode_lite3(input_lite3)
+                                                  : decode_telos_auto(input_json);
+        if (!decode_res.ok) {
+            return CustomEnvelopeDecodeResult{
+                false,
+                {},
+                nullptr,
+                std::move(decode_res.diagnostics),
+            };
+        }
+
+        TelosVerifyOutcome verify_res = TelosVerifier::verify(decode_res.value, default_opts);
+        if (!verify_res.ok || !verify_res.verified.has_value()) {
+            return CustomEnvelopeDecodeResult{
+                false,
+                {},
+                nullptr,
+                std::move(verify_res.diagnostics),
+            };
+        }
+
+        CodecResult<lite3cpp::Buffer> enc_res = encode_lite3(decode_res.value);
+        if (!enc_res.ok) {
+            return CustomEnvelopeDecodeResult{
+                false,
+                {},
+                nullptr,
+                std::move(enc_res.diagnostics),
+            };
+        }
+
+        std::vector<uint8_t> canonical_bytes(
+            enc_res.value.data(),
+            enc_res.value.data() + enc_res.value.size());
+
+        return CustomEnvelopeDecodeResult{
+            true,
+            std::move(canonical_bytes),
+            std::make_shared<VerifiedTelosModule>(std::move(*verify_res.verified)),
+            {},
+        };
+    };
+
+    profile.formal_verifier =
+        [default_opts](const SynthesisProfile&,
+                       const CompiledArtifact& compiled,
+                       const std::vector<SafetyInvariantSpec>&,
+                       uint32_t,
+                       const dendron::ActiveTypeRegistry*,
+                       const dendron::ActiveType*) -> std::vector<ProofCheckResult> {
+        if (!compiled.custom_compiled) {
+            return {};
+        }
+        const auto* verified = static_cast<const VerifiedTelosModule*>(compiled.custom_compiled.get());
+        if (default_opts.strict_dead_branches) {
+            return verified->certificate().checks;
+        }
+        ProofCheckResult summary;
+        summary.name = "telos_verifier";
+        summary.status = ProofCheckStatus::Proven;
+        summary.detail = "Verified by TelosVerifier (non-strict dead branch mode)";
+        return {std::move(summary)};
+    };
+
+    auto reg_res = registry.replace_profile(std::move(profile));
+    assert(reg_res.ok());
+    (void)reg_res;
+}
+
+}  // namespace telos

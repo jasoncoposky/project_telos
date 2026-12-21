@@ -1,0 +1,107 @@
+#pragma once
+
+#include "telos/graph_lower.hpp"
+#include "telos/ir.hpp"
+
+#include "dendron/synth.hpp"
+#include "insight/graph/graph.hpp"
+
+#include <cstddef>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace telos {
+
+struct TelosVerifyOptions {
+    bool strict_dead_branches = true;
+    bool strict_dead_code = true;
+    unsigned smt_timeout_ms = 5000;
+};
+
+struct TelosVerificationReport {
+    size_t graph_nodes = 0;
+    size_t graph_edges = 0;
+    size_t uninit_warnings = 0;
+    size_t dead_branches = 0;
+    size_t unreferenced_internal_symbols = 0;
+    std::vector<std::string> checked_branches;
+    std::vector<std::string> dead_symbol_names;
+};
+
+// Type-enforced verification barrier: ONLY TelosVerifier can construct a VerifiedTelosModule!
+class VerifiedTelosModule {
+public:
+    [[nodiscard]] const TelosModule& module() const noexcept { return module_; }
+    [[nodiscard]] const insight::InsightGraph& graph() const noexcept { return graph_; }
+    [[nodiscard]] const std::unordered_map<insight::NodeId, std::string>& node_id_to_json_path() const noexcept {
+        return node_id_to_json_path_;
+    }
+    [[nodiscard]] const std::unordered_map<std::string, insight::NodeId>& symbol_id_to_node_id() const noexcept {
+        return symbol_id_to_node_id_;
+    }
+    [[nodiscard]] const TelosVerificationReport& report() const noexcept { return report_; }
+    [[nodiscard]] const dendron::synth::VerificationCertificate& certificate() const noexcept {
+        return certificate_;
+    }
+
+private:
+    friend class TelosVerifier;
+    VerifiedTelosModule(
+        TelosModule module,
+        insight::InsightGraph graph,
+        std::unordered_map<insight::NodeId, std::string> node_id_to_json_path,
+        std::unordered_map<std::string, insight::NodeId> symbol_id_to_node_id,
+        TelosVerificationReport report,
+        dendron::synth::VerificationCertificate certificate)
+        : module_(std::move(module)),
+          graph_(std::move(graph)),
+          node_id_to_json_path_(std::move(node_id_to_json_path)),
+          symbol_id_to_node_id_(std::move(symbol_id_to_node_id)),
+          report_(std::move(report)),
+          certificate_(std::move(certificate)) {}
+
+    TelosModule module_;
+    insight::InsightGraph graph_;
+    std::unordered_map<insight::NodeId, std::string> node_id_to_json_path_;
+    std::unordered_map<std::string, insight::NodeId> symbol_id_to_node_id_;
+    TelosVerificationReport report_;
+    dendron::synth::VerificationCertificate certificate_;
+};
+
+struct TelosVerifyOutcome {
+    bool ok = false;
+    std::optional<VerifiedTelosModule> verified;
+    TelosVerificationReport report;
+    std::vector<dendron::synth::RepairDiagnostic> diagnostics;
+};
+
+struct PatchBlastRadius {
+    std::vector<std::string> added_symbols;
+    std::vector<std::string> modified_symbols;
+    std::vector<std::string> removed_symbols;
+    std::vector<std::string> renamed_symbols;
+    std::vector<std::string> affected_symbol_ids;
+    size_t forward_slice_nodes = 0;
+    size_t backward_slice_nodes = 0;
+};
+
+struct PatchOutcome {
+    bool ok = false;
+    std::optional<VerifiedTelosModule> verified;
+    PatchBlastRadius blast_radius;
+    std::vector<dendron::synth::RepairDiagnostic> diagnostics;
+};
+
+class TelosVerifier {
+public:
+    [[nodiscard]] static TelosVerifyOutcome verify(const TelosModule& mod, TelosVerifyOptions opts = {});
+    [[nodiscard]] static PatchOutcome apply_and_verify_patch(
+        const TelosModule& base,
+        const TelosPatch& patch,
+        TelosVerifyOptions opts = {});
+};
+
+}  // namespace telos

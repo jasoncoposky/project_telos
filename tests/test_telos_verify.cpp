@@ -1,0 +1,809 @@
+#include "telos/codec.hpp"
+#include "telos/graph_lower.hpp"
+#include "telos/ir.hpp"
+#include "telos/synth_profile.hpp"
+#include "telos/verifier.hpp"
+
+#include "buffer_view.hpp"
+#include "dendron/synth.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <iostream>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <vector>
+
+namespace {
+
+int g_passed = 0;
+int g_failed = 0;
+
+void check(bool cond, std::string_view expr, const char* file, int line) {
+    if (cond) {
+        ++g_passed;
+    } else {
+        ++g_failed;
+        std::cerr << "[FAIL] " << file << ":" << line << ": " << expr << "\n";
+    }
+}
+
+#define CHECK(expr) check(static_cast<bool>(expr), #expr, __FILE__, __LINE__)
+
+// Type-enforced verification barrier: VerifiedTelosModule cannot be default-constructed or constructed externally
+static_assert(!std::is_default_constructible_v<telos::VerifiedTelosModule>);
+static_assert(!std::is_constructible_v<
+              telos::VerifiedTelosModule,
+              telos::TelosModule,
+              insight::InsightGraph,
+              std::unordered_map<insight::NodeId, std::string>,
+              std::unordered_map<std::string, insight::NodeId>,
+              telos::TelosVerificationReport,
+              dendron::synth::VerificationCertificate>);
+
+bool has_diag_code(const std::vector<dendron::synth::RepairDiagnostic>& diags, std::string_view code) {
+    return std::any_of(diags.begin(), diags.end(), [&](const auto& d) { return d.code == code; });
+}
+
+const dendron::synth::RepairDiagnostic* find_diag_code(
+    const std::vector<dendron::synth::RepairDiagnostic>& diags,
+    std::string_view code) {
+    for (const auto& d : diags) {
+        if (d.code == code) {
+            return &d;
+        }
+    }
+    return nullptr;
+}
+
+telos::TelosModule make_single_fn_module(telos::FuncDecl fn) {
+    telos::TelosModule mod;
+    mod.ir_version = 1;
+    mod.module_name = "test_mod";
+    mod.functions.push_back(std::move(fn));
+    return mod;
+}
+
+// ============================================================================
+// Test 1: Hello World Clean Verification
+// ============================================================================
+
+void test_verify_hello_world_clean() {
+    using namespace telos;
+    const TelosModule hw = make_hello_world_module();
+    const TelosVerifyOutcome res = TelosVerifier::verify(hw);
+
+    CHECK(res.ok);
+    CHECK(res.verified.has_value());
+    CHECK(res.diagnostics.empty());
+    CHECK(res.report.graph_nodes > 0);
+    CHECK(res.report.graph_edges > 0);
+    CHECK(res.report.uninit_warnings == 0);
+    CHECK(res.report.dead_branches == 0);
+    CHECK(res.report.unreferenced_internal_symbols == 0);
+
+    if (res.verified.has_value()) {
+        CHECK(res.verified->module() == hw);
+        CHECK(res.verified->graph().node_count() == res.report.graph_nodes);
+        CHECK(res.verified->graph().edge_count() == res.report.graph_edges);
+        CHECK(res.verified->symbol_id_to_node_id().contains("extern:puts"));
+        CHECK(res.verified->symbol_id_to_node_id().contains("fn:main"));
+        CHECK(res.verified->certificate().validated == true);
+        CHECK(res.verified->certificate().z3_status == dendron::synth::ProofCheckStatus::Proven);
+    }
+}
+
+// ============================================================================
+// Test 2: IFDS Uninitialized Variable Tracking
+// ============================================================================
+
+void test_ifds_uninit_variable() {
+    using namespace telos;
+
+    // 2a. (let x i32) (no init) + (ret (var x)) -> UninitializedUse at $.functions[0].body[1]
+    {
+        FuncDecl fn;
+        fn.id = "fn:main";
+        fn.name = "main";
+        fn.export_c = true;
+        fn.ret_type = TelosType{TypeKind::I32};
+        fn.body.push_back(Stmt::Let{"x", TelosType{TypeKind::I32}, std::nullopt});
+        fn.body.push_back(Stmt::Return{Expr::make_var("x")});
+
+        const auto res = TelosVerifier::verify(make_single_fn_module(std::move(fn)));
+        CHECK(!res.ok);
+        CHECK(!res.verified.has_value());
+        CHECK(res.report.uninit_warnings >= 1);
+        const auto* d = find_diag_code(res.diagnostics, "UninitializedUse");
+        CHECK(d != nullptr);
+        if (d != nullptr) {
+            CHECK(d->json_path == "$.functions[0].body[1]");
+            CHECK(d->stage == dendron::synth::SynthStage::Validate);
+        }
+    }
+
+    // 2b. (let x i32) initialized ONLY in then branch + (ret (var x)) -> UninitializedUse
+    {
+        FuncDecl fn;
+        fn.id = "fn:check_partial";
+        fn.name = "check_partial";
+        fn.export_c = true;
+        fn.params = {ParamDecl{"p", TelosType{TypeKind::I32}}};
+        fn.ret_type = TelosType{TypeKind::I32};
+        fn.body.push_back(Stmt::Let{"x", TelosType{TypeKind::I32}, std::nullopt});
+
+        Stmt::If if_stmt;
+        if_stmt.cond = Expr::make_binary(BinaryOp::Gt, Expr::make_var("p"), Expr::make_i32(0));
+        if_stmt.then_body.push_back(Stmt::Assign{"x", Expr::make_i32(10)});
+        fn.body.push_back(std::move(if_stmt));
+        fn.body.push_back(Stmt::Return{Expr::make_var("x")});
+
+        const auto res = TelosVerifier::verify(make_single_fn_module(std::move(fn)));
+        CHECK(!res.ok);
+        CHECK(!res.verified.has_value());
+        CHECK(res.report.uninit_warnings >= 1);
+        const auto* d = find_diag_code(res.diagnostics, "UninitializedUse");
+        CHECK(d != nullptr);
+        if (d != nullptr) {
+            CHECK(d->json_path == "$.functions[0].body[2]");
+        }
+    }
+
+    // 2c. (let x i32) initialized in BOTH then and else branches + (ret (var x)) -> PASSES
+    {
+        FuncDecl fn;
+        fn.id = "fn:check_both";
+        fn.name = "check_both";
+        fn.export_c = true;
+        fn.params = {ParamDecl{"p", TelosType{TypeKind::I32}}};
+        fn.ret_type = TelosType{TypeKind::I32};
+        fn.body.push_back(Stmt::Let{"x", TelosType{TypeKind::I32}, std::nullopt});
+
+        Stmt::If if_stmt;
+        if_stmt.cond = Expr::make_binary(BinaryOp::Gt, Expr::make_var("p"), Expr::make_i32(0));
+        if_stmt.then_body.push_back(Stmt::Assign{"x", Expr::make_i32(10)});
+        if_stmt.else_body.push_back(Stmt::Assign{"x", Expr::make_i32(20)});
+        fn.body.push_back(std::move(if_stmt));
+        fn.body.push_back(Stmt::Return{Expr::make_var("x")});
+
+        const auto res = TelosVerifier::verify(make_single_fn_module(std::move(fn)));
+        CHECK(res.ok);
+        CHECK(res.verified.has_value());
+        CHECK(res.report.uninit_warnings == 0);
+        CHECK(res.diagnostics.empty());
+    }
+
+    // 2d. (let x i32) followed by (set x (add (var x) (i32 1))) (self-read on RHS) -> UninitializedUse
+    {
+        FuncDecl fn;
+        fn.id = "fn:self_read";
+        fn.name = "self_read";
+        fn.export_c = true;
+        fn.ret_type = TelosType{TypeKind::I32};
+        fn.body.push_back(Stmt::Let{"x", TelosType{TypeKind::I32}, std::nullopt});
+        fn.body.push_back(Stmt::Assign{
+            "x",
+            Expr::make_binary(BinaryOp::Add, Expr::make_var("x"), Expr::make_i32(1)),
+        });
+        fn.body.push_back(Stmt::Return{Expr::make_var("x")});
+
+        const auto res = TelosVerifier::verify(make_single_fn_module(std::move(fn)));
+        CHECK(!res.ok);
+        CHECK(!res.verified.has_value());
+        CHECK(res.report.uninit_warnings >= 1);
+        const auto* d = find_diag_code(res.diagnostics, "UninitializedUse");
+        CHECK(d != nullptr);
+        if (d != nullptr) {
+            CHECK(d->json_path == "$.functions[0].body[1]");
+        }
+    }
+
+    // 2e. Lexical shadowing inside if branch keeps inner uninit variable isolated from outer initialized one
+    {
+        FuncDecl fn;
+        fn.id = "fn:shadow";
+        fn.name = "shadow";
+        fn.export_c = true;
+        fn.params = {ParamDecl{"p", TelosType{TypeKind::I32}}};
+        fn.ret_type = TelosType{TypeKind::I32};
+        fn.body.push_back(Stmt::Let{"x", TelosType{TypeKind::I32}, Expr::make_i32(42)});
+
+        Stmt::If if_stmt;
+        if_stmt.cond = Expr::make_binary(BinaryOp::Gt, Expr::make_var("p"), Expr::make_i32(0));
+        if_stmt.then_body.push_back(Stmt::Let{"x", TelosType{TypeKind::I32}, std::nullopt});
+        if_stmt.then_body.push_back(Stmt::Return{Expr::make_var("x")});
+        fn.body.push_back(std::move(if_stmt));
+        fn.body.push_back(Stmt::Return{Expr::make_var("x")});
+
+        const auto res = TelosVerifier::verify(make_single_fn_module(std::move(fn)));
+        CHECK(!res.ok);
+        CHECK(res.report.uninit_warnings >= 1);
+        const auto* d = find_diag_code(res.diagnostics, "UninitializedUse");
+        CHECK(d != nullptr);
+        if (d != nullptr) {
+            CHECK(d->json_path == "$.functions[0].body[1].then_body[1]");
+        }
+    }
+
+    // 2f. Shadowing an uninit outer variable inside both if/else branches does NOT initialize outer var
+    {
+        FuncDecl fn;
+        fn.id = "fn:shadow_outer_uninit";
+        fn.name = "shadow_outer_uninit";
+        fn.export_c = true;
+        fn.params = {ParamDecl{"p", TelosType{TypeKind::I32}}};
+        fn.ret_type = TelosType{TypeKind::I32};
+        fn.body.push_back(Stmt::Let{"x", TelosType{TypeKind::I32}, std::nullopt});
+
+        Stmt::If if_stmt;
+        if_stmt.cond = Expr::make_binary(BinaryOp::Gt, Expr::make_var("p"), Expr::make_i32(0));
+        if_stmt.then_body.push_back(Stmt::Let{"x", TelosType{TypeKind::I32}, Expr::make_i32(1)});
+        if_stmt.else_body.push_back(Stmt::Let{"x", TelosType{TypeKind::I32}, Expr::make_i32(2)});
+        fn.body.push_back(std::move(if_stmt));
+        fn.body.push_back(Stmt::Return{Expr::make_var("x")});
+
+        const auto res = TelosVerifier::verify(make_single_fn_module(std::move(fn)));
+        CHECK(!res.ok);
+        CHECK(res.report.uninit_warnings >= 1);
+        const auto* d = find_diag_code(res.diagnostics, "UninitializedUse");
+        CHECK(d != nullptr);
+        if (d != nullptr) {
+            CHECK(d->json_path == "$.functions[0].body[2]");
+        }
+    }
+}
+
+// ============================================================================
+// Test 3: Z3 SMT Dead Branch Detection
+// ============================================================================
+
+void test_smt_dead_branches() {
+    using namespace telos;
+
+    // 3a. Contradictory branch: if (x > 5 && x < 2)
+    {
+        FuncDecl fn;
+        fn.id = "fn:contradiction";
+        fn.name = "contradiction";
+        fn.export_c = true;
+        fn.params = {ParamDecl{"x", TelosType{TypeKind::I32}}};
+        fn.ret_type = TelosType{TypeKind::I32};
+
+        Stmt::If if_stmt;
+        if_stmt.cond = Expr::make_binary(
+            BinaryOp::And,
+            Expr::make_binary(BinaryOp::Gt, Expr::make_var("x"), Expr::make_i32(5)),
+            Expr::make_binary(BinaryOp::Lt, Expr::make_var("x"), Expr::make_i32(2)));
+        if_stmt.then_body.push_back(Stmt::Return{Expr::make_i32(1)});
+        if_stmt.else_body.push_back(Stmt::Return{Expr::make_i32(0)});
+        fn.body.push_back(std::move(if_stmt));
+
+        const TelosModule mod = make_single_fn_module(std::move(fn));
+
+        const auto strict_res = TelosVerifier::verify(mod, TelosVerifyOptions{.strict_dead_branches = true});
+        CHECK(!strict_res.ok);
+        CHECK(!strict_res.verified.has_value());
+        CHECK(strict_res.report.dead_branches >= 1);
+        const auto* d = find_diag_code(strict_res.diagnostics, "DeadBranch");
+        CHECK(d != nullptr);
+        if (d != nullptr) {
+            CHECK(d->stage == dendron::synth::SynthStage::FormalProof);
+            CHECK(d->json_path == "$.functions[0].body[0]");
+        }
+
+        // 3d. Non-strict mode records dead_branches >= 1 as non-blocking
+        const auto lenient_res = TelosVerifier::verify(mod, TelosVerifyOptions{.strict_dead_branches = false});
+        CHECK(lenient_res.ok);
+        CHECK(lenient_res.verified.has_value());
+        CHECK(lenient_res.report.dead_branches >= 1);
+        CHECK(lenient_res.diagnostics.empty());
+    }
+
+    // 3b. Nested contradictory branch: if (x > 5) { if (x < 2) { ... } }
+    {
+        FuncDecl fn;
+        fn.id = "fn:nested_contradiction";
+        fn.name = "nested_contradiction";
+        fn.export_c = true;
+        fn.params = {ParamDecl{"x", TelosType{TypeKind::I32}}};
+        fn.ret_type = TelosType{TypeKind::I32};
+
+        Stmt::If inner_if;
+        inner_if.cond = Expr::make_binary(BinaryOp::Lt, Expr::make_var("x"), Expr::make_i32(2));
+        inner_if.then_body.push_back(Stmt::Return{Expr::make_i32(99)});
+        inner_if.else_body.push_back(Stmt::Return{Expr::make_i32(1)});
+
+        Stmt::If outer_if;
+        outer_if.cond = Expr::make_binary(BinaryOp::Gt, Expr::make_var("x"), Expr::make_i32(5));
+        outer_if.then_body.push_back(std::move(inner_if));
+        outer_if.else_body.push_back(Stmt::Return{Expr::make_i32(0)});
+        fn.body.push_back(std::move(outer_if));
+
+        const auto res = TelosVerifier::verify(make_single_fn_module(std::move(fn)));
+        CHECK(!res.ok);
+        CHECK(!res.verified.has_value());
+        CHECK(res.report.dead_branches >= 1);
+        const auto* d = find_diag_code(res.diagnostics, "DeadBranch");
+        CHECK(d != nullptr);
+        if (d != nullptr) {
+            CHECK(d->stage == dendron::synth::SynthStage::FormalProof);
+            CHECK(d->json_path == "$.functions[0].body[0].then_body[0]");
+        }
+    }
+
+    // 3c. Satisfiable branch: if (x > 0) -> PASSES with dead_branches == 0
+    {
+        FuncDecl fn;
+        fn.id = "fn:sat_branch";
+        fn.name = "sat_branch";
+        fn.export_c = true;
+        fn.params = {ParamDecl{"x", TelosType{TypeKind::I32}}};
+        fn.ret_type = TelosType{TypeKind::I32};
+
+        Stmt::If if_stmt;
+        if_stmt.cond = Expr::make_binary(BinaryOp::Gt, Expr::make_var("x"), Expr::make_i32(0));
+        if_stmt.then_body.push_back(Stmt::Return{Expr::make_i32(1)});
+        if_stmt.else_body.push_back(Stmt::Return{Expr::make_i32(0)});
+        fn.body.push_back(std::move(if_stmt));
+
+        const auto res = TelosVerifier::verify(make_single_fn_module(std::move(fn)));
+        CHECK(res.ok);
+        CHECK(res.verified.has_value());
+        CHECK(res.report.dead_branches == 0);
+        CHECK(!res.report.checked_branches.empty());
+        if (res.verified.has_value()) {
+            CHECK(res.verified->certificate().z3_status == dendron::synth::ProofCheckStatus::Proven);
+        }
+    }
+
+    // 3e. Format SMT condition check with Call / LitBool / negative literal
+    {
+        const Expr e_bool = Expr::make_bool(true);
+        CHECK(format_smt_condition(e_bool) == "1");
+        const Expr e_false = Expr::make_bool(false);
+        CHECK(format_smt_condition(e_false) == "0");
+        const Expr e_call = Expr::make_call("fn:foo", {Expr::make_i32(1)});
+        const std::string call_smt = format_smt_condition(e_call);
+        CHECK(call_smt.starts_with("__call_"));
+    }
+
+    // 3f. Sequential independent branches do NOT produce false-positive DeadBranch
+    {
+        FuncDecl fn;
+        fn.id = "fn:seq_branches";
+        fn.name = "seq_branches";
+        fn.export_c = true;
+        fn.params = {ParamDecl{"x", TelosType{TypeKind::I32}}};
+        fn.ret_type = TelosType{TypeKind::I32};
+        fn.body.push_back(Stmt::Let{"acc", TelosType{TypeKind::I32}, Expr::make_i32(0)});
+
+        Stmt::If if1;
+        if1.cond = Expr::make_binary(BinaryOp::Gt, Expr::make_var("x"), Expr::make_i32(10));
+        if1.then_body.push_back(Stmt::Assign{"acc", Expr::make_i32(1)});
+        if1.else_body.push_back(Stmt::Assign{"acc", Expr::make_i32(2)});
+        fn.body.push_back(std::move(if1));
+
+        Stmt::If if2;
+        if2.cond = Expr::make_binary(BinaryOp::Lt, Expr::make_var("x"), Expr::make_i32(5));
+        if2.then_body.push_back(Stmt::Assign{"acc", Expr::make_i32(3)});
+        if2.else_body.push_back(Stmt::Assign{"acc", Expr::make_i32(4)});
+        fn.body.push_back(std::move(if2));
+
+        fn.body.push_back(Stmt::Return{Expr::make_var("acc")});
+
+        const auto res = TelosVerifier::verify(make_single_fn_module(std::move(fn)));
+        CHECK(res.ok);
+        CHECK(res.verified.has_value());
+        CHECK(res.report.dead_branches == 0);
+        CHECK(res.report.checked_branches.size() == 2);
+    }
+
+    // 3g. Boolean contradiction if (!flag && flag) is caught as DeadBranch
+    {
+        FuncDecl fn;
+        fn.id = "fn:bool_contradiction";
+        fn.name = "bool_contradiction";
+        fn.export_c = true;
+        fn.params = {ParamDecl{"flag", TelosType{TypeKind::Bool}}};
+        fn.ret_type = TelosType{TypeKind::I32};
+
+        Stmt::If if_stmt;
+        if_stmt.cond = Expr::make_binary(
+            BinaryOp::And,
+            Expr::make_unary(UnaryOp::Not, Expr::make_var("flag")),
+            Expr::make_var("flag"));
+        if_stmt.then_body.push_back(Stmt::Return{Expr::make_i32(1)});
+        if_stmt.else_body.push_back(Stmt::Return{Expr::make_i32(0)});
+        fn.body.push_back(std::move(if_stmt));
+
+        const auto res = TelosVerifier::verify(make_single_fn_module(std::move(fn)));
+        CHECK(!res.ok);
+        CHECK(res.report.dead_branches >= 1);
+        CHECK(has_diag_code(res.diagnostics, "DeadBranch"));
+    }
+
+    // 3h. Opaque call inside if condition is treated conservatively as feasible
+    {
+        TelosModule mod;
+        mod.ir_version = 1;
+        mod.module_name = "call_cond";
+
+        ExternFuncDecl pred;
+        pred.id = "extern:check_flag";
+        pred.c_name = "check_flag";
+        pred.params = {ParamDecl{"x", TelosType{TypeKind::I32}}};
+        pred.ret_type = TelosType{TypeKind::Bool};
+        pred.effects = EffectBits::Ffi;
+        mod.externs.push_back(std::move(pred));
+
+        FuncDecl fn;
+        fn.id = "fn:main";
+        fn.name = "main";
+        fn.export_c = true;
+        fn.params = {ParamDecl{"x", TelosType{TypeKind::I32}}};
+        fn.ret_type = TelosType{TypeKind::I32};
+        fn.effects = EffectBits::Ffi;
+
+        Stmt::If if_stmt;
+        if_stmt.cond = Expr::make_call("extern:check_flag", {Expr::make_var("x")});
+        if_stmt.then_body.push_back(Stmt::Return{Expr::make_i32(1)});
+        if_stmt.else_body.push_back(Stmt::Return{Expr::make_i32(0)});
+        fn.body.push_back(std::move(if_stmt));
+        mod.functions.push_back(std::move(fn));
+
+        const auto res = TelosVerifier::verify(mod);
+        CHECK(res.ok);
+        CHECK(res.report.dead_branches == 0);
+    }
+}
+
+// ============================================================================
+// Test 4: GraphStatsAnalyzer Dead Code Detection
+// ============================================================================
+
+void test_graph_stats_dead_code() {
+    using namespace telos;
+
+    auto make_orphan_module = [](bool export_orphan, bool call_orphan) {
+        TelosModule mod = make_hello_world_module();
+
+        FuncDecl orphan;
+        orphan.id = "fn:orphan";
+        orphan.name = "orphan";
+        orphan.export_c = export_orphan;
+        orphan.ret_type = TelosType{TypeKind::I32};
+        orphan.body.push_back(Stmt::Return{Expr::make_i32(7)});
+        mod.functions.push_back(std::move(orphan));
+
+        if (call_orphan) {
+            mod.functions[0].body.insert(
+                mod.functions[0].body.begin(),
+                Stmt::ExprStmt{Expr::make_call("fn:orphan", {})});
+        }
+        return mod;
+    };
+
+    // 4a. Uncalled internal fn:orphan fails with DeadCode when strict_dead_code = true
+    {
+        const auto mod = make_orphan_module(false, false);
+        const auto res = TelosVerifier::verify(mod, TelosVerifyOptions{.strict_dead_code = true});
+        CHECK(!res.ok);
+        CHECK(!res.verified.has_value());
+        CHECK(res.report.unreferenced_internal_symbols == 1);
+        CHECK(res.report.dead_symbol_names.size() == 1);
+        if (!res.report.dead_symbol_names.empty()) {
+            CHECK(res.report.dead_symbol_names[0] == "orphan");
+        }
+        const auto* d = find_diag_code(res.diagnostics, "DeadCode");
+        CHECK(d != nullptr);
+        if (d != nullptr) {
+            CHECK(d->json_path == "$.functions[1]");
+            CHECK(d->stage == dendron::synth::SynthStage::Validate);
+        }
+
+        // Non-strict dead code allows it while still reporting the metric
+        const auto lenient = TelosVerifier::verify(mod, TelosVerifyOptions{.strict_dead_code = false});
+        CHECK(lenient.ok);
+        CHECK(lenient.verified.has_value());
+        CHECK(lenient.report.unreferenced_internal_symbols == 1);
+    }
+
+    // 4b. Marking fn:orphan export_c = true PASSES
+    {
+        const auto mod = make_orphan_module(true, false);
+        const auto res = TelosVerifier::verify(mod);
+        CHECK(res.ok);
+        CHECK(res.verified.has_value());
+        CHECK(res.report.unreferenced_internal_symbols == 0);
+    }
+
+    // 4c. Calling fn:orphan from fn:main PASSES
+    {
+        const auto mod = make_orphan_module(false, true);
+        const auto res = TelosVerifier::verify(mod);
+        CHECK(res.ok);
+        CHECK(res.verified.has_value());
+        CHECK(res.report.unreferenced_internal_symbols == 0);
+    }
+}
+
+// ============================================================================
+// Test 5: Speculative Patch Rollback & SDGSlicer Blast Radius + O(1) Rename
+// ============================================================================
+
+void test_speculative_patch_rollback_and_blast_radius() {
+    using namespace telos;
+
+    const TelosModule base = make_hello_world_module();
+    const TelosModule base_snapshot = base;
+
+    // 5a. Broken patch removing "extern:puts" fails cleanly with UnknownCallee; base is untouched
+    {
+        TelosPatch broken;
+        broken.remove_symbol_ids.push_back("extern:puts");
+
+        const PatchOutcome out = TelosVerifier::apply_and_verify_patch(base, broken);
+        CHECK(!out.ok);
+        CHECK(!out.verified.has_value());
+        CHECK(base == base_snapshot);
+        CHECK(has_diag_code(out.diagnostics, "UnknownCallee"));
+        CHECK(out.blast_radius.removed_symbols.size() == 1);
+        if (!out.blast_radius.removed_symbols.empty()) {
+            CHECK(out.blast_radius.removed_symbols[0] == "extern:puts");
+        }
+        CHECK(out.blast_radius.backward_slice_nodes > 0);
+    }
+
+    // 5b. Valid patch adding internal helper fn:helper and updating fn:main to call it
+    TelosModule after_patch1;
+    {
+        FuncDecl helper;
+        helper.id = "fn:helper";
+        helper.name = "helper";
+        helper.export_c = false;
+        helper.params = {ParamDecl{"v", TelosType{TypeKind::I32}}};
+        helper.ret_type = TelosType{TypeKind::I32};
+        helper.body.push_back(
+            Stmt::Return{Expr::make_binary(BinaryOp::Add, Expr::make_var("v"), Expr::make_i32(1))});
+
+        FuncDecl new_main = base.functions[0];
+        new_main.body.clear();
+        new_main.body.push_back(
+            Stmt::ExprStmt{Expr::make_call("extern:puts", {Expr::make_str_z("Hello, World!")})});
+        new_main.body.push_back(Stmt::Let{
+            "rc",
+            TelosType{TypeKind::I32},
+            Expr::make_call("fn:helper", {Expr::make_i32(-1)}),
+        });
+        new_main.body.push_back(Stmt::Return{Expr::make_var("rc")});
+
+        TelosPatch p1;
+        p1.upsert_functions.push_back(std::move(helper));
+        p1.upsert_functions.push_back(std::move(new_main));
+
+        const PatchOutcome out1 = TelosVerifier::apply_and_verify_patch(base, p1);
+        CHECK(out1.ok);
+        CHECK(out1.verified.has_value());
+        CHECK(out1.diagnostics.empty());
+        CHECK(out1.blast_radius.added_symbols.size() == 1);
+        if (!out1.blast_radius.added_symbols.empty()) {
+            CHECK(out1.blast_radius.added_symbols[0] == "fn:helper");
+        }
+        CHECK(out1.blast_radius.modified_symbols.size() == 1);
+        if (!out1.blast_radius.modified_symbols.empty()) {
+            CHECK(out1.blast_radius.modified_symbols[0] == "fn:main");
+        }
+        CHECK(out1.blast_radius.forward_slice_nodes > 0);
+        CHECK(out1.blast_radius.backward_slice_nodes > 0);
+
+        if (out1.verified.has_value()) {
+            after_patch1 = out1.verified->module();
+        }
+    }
+
+    // 5c. Second patch uses rename_symbols to rename fn:helper -> "helper_v2" in O(1)
+    //     WITHOUT touching fn:main's Call::callee_id!
+    {
+        TelosPatch p2;
+        p2.rename_symbols.push_back(SymbolRename{"fn:helper", "helper_v2"});
+
+        const PatchOutcome out2 = TelosVerifier::apply_and_verify_patch(after_patch1, p2);
+        CHECK(out2.ok);
+        CHECK(out2.verified.has_value());
+        CHECK(out2.diagnostics.empty());
+        CHECK(out2.blast_radius.renamed_symbols.size() == 1);
+        if (!out2.blast_radius.renamed_symbols.empty()) {
+            CHECK(out2.blast_radius.renamed_symbols[0] == "fn:helper");
+        }
+        CHECK(out2.blast_radius.forward_slice_nodes > 0);
+        CHECK(out2.blast_radius.backward_slice_nodes > 0);
+
+        const auto& affected = out2.blast_radius.affected_symbol_ids;
+        CHECK(std::find(affected.begin(), affected.end(), "fn:helper") != affected.end());
+        CHECK(std::find(affected.begin(), affected.end(), "fn:main") != affected.end());
+
+        if (out2.verified.has_value()) {
+            const auto& renamed_mod = out2.verified->module();
+            bool found_helper_v2 = false;
+            for (const auto& f : renamed_mod.functions) {
+                if (f.id == "fn:helper") {
+                    found_helper_v2 = (f.name == "helper_v2");
+                }
+            }
+            CHECK(found_helper_v2);
+        }
+    }
+
+    // 5d. Invalid patch (unknown rename id / empty remove id) fails closed
+    {
+        TelosPatch invalid_p;
+        invalid_p.rename_symbols.push_back(SymbolRename{"fn:does_not_exist", "renamed"});
+        const PatchOutcome out = TelosVerifier::apply_and_verify_patch(base, invalid_p);
+        CHECK(!out.ok);
+        CHECK(!out.verified.has_value());
+        CHECK(!out.diagnostics.empty());
+    }
+}
+
+// ============================================================================
+// Test 6: telos.ir.v1 dendron_synth Profile & Cryptographically Sealed Bundle
+// ============================================================================
+
+void test_dendron_synth_profile_sealed_bundle() {
+    using namespace telos;
+    using namespace dendron::synth;
+
+    SynthesisRegistry registry;
+    register_telos_synth_profile(registry);
+
+    const auto prof = registry.find(kTelosSynthProfileName);
+    CHECK(prof != nullptr);
+    if (prof != nullptr) {
+        CHECK(prof->artifact_kind == ArtifactKind::CustomEnvelope);
+        CHECK(prof->trust_tier == TrustTier::StateMutating);
+        CHECK(prof->auto_approve_verified == false);
+    }
+
+    // 6a. Export Draft-2020-12 JSON Schema & validate JSON structure
+    const auto schema_res = registry.export_json_schema(kTelosSynthProfileName);
+    CHECK(schema_res.ok());
+    if (schema_res.ok()) {
+        const auto parsed = nlohmann::json::parse(schema_res.value(), nullptr, false);
+        CHECK(!parsed.is_discarded());
+        CHECK(parsed.is_object());
+        CHECK(parsed.contains("$schema"));
+        CHECK(parsed["$schema"] == "https://json-schema.org/draft/2020-12/schema");
+        CHECK(parsed.contains("properties"));
+        CHECK(parsed["properties"].contains("ir_version"));
+        CHECK(parsed["properties"].contains("module_name"));
+        CHECK(parsed["properties"].contains("externs"));
+        CHECK(parsed["properties"].contains("functions"));
+        CHECK(parsed.contains("$defs"));
+        CHECK(parsed["$defs"].contains("TelosType"));
+        CHECK(parsed["$defs"].contains("Stmt"));
+        CHECK(parsed["$defs"].contains("Expr"));
+    }
+
+    const TelosModule hw = make_hello_world_module();
+    HmacSha256Sealer sealer("telos-test-key", "super-secret-telos-hmac-key-0123456789");
+    CHECK(sealer.valid());
+    SynthesisPipeline pipeline(registry);
+
+    // 6b. Verify & package canonical S-expr Hello World, then unpack & decode_lite3
+    {
+        SynthesisRequest req;
+        req.profile_name = std::string(kTelosSynthProfileName);
+        req.payload_json = encode_sexpr(hw);
+        req.author_id = "agent:telos-tester";
+
+        const SynthesisResult res = pipeline.verify_and_package(req, sealer, 1700000000000LL);
+        CHECK(res.ok);
+        CHECK(res.keyed_seal);
+        CHECK(res.status == BundleStatus::Verified);
+        CHECK(!res.bundle_lite3.empty());
+        CHECK(res.diagnostics.empty());
+
+        UnpackOptions uopts;
+        uopts.require_keyed_seal = true;
+        uopts.allow_verified_only = true;
+        const lite3cpp::BufferView bv(res.bundle_lite3.data(), res.bundle_lite3.size());
+        const auto unpacked = unpack_verified_bundle(
+            bv, kTelosSynthProfileName, *telos_synth_schema(), sealer, uopts);
+        CHECK(unpacked.ok());
+        if (unpacked.ok()) {
+            const auto decoded = decode_lite3(unpacked.value().payload_bytes);
+            CHECK(decoded.ok);
+            CHECK(decoded.value == hw);
+        }
+    }
+
+    // 6c. Verify & package JSON Hello World, then unpack & decode_lite3
+    {
+        SynthesisRequest req;
+        req.profile_name = std::string(kTelosSynthProfileName);
+        req.payload_json = encode_json(hw);
+        req.author_id = "agent:telos-tester";
+
+        const SynthesisResult res = pipeline.verify_and_package(req, sealer, 1700000000001LL);
+        CHECK(res.ok);
+        CHECK(!res.bundle_lite3.empty());
+
+        UnpackOptions uopts;
+        uopts.require_keyed_seal = true;
+        uopts.allow_verified_only = true;
+        const lite3cpp::BufferView bv(res.bundle_lite3.data(), res.bundle_lite3.size());
+        const auto unpacked = unpack_verified_bundle(
+            bv, kTelosSynthProfileName, *telos_synth_schema(), sealer, uopts);
+        CHECK(unpacked.ok());
+        if (unpacked.ok()) {
+            const auto decoded = decode_lite3(unpacked.value().payload_bytes);
+            CHECK(decoded.ok);
+            CHECK(decoded.value == hw);
+        }
+    }
+
+    // 6d. Verify & package binary Lite3 Hello World, then unpack & decode_lite3
+    {
+        const auto enc = encode_lite3(hw);
+        CHECK(enc.ok);
+        SynthesisRequest req;
+        req.profile_name = std::string(kTelosSynthProfileName);
+        req.payload_lite3.assign(enc.value.data(), enc.value.data() + enc.value.size());
+        req.author_id = "agent:telos-tester";
+
+        const SynthesisResult res = pipeline.verify_and_package(req, sealer, 1700000000002LL);
+        CHECK(res.ok);
+        CHECK(res.certificate.z3_status == ProofCheckStatus::Proven);
+        CHECK(!res.bundle_lite3.empty());
+
+        UnpackOptions uopts;
+        uopts.require_keyed_seal = true;
+        uopts.allow_verified_only = true;
+        const lite3cpp::BufferView bv(res.bundle_lite3.data(), res.bundle_lite3.size());
+        const auto unpacked = unpack_verified_bundle(
+            bv, kTelosSynthProfileName, *telos_synth_schema(), sealer, uopts);
+        CHECK(unpacked.ok());
+        if (unpacked.ok()) {
+            const auto decoded = decode_lite3(unpacked.value().payload_bytes);
+            CHECK(decoded.ok);
+            CHECK(decoded.value == hw);
+        }
+    }
+
+    // 6e. Uninitialized-variable module MUST be rejected by verify_and_package with UninitializedUse
+    {
+        FuncDecl bad_fn;
+        bad_fn.id = "fn:main";
+        bad_fn.name = "main";
+        bad_fn.export_c = true;
+        bad_fn.ret_type = TelosType{TypeKind::I32};
+        bad_fn.body.push_back(Stmt::Let{"x", TelosType{TypeKind::I32}, std::nullopt});
+        bad_fn.body.push_back(Stmt::Return{Expr::make_var("x")});
+
+        SynthesisRequest req;
+        req.profile_name = std::string(kTelosSynthProfileName);
+        req.payload_json = encode_sexpr(make_single_fn_module(std::move(bad_fn)));
+        req.author_id = "agent:telos-tester";
+
+        const SynthesisResult res = pipeline.verify_and_package(req, sealer, 1700000000003LL);
+        CHECK(!res.ok);
+        CHECK(res.bundle_lite3.empty());
+        CHECK(has_diag_code(res.diagnostics, "UninitializedUse"));
+    }
+}
+
+}  // namespace
+
+int main() {
+    test_verify_hello_world_clean();
+    test_ifds_uninit_variable();
+    test_smt_dead_branches();
+    test_graph_stats_dead_code();
+    test_speculative_patch_rollback_and_blast_radius();
+    test_dendron_synth_profile_sealed_bundle();
+
+    std::cout << "test_telos_verify: " << g_passed << " passed, " << g_failed << " failed\n";
+    return g_failed == 0 ? 0 : 1;
+}
