@@ -1,5 +1,7 @@
 #include "telos/test_engine.hpp"
 
+#include "z3_common.hpp"
+
 #include <nlohmann/json.hpp>
 #include <z3++.h>
 
@@ -20,23 +22,15 @@ namespace telos {
 
 namespace {
 
-using dendron::ErrorCode;
 using dendron::synth::RepairDiagnostic;
-using dendron::synth::SynthStage;
-
-std::string sanitize_ident(std::string_view s) {
-    std::string out;
-    out.reserve(s.size());
-    for (char c : s) {
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-            (c >= '0' && c <= '9') || c == '_') {
-            out.push_back(c);
-        } else {
-            out.push_back('_');
-        }
-    }
-    return out;
-}
+using detail::CalleeContract;
+using detail::build_callee_table;
+using detail::collect_modified_outer_vars_block;
+using detail::make_formal_diag;
+using detail::sanitize_ident;
+using detail::z3_model_to_scalar_expr;
+using detail::z3_scalar_const;
+using detail::z3_scalar_literal;
 
 std::string sanitize_path_id(std::string_view s) {
     std::string out;
@@ -50,103 +44,6 @@ std::string sanitize_path_id(std::string_view s) {
         }
     }
     return out;
-}
-
-RepairDiagnostic make_test_diag(std::string code,
-                                std::string json_path,
-                                std::string message,
-                                std::string expected,
-                                std::string actual,
-                                std::string witness_json = {}) {
-    RepairDiagnostic d;
-    d.stage = SynthStage::FormalProof;
-    d.error_code = ErrorCode::DomainValidationFailed;
-    d.code = std::move(code);
-    d.json_path = std::move(json_path);
-    d.message = std::move(message);
-    d.expected = std::move(expected);
-    d.actual = std::move(actual);
-    d.witness_json = std::move(witness_json);
-    return d;
-}
-
-struct CalleeContract {
-    std::string id;
-    std::string name;
-    const std::vector<ParamDecl>* params = nullptr;
-    TelosType ret_type{};
-    const std::vector<Expr>* requires_exprs = nullptr;
-    const std::vector<Expr>* ensures_exprs = nullptr;
-};
-
-std::unordered_map<std::string, CalleeContract> build_callee_table(const TelosModule& mod) {
-    std::unordered_map<std::string, CalleeContract> callees;
-    callees.reserve(mod.externs.size() + mod.functions.size());
-    for (const auto& ext : mod.externs) {
-        callees.emplace(
-            ext.id,
-            CalleeContract{
-                ext.id,
-                ext.c_name,
-                &ext.params,
-                ext.ret_type,
-                &ext.requires_exprs,
-                &ext.ensures_exprs,
-            });
-    }
-    for (const auto& fn : mod.functions) {
-        callees.emplace(
-            fn.id,
-            CalleeContract{
-                fn.id,
-                fn.name,
-                &fn.params,
-                fn.ret_type,
-                &fn.requires_exprs,
-                &fn.ensures_exprs,
-            });
-    }
-    return callees;
-}
-
-void collect_modified_outer_vars_block(
-    const std::vector<Stmt>& stmts,
-    const std::unordered_set<std::string>& outer_names,
-    std::vector<std::unordered_set<std::string>>& local_scopes,
-    std::set<std::string>& modified) {
-    local_scopes.emplace_back();
-    auto is_shadowed = [&](const std::string& name) {
-        for (const auto& sc : local_scopes) {
-            if (sc.contains(name)) {
-                return true;
-            }
-        }
-        return false;
-    };
-
-    for (const auto& s : stmts) {
-        std::visit(
-            [&](const auto& node) {
-                using T = std::decay_t<decltype(node)>;
-                if constexpr (std::is_same_v<T, Stmt::Let>) {
-                    local_scopes.back().insert(node.name);
-                } else if constexpr (std::is_same_v<T, Stmt::Assign>) {
-                    if (!is_shadowed(node.name) && outer_names.contains(node.name)) {
-                        modified.insert(node.name);
-                    }
-                } else if constexpr (std::is_same_v<T, Stmt::If>) {
-                    collect_modified_outer_vars_block(
-                        node.then_body, outer_names, local_scopes, modified);
-                    collect_modified_outer_vars_block(
-                        node.else_body, outer_names, local_scopes, modified);
-                } else if constexpr (std::is_same_v<T, Stmt::While>) {
-                    collect_modified_outer_vars_block(
-                        node.body, outer_names, local_scopes, modified);
-                }
-            },
-            s.node);
-    }
-    local_scopes.pop_back();
 }
 
 struct SymVal {
@@ -207,20 +104,11 @@ public:
 
     SymVal make_fresh_sym(const std::string& prefix, TelosType type) {
         const std::string sym_name = prefix + "_" + std::to_string(++fresh_counter_);
-        switch (type.kind) {
-            case TypeKind::Bool:
-                return SymVal{type, ctx_.bool_const(sym_name.c_str())};
-            case TypeKind::I32:
-                return SymVal{type, ctx_.bv_const(sym_name.c_str(), 32)};
-            case TypeKind::I64:
-                return SymVal{type, ctx_.bv_const(sym_name.c_str(), 64)};
-            case TypeKind::U8:
-                return SymVal{type, ctx_.bv_const(sym_name.c_str(), 8)};
-            case TypeKind::StrZ:
-                return SymVal{type, ctx_.bv_const(sym_name.c_str(), 64)};
-            default:
-                return SymVal{TelosType{TypeKind::Void}, std::nullopt};
+        auto sym = z3_scalar_const(ctx_, sym_name, type.kind);
+        if (!sym.has_value()) {
+            return SymVal{TelosType{TypeKind::Void}, std::nullopt};
         }
+        return SymVal{type, std::move(*sym)};
     }
 
     z3::expr intern_str_lit(const std::string& s) {
@@ -243,58 +131,17 @@ public:
 
     // Safe concrete literal evaluation with zero C++ signed-overflow UB (handles INT32_MIN / INT64_MIN).
     std::optional<SymVal> eval_literal_to_z3(const Expr& expr, TelosType expected_type) {
-        if (const auto* lit_b = std::get_if<Expr::LitBool>(&expr.node)) {
-            if (expected_type.kind != TypeKind::Bool) {
-                return std::nullopt;
-            }
-            return SymVal{expected_type, ctx_.bool_val(lit_b->value)};
-        }
-        if (const auto* lit_i32 = std::get_if<Expr::LitI32>(&expr.node)) {
-            if (expected_type.kind == TypeKind::I32) {
-                const uint32_t bits = static_cast<uint32_t>(lit_i32->value);
-                return SymVal{expected_type, ctx_.bv_val(bits, 32)};
-            }
-            if (expected_type.kind == TypeKind::U8) {
-                if (lit_i32->value < 0 || lit_i32->value > 255) {
-                    return std::nullopt;
-                }
-                const uint32_t bits = static_cast<uint32_t>(lit_i32->value);
-                return SymVal{expected_type, ctx_.bv_val(bits, 8)};
-            }
-            return std::nullopt;
-        }
-        if (const auto* lit_i64 = std::get_if<Expr::LitI64>(&expr.node)) {
-            if (expected_type.kind != TypeKind::I64) {
-                return std::nullopt;
-            }
-            const uint64_t bits = static_cast<uint64_t>(lit_i64->value);
-            return SymVal{expected_type, ctx_.bv_val(bits, 64)};
-        }
         if (const auto* lit_s = std::get_if<Expr::LitStrZ>(&expr.node)) {
             if (expected_type.kind != TypeKind::StrZ) {
                 return std::nullopt;
             }
             return SymVal{expected_type, intern_str_lit(lit_s->value)};
         }
-        if (const auto* unary = std::get_if<Expr::Unary>(&expr.node)) {
-            if (unary->op == UnaryOp::Neg && unary->operand != nullptr) {
-                if (const auto* inner_i32 = std::get_if<Expr::LitI32>(&unary->operand->node)) {
-                    if (expected_type.kind != TypeKind::I32) {
-                        return std::nullopt;
-                    }
-                    const uint32_t neg_bits = 0u - static_cast<uint32_t>(inner_i32->value);
-                    return SymVal{expected_type, ctx_.bv_val(neg_bits, 32)};
-                }
-                if (const auto* inner_i64 = std::get_if<Expr::LitI64>(&unary->operand->node)) {
-                    if (expected_type.kind != TypeKind::I64) {
-                        return std::nullopt;
-                    }
-                    const uint64_t neg_bits = 0ULL - static_cast<uint64_t>(inner_i64->value);
-                    return SymVal{expected_type, ctx_.bv_val(neg_bits, 64)};
-                }
-            }
+        auto scalar = z3_scalar_literal(ctx_, expr, expected_type.kind);
+        if (!scalar.has_value()) {
+            return std::nullopt;
         }
-        return std::nullopt;
+        return SymVal{expected_type, std::move(*scalar)};
     }
 
     SymVal eval_expr(const Expr& expr, const SymEnv& env, z3::expr& extra_pc) {
@@ -546,7 +393,7 @@ void audit_tests_against_contracts(
                 if (!rv.expr.has_value()) {
                     req_eval_ok = false;
                     requires_ok = false;
-                    out.diagnostics.push_back(make_test_diag(
+                    out.diagnostics.push_back(make_formal_diag(
                         "TestContractEvalError",
                         t_path,
                         "Failed to evaluate precondition expression while auditing test '" +
@@ -562,7 +409,7 @@ void audit_tests_against_contracts(
                 const z3::check_result cr = z3ctx.check_sat(extra_pc && req_conj);
                 if (cr == z3::unsat) {
                     requires_ok = false;
-                    out.diagnostics.push_back(make_test_diag(
+                    out.diagnostics.push_back(make_formal_diag(
                         "TestViolatesPrecondition",
                         t_path,
                         "Test '" + test.id + "' arguments violate precondition(s) of function '" +
@@ -571,7 +418,7 @@ void audit_tests_against_contracts(
                         test.id));
                 } else if (cr == z3::unknown) {
                     requires_ok = false;
-                    out.diagnostics.push_back(make_test_diag(
+                    out.diagnostics.push_back(make_formal_diag(
                         "ProofTimeout",
                         t_path,
                         "Z3 solver returned unknown while checking preconditions for test '" +
@@ -606,7 +453,7 @@ void audit_tests_against_contracts(
                     const SymVal ev = z3ctx.eval_expr(ens_e, ens_env, extra_pc);
                     if (!ev.expr.has_value()) {
                         ens_eval_ok = false;
-                        out.diagnostics.push_back(make_test_diag(
+                        out.diagnostics.push_back(make_formal_diag(
                             "TestContractEvalError",
                             t_path,
                             "Failed to evaluate postcondition expression while auditing test '" +
@@ -621,7 +468,7 @@ void audit_tests_against_contracts(
                 if (ens_eval_ok) {
                     const z3::check_result cr = z3ctx.check_sat(extra_pc && ens_conj);
                     if (cr == z3::unsat) {
-                        out.diagnostics.push_back(make_test_diag(
+                        out.diagnostics.push_back(make_formal_diag(
                             "TestContradictsPostcondition",
                             t_path,
                             "Test '" + test.id +
@@ -630,7 +477,7 @@ void audit_tests_against_contracts(
                             "expected_ret satisfies all ensures postconditions",
                             test.id));
                     } else if (cr == z3::unknown) {
-                        out.diagnostics.push_back(make_test_diag(
+                        out.diagnostics.push_back(make_formal_diag(
                             "ProofTimeout",
                             t_path,
                             "Z3 solver returned unknown while checking postconditions for test '" +
@@ -695,7 +542,7 @@ public:
         }
         if (req_cr == z3::unknown) {
             if (require_path_complete_) {
-                diagnostics_.push_back(make_test_diag(
+                diagnostics_.push_back(make_formal_diag(
                     "ProofTimeout",
                     fn_path_,
                     "Z3 solver returned unknown while enumerating feasible paths for function '" +
@@ -719,8 +566,19 @@ private:
         const Stmt::While* after_while_body = nullptr;
     };
 
+    void note_possible_truncation(const z3::expr& pc) {
+        if (fn_truncated_) {
+            return;
+        }
+        if (z3ctx_.check_sat(pc) != z3::unsat) {
+            fn_truncated_ = true;
+            coverage_.truncated = true;
+        }
+    }
+
     void record_feasible_path(const z3::expr& pc, const std::string& tag) {
         if (fn_paths_found_ >= kMaxSynthPathsPerFn) {
+            note_possible_truncation(pc);
             return;
         }
 
@@ -732,7 +590,7 @@ private:
         if (cr == z3::unknown) {
             solver.pop();
             if (require_path_complete_) {
-                diagnostics_.push_back(make_test_diag(
+                diagnostics_.push_back(make_formal_diag(
                     "ProofTimeout",
                     fn_path_,
                     "Z3 solver returned unknown while solving witness for path '" + fn_.id + ":" +
@@ -776,73 +634,38 @@ private:
                 witness_ok = false;
                 break;
             }
-            const z3::expr val = model.eval(*sv.expr, /*model_completion=*/true);
-            switch (param.type.kind) {
-                case TypeKind::Bool: {
-                    if (!val.is_true() && !val.is_false()) {
-                        witness_ok = false;
-                        break;
-                    }
-                    const bool b = val.is_true();
-                    rec.witness_args.push_back(Expr::make_bool(b));
-                    wj[param.name] = b;
-                    break;
-                }
-                case TypeKind::I32: {
-                    uint64_t u = 0;
-                    if (!val.is_numeral_u64(u)) {
-                        witness_ok = false;
-                        break;
-                    }
-                    const int32_t v = static_cast<int32_t>(static_cast<uint32_t>(u));
-                    rec.witness_args.push_back(Expr::make_i32(v));
-                    wj[param.name] = v;
-                    break;
-                }
-                case TypeKind::I64: {
-                    uint64_t u = 0;
-                    if (!val.is_numeral_u64(u)) {
-                        witness_ok = false;
-                        break;
-                    }
-                    const int64_t v = static_cast<int64_t>(u);
-                    rec.witness_args.push_back(Expr::make_i64(v));
-                    wj[param.name] = v;
-                    break;
-                }
-                case TypeKind::U8: {
-                    uint64_t u = 0;
-                    if (!val.is_numeral_u64(u)) {
-                        witness_ok = false;
-                        break;
-                    }
-                    const uint8_t v = static_cast<uint8_t>(u & 0xFFu);
-                    rec.witness_args.push_back(Expr::make_i32(static_cast<int32_t>(v)));
-                    wj[param.name] = v;
-                    break;
-                }
-                case TypeKind::StrZ: {
-                    uint64_t u = 0;
-                    if (!val.is_numeral_u64(u)) {
-                        witness_ok = false;
-                        break;
-                    }
-                    const std::string s = z3ctx_.resolve_str_handle(u);
-                    rec.witness_args.push_back(Expr::make_str_z(s));
-                    wj[param.name] = s;
-                    break;
-                }
-                default:
+            if (param.type.kind == TypeKind::StrZ) {
+                const z3::expr val = model.eval(*sv.expr, /*model_completion=*/true);
+                uint64_t u = 0;
+                if (!val.is_numeral_u64(u)) {
                     witness_ok = false;
                     break;
+                }
+                const std::string s = z3ctx_.resolve_str_handle(u);
+                rec.witness_args.push_back(Expr::make_str_z(s));
+                wj[param.name] = s;
+                continue;
             }
-            if (!witness_ok) {
+            auto scalar_expr = z3_model_to_scalar_expr(model, *sv.expr, param.type.kind);
+            if (!scalar_expr.has_value()) {
+                witness_ok = false;
                 break;
             }
+            if (param.type.kind == TypeKind::Bool) {
+                wj[param.name] = std::get<Expr::LitBool>(scalar_expr->node).value;
+            } else if (param.type.kind == TypeKind::I32) {
+                wj[param.name] = std::get<Expr::LitI32>(scalar_expr->node).value;
+            } else if (param.type.kind == TypeKind::I64) {
+                wj[param.name] = std::get<Expr::LitI64>(scalar_expr->node).value;
+            } else if (param.type.kind == TypeKind::U8) {
+                wj[param.name] =
+                    static_cast<uint8_t>(std::get<Expr::LitI32>(scalar_expr->node).value);
+            }
+            rec.witness_args.push_back(std::move(*scalar_expr));
         }
         if (!witness_ok) {
             if (require_path_complete_) {
-                diagnostics_.push_back(make_test_diag(
+                diagnostics_.push_back(make_formal_diag(
                     "ProofTimeout",
                     fn_path_,
                     "Z3 returned non-concrete witness while solving path '" + path_id + "'",
@@ -880,7 +703,7 @@ private:
         ++fn_paths_found_;
         if (rec.covered_by_test_ids.empty()) {
             if (require_path_complete_) {
-                diagnostics_.push_back(make_test_diag(
+                diagnostics_.push_back(make_formal_diag(
                     "UncoveredFeasiblePath",
                     fn_path_,
                     "Feasible path '" + rec.path_id + "' of function '" + fn_.name +
@@ -900,7 +723,7 @@ private:
             return true;
         }
         if (cr == z3::unknown && require_path_complete_) {
-            diagnostics_.push_back(make_test_diag(
+            diagnostics_.push_back(make_formal_diag(
                 "ProofTimeout",
                 fn_path_,
                 "Z3 solver returned unknown while checking feasibility of path '" + fn_.id + ":" +
@@ -938,11 +761,13 @@ private:
                  z3::expr pc,
                  const std::string& tag) {
         if (fn_paths_found_ >= kMaxSynthPathsPerFn) {
+            note_possible_truncation(pc);
             return;
         }
 
         while (!frames.empty()) {
             if (fn_paths_found_ >= kMaxSynthPathsPerFn) {
+                note_possible_truncation(pc);
                 return;
             }
 
@@ -1035,8 +860,9 @@ private:
 
                 // Fork Then (T)
                 const z3::expr then_pc = pc && c;
-                if (fn_paths_found_ < kMaxSynthPathsPerFn &&
-                    is_sat_or_timeout(then_pc, tag + "T")) {
+                if (fn_paths_found_ >= kMaxSynthPathsPerFn) {
+                    note_possible_truncation(then_pc);
+                } else if (is_sat_or_timeout(then_pc, tag + "T")) {
                     auto then_frames = frames;
                     auto then_env = env;
                     then_env.push_scope();
@@ -1046,8 +872,9 @@ private:
 
                 // Fork Else (F)
                 const z3::expr else_pc = pc && !c;
-                if (fn_paths_found_ < kMaxSynthPathsPerFn &&
-                    is_sat_or_timeout(else_pc, tag + "F")) {
+                if (fn_paths_found_ >= kMaxSynthPathsPerFn) {
+                    note_possible_truncation(else_pc);
+                } else if (is_sat_or_timeout(else_pc, tag + "F")) {
                     auto else_frames = frames;
                     auto else_env = env;
                     else_env.push_scope();
@@ -1066,8 +893,9 @@ private:
 
                 // Fork L0 (0-iteration loop skip)
                 const z3::expr l0_pc = pc && !c;
-                if (fn_paths_found_ < kMaxSynthPathsPerFn &&
-                    is_sat_or_timeout(l0_pc, tag + "L0")) {
+                if (fn_paths_found_ >= kMaxSynthPathsPerFn) {
+                    note_possible_truncation(l0_pc);
+                } else if (is_sat_or_timeout(l0_pc, tag + "L0")) {
                     auto l0_frames = frames;
                     auto l0_env = env;
                     explore(std::move(l0_frames), std::move(l0_env), l0_pc, tag + "L0");
@@ -1075,8 +903,9 @@ private:
 
                 // Fork L1 (>= 1-iteration loop entry, unrolling body once)
                 const z3::expr l1_pc = pc && c;
-                if (fn_paths_found_ < kMaxSynthPathsPerFn &&
-                    is_sat_or_timeout(l1_pc, tag + "L1")) {
+                if (fn_paths_found_ >= kMaxSynthPathsPerFn) {
+                    note_possible_truncation(l1_pc);
+                } else if (is_sat_or_timeout(l1_pc, tag + "L1")) {
                     auto l1_frames = frames;
                     auto l1_env = env;
                     l1_env.push_scope();
@@ -1103,6 +932,7 @@ private:
     std::vector<SymVal> entry_params_;
     std::unordered_set<std::string> seen_path_ids_;
     size_t fn_paths_found_ = 0;
+    bool fn_truncated_ = false;
 };
 
 PathCoverageReport analyze_path_coverage(

@@ -84,7 +84,7 @@ Custom sibling paths can be passed via `-DDENDRON_DIR=/path/to/project_dendron` 
 |---|---|
 | `test_telos_ir` | Bijective JSON ↔ Lite3 ↔ S-expr round-trips (v1 & v2 `while`/contracts/`test`), nesting depth bounds, `TelosTypeChecker` error matrix & edit-distance candidates |
 | `test_telos_verify` | `InsightGraph` CFG+DFG lowering, IFDS uninitialized variable tracking, Z3 SMT dead-branch detection with SSA versioning, `GraphStatsAnalyzer` dead-code gate, speculative `TelosPatch` rollback + `SDGSlicer` blast radius + O(1) rename, `telos.ir.v1` sealed bundle round-trip |
-| `test_telos_vc` | Modular Z3 bitvector (`bv32`/`bv64`/`bv8`) contract verification (`requires`/`ensures`), `SignedOverflow` / `DivisionByZero` counterexample witnesses, inductive `while` loop `invariant`/`decreases` proofs, tautological postcondition checks, and cyclic contract guards |
+| `test_telos_vc` | Modular Z3 bitvector (`bv32`/`bv64`/`bv8`) contract verification (`requires`/`ensures`), `SignedOverflow` / `DivByZero` counterexample witnesses, inductive `while` loop `invariant`/`decreases` proofs, tautological postcondition checks, and cyclic contract guards |
 | `test_telos_llvm` | LLVM 18 IR verification, ORC JIT execution, AOT `.o` + C ABI `.h` integration, and the **3-Layer Clang-18 vs. Telos Bit-for-Bit Parity Gate** |
 | `test_telos_tests` | Test-to-contract soundness ($T \models S$), Z3 CFG path-completeness gate, ORC JIT test thunks & test synthesis (`clamp`, `sum_to`), and `Stmt::While` AOT C ABI parity vs. `clang-18 -O2` |
 | `test_telos_e2e` | All 8 `telos` CLI subcommands, fail-closed keyed sealing policy, persistent `--stdio` 9-tool MCP agent self-repair loop, and full Milestone 2 proof-repair + test-synthesis E2E workflows |

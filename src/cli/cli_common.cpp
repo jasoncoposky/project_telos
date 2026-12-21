@@ -407,6 +407,7 @@ OrderedJson coverage_to_json(const telos::PathCoverageReport& cov) {
     obj["total_feasible_paths"] = cov.total_feasible_paths;
     obj["covered_paths"] = cov.covered_paths;
     obj["coverage_pct"] = cov.coverage_pct;
+    obj["truncated"] = cov.truncated;
     OrderedJson uncovered = OrderedJson::array();
     for (const auto& u : cov.uncovered_paths) {
         OrderedJson item = OrderedJson::object();

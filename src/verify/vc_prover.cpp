@@ -1,5 +1,7 @@
 #include "telos/vc_prover.hpp"
 
+#include "z3_common.hpp"
+
 #include <nlohmann/json.hpp>
 #include <z3++.h>
 
@@ -22,53 +24,17 @@ namespace telos {
 
 namespace {
 
-using dendron::ErrorCode;
 using dendron::synth::ProofCheckResult;
 using dendron::synth::ProofCheckStatus;
-using dendron::synth::RepairDiagnostic;
-using dendron::synth::SynthStage;
-
-constexpr bool is_signed_int(TypeKind k) noexcept {
-    return k == TypeKind::I32 || k == TypeKind::I64;
-}
-
-uint64_t elapsed_ms_since(std::chrono::steady_clock::time_point start) noexcept {
-    const auto delta = std::chrono::steady_clock::now() - start;
-    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(delta).count();
-    return ms > 0 ? static_cast<uint64_t>(ms) : 0ULL;
-}
-
-std::string sanitize_ident(std::string_view s) {
-    std::string out;
-    out.reserve(s.size());
-    for (char c : s) {
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-            (c >= '0' && c <= '9') || c == '_') {
-            out.push_back(c);
-        } else {
-            out.push_back('_');
-        }
-    }
-    return out;
-}
-
-RepairDiagnostic make_vc_diag(std::string code,
-                              std::string json_path,
-                              std::string message,
-                              std::string expected,
-                              std::string actual,
-                              std::string witness_json = {}) {
-    RepairDiagnostic d;
-    d.stage = SynthStage::FormalProof;
-    d.error_code = ErrorCode::DomainValidationFailed;
-    d.code = std::move(code);
-    d.json_path = std::move(json_path);
-    d.message = std::move(message);
-    d.expected = std::move(expected);
-    d.actual = std::move(actual);
-    d.witness_json = std::move(witness_json);
-    return d;
-}
+using detail::CalleeContract;
+using detail::build_callee_table;
+using detail::collect_modified_outer_vars_block;
+using detail::elapsed_ms_since;
+using detail::is_signed_int;
+using detail::make_formal_diag;
+using detail::sanitize_ident;
+using detail::z3_scalar_const;
+using detail::z3_val_to_witness_json;
 
 // ============================================================================
 // AST Inspection Helpers
@@ -178,46 +144,6 @@ void collect_calls_in_block(const std::vector<Stmt>& stmts,
             },
             stmts[i].node);
     }
-}
-
-void collect_modified_outer_vars_block(
-    const std::vector<Stmt>& stmts,
-    const std::unordered_set<std::string>& outer_names,
-    std::vector<std::unordered_set<std::string>>& local_scopes,
-    std::set<std::string>& modified) {
-    local_scopes.emplace_back();
-    auto is_shadowed = [&](const std::string& name) {
-        for (const auto& sc : local_scopes) {
-            if (sc.contains(name)) {
-                return true;
-            }
-        }
-        return false;
-    };
-
-    for (const auto& s : stmts) {
-        std::visit(
-            [&](const auto& node) {
-                using T = std::decay_t<decltype(node)>;
-                if constexpr (std::is_same_v<T, Stmt::Let>) {
-                    local_scopes.back().insert(node.name);
-                } else if constexpr (std::is_same_v<T, Stmt::Assign>) {
-                    if (!is_shadowed(node.name) && outer_names.contains(node.name)) {
-                        modified.insert(node.name);
-                    }
-                } else if constexpr (std::is_same_v<T, Stmt::If>) {
-                    collect_modified_outer_vars_block(
-                        node.then_body, outer_names, local_scopes, modified);
-                    collect_modified_outer_vars_block(
-                        node.else_body, outer_names, local_scopes, modified);
-                } else if constexpr (std::is_same_v<T, Stmt::While>) {
-                    collect_modified_outer_vars_block(
-                        node.body, outer_names, local_scopes, modified);
-                }
-            },
-            s.node);
-    }
-    local_scopes.pop_back();
 }
 
 // ============================================================================
@@ -382,15 +308,6 @@ RecursionCheckResult detect_recursion(const TelosModule& mod) {
 // Per-Function Symbolic VC Prover
 // ============================================================================
 
-struct CalleeContract {
-    std::string id;
-    std::string name;
-    const std::vector<ParamDecl>* params = nullptr;
-    TelosType ret_type{};
-    const std::vector<Expr>* requires_exprs = nullptr;
-    const std::vector<Expr>* ensures_exprs = nullptr;
-};
-
 struct SymVal {
     TelosType type{TypeKind::Void};
     std::optional<z3::expr> expr;
@@ -513,7 +430,7 @@ public:
                     msg,
                     "",
                 });
-                summary_.diagnostics.push_back(make_vc_diag(
+                summary_.diagnostics.push_back(make_formal_diag(
                     "VacuousPrecondition",
                     fn_path_ + ".requires",
                     msg,
@@ -533,7 +450,7 @@ public:
                     msg,
                     "",
                 });
-                summary_.diagnostics.push_back(make_vc_diag(
+                summary_.diagnostics.push_back(make_formal_diag(
                     "ProofTimeout",
                     fn_path_ + ".requires",
                     msg,
@@ -592,7 +509,7 @@ public:
                     msg,
                     "",
                 });
-                summary_.diagnostics.push_back(make_vc_diag(
+                summary_.diagnostics.push_back(make_formal_diag(
                     "TautologicalPostcondition",
                     fn_path_ + ".ensures",
                     msg,
@@ -610,7 +527,7 @@ public:
                     msg,
                     "",
                 });
-                summary_.diagnostics.push_back(make_vc_diag(
+                summary_.diagnostics.push_back(make_formal_diag(
                     "ProofTimeout",
                     fn_path_ + ".ensures",
                     msg,
@@ -648,20 +565,11 @@ private:
     SymVal make_fresh_sym(const std::string& prefix, TelosType type) {
         const std::string sym_name =
             prefix + "_f" + std::to_string(fn_idx_) + "_" + std::to_string(++fresh_counter_);
-        switch (type.kind) {
-            case TypeKind::Bool:
-                return SymVal{type, ctx_.bool_const(sym_name.c_str())};
-            case TypeKind::I32:
-                return SymVal{type, ctx_.bv_const(sym_name.c_str(), 32)};
-            case TypeKind::I64:
-                return SymVal{type, ctx_.bv_const(sym_name.c_str(), 64)};
-            case TypeKind::U8:
-                return SymVal{type, ctx_.bv_const(sym_name.c_str(), 8)};
-            case TypeKind::StrZ:
-                return SymVal{type, ctx_.bv_const(sym_name.c_str(), 64)};
-            default:
-                return SymVal{TelosType{TypeKind::Void}, std::nullopt};
+        auto sym = z3_scalar_const(ctx_, sym_name, type.kind);
+        if (!sym.has_value()) {
+            return SymVal{TelosType{TypeKind::Void}, std::nullopt};
         }
+        return SymVal{type, std::move(*sym)};
     }
 
     z3::expr intern_str_lit(const std::string& s) {
@@ -681,55 +589,10 @@ private:
             if (!sv.expr.has_value()) {
                 continue;
             }
-            z3::expr val = m.eval(*sv.expr, /*model_completion=*/true);
-            switch (sv.type.kind) {
-                case TypeKind::Bool:
-                    if (val.is_true()) {
-                        j[name] = true;
-                    } else if (val.is_false()) {
-                        j[name] = false;
-                    } else {
-                        j[name] = val.to_string();
-                    }
-                    break;
-                case TypeKind::I32: {
-                    uint64_t u = 0;
-                    if (val.is_numeral_u64(u)) {
-                        j[name] = static_cast<int32_t>(static_cast<uint32_t>(u));
-                    } else {
-                        j[name] = val.to_string();
-                    }
-                    break;
-                }
-                case TypeKind::I64: {
-                    uint64_t u = 0;
-                    if (val.is_numeral_u64(u)) {
-                        j[name] = static_cast<int64_t>(u);
-                    } else {
-                        j[name] = val.to_string();
-                    }
-                    break;
-                }
-                case TypeKind::U8: {
-                    uint64_t u = 0;
-                    if (val.is_numeral_u64(u)) {
-                        j[name] = static_cast<uint8_t>(u & 0xFFu);
-                    } else {
-                        j[name] = val.to_string();
-                    }
-                    break;
-                }
-                case TypeKind::StrZ: {
-                    uint64_t u = 0;
-                    if (val.is_numeral_u64(u)) {
-                        j[name] = u;
-                    } else {
-                        j[name] = val.to_string();
-                    }
-                    break;
-                }
-                default:
-                    break;
+            const z3::expr val = m.eval(*sv.expr, /*model_completion=*/true);
+            nlohmann::ordered_json jval = z3_val_to_witness_json(val, sv.type.kind);
+            if (!jval.is_null()) {
+                j[name] = std::move(jval);
             }
         }
         return j.dump();
@@ -775,7 +638,7 @@ private:
                 witness,
             });
             summary_.diagnostics.push_back(
-                make_vc_diag(diag_code, json_path, message, expected, actual, witness));
+                make_formal_diag(diag_code, json_path, message, expected, actual, witness));
             return false;
         }
 
@@ -793,7 +656,7 @@ private:
             "",
         });
         summary_.diagnostics.push_back(
-            make_vc_diag("ProofTimeout", json_path, timeout_msg, expected, "unknown"));
+            make_formal_diag("ProofTimeout", json_path, timeout_msg, expected, "unknown"));
         return false;
     }
 
@@ -1045,7 +908,7 @@ private:
                                 msg,
                                 "",
                             });
-                            summary_.diagnostics.push_back(make_vc_diag(
+                            summary_.diagnostics.push_back(make_formal_diag(
                                 "RecursionUnsupported",
                                 path,
                                 msg,
@@ -1303,7 +1166,7 @@ private:
                 msg,
                 "",
             });
-            summary_.diagnostics.push_back(make_vc_diag(
+            summary_.diagnostics.push_back(make_formal_diag(
                 "MissingLoopInvariant",
                 stmt_path,
                 msg,
@@ -1322,7 +1185,7 @@ private:
                 msg,
                 "",
             });
-            summary_.diagnostics.push_back(make_vc_diag(
+            summary_.diagnostics.push_back(make_formal_diag(
                 "MissingLoopDecreases",
                 stmt_path,
                 msg,
@@ -1528,32 +1391,7 @@ VcProofSummary TelosVcProver::verify_module(const TelosModule& mod, const VcProo
     VcProofSummary summary;
 
     // 1. Build callee contract lookup table (functions + externs)
-    std::unordered_map<std::string, CalleeContract> callees;
-    callees.reserve(mod.functions.size() + mod.externs.size());
-    for (const auto& ext : mod.externs) {
-        callees.emplace(
-            ext.id,
-            CalleeContract{
-                ext.id,
-                ext.c_name,
-                &ext.params,
-                ext.ret_type,
-                &ext.requires_exprs,
-                &ext.ensures_exprs,
-            });
-    }
-    for (const auto& fn : mod.functions) {
-        callees.emplace(
-            fn.id,
-            CalleeContract{
-                fn.id,
-                fn.name,
-                &fn.params,
-                fn.ret_type,
-                &fn.requires_exprs,
-                &fn.ensures_exprs,
-            });
-    }
+    const auto callees = build_callee_table(mod);
 
     // 2. Recursion guard via unified call-graph SCC analysis (functions + extern contracts)
     const RecursionCheckResult rec = detect_recursion(mod);
@@ -1569,7 +1407,7 @@ VcProofSummary TelosVcProver::verify_module(const TelosModule& mod, const VcProo
             msg,
             "",
         });
-        summary.diagnostics.push_back(make_vc_diag(
+        summary.diagnostics.push_back(make_formal_diag(
             "RecursionUnsupported",
             site.call_path,
             msg,

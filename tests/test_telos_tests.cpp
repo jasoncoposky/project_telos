@@ -1272,6 +1272,99 @@ void test_expanded_edge_cases() {
     }
 }
 
+void test_path_coverage_truncated_flag() {
+    using namespace telos;
+
+    // 1. Single-variable linear ordering (8 feasible paths <= 64): truncated == false
+    {
+        TelosModule mod;
+        mod.ir_version = 2;
+        mod.module_name = "trunc_linear";
+
+        FuncDecl fn;
+        fn.id = "fn:linear_paths";
+        fn.name = "linear_paths";
+        fn.export_c = true;
+        fn.params = {{"x", TelosType{TypeKind::I32}}};
+        fn.ret_type = TelosType{TypeKind::I32};
+        fn.body.push_back(Stmt::Let{"acc", TelosType{TypeKind::I32}, Expr::make_i32(0)});
+        for (int i = 0; i < 7; ++i) {
+            fn.body.push_back(Stmt::If{
+                Expr::make_binary(BinaryOp::Gt, Expr::make_var("x"), Expr::make_i32(i * 10)),
+                {Stmt::Assign{
+                    "acc", Expr::make_binary(BinaryOp::Add, Expr::make_var("acc"), Expr::make_i32(1))}},
+                {},
+            });
+        }
+        fn.body.push_back(Stmt::Return{Expr::make_var("acc")});
+        mod.functions.push_back(std::move(fn));
+
+        const auto audit = TelosTestEngine::audit_and_measure_coverage(mod, false, 5000);
+        CHECK(!audit.coverage.truncated);
+        CHECK(audit.coverage.total_feasible_paths == 8);
+    }
+
+    // 2. Exact cap boundary: 6 independent bool params -> 2^6 = 64 feasible paths (<= 64 -> truncated == false)
+    {
+        TelosModule mod_exact;
+        mod_exact.ir_version = 2;
+        mod_exact.module_name = "trunc_exact_64";
+
+        FuncDecl fn;
+        fn.id = "fn:six_bools";
+        fn.name = "six_bools";
+        fn.export_c = true;
+        fn.ret_type = TelosType{TypeKind::I32};
+        fn.body.push_back(Stmt::Let{"acc", TelosType{TypeKind::I32}, Expr::make_i32(0)});
+        for (int i = 0; i < 6; ++i) {
+            const std::string p = "b" + std::to_string(i);
+            fn.params.push_back({p, TelosType{TypeKind::Bool}});
+            fn.body.push_back(Stmt::If{
+                Expr::make_var(p),
+                {Stmt::Assign{
+                    "acc", Expr::make_binary(BinaryOp::Add, Expr::make_var("acc"), Expr::make_i32(1))}},
+                {},
+            });
+        }
+        fn.body.push_back(Stmt::Return{Expr::make_var("acc")});
+        mod_exact.functions.push_back(std::move(fn));
+
+        const auto audit = TelosTestEngine::audit_and_measure_coverage(mod_exact, false, 5000);
+        CHECK(!audit.coverage.truncated);
+        CHECK(audit.coverage.total_feasible_paths == kMaxSynthPathsPerFn);
+    }
+
+    // 3. Exceeds cap: 7 independent bool params -> 2^7 = 128 feasible paths (> 64 -> truncated == true)
+    {
+        TelosModule mod2;
+        mod2.ir_version = 2;
+        mod2.module_name = "trunc_bools";
+
+        FuncDecl fn2;
+        fn2.id = "fn:seven_bools";
+        fn2.name = "seven_bools";
+        fn2.export_c = true;
+        fn2.ret_type = TelosType{TypeKind::I32};
+        fn2.body.push_back(Stmt::Let{"acc", TelosType{TypeKind::I32}, Expr::make_i32(0)});
+        for (int i = 0; i < 7; ++i) {
+            const std::string p = "b" + std::to_string(i);
+            fn2.params.push_back({p, TelosType{TypeKind::Bool}});
+            fn2.body.push_back(Stmt::If{
+                Expr::make_var(p),
+                {Stmt::Assign{
+                    "acc", Expr::make_binary(BinaryOp::Add, Expr::make_var("acc"), Expr::make_i32(1))}},
+                {},
+            });
+        }
+        fn2.body.push_back(Stmt::Return{Expr::make_var("acc")});
+        mod2.functions.push_back(std::move(fn2));
+
+        const auto audit2 = TelosTestEngine::audit_and_measure_coverage(mod2, false, 5000);
+        CHECK(audit2.coverage.truncated);
+        CHECK(audit2.coverage.total_feasible_paths == kMaxSynthPathsPerFn);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1280,6 +1373,7 @@ int main() {
     test_while_llvm_jit_and_synthesis_sum_to();
     test_while_aot_c_abi_parity_with_clang();
     test_expanded_edge_cases();
+    test_path_coverage_truncated_flag();
 
     std::cout << "test_telos_tests: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

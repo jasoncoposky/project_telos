@@ -1130,6 +1130,41 @@ bool decode_params_field(const Json& obj,
     return ok;
 }
 
+bool decode_expr_list_json(const Json& obj,
+                           const char* field_name,
+                           const std::string& path,
+                           std::vector<Expr>& target,
+                           uint32_t depth,
+                           std::vector<RepairDiagnostic>& diags) {
+    auto it = obj.find(field_name);
+    if (it == obj.end() || it->is_null()) {
+        return true;
+    }
+    const std::string list_path = path + "." + field_name;
+    if (!it->is_array()) {
+        diags.push_back(make_diag(
+            ErrorCode::AttrTypeMismatch,
+            "TypeMismatch",
+            list_path,
+            std::string("Field '") + field_name + "' must be an array",
+            "array<Expr>",
+            it->type_name()));
+        return false;
+    }
+    bool ok = true;
+    target.reserve(it->size());
+    for (size_t i = 0; i < it->size(); ++i) {
+        Expr e;
+        if (decode_expr_json(
+                (*it)[i], list_path + "[" + std::to_string(i) + "]", depth, e, diags)) {
+            target.push_back(std::move(e));
+        } else {
+            ok = false;
+        }
+    }
+    return ok;
+}
+
 bool decode_extern_json(const Json& j,
                         const std::string& path,
                         ExternFuncDecl& out,
@@ -1163,37 +1198,8 @@ bool decode_extern_json(const Json& j,
 
     ok = decode_effects_field(j, path, out.effects, diags) && ok;
 
-    auto decode_expr_list = [&](const char* field_name, std::vector<Expr>& target) {
-        auto it = j.find(field_name);
-        if (it == j.end() || it->is_null()) {
-            return;
-        }
-        const std::string list_path = path + "." + field_name;
-        if (!it->is_array()) {
-            diags.push_back(make_diag(
-                ErrorCode::AttrTypeMismatch,
-                "TypeMismatch",
-                list_path,
-                std::string("Field '") + field_name + "' must be an array",
-                "array<Expr>",
-                it->type_name()));
-            ok = false;
-            return;
-        }
-        target.reserve(it->size());
-        for (size_t i = 0; i < it->size(); ++i) {
-            Expr e;
-            if (decode_expr_json(
-                    (*it)[i], list_path + "[" + std::to_string(i) + "]", 1, e, diags)) {
-                target.push_back(std::move(e));
-            } else {
-                ok = false;
-            }
-        }
-    };
-
-    decode_expr_list("requires", out.requires_exprs);
-    decode_expr_list("ensures", out.ensures_exprs);
+    ok = decode_expr_list_json(j, "requires", path, out.requires_exprs, 1, diags) && ok;
+    ok = decode_expr_list_json(j, "ensures", path, out.ensures_exprs, 1, diags) && ok;
     return ok;
 }
 
@@ -1353,37 +1359,8 @@ bool decode_func_json(const Json& j,
         }
     }
 
-    auto decode_expr_list = [&](const char* field_name, std::vector<Expr>& target) {
-        auto it = j.find(field_name);
-        if (it == j.end() || it->is_null()) {
-            return;
-        }
-        const std::string list_path = path + "." + field_name;
-        if (!it->is_array()) {
-            diags.push_back(make_diag(
-                ErrorCode::AttrTypeMismatch,
-                "TypeMismatch",
-                list_path,
-                std::string("Field '") + field_name + "' must be an array",
-                "array<Expr>",
-                it->type_name()));
-            ok = false;
-            return;
-        }
-        target.reserve(it->size());
-        for (size_t i = 0; i < it->size(); ++i) {
-            Expr e;
-            if (decode_expr_json(
-                    (*it)[i], list_path + "[" + std::to_string(i) + "]", 1, e, diags)) {
-                target.push_back(std::move(e));
-            } else {
-                ok = false;
-            }
-        }
-    };
-
-    decode_expr_list("requires", out.requires_exprs);
-    decode_expr_list("ensures", out.ensures_exprs);
+    ok = decode_expr_list_json(j, "requires", path, out.requires_exprs, 1, diags) && ok;
+    ok = decode_expr_list_json(j, "ensures", path, out.ensures_exprs, 1, diags) && ok;
 
     auto body_it = j.find("body");
     if (body_it == j.end() || !body_it->is_array()) {
@@ -2903,56 +2880,8 @@ bool decode_func_l3(Lite3DecodeCtx& ctx,
         }
     }
 
-    auto decode_expr_list_l3 = [&](const lite3cpp::HashedKey& field_key,
-                                   std::vector<Expr>& target) {
-        const lite3cpp::Type lt = view.get_type_noexcept(obj_ofs, field_key);
-        if (lt == lite3cpp::Type::Invalid || lt == lite3cpp::Type::Null) {
-            return;
-        }
-        const std::string list_path = path + "." + std::string(field_key.key);
-        const auto arr_ofs = view.try_get_arr(obj_ofs, field_key);
-        if (!arr_ofs.has_value()) {
-            diags.push_back(make_diag(
-                ErrorCode::AttrTypeMismatch, "TypeMismatch", list_path,
-                "Field '" + std::string(field_key.key) + "' must be an array",
-                "array<Expr>", std::string(l3_type_name(lt))));
-            ok = false;
-            return;
-        }
-        const uint32_t count = view.arr_size(*arr_ofs);
-        if (count > ctx.max_obj_array_elems) {
-            diags.push_back(make_diag(
-                ErrorCode::WireDecodeError, "MalformedLite3", list_path,
-                "Corrupted Lite3 array length"));
-            ok = false;
-            return;
-        }
-        target.reserve(std::min<size_t>(count, 64));
-        for (uint32_t i = 0; i < count; ++i) {
-            if (ctx.diag_limit_reached()) {
-                ok = false;
-                return;
-            }
-            const std::string epath = list_path + "[" + std::to_string(i) + "]";
-            const auto elem_ofs = view.arr_try_get_obj(*arr_ofs, i);
-            if (!elem_ofs.has_value()) {
-                diags.push_back(make_diag(
-                    ErrorCode::AttrTypeMismatch, "TypeMismatch", epath,
-                    "Expression must be an object", "object"));
-                ok = false;
-                continue;
-            }
-            Expr e;
-            if (decode_expr_l3(ctx, *elem_ofs, epath, 1, e)) {
-                target.push_back(std::move(e));
-            } else {
-                ok = false;
-            }
-        }
-    };
-
-    decode_expr_list_l3(kL3Requires, out.requires_exprs);
-    decode_expr_list_l3(kL3Ensures, out.ensures_exprs);
+    ok = decode_expr_list_l3(ctx, obj_ofs, kL3Requires, path, out.requires_exprs) && ok;
+    ok = decode_expr_list_l3(ctx, obj_ofs, kL3Ensures, path, out.ensures_exprs) && ok;
 
     const auto body_ofs = view.try_get_arr(obj_ofs, kL3Body);
     if (!body_ofs.has_value()) {

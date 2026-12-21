@@ -25,6 +25,7 @@ struct PathCoverageReport {
     size_t total_feasible_paths = 0;
     size_t covered_paths = 0;
     double coverage_pct = 100.0;
+    bool truncated = false;
     std::vector<FeasiblePathRecord> paths;
     std::vector<FeasiblePathRecord> uncovered_paths;
 };

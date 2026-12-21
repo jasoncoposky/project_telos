@@ -303,7 +303,7 @@ void register_telos_synth_profile(
     SynthesisProfile profile;
     profile.name = std::string(kTelosSynthProfileName);
     profile.description =
-        "Telos IR v1 canonical module profile with IFDS + Z3 + GraphStats pre-commit verification";
+        "Telos IR canonical module profile (telos.ir.v1) with IFDS + Z3 + GraphStats pre-commit verification";
     profile.artifact_kind = ArtifactKind::CustomEnvelope;
     profile.schema = telos_synth_schema();
     profile.trust_tier = TrustTier::StateMutating;
