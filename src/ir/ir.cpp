@@ -1,0 +1,385 @@
+#include "telos/ir.hpp"
+
+#include <utility>
+
+namespace telos {
+
+namespace {
+
+bool expr_ptr_equal(const std::unique_ptr<Expr>& a, const std::unique_ptr<Expr>& b) {
+    if (a == nullptr && b == nullptr) {
+        return true;
+    }
+    if (a == nullptr || b == nullptr) {
+        return false;
+    }
+    return *a == *b;
+}
+
+Expr::Variant clone_expr_variant(const Expr::Variant& v) {
+    return std::visit(
+        [](const auto& node) -> Expr::Variant {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, Expr::Unary>) {
+                Expr::Unary copy;
+                copy.op = node.op;
+                if (node.operand) {
+                    copy.operand = std::make_unique<Expr>(node.operand->clone());
+                }
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::Binary>) {
+                Expr::Binary copy;
+                copy.op = node.op;
+                if (node.lhs) {
+                    copy.lhs = std::make_unique<Expr>(node.lhs->clone());
+                }
+                if (node.rhs) {
+                    copy.rhs = std::make_unique<Expr>(node.rhs->clone());
+                }
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::Call>) {
+                Expr::Call copy;
+                copy.callee_id = node.callee_id;
+                copy.args.reserve(node.args.size());
+                for (const auto& arg : node.args) {
+                    copy.args.push_back(arg.clone());
+                }
+                return copy;
+            } else {
+                return node;
+            }
+        },
+        v);
+}
+
+Stmt::Variant clone_stmt_variant(const Stmt::Variant& v) {
+    return std::visit(
+        [](const auto& node) -> Stmt::Variant {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, Stmt::Let>) {
+                Stmt::Let copy;
+                copy.name = node.name;
+                copy.type = node.type;
+                if (node.init.has_value()) {
+                    copy.init = node.init->clone();
+                }
+                return copy;
+            } else if constexpr (std::is_same_v<T, Stmt::Assign>) {
+                return Stmt::Assign{node.name, node.value.clone()};
+            } else if constexpr (std::is_same_v<T, Stmt::If>) {
+                Stmt::If copy;
+                copy.cond = node.cond.clone();
+                copy.then_body.reserve(node.then_body.size());
+                for (const auto& s : node.then_body) {
+                    copy.then_body.push_back(s.clone());
+                }
+                copy.else_body.reserve(node.else_body.size());
+                for (const auto& s : node.else_body) {
+                    copy.else_body.push_back(s.clone());
+                }
+                return copy;
+            } else if constexpr (std::is_same_v<T, Stmt::Return>) {
+                Stmt::Return copy;
+                if (node.value.has_value()) {
+                    copy.value = node.value->clone();
+                }
+                return copy;
+            } else {
+                return Stmt::ExprStmt{node.expr.clone()};
+            }
+        },
+        v);
+}
+
+}  // namespace
+
+// ============================================================================
+// Expr
+// ============================================================================
+
+bool Expr::Unary::operator==(const Unary& other) const {
+    return op == other.op && expr_ptr_equal(operand, other.operand);
+}
+
+bool Expr::Binary::operator==(const Binary& other) const {
+    return op == other.op && expr_ptr_equal(lhs, other.lhs) && expr_ptr_equal(rhs, other.rhs);
+}
+
+bool Expr::Call::operator==(const Call& other) const {
+    return callee_id == other.callee_id && args == other.args;
+}
+
+Expr::Expr() = default;
+Expr::Expr(LitBool v) : node(std::move(v)) {}
+Expr::Expr(LitI32 v) : node(std::move(v)) {}
+Expr::Expr(LitI64 v) : node(std::move(v)) {}
+Expr::Expr(LitStrZ v) : node(std::move(v)) {}
+Expr::Expr(Var v) : node(std::move(v)) {}
+Expr::Expr(Unary v) : node(std::move(v)) {}
+Expr::Expr(Binary v) : node(std::move(v)) {}
+Expr::Expr(Call v) : node(std::move(v)) {}
+Expr::Expr(Variant v) : node(std::move(v)) {}
+
+Expr::Expr(const Expr& other) : node(clone_expr_variant(other.node)) {}
+
+Expr& Expr::operator=(const Expr& other) {
+    if (this != &other) {
+        node = clone_expr_variant(other.node);
+    }
+    return *this;
+}
+
+Expr::Expr(Expr&& other) noexcept = default;
+Expr& Expr::operator=(Expr&& other) noexcept = default;
+Expr::~Expr() = default;
+
+Expr Expr::clone() const {
+    return Expr(clone_expr_variant(node));
+}
+
+bool Expr::operator==(const Expr& other) const {
+    return node == other.node;
+}
+
+Expr Expr::make_bool(bool value) {
+    return Expr(LitBool{value});
+}
+
+Expr Expr::make_i32(int32_t value) {
+    return Expr(LitI32{value});
+}
+
+Expr Expr::make_i64(int64_t value) {
+    return Expr(LitI64{value});
+}
+
+Expr Expr::make_str_z(std::string value) {
+    return Expr(LitStrZ{std::move(value)});
+}
+
+Expr Expr::make_var(std::string name) {
+    return Expr(Var{std::move(name)});
+}
+
+Expr Expr::make_unary(UnaryOp op, Expr operand) {
+    return Expr(Unary{op, std::make_unique<Expr>(std::move(operand))});
+}
+
+Expr Expr::make_binary(BinaryOp op, Expr lhs, Expr rhs) {
+    return Expr(Binary{
+        op,
+        std::make_unique<Expr>(std::move(lhs)),
+        std::make_unique<Expr>(std::move(rhs)),
+    });
+}
+
+Expr Expr::make_call(std::string callee_id, std::vector<Expr> args) {
+    return Expr(Call{std::move(callee_id), std::move(args)});
+}
+
+// ============================================================================
+// Stmt
+// ============================================================================
+
+bool Stmt::Let::operator==(const Let& other) const {
+    return name == other.name && type == other.type && init == other.init;
+}
+
+bool Stmt::Assign::operator==(const Assign& other) const {
+    return name == other.name && value == other.value;
+}
+
+bool Stmt::If::operator==(const If& other) const {
+    return cond == other.cond && then_body == other.then_body && else_body == other.else_body;
+}
+
+bool Stmt::Return::operator==(const Return& other) const {
+    return value == other.value;
+}
+
+bool Stmt::ExprStmt::operator==(const ExprStmt& other) const {
+    return expr == other.expr;
+}
+
+Stmt::Stmt() = default;
+Stmt::Stmt(Let v) : node(std::move(v)) {}
+Stmt::Stmt(Assign v) : node(std::move(v)) {}
+Stmt::Stmt(If v) : node(std::move(v)) {}
+Stmt::Stmt(Return v) : node(std::move(v)) {}
+Stmt::Stmt(ExprStmt v) : node(std::move(v)) {}
+Stmt::Stmt(Variant v) : node(std::move(v)) {}
+
+Stmt::Stmt(const Stmt& other) : node(clone_stmt_variant(other.node)) {}
+
+Stmt& Stmt::operator=(const Stmt& other) {
+    if (this != &other) {
+        node = clone_stmt_variant(other.node);
+    }
+    return *this;
+}
+
+Stmt::Stmt(Stmt&& other) noexcept = default;
+Stmt& Stmt::operator=(Stmt&& other) noexcept = default;
+Stmt::~Stmt() = default;
+
+Stmt Stmt::clone() const {
+    return Stmt(clone_stmt_variant(node));
+}
+
+bool Stmt::operator==(const Stmt& other) const {
+    return node == other.node;
+}
+
+// ============================================================================
+// Conversion Helpers
+// ============================================================================
+
+std::string_view type_to_string(TelosType t) noexcept {
+    switch (t.kind) {
+        case TypeKind::Void:   return "void";
+        case TypeKind::Bool:   return "bool";
+        case TypeKind::I32:    return "i32";
+        case TypeKind::I64:    return "i64";
+        case TypeKind::U8:     return "u8";
+        case TypeKind::StrZ:   return "str_z";
+        case TypeKind::Struct: return "struct";
+        case TypeKind::Enum:   return "enum";
+        case TypeKind::Slice:  return "slice";
+        case TypeKind::Own:    return "own";
+        case TypeKind::Ref:    return "ref";
+        case TypeKind::MutRef: return "mut_ref";
+        case TypeKind::Handle: return "handle";
+    }
+    return "void";
+}
+
+std::optional<TelosType> string_to_type(std::string_view s) noexcept {
+    if (s == "void")    return TelosType{TypeKind::Void};
+    if (s == "bool")    return TelosType{TypeKind::Bool};
+    if (s == "i32")     return TelosType{TypeKind::I32};
+    if (s == "i64")     return TelosType{TypeKind::I64};
+    if (s == "u8")      return TelosType{TypeKind::U8};
+    if (s == "str_z")   return TelosType{TypeKind::StrZ};
+    if (s == "struct")  return TelosType{TypeKind::Struct};
+    if (s == "enum")    return TelosType{TypeKind::Enum};
+    if (s == "slice")   return TelosType{TypeKind::Slice};
+    if (s == "own")     return TelosType{TypeKind::Own};
+    if (s == "ref")     return TelosType{TypeKind::Ref};
+    if (s == "mut_ref") return TelosType{TypeKind::MutRef};
+    if (s == "handle")  return TelosType{TypeKind::Handle};
+    return std::nullopt;
+}
+
+std::vector<std::string> effects_to_names(uint32_t effects) {
+    // Canonical alphabetical ordering matches spec ("ffi", "io", ...).
+    std::vector<std::string> out;
+    if ((effects & EffectBits::Alloc) != 0)    out.emplace_back("alloc");
+    if ((effects & EffectBits::Ffi) != 0)      out.emplace_back("ffi");
+    if ((effects & EffectBits::Io) != 0)       out.emplace_back("io");
+    if ((effects & EffectBits::Lock) != 0)     out.emplace_back("lock");
+    if ((effects & EffectBits::ReadMem) != 0)  out.emplace_back("read_mem");
+    if ((effects & EffectBits::WriteMem) != 0) out.emplace_back("write_mem");
+    return out;
+}
+
+std::optional<uint32_t> name_to_effect_bit(std::string_view name) noexcept {
+    if (name == "pure")      return EffectBits::Pure;
+    if (name == "read_mem")  return EffectBits::ReadMem;
+    if (name == "write_mem") return EffectBits::WriteMem;
+    if (name == "alloc")     return EffectBits::Alloc;
+    if (name == "lock")      return EffectBits::Lock;
+    if (name == "io")        return EffectBits::Io;
+    if (name == "ffi")       return EffectBits::Ffi;
+    return std::nullopt;
+}
+
+std::optional<uint32_t> names_to_effects(std::span<const std::string_view> names) noexcept {
+    uint32_t mask = EffectBits::Pure;
+    for (std::string_view n : names) {
+        const auto bit = name_to_effect_bit(n);
+        if (!bit.has_value()) {
+            return std::nullopt;
+        }
+        mask |= *bit;
+    }
+    return mask;
+}
+
+std::string_view unary_op_to_string(UnaryOp op) noexcept {
+    switch (op) {
+        case UnaryOp::Neg: return "neg";
+        case UnaryOp::Not: return "not";
+    }
+    return "neg";
+}
+
+std::optional<UnaryOp> string_to_unary_op(std::string_view s) noexcept {
+    if (s == "neg") return UnaryOp::Neg;
+    if (s == "not") return UnaryOp::Not;
+    return std::nullopt;
+}
+
+std::string_view binary_op_to_string(BinaryOp op) noexcept {
+    switch (op) {
+        case BinaryOp::Add: return "add";
+        case BinaryOp::Sub: return "sub";
+        case BinaryOp::Mul: return "mul";
+        case BinaryOp::Div: return "div";
+        case BinaryOp::Eq:  return "eq";
+        case BinaryOp::Neq: return "neq";
+        case BinaryOp::Lt:  return "lt";
+        case BinaryOp::Lte: return "lte";
+        case BinaryOp::Gt:  return "gt";
+        case BinaryOp::Gte: return "gte";
+        case BinaryOp::And: return "and";
+        case BinaryOp::Or:  return "or";
+    }
+    return "add";
+}
+
+std::optional<BinaryOp> string_to_binary_op(std::string_view s) noexcept {
+    if (s == "add") return BinaryOp::Add;
+    if (s == "sub") return BinaryOp::Sub;
+    if (s == "mul") return BinaryOp::Mul;
+    if (s == "div") return BinaryOp::Div;
+    if (s == "eq")  return BinaryOp::Eq;
+    if (s == "neq") return BinaryOp::Neq;
+    if (s == "lt")  return BinaryOp::Lt;
+    if (s == "lte") return BinaryOp::Lte;
+    if (s == "gt")  return BinaryOp::Gt;
+    if (s == "gte") return BinaryOp::Gte;
+    if (s == "and") return BinaryOp::And;
+    if (s == "or")  return BinaryOp::Or;
+    return std::nullopt;
+}
+
+TelosModule make_hello_world_module() {
+    TelosModule mod;
+    mod.ir_version = 1;
+    mod.module_name = "hello";
+
+    ExternFuncDecl puts_decl;
+    puts_decl.id = "extern:puts";
+    puts_decl.c_name = "puts";
+    puts_decl.params = {ParamDecl{"s", TelosType{TypeKind::StrZ}}};
+    puts_decl.ret_type = TelosType{TypeKind::I32};
+    puts_decl.effects = EffectBits::Ffi | EffectBits::Io;
+    mod.externs.push_back(std::move(puts_decl));
+
+    FuncDecl main_fn;
+    main_fn.id = "fn:main";
+    main_fn.name = "main";
+    main_fn.export_c = true;
+    main_fn.params = {};
+    main_fn.ret_type = TelosType{TypeKind::I32};
+    main_fn.effects = EffectBits::Ffi | EffectBits::Io;
+    main_fn.body.push_back(Stmt::ExprStmt{
+        Expr::make_call("extern:puts", {Expr::make_str_z("Hello, World!")}),
+    });
+    main_fn.body.push_back(Stmt::Return{Expr::make_i32(0)});
+    mod.functions.push_back(std::move(main_fn));
+
+    return mod;
+}
+
+}  // namespace telos
