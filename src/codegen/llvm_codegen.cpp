@@ -276,6 +276,10 @@ private:
         return nullptr;
     }
 
+    static constexpr bool needs_zext_abi(TypeKind k) noexcept {
+        return k == TypeKind::Bool || k == TypeKind::U8;
+    }
+
     bool declare_externs() {
         for (const auto& ext : mod_ir_.externs) {
             llvm::Type* ret_ty = lower_type(ext.ret_type);
@@ -298,10 +302,17 @@ private:
             fn->addFnAttr(llvm::Attribute::NoUnwind);
             fn->addFnAttr("target-cpu", cpu_);
 
+            if (needs_zext_abi(ext.ret_type.kind)) {
+                fn->addRetAttr(llvm::Attribute::ZExt);
+            }
+
             for (unsigned i = 0; i < ext.params.size(); ++i) {
-                if (ext.params[i].type.kind == TypeKind::StrZ) {
+                const TypeKind pk = ext.params[i].type.kind;
+                if (needs_zext_abi(pk)) {
+                    fn->addParamAttr(i, llvm::Attribute::ZExt);
+                }
+                if (pk == TypeKind::StrZ) {
                     fn->addParamAttr(i, llvm::Attribute::ReadOnly);
-                    fn->addParamAttr(i, llvm::Attribute::NoCapture);
                     fn->addParamAttr(i, llvm::Attribute::NoUndef);
                 }
             }
@@ -334,11 +345,22 @@ private:
                 (force_external_fn_id_.has_value() && fn_decl.id == *force_external_fn_id_);
             const auto linkage = is_external ? llvm::Function::ExternalLinkage
                                              : llvm::Function::InternalLinkage;
+            const std::string llvm_sym_name =
+                is_external ? fn_decl.name : ("__telos_internal_" + fn_decl.id);
 
             auto* fty = llvm::FunctionType::get(ret_ty, param_tys, /*isVarArg=*/false);
-            auto* fn = llvm::Function::Create(fty, linkage, fn_decl.name, llvm_mod_.get());
+            auto* fn = llvm::Function::Create(fty, linkage, llvm_sym_name, llvm_mod_.get());
             fn->addFnAttr(llvm::Attribute::NoUnwind);
             fn->addFnAttr("target-cpu", cpu_);
+
+            if (needs_zext_abi(fn_decl.ret_type.kind)) {
+                fn->addRetAttr(llvm::Attribute::ZExt);
+            }
+            for (unsigned p_i = 0; p_i < fn_decl.params.size(); ++p_i) {
+                if (needs_zext_abi(fn_decl.params[p_i].type.kind)) {
+                    fn->addParamAttr(p_i, llvm::Attribute::ZExt);
+                }
+            }
 
             unsigned idx = 0;
             for (auto& arg : fn->args()) {
@@ -620,7 +642,11 @@ private:
                                              scopes,
                                              depth + 1)) {
                             scopes.pop_back();
-                            delete merge_bb;
+                            if (!merge_bb->use_empty()) {
+                                merge_bb->insertInto(cur_fn);
+                            } else {
+                                delete merge_bb;
+                            }
                             return false;
                         }
                         scopes.pop_back();
@@ -1010,14 +1036,17 @@ JitRunResult TelosLlvmBackend::run_jit(const VerifiedTelosModule& verified,
     }
 
     auto ts_ctx = std::make_unique<llvm::LLVMContext>();
-    ModuleLowerer lowerer(verified,
-                          *ts_ctx,
-                          jit_triple,
-                          ts.cpu,
-                          jit->getDataLayout(),
-                          opts.emit_node_metadata,
-                          target_fn->id);
-    auto lowered = lowerer.run();
+    ModuleLowerer::LowerResult lowered;
+    {
+        ModuleLowerer lowerer(verified,
+                              *ts_ctx,
+                              jit_triple,
+                              ts.cpu,
+                              jit->getDataLayout(),
+                              opts.emit_node_metadata,
+                              target_fn->id);
+        lowered = lowerer.run();
+    }
     if (!lowered.ok) {
         return JitRunResult{false, 0, std::move(lowered.error)};
     }

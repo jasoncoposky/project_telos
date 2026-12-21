@@ -433,6 +433,36 @@ void test_orc_jit_hello_world_and_math() {
             mod.functions.push_back(std::move(fn));
         }
 
+        // telos_not(b: bool) -> bool + zero-arg JIT wrappers verifying both true and false
+        {
+            FuncDecl not_fn;
+            not_fn.id = "fn:telos_not";
+            not_fn.name = "telos_not";
+            not_fn.export_c = true;
+            not_fn.params = {ParamDecl{"b", TelosType{TypeKind::Bool}}};
+            not_fn.ret_type = TelosType{TypeKind::Bool};
+            not_fn.body.push_back(Stmt::Return{Expr::make_unary(UnaryOp::Not, Expr::make_var("b"))});
+            mod.functions.push_back(std::move(not_fn));
+
+            FuncDecl not_true;
+            not_true.id = "fn:jit_not_true";
+            not_true.name = "jit_not_true";
+            not_true.export_c = true;
+            not_true.ret_type = TelosType{TypeKind::Bool};
+            not_true.body.push_back(
+                Stmt::Return{Expr::make_call("fn:telos_not", {Expr::make_bool(true)})});
+            mod.functions.push_back(std::move(not_true));
+
+            FuncDecl not_false;
+            not_false.id = "fn:jit_not_false";
+            not_false.name = "jit_not_false";
+            not_false.export_c = true;
+            not_false.ret_type = TelosType{TypeKind::Bool};
+            not_false.body.push_back(
+                Stmt::Return{Expr::make_call("fn:telos_not", {Expr::make_bool(false)})});
+            mod.functions.push_back(std::move(not_false));
+        }
+
         // noop_void() -> void (tests implicit void return when body has no explicit Return)
         {
             FuncDecl fn;
@@ -467,6 +497,14 @@ void test_orc_jit_hello_world_and_math() {
         const auto rbool = TelosLlvmBackend::run_jit(*ver.verified, "compute_bool");
         CHECK(rbool.ok);
         CHECK(rbool.exit_value == 1);
+
+        const auto rnot_t = TelosLlvmBackend::run_jit(*ver.verified, "jit_not_true");
+        CHECK(rnot_t.ok);
+        CHECK(rnot_t.exit_value == 0);
+
+        const auto rnot_f = TelosLlvmBackend::run_jit(*ver.verified, "jit_not_false");
+        CHECK(rnot_f.ok);
+        CHECK(rnot_f.exit_value == 1);
 
         const auto rvoid = TelosLlvmBackend::run_jit(*ver.verified, "noop_void");
         CHECK(rvoid.ok);
@@ -566,11 +604,27 @@ void test_aot_build_and_c_abi_header() {
         u8_fn.body.push_back(Stmt::Return{Expr::make_var("b")});
         lib.functions.push_back(std::move(u8_fn));
 
+        FuncDecl not_fn;
+        not_fn.id = "fn:telos_not";
+        not_fn.name = "telos_not";
+        not_fn.export_c = true;
+        not_fn.params = {ParamDecl{"b", TelosType{TypeKind::Bool}}};
+        not_fn.ret_type = TelosType{TypeKind::Bool};
+        not_fn.body.push_back(Stmt::Return{Expr::make_unary(UnaryOp::Not, Expr::make_var("b"))});
+        lib.functions.push_back(std::move(not_fn));
+
         const auto ver = TelosVerifier::verify(lib);
         CHECK(ver.ok && ver.verified.has_value());
         if (!ver.verified.has_value()) {
             return;
         }
+
+        // Verify C ABI zeroext attributes on bool and u8 params & returns
+        const CodegenResult ir_abi = TelosLlvmBackend::emit_ir(
+            *ver.verified, CodegenOptions{.opt_level = OptLevel::O0});
+        CHECK(ir_abi.ok);
+        CHECK(ir_abi.llvm_ir.find("define zeroext i1 @telos_not(i1 zeroext") != std::string::npos);
+        CHECK(ir_abi.llvm_ir.find("define zeroext i8 @telos_id_u8(i8 zeroext") != std::string::npos);
 
         const auto obj_path = tmp.dir / "telos_add.o";
         const auto hdr_path = tmp.dir / "telos_add.h";
@@ -589,6 +643,7 @@ void test_aot_build_and_c_abi_header() {
         CHECK(hdr.find("bool telos_is_positive(int32_t x);") != std::string::npos);
         CHECK(hdr.find("const char* telos_greeting(void);") != std::string::npos);
         CHECK(hdr.find("uint8_t telos_id_u8(uint8_t b);") != std::string::npos);
+        CHECK(hdr.find("bool telos_not(bool b);") != std::string::npos);
         CHECK(write_text_file(hdr_path, hdr));
 
         const char* harness_src =
@@ -597,7 +652,9 @@ void test_aot_build_and_c_abi_header() {
             "int main(void) {\n"
             "    if (!telos_is_positive(5) || telos_is_positive(-1)) return 1;\n"
             "    if (strcmp(telos_greeting(), \"telos-ok\") != 0) return 2;\n"
-            "    if (telos_id_u8(7) != 7) return 3;\n"
+            "    if (telos_id_u8(200) != 200) return 3;\n"
+            "    if (telos_not(true) != false) return 4;\n"
+            "    if (telos_not(false) != true) return 5;\n"
             "    return (int)telos_add(19, 23);\n"
             "}\n";
         CHECK(write_text_file(c_path, harness_src));
@@ -620,6 +677,75 @@ void test_aot_build_and_c_abi_header() {
             (tmp.dir / "nonexistent.o").string(), (tmp.dir / "nonexistent_exe").string());
         CHECK(!bad_link.ok);
         CHECK(!bad_link.error.empty());
+    }
+
+    // 3c. Internal helper named "foo" preceding export_c function named "foo" MUST NOT steal @foo!
+    {
+        TelosModule collision_mod;
+        collision_mod.ir_version = 1;
+        collision_mod.module_name = "foo_collision";
+
+        // Internal helper declared FIRST with name "foo"
+        FuncDecl internal_foo;
+        internal_foo.id = "fn:internal_foo";
+        internal_foo.name = "foo";
+        internal_foo.export_c = false;
+        internal_foo.params = {ParamDecl{"x", TelosType{TypeKind::I32}}};
+        internal_foo.ret_type = TelosType{TypeKind::I32};
+        internal_foo.body.push_back(
+            Stmt::Return{Expr::make_binary(BinaryOp::Mul, Expr::make_var("x"), Expr::make_i32(2))});
+        collision_mod.functions.push_back(std::move(internal_foo));
+
+        // Exported C ABI function declared SECOND, also named "foo", calling internal helper by ID
+        FuncDecl export_foo;
+        export_foo.id = "fn:export_foo";
+        export_foo.name = "foo";
+        export_foo.export_c = true;
+        export_foo.params = {ParamDecl{"x", TelosType{TypeKind::I32}}};
+        export_foo.ret_type = TelosType{TypeKind::I32};
+        export_foo.body.push_back(Stmt::Return{Expr::make_binary(
+            BinaryOp::Add,
+            Expr::make_call("fn:internal_foo", {Expr::make_var("x")}),
+            Expr::make_i32(2))});
+        collision_mod.functions.push_back(std::move(export_foo));
+
+        const auto ver = TelosVerifier::verify(collision_mod);
+        CHECK(ver.ok && ver.verified.has_value());
+        if (ver.verified.has_value()) {
+            const CodegenResult ir = TelosLlvmBackend::emit_ir(
+                *ver.verified, CodegenOptions{.opt_level = OptLevel::O0});
+            CHECK(ir.ok);
+            CHECK(ir.llvm_ir.find("define i32 @foo(") != std::string::npos);
+            CHECK(ir.llvm_ir.find("define internal i32 @\"__telos_internal_fn:internal_foo\"") !=
+                  std::string::npos);
+
+            const auto obj_path = tmp.dir / "foo_collision.o";
+            const auto hdr_path = tmp.dir / "foo_collision.h";
+            const auto c_path = tmp.dir / "foo_harness.c";
+            const auto exe_path = tmp.dir / "foo_harness";
+
+            CHECK(TelosLlvmBackend::emit_object(
+                      *ver.verified, obj_path.string(), CodegenOptions{.opt_level = OptLevel::O2})
+                      .ok);
+            const std::string hdr = TelosLlvmBackend::emit_c_header(*ver.verified);
+            CHECK(hdr.find("int32_t foo(int32_t x);") != std::string::npos);
+            CHECK(write_text_file(hdr_path, hdr));
+            CHECK(write_text_file(
+                c_path,
+                "#include \"foo_collision.h\"\n"
+                "int main(void) { return (int)foo(20); }\n"));
+
+            const ProcResult cc_res = spawn_process(
+                {"cc", "-Wall", "-Wextra", "-Werror", c_path.string(), obj_path.string(), "-o", exe_path.string()},
+                true);
+            if (cc_res.exit_code != 0) {
+                std::cerr << "foo_collision cc stderr: " << cc_res.stderr_data << "\n";
+            }
+            CHECK(cc_res.spawned && cc_res.exit_code == 0);
+
+            const ProcResult run_res = spawn_process({exe_path.string()}, false);
+            CHECK(run_res.spawned && run_res.exit_code == 42);
+        }
     }
 }
 

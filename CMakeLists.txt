@@ -72,7 +72,7 @@ target_link_libraries(test_telos_verify PRIVATE telos_verify)
 target_compile_options(test_telos_verify PRIVATE -Wall -Wextra)
 add_test(NAME test_telos_verify COMMAND test_telos_verify)
 
-separate_arguments(TELOS_LLVM_DEFINITIONS NATIVE_COMMAND ${LLVM_DEFINITIONS})
+separate_arguments(TELOS_LLVM_DEFINITIONS NATIVE_COMMAND "${LLVM_DEFINITIONS}")
 if(TARGET LLVM)
     set(TELOS_LLVM_LIBS LLVM)
 else()
