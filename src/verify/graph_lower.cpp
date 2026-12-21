@@ -121,6 +121,9 @@ std::string format_smt_expr_impl(const Expr& expr,
                 return "(" + lhs + " " + std::string(op_str) + " " + rhs + ")";
             } else if constexpr (std::is_same_v<T, Expr::Call>) {
                 return "__call_" + std::to_string(opaque_counter++);
+            } else {
+                (void)node;
+                return "__v3_" + std::to_string(opaque_counter++);
             }
         },
         expr.node);
@@ -753,6 +756,8 @@ private:
                         std::vector<insight::NodeId> used_nodes;
                         collect_expr_deps(node.expr, expr_bb, scopes, seen_uses, used_nodes, depth + 1);
                         curr_tail = expr_bb;
+                    } else {
+                        (void)node;
                     }
                 },
                 stmt.node);

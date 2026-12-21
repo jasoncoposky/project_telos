@@ -1,5 +1,6 @@
 #include "telos/verifier.hpp"
 
+#include "telos/borrow_check.hpp"
 #include "telos/graph_lower.hpp"
 #include "telos/test_engine.hpp"
 #include "telos/typecheck.hpp"
@@ -273,6 +274,14 @@ TelosVerifyOutcome TelosVerifier::verify(const TelosModule& mod, TelosVerifyOpti
     if (!tc.ok) {
         outcome.ok = false;
         outcome.diagnostics = tc.diagnostics;
+        return outcome;
+    }
+
+    // Stage 1b: Lexical Affine Ownership & Scoped Borrow Check
+    const BorrowCheckResult bc = TelosBorrowChecker{}.check(mod);
+    if (!bc.ok) {
+        outcome.ok = false;
+        outcome.diagnostics = bc.diagnostics;
         return outcome;
     }
 
@@ -616,6 +625,146 @@ PatchOutcome TelosVerifier::apply_and_verify_patch(const TelosModule& base,
                                                    TelosVerifyOptions opts) {
     PatchOutcome out;
     TelosModule staged = base;
+
+    // 0a. Validate and apply remove_struct_names
+    {
+        std::unordered_set<std::string> seen;
+        for (size_t i = 0; i < patch.remove_struct_names.size(); ++i) {
+            const std::string& name = patch.remove_struct_names[i];
+            const std::string path = "$.remove_struct_names[" + std::to_string(i) + "]";
+            if (name.empty()) {
+                out.diagnostics.push_back(make_diag(
+                    SynthStage::Validate, ErrorCode::MissingRequiredAttr, "EmptyTypeName", path,
+                    "remove_struct_names entry must not be empty", "non-empty struct name", ""));
+                continue;
+            }
+            if (!seen.insert(name).second) {
+                out.diagnostics.push_back(make_diag(
+                    SynthStage::Validate, ErrorCode::DuplicateDefinition, "DuplicateRemoveStruct", path,
+                    "Duplicate struct name '" + name + "' in remove_struct_names",
+                    "unique struct name", name));
+                continue;
+            }
+            auto it = std::find_if(staged.structs.begin(), staged.structs.end(),
+                                   [&](const StructDecl& s) { return s.name == name; });
+            if (it != staged.structs.end()) {
+                staged.structs.erase(it);
+            } else {
+                out.diagnostics.push_back(make_diag(
+                    SynthStage::Validate, ErrorCode::DomainValidationFailed, "UnknownStructName", path,
+                    "Cannot remove unknown struct '" + name + "'", "existing struct name", name));
+            }
+        }
+    }
+
+    // 0b. Validate and apply remove_enum_names
+    {
+        std::unordered_set<std::string> seen;
+        for (size_t i = 0; i < patch.remove_enum_names.size(); ++i) {
+            const std::string& name = patch.remove_enum_names[i];
+            const std::string path = "$.remove_enum_names[" + std::to_string(i) + "]";
+            if (name.empty()) {
+                out.diagnostics.push_back(make_diag(
+                    SynthStage::Validate, ErrorCode::MissingRequiredAttr, "EmptyTypeName", path,
+                    "remove_enum_names entry must not be empty", "non-empty enum name", ""));
+                continue;
+            }
+            if (!seen.insert(name).second) {
+                out.diagnostics.push_back(make_diag(
+                    SynthStage::Validate, ErrorCode::DuplicateDefinition, "DuplicateRemoveEnum", path,
+                    "Duplicate enum name '" + name + "' in remove_enum_names",
+                    "unique enum name", name));
+                continue;
+            }
+            auto it = std::find_if(staged.enums.begin(), staged.enums.end(),
+                                   [&](const EnumDecl& e) { return e.name == name; });
+            if (it != staged.enums.end()) {
+                staged.enums.erase(it);
+            } else {
+                out.diagnostics.push_back(make_diag(
+                    SynthStage::Validate, ErrorCode::DomainValidationFailed, "UnknownEnumName", path,
+                    "Cannot remove unknown enum '" + name + "'", "existing enum name", name));
+            }
+        }
+    }
+
+    // 0c. Validate and apply upsert_structs
+    {
+        std::unordered_set<std::string> seen;
+        for (size_t i = 0; i < patch.upsert_structs.size(); ++i) {
+            const auto& s = patch.upsert_structs[i];
+            const std::string path = "$.upsert_structs[" + std::to_string(i) + "]";
+            if (s.name.empty()) {
+                out.diagnostics.push_back(make_diag(
+                    SynthStage::Validate, ErrorCode::MissingRequiredAttr, "EmptyTypeName",
+                    path + ".name", "Upserted struct name must not be empty", "non-empty struct name", ""));
+                continue;
+            }
+            if (!seen.insert(s.name).second) {
+                out.diagnostics.push_back(make_diag(
+                    SynthStage::Validate, ErrorCode::DuplicateDefinition, "DuplicateUpsertStruct",
+                    path + ".name", "Duplicate struct name '" + s.name + "' in upsert_structs",
+                    "unique struct name", s.name));
+                continue;
+            }
+            const bool collides_with_enum = std::any_of(
+                staged.enums.begin(), staged.enums.end(),
+                [&](const EnumDecl& e) { return e.name == s.name; });
+            if (collides_with_enum) {
+                out.diagnostics.push_back(make_diag(
+                    SynthStage::Validate, ErrorCode::DuplicateDefinition, "TypeKindConflict",
+                    path + ".name", "Struct upsert '" + s.name + "' collides with an existing enum",
+                    "distinct type name", s.name));
+                continue;
+            }
+            auto it = std::find_if(staged.structs.begin(), staged.structs.end(),
+                                   [&](const StructDecl& existing) { return existing.name == s.name; });
+            if (it != staged.structs.end()) {
+                *it = s;
+            } else {
+                staged.structs.push_back(s);
+            }
+        }
+    }
+
+    // 0d. Validate and apply upsert_enums
+    {
+        std::unordered_set<std::string> seen;
+        for (size_t i = 0; i < patch.upsert_enums.size(); ++i) {
+            const auto& e = patch.upsert_enums[i];
+            const std::string path = "$.upsert_enums[" + std::to_string(i) + "]";
+            if (e.name.empty()) {
+                out.diagnostics.push_back(make_diag(
+                    SynthStage::Validate, ErrorCode::MissingRequiredAttr, "EmptyTypeName",
+                    path + ".name", "Upserted enum name must not be empty", "non-empty enum name", ""));
+                continue;
+            }
+            if (!seen.insert(e.name).second) {
+                out.diagnostics.push_back(make_diag(
+                    SynthStage::Validate, ErrorCode::DuplicateDefinition, "DuplicateUpsertEnum",
+                    path + ".name", "Duplicate enum name '" + e.name + "' in upsert_enums",
+                    "unique enum name", e.name));
+                continue;
+            }
+            const bool collides_with_struct = std::any_of(
+                staged.structs.begin(), staged.structs.end(),
+                [&](const StructDecl& s) { return s.name == e.name; });
+            if (collides_with_struct) {
+                out.diagnostics.push_back(make_diag(
+                    SynthStage::Validate, ErrorCode::DuplicateDefinition, "TypeKindConflict",
+                    path + ".name", "Enum upsert '" + e.name + "' collides with an existing struct",
+                    "distinct type name", e.name));
+                continue;
+            }
+            auto it = std::find_if(staged.enums.begin(), staged.enums.end(),
+                                   [&](const EnumDecl& existing) { return existing.name == e.name; });
+            if (it != staged.enums.end()) {
+                *it = e;
+            } else {
+                staged.enums.push_back(e);
+            }
+        }
+    }
 
     // 1. Validate and apply remove_symbol_ids
     {

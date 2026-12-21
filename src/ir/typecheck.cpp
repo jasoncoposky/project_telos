@@ -23,31 +23,6 @@ using dendron::ErrorCode;
 using dendron::synth::RepairDiagnostic;
 using dendron::synth::SynthStage;
 
-constexpr bool is_supported_v01_type(TelosType t) noexcept {
-    switch (t.kind) {
-        case TypeKind::Void:
-        case TypeKind::Bool:
-        case TypeKind::I32:
-        case TypeKind::I64:
-        case TypeKind::U8:
-        case TypeKind::StrZ:
-            return true;
-        case TypeKind::Struct:
-        case TypeKind::Enum:
-        case TypeKind::Slice:
-        case TypeKind::Own:
-        case TypeKind::Ref:
-        case TypeKind::MutRef:
-        case TypeKind::Handle:
-            return false;
-    }
-    return false;
-}
-
-constexpr bool is_valid_value_type(TelosType t) noexcept {
-    return is_supported_v01_type(t) && t.kind != TypeKind::Void;
-}
-
 constexpr bool is_signed_int(TypeKind k) noexcept {
     return k == TypeKind::I32 || k == TypeKind::I64;
 }
@@ -141,6 +116,17 @@ bool stmt_definitely_returns(const Stmt& stmt, uint32_t depth) {
         return block_definitely_returns(if_s->then_body, depth + 1) &&
                block_definitely_returns(if_s->else_body, depth + 1);
     }
+    if (const auto* match_s = std::get_if<Stmt::Match>(&stmt.node)) {
+        if (match_s->arms.empty()) {
+            return false;
+        }
+        for (const auto& arm : match_s->arms) {
+            if (!block_definitely_returns(arm.body, depth + 1)) {
+                return false;
+            }
+        }
+        return true;
+    }
     // Stmt::While may execute 0 times, so it conservatively does not definitely return.
     return false;
 }
@@ -199,15 +185,401 @@ private:
         }
     }
 
-    void validate_type_supported(TelosType t, const std::string& path) {
-        if (!is_supported_v01_type(t)) {
+    bool is_type_well_formed(const TelosType& t, bool allow_void, uint32_t depth = 0) const {
+        if (depth > kMaxTypeDepth) {
+            return false;
+        }
+        switch (t.kind) {
+            case TypeKind::Void:
+                return allow_void;
+            case TypeKind::Bool:
+            case TypeKind::I32:
+            case TypeKind::I64:
+            case TypeKind::U8:
+            case TypeKind::StrZ:
+                return true;
+            case TypeKind::Struct:
+                return !t.name.empty() && structs_.contains(t.name);
+            case TypeKind::Enum:
+                return !t.name.empty() && enums_.contains(t.name);
+            case TypeKind::Handle:
+                return !t.name.empty() && is_valid_identifier(t.name);
+            case TypeKind::Result:
+                return t.elem && t.err_type &&
+                       is_type_well_formed(*t.elem, false, depth + 1) &&
+                       is_type_well_formed(*t.err_type, false, depth + 1);
+            case TypeKind::Slice:
+            case TypeKind::Own:
+            case TypeKind::Ref:
+            case TypeKind::MutRef:
+                return t.elem && is_type_well_formed(*t.elem, false, depth + 1);
+        }
+        return false;
+    }
+
+    bool is_valid_value_type(const TelosType& t) const {
+        return t.kind != TypeKind::Void && is_type_well_formed(t, false);
+    }
+
+    bool validate_type(const TelosType& t,
+                       const std::string& path,
+                       bool allow_void,
+                       bool forbid_borrow,
+                       uint32_t depth = 0) {
+        if (depth > kMaxTypeDepth) {
             diags_.push_back(make_diag(
-                ErrorCode::EnumConstraintViolation,
-                "UnsupportedType",
+                ErrorCode::DepthLimitExceeded,
+                "DepthLimitExceeded",
                 path,
-                "Type '" + std::string(type_to_string(t)) + "' is not supported in Telos v0.1",
-                "void | bool | i32 | i64 | u8 | str_z",
-                std::string(type_to_string(t))));
+                "Type nesting depth exceeds kMaxTypeDepth (" + std::to_string(kMaxTypeDepth) + ")",
+                "<= " + std::to_string(kMaxTypeDepth),
+                std::to_string(depth)));
+            return false;
+        }
+        switch (t.kind) {
+            case TypeKind::Void:
+                if (!allow_void) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::TypeMismatch,
+                        "TypeMismatch",
+                        path,
+                        "Value type cannot be 'void'",
+                        "non-void type",
+                        "void"));
+                    return false;
+                }
+                return true;
+            case TypeKind::Bool:
+            case TypeKind::I32:
+            case TypeKind::I64:
+            case TypeKind::U8:
+            case TypeKind::StrZ:
+                return true;
+            case TypeKind::Struct:
+                if (t.name.empty() || !structs_.contains(t.name)) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::UnknownOp,
+                        "UnknownType",
+                        path,
+                        "Reference to undeclared struct type '" + t.name + "'",
+                        "declared struct name",
+                        t.name,
+                        dendron::synth::rank_candidates(t.name, struct_name_vocab_, 5)));
+                    return false;
+                }
+                return true;
+            case TypeKind::Enum:
+                if (t.name.empty() || !enums_.contains(t.name)) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::UnknownOp,
+                        "UnknownType",
+                        path,
+                        "Reference to undeclared enum type '" + t.name + "'",
+                        "declared enum name",
+                        t.name,
+                        dendron::synth::rank_candidates(t.name, enum_name_vocab_, 5)));
+                    return false;
+                }
+                return true;
+            case TypeKind::Handle:
+                if (t.name.empty() || !is_valid_identifier(t.name)) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::DomainValidationFailed,
+                        "InvalidType",
+                        path,
+                        "Handle tag '" + t.name + "' must be a valid identifier",
+                        "[A-Za-z_][A-Za-z0-9_]*",
+                        t.name));
+                    return false;
+                }
+                return true;
+            case TypeKind::Result: {
+                bool ok = true;
+                if (!t.elem) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::DomainValidationFailed, "InvalidType", path + ".ok",
+                        "Result type missing ok type", "non-void TelosType", "null"));
+                    ok = false;
+                } else {
+                    ok = validate_type(*t.elem, path + ".ok", false, true, depth + 1) && ok;
+                }
+                if (!t.err_type) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::DomainValidationFailed, "InvalidType", path + ".err",
+                        "Result type missing err type", "non-void TelosType", "null"));
+                    ok = false;
+                } else {
+                    ok = validate_type(*t.err_type, path + ".err", false, true, depth + 1) && ok;
+                }
+                return ok;
+            }
+            case TypeKind::Slice:
+                if (!t.elem) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::DomainValidationFailed, "InvalidType", path + ".elem",
+                        "Slice type missing element type", "non-void TelosType", "null"));
+                    return false;
+                }
+                return validate_type(*t.elem, path + ".elem", false, true, depth + 1);
+            case TypeKind::Own:
+                if (!t.elem) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::DomainValidationFailed, "InvalidType", path + ".elem",
+                        "Own type missing inner type", "non-void TelosType", "null"));
+                    return false;
+                }
+                return validate_type(*t.elem, path + ".elem", false, true, depth + 1);
+            case TypeKind::Ref:
+            case TypeKind::MutRef:
+                if (forbid_borrow) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::DomainValidationFailed,
+                        "BorrowInAggregate",
+                        path,
+                        "Borrow type '" + type_to_string(t) +
+                            "' cannot be stored inside a struct, enum, result, own, or slice",
+                        "non-borrow value type",
+                        type_to_string(t)));
+                    return false;
+                }
+                if (!t.elem) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::DomainValidationFailed, "InvalidType", path + ".elem",
+                        "Borrow type missing target type", "non-void TelosType", "null"));
+                    return false;
+                }
+                return validate_type(*t.elem, path + ".elem", false, false, depth + 1);
+        }
+        return false;
+    }
+
+    void collect_value_type_deps(const TelosType& t,
+                                 std::vector<std::string>& deps,
+                                 uint32_t depth = 0) const {
+        if (depth > kMaxTypeDepth) {
+            return;
+        }
+        switch (t.kind) {
+            case TypeKind::Struct:
+                if (structs_.contains(t.name)) {
+                    deps.push_back(t.name);
+                }
+                break;
+            case TypeKind::Enum:
+                if (enums_.contains(t.name)) {
+                    deps.push_back(t.name);
+                }
+                break;
+            case TypeKind::Result:
+                if (t.elem) collect_value_type_deps(*t.elem, deps, depth + 1);
+                if (t.err_type) collect_value_type_deps(*t.err_type, deps, depth + 1);
+                break;
+            case TypeKind::Own:
+                if (t.elem) collect_value_type_deps(*t.elem, deps, depth + 1);
+                break;
+            case TypeKind::Slice:
+            case TypeKind::Ref:
+            case TypeKind::MutRef:
+            case TypeKind::Handle:
+            case TypeKind::Void:
+            case TypeKind::Bool:
+            case TypeKind::I32:
+            case TypeKind::I64:
+            case TypeKind::U8:
+            case TypeKind::StrZ:
+                // Slice/Ref/MutRef/Handle/primitives have fixed value size and do not form value cycles.
+                break;
+        }
+    }
+
+    void validate_type_decls() {
+        std::unordered_map<std::string, std::string> all_type_paths;
+
+        for (size_t i = 0; i < mod_.structs.size(); ++i) {
+            const auto& s = mod_.structs[i];
+            const std::string path = "$.structs[" + std::to_string(i) + "]";
+            if (s.name.empty()) {
+                diags_.push_back(make_diag(
+                    ErrorCode::MissingRequiredAttr, "EmptyStructName", path + ".name",
+                    "Struct name must not be empty", "non-empty identifier", ""));
+            } else {
+                if (!is_valid_identifier(s.name)) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::DomainValidationFailed, "InvalidIdentifier", path + ".name",
+                        "Struct name '" + s.name + "' is not a valid identifier",
+                        "[A-Za-z_][A-Za-z0-9_]*", s.name));
+                }
+                if (all_type_paths.contains(s.name)) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::DuplicateDefinition, "DuplicateTypeName", path + ".name",
+                        "Duplicate type name '" + s.name + "' (previously declared at " +
+                            all_type_paths.at(s.name) + ")",
+                        "unique type name", s.name));
+                } else {
+                    all_type_paths.emplace(s.name, path);
+                    structs_.emplace(s.name, &s);
+                    struct_name_order_.push_back(s.name);
+                }
+            }
+        }
+
+        for (size_t i = 0; i < mod_.enums.size(); ++i) {
+            const auto& e = mod_.enums[i];
+            const std::string path = "$.enums[" + std::to_string(i) + "]";
+            if (e.name.empty()) {
+                diags_.push_back(make_diag(
+                    ErrorCode::MissingRequiredAttr, "EmptyEnumName", path + ".name",
+                    "Enum name must not be empty", "non-empty identifier", ""));
+            } else {
+                if (!is_valid_identifier(e.name)) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::DomainValidationFailed, "InvalidIdentifier", path + ".name",
+                        "Enum name '" + e.name + "' is not a valid identifier",
+                        "[A-Za-z_][A-Za-z0-9_]*", e.name));
+                }
+                if (all_type_paths.contains(e.name)) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::DuplicateDefinition, "DuplicateTypeName", path + ".name",
+                        "Duplicate type name '" + e.name + "' (previously declared at " +
+                            all_type_paths.at(e.name) + ")",
+                        "unique type name", e.name));
+                } else {
+                    all_type_paths.emplace(e.name, path);
+                    enums_.emplace(e.name, &e);
+                    enum_name_order_.push_back(e.name);
+                }
+            }
+        }
+
+        std::sort(struct_name_order_.begin(), struct_name_order_.end());
+        struct_name_vocab_.reserve(struct_name_order_.size());
+        for (const auto& n : struct_name_order_) {
+            struct_name_vocab_.emplace_back(n);
+        }
+        std::sort(enum_name_order_.begin(), enum_name_order_.end());
+        enum_name_vocab_.reserve(enum_name_order_.size());
+        for (const auto& n : enum_name_order_) {
+            enum_name_vocab_.emplace_back(n);
+        }
+
+        // Validate struct fields
+        for (size_t i = 0; i < mod_.structs.size(); ++i) {
+            const auto& s = mod_.structs[i];
+            const std::string path = "$.structs[" + std::to_string(i) + "]";
+            std::unordered_set<std::string> seen_fields;
+            for (size_t j = 0; j < s.fields.size(); ++j) {
+                const auto& f = s.fields[j];
+                const std::string fpath = path + ".fields[" + std::to_string(j) + "]";
+                if (f.name.empty()) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::MissingRequiredAttr, "EmptyFieldName", fpath + ".name",
+                        "Field name must not be empty", "non-empty identifier", ""));
+                } else {
+                    if (!is_valid_identifier(f.name)) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "InvalidIdentifier", fpath + ".name",
+                            "Field name '" + f.name + "' is not a valid identifier",
+                            "[A-Za-z_][A-Za-z0-9_]*", f.name));
+                    }
+                    if (!seen_fields.insert(f.name).second) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DuplicateDefinition, "DuplicateField", fpath + ".name",
+                            "Duplicate field '" + f.name + "' in struct '" + s.name + "'",
+                            "unique field name", f.name));
+                    }
+                }
+                (void)validate_type(f.type, fpath + ".type", /*allow_void=*/false, /*forbid_borrow=*/true);
+            }
+        }
+
+        // Validate enum variants
+        for (size_t i = 0; i < mod_.enums.size(); ++i) {
+            const auto& e = mod_.enums[i];
+            const std::string path = "$.enums[" + std::to_string(i) + "]";
+            if (e.variants.empty()) {
+                diags_.push_back(make_diag(
+                    ErrorCode::DomainValidationFailed, "EmptyEnum", path + ".variants",
+                    "Enum '" + e.name + "' must declare at least one variant",
+                    ">= 1 variant", "0"));
+            }
+            std::unordered_set<std::string> seen_variants;
+            for (size_t j = 0; j < e.variants.size(); ++j) {
+                const auto& v = e.variants[j];
+                const std::string vpath = path + ".variants[" + std::to_string(j) + "]";
+                if (v.name.empty()) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::MissingRequiredAttr, "EmptyVariantName", vpath + ".name",
+                        "Variant name must not be empty", "non-empty identifier", ""));
+                } else {
+                    if (!is_valid_identifier(v.name)) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "InvalidIdentifier", vpath + ".name",
+                            "Variant name '" + v.name + "' is not a valid identifier",
+                            "[A-Za-z_][A-Za-z0-9_]*", v.name));
+                    }
+                    if (!seen_variants.insert(v.name).second) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DuplicateDefinition, "DuplicateVariant", vpath + ".name",
+                            "Duplicate variant '" + v.name + "' in enum '" + e.name + "'",
+                            "unique variant name", v.name));
+                    }
+                }
+                if (v.payload.has_value()) {
+                    (void)validate_type(
+                        *v.payload, vpath + ".payload", /*allow_void=*/false, /*forbid_borrow=*/true);
+                }
+            }
+        }
+
+        // 3-color DFS cycle detection over value-containment edges (0=White, 1=Gray, 2=Black)
+        std::unordered_map<std::string, uint8_t> color;
+        std::unordered_set<std::string> reported_cycle;
+
+        auto dfs = [&](auto&& self, const std::string& type_name) -> void {
+            color[type_name] = 1;  // Gray
+            std::vector<std::string> deps;
+            if (auto sit = structs_.find(type_name); sit != structs_.end()) {
+                for (const auto& f : sit->second->fields) {
+                    collect_value_type_deps(f.type, deps);
+                }
+            } else if (auto eit = enums_.find(type_name); eit != enums_.end()) {
+                for (const auto& v : eit->second->variants) {
+                    if (v.payload.has_value()) {
+                        collect_value_type_deps(*v.payload, deps);
+                    }
+                }
+            }
+            for (const auto& dep : deps) {
+                const uint8_t c = color[dep];
+                if (c == 1) {
+                    if (reported_cycle.insert(type_name).second) {
+                        const std::string tpath =
+                            all_type_paths.contains(type_name) ? all_type_paths.at(type_name) : "$";
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed,
+                            "RecursiveType",
+                            tpath,
+                            "Recursive value type cycle detected involving '" + type_name +
+                                "' and '" + dep + "'",
+                            "acyclic value type definition",
+                            type_name + " -> " + dep));
+                    }
+                } else if (c == 0) {
+                    self(self, dep);
+                }
+            }
+            color[type_name] = 2;  // Black
+        };
+
+        for (const auto& s : mod_.structs) {
+            if (!s.name.empty() && structs_.contains(s.name) && color[s.name] == 0) {
+                dfs(dfs, s.name);
+            }
+        }
+        for (const auto& e : mod_.enums) {
+            if (!e.name.empty() && enums_.contains(e.name) && color[e.name] == 0) {
+                dfs(dfs, e.name);
+            }
         }
     }
 
@@ -245,28 +617,18 @@ private:
                 }
             }
 
-            if (!is_supported_v01_type(p.type)) {
-                validate_type_supported(p.type, p_path + ".type");
-            } else if (p.type.kind == TypeKind::Void) {
-                diags_.push_back(make_diag(
-                    ErrorCode::TypeMismatch,
-                    "TypeMismatch",
-                    p_path + ".type",
-                    "Parameter '" + p.name + "' cannot have type 'void'",
-                    "non-void type",
-                    "void"));
-            }
+            (void)validate_type(p.type, p_path + ".type", /*allow_void=*/false, /*forbid_borrow=*/false);
         }
     }
 
     void validate_module_and_build_symbols() {
-        if (mod_.ir_version != 1 && mod_.ir_version != 2) {
+        if (mod_.ir_version != 1 && mod_.ir_version != 2 && mod_.ir_version != 3) {
             diags_.push_back(make_diag(
                 ErrorCode::EnumConstraintViolation,
                 "InvalidIrVersion",
                 "$.ir_version",
                 "Unsupported Telos IR version " + std::to_string(mod_.ir_version),
-                "1 | 2",
+                "1 | 2 | 3",
                 std::to_string(mod_.ir_version)));
         }
         if (mod_.module_name.empty()) {
@@ -278,6 +640,8 @@ private:
                 "non-empty module name",
                 ""));
         }
+
+        validate_type_decls();
 
         for (size_t i = 0; i < mod_.externs.size(); ++i) {
             const auto& ext = mod_.externs[i];
@@ -344,7 +708,7 @@ private:
             }
 
             validate_params(ext.params, path);
-            validate_type_supported(ext.ret_type, path + ".ret_type");
+            (void)validate_type(ext.ret_type, path + ".ret_type", /*allow_void=*/true, /*forbid_borrow=*/false);
             validate_effects_field(ext.effects, path);
         }
 
@@ -417,7 +781,18 @@ private:
             }
 
             validate_params(fn.params, path);
-            validate_type_supported(fn.ret_type, path + ".ret_type");
+            if (fn.ret_type.kind == TypeKind::Ref || fn.ret_type.kind == TypeKind::MutRef) {
+                diags_.push_back(make_diag(
+                    ErrorCode::DomainValidationFailed,
+                    "EscapingBorrow",
+                    path + ".ret_type",
+                    "Function '" + fn.name + "' cannot return borrowed type '" +
+                        type_to_string(fn.ret_type) + "'",
+                    "owned or copy return type",
+                    type_to_string(fn.ret_type)));
+            } else {
+                (void)validate_type(fn.ret_type, path + ".ret_type", /*allow_void=*/true, /*forbid_borrow=*/false);
+            }
             validate_effects_field(fn.effects, path);
         }
 
@@ -785,19 +1160,8 @@ private:
             [&](const auto& node) {
                 using T = std::decay_t<decltype(node)>;
                 if constexpr (std::is_same_v<T, Stmt::Let>) {
-                    const bool supported = is_supported_v01_type(node.type);
-                    const bool valid_var_type = is_valid_value_type(node.type);
-                    if (!supported) {
-                        validate_type_supported(node.type, path + ".type");
-                    } else if (node.type.kind == TypeKind::Void) {
-                        diags_.push_back(make_diag(
-                            ErrorCode::TypeMismatch,
-                            "TypeMismatch",
-                            path + ".type",
-                            "Local variable '" + node.name + "' cannot have type 'void'",
-                            "non-void type",
-                            "void"));
-                    }
+                    const bool valid_var_type =
+                        validate_type(node.type, path + ".type", /*allow_void=*/false, /*forbid_borrow=*/false);
 
                     // Type-check init BEFORE binding `name` so `let x = x` cannot self-resolve.
                     if (node.init.has_value()) {
@@ -994,6 +1358,225 @@ private:
                     }
                 } else if constexpr (std::is_same_v<T, Stmt::ExprStmt>) {
                     (void)check_expr(node.expr, path + ".expr", depth + 1, allowed_effects);
+                } else if constexpr (std::is_same_v<T, Stmt::FieldSet>) {
+                    const auto val_ty =
+                        check_expr(node.value, path + ".value", depth + 1, allowed_effects);
+                    const auto var_ty = lookup_var(node.var_name);
+                    if (!var_ty.has_value()) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::UnboundVariable, "UnknownVariable", path + ".var_name",
+                            "Field assignment on undeclared variable '" + node.var_name + "'",
+                            "declared variable", node.var_name,
+                            rank_visible_var_candidates(node.var_name)));
+                    } else {
+                        bool is_mut_borrow = false;
+                        const TelosType* struct_ty = &(*var_ty);
+                        if (struct_ty->kind == TypeKind::MutRef && struct_ty->elem) {
+                            is_mut_borrow = true;
+                            struct_ty = struct_ty->elem.get();
+                        }
+                        if (struct_ty->kind == TypeKind::Own && struct_ty->elem) {
+                            struct_ty = struct_ty->elem.get();
+                        }
+                        if (struct_ty->kind != TypeKind::Struct) {
+                            diags_.push_back(make_diag(
+                                ErrorCode::TypeMismatch, "TypeMismatch", path + ".var_name",
+                                "Cannot mutate field '" + node.field_name + "' on variable '" +
+                                    node.var_name + "' of type '" + type_to_string(*var_ty) + "'",
+                                "struct | own<struct> | mut_ref<struct>",
+                                type_to_string(*var_ty)));
+                        } else {
+                            if (is_mut_borrow && (allowed_effects & EffectBits::WriteMem) == 0) {
+                                diags_.push_back(make_diag(
+                                    ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                                    "Mutating field '" + node.field_name + "' through mut_ref '" +
+                                        node.var_name + "' requires effect 'write_mem'",
+                                    "write_mem", format_effects(allowed_effects)));
+                            }
+                            const auto sit = structs_.find(struct_ty->name);
+                            if (sit != structs_.end()) {
+                                const FieldDecl* found_field = nullptr;
+                                std::vector<std::string_view> field_vocab;
+                                field_vocab.reserve(sit->second->fields.size());
+                                for (const auto& f : sit->second->fields) {
+                                    field_vocab.emplace_back(f.name);
+                                    if (f.name == node.field_name) {
+                                        found_field = &f;
+                                    }
+                                }
+                                if (found_field == nullptr) {
+                                    diags_.push_back(make_diag(
+                                        ErrorCode::UnknownAttr, "UnknownField", path + ".field_name",
+                                        "Struct '" + struct_ty->name + "' has no field '" +
+                                            node.field_name + "'",
+                                        "declared field of " + struct_ty->name,
+                                        node.field_name,
+                                        dendron::synth::rank_candidates(node.field_name, field_vocab, 5)));
+                                } else if (val_ty.has_value() && *val_ty != found_field->type) {
+                                    diags_.push_back(make_diag(
+                                        ErrorCode::TypeMismatch, "TypeMismatch", path + ".value",
+                                        "Field assignment value type does not match field '" +
+                                            node.field_name + "'",
+                                        type_to_string(found_field->type),
+                                        type_to_string(*val_ty)));
+                                }
+                            }
+                        }
+                    }
+                } else if constexpr (std::is_same_v<T, Stmt::DerefAssign>) {
+                    const auto val_ty =
+                        check_expr(node.value, path + ".value", depth + 1, allowed_effects);
+                    const auto var_ty = lookup_var(node.var_name);
+                    if (!var_ty.has_value()) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::UnboundVariable, "UnknownVariable", path + ".var_name",
+                            "Deref assignment on undeclared variable '" + node.var_name + "'",
+                            "declared variable", node.var_name,
+                            rank_visible_var_candidates(node.var_name)));
+                    } else if (var_ty->kind != TypeKind::MutRef || !var_ty->elem) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::TypeMismatch, "TypeMismatch", path + ".var_name",
+                            "Deref assignment requires 'mut_ref<T>' variable",
+                            "mut_ref<T>", type_to_string(*var_ty)));
+                    } else {
+                        if ((allowed_effects & EffectBits::WriteMem) == 0) {
+                            diags_.push_back(make_diag(
+                                ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                                "Deref assignment through mut_ref '" + node.var_name +
+                                    "' requires effect 'write_mem'",
+                                "write_mem", format_effects(allowed_effects)));
+                        }
+                        if (val_ty.has_value() && *val_ty != *var_ty->elem) {
+                            diags_.push_back(make_diag(
+                                ErrorCode::TypeMismatch, "TypeMismatch", path + ".value",
+                                "Deref assignment value type does not match target of '" +
+                                    node.var_name + "'",
+                                type_to_string(*var_ty->elem),
+                                type_to_string(*val_ty)));
+                        }
+                    }
+                } else if constexpr (std::is_same_v<T, Stmt::Match>) {
+                    const auto sc_ty =
+                        check_expr(node.scrutinee, path + ".scrutinee", depth + 1, allowed_effects);
+                    std::unordered_map<std::string, std::optional<TelosType>> expected_variants;
+                    std::vector<std::string> variant_order;
+                    std::vector<std::string_view> variant_vocab;
+                    bool scrutinee_valid = false;
+                    std::string scrutinee_desc;
+
+                    if (sc_ty.has_value()) {
+                        if (sc_ty->kind == TypeKind::Enum) {
+                            const auto eit = enums_.find(sc_ty->name);
+                            if (eit != enums_.end()) {
+                                scrutinee_valid = true;
+                                scrutinee_desc = "enum:" + sc_ty->name;
+                                for (const auto& v : eit->second->variants) {
+                                    expected_variants.emplace(v.name, v.payload);
+                                    variant_order.push_back(v.name);
+                                }
+                            }
+                        } else if (sc_ty->kind == TypeKind::Result && sc_ty->elem && sc_ty->err_type) {
+                            scrutinee_valid = true;
+                            scrutinee_desc = type_to_string(*sc_ty);
+                            expected_variants.emplace("Ok", *sc_ty->elem);
+                            expected_variants.emplace("Err", *sc_ty->err_type);
+                            variant_order = {"Ok", "Err"};
+                        } else {
+                            diags_.push_back(make_diag(
+                                ErrorCode::TypeMismatch, "TypeMismatch", path + ".scrutinee",
+                                "Match scrutinee must have Enum or Result type",
+                                "enum | result<T,E>", type_to_string(*sc_ty)));
+                        }
+                    }
+
+                    variant_vocab.reserve(variant_order.size());
+                    for (const auto& vn : variant_order) {
+                        variant_vocab.emplace_back(vn);
+                    }
+
+                    std::unordered_set<std::string> seen_arms;
+                    for (size_t i = 0; i < node.arms.size(); ++i) {
+                        const auto& arm = node.arms[i];
+                        const std::string apath = path + ".arms[" + std::to_string(i) + "]";
+                        std::optional<TelosType> payload_ty;
+                        bool known_variant = false;
+
+                        if (scrutinee_valid) {
+                            const auto vit = expected_variants.find(arm.variant_name);
+                            if (vit == expected_variants.end()) {
+                                diags_.push_back(make_diag(
+                                    ErrorCode::UnknownOp, "UnknownVariant", apath + ".variant_name",
+                                    "Unknown variant '" + arm.variant_name + "' for " + scrutinee_desc,
+                                    "declared variant of " + scrutinee_desc,
+                                    arm.variant_name,
+                                    dendron::synth::rank_candidates(arm.variant_name, variant_vocab, 5)));
+                            } else {
+                                known_variant = true;
+                                payload_ty = vit->second;
+                                if (!seen_arms.insert(arm.variant_name).second) {
+                                    diags_.push_back(make_diag(
+                                        ErrorCode::DuplicateDefinition, "DuplicateMatchArm",
+                                        apath + ".variant_name",
+                                        "Duplicate match arm for variant '" + arm.variant_name + "'",
+                                        "unique variant arm", arm.variant_name));
+                                }
+                            }
+                        }
+
+                        scopes_.emplace_back();
+                        if (arm.bind_name.has_value()) {
+                            if (arm.bind_name->empty()) {
+                                diags_.push_back(make_diag(
+                                    ErrorCode::MissingRequiredAttr, "EmptyVariableName",
+                                    apath + ".bind_name",
+                                    "Match arm bind_name must not be empty",
+                                    "non-empty identifier", ""));
+                            } else if (!is_valid_identifier(*arm.bind_name)) {
+                                diags_.push_back(make_diag(
+                                    ErrorCode::DomainValidationFailed, "InvalidIdentifier",
+                                    apath + ".bind_name",
+                                    "Match arm bind_name '" + *arm.bind_name + "' is not a valid identifier",
+                                    "[A-Za-z_][A-Za-z0-9_]*", *arm.bind_name));
+                            }
+                            if (known_variant) {
+                                if (!payload_ty.has_value()) {
+                                    diags_.push_back(make_diag(
+                                        ErrorCode::TypeMismatch, "TypeMismatch", apath + ".bind_name",
+                                        "Unit variant '" + arm.variant_name + "' has no payload to bind",
+                                        "no bind_name for unit variant", *arm.bind_name));
+                                } else if (!arm.bind_name->empty() && is_valid_identifier(*arm.bind_name)) {
+                                    scopes_.back().emplace(*arm.bind_name, *payload_ty);
+                                }
+                            }
+                        }
+
+                        for (size_t k = 0; k < arm.body.size(); ++k) {
+                            check_stmt(arm.body[k],
+                                       apath + ".body[" + std::to_string(k) + "]",
+                                       depth + 1, fn, allowed_effects);
+                        }
+                        scopes_.pop_back();
+                    }
+
+                    if (scrutinee_valid) {
+                        std::string missing;
+                        for (const auto& vn : variant_order) {
+                            if (!seen_arms.contains(vn)) {
+                                if (!missing.empty()) missing += ", ";
+                                missing += vn;
+                            }
+                        }
+                        if (!missing.empty()) {
+                            diags_.push_back(make_diag(
+                                ErrorCode::DomainValidationFailed,
+                                "NonExhaustiveMatch",
+                                path + ".arms",
+                                "Match on " + scrutinee_desc + " is non-exhaustive; missing variant(s): " +
+                                    missing,
+                                "all variants covered",
+                                missing));
+                        }
+                    }
                 }
             },
             stmt.node);
@@ -1366,10 +1949,302 @@ private:
                             format_effects(missing_effects)));
                     }
 
-                    if (!is_supported_v01_type(callee.ret_type)) {
+                    if (!is_type_well_formed(callee.ret_type, /*allow_void=*/true)) {
                         return std::nullopt;
                     }
                     return callee.ret_type;
+                } else if constexpr (std::is_same_v<T, Expr::StructInit>) {
+                    std::vector<std::optional<TelosType>> val_types;
+                    val_types.reserve(node.field_values.size());
+                    for (size_t i = 0; i < node.field_values.size(); ++i) {
+                        val_types.push_back(check_expr(
+                            node.field_values[i],
+                            path + ".field_values[" + std::to_string(i) + "]",
+                            depth + 1, allowed_effects));
+                    }
+                    const auto sit = structs_.find(node.type_name);
+                    if (sit == structs_.end()) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::UnknownOp, "UnknownType", path + ".type_name",
+                            "StructInit references undeclared struct '" + node.type_name + "'",
+                            "declared struct name", node.type_name,
+                            dendron::synth::rank_candidates(node.type_name, struct_name_vocab_, 5)));
+                        return std::nullopt;
+                    }
+                    const StructDecl& sd = *sit->second;
+                    if (node.field_values.size() != sd.fields.size()) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::ArityMismatch, "ArgCountMismatch", path + ".field_values",
+                            "Struct '" + sd.name + "' expects " + std::to_string(sd.fields.size()) +
+                                " field value(s), got " + std::to_string(node.field_values.size()),
+                            std::to_string(sd.fields.size()),
+                            std::to_string(node.field_values.size())));
+                    }
+                    const size_t n = std::min(node.field_values.size(), sd.fields.size());
+                    for (size_t i = 0; i < n; ++i) {
+                        if (val_types[i].has_value() && is_valid_value_type(sd.fields[i].type) &&
+                            *val_types[i] != sd.fields[i].type) {
+                            diags_.push_back(make_diag(
+                                ErrorCode::TypeMismatch, "TypeMismatch",
+                                path + ".field_values[" + std::to_string(i) + "]",
+                                "Field '" + sd.fields[i].name + "' initializer type mismatch",
+                                type_to_string(sd.fields[i].type),
+                                type_to_string(*val_types[i])));
+                        }
+                    }
+                    return TelosType::make_struct(sd.name);
+                } else if constexpr (std::is_same_v<T, Expr::FieldGet>) {
+                    if (!node.base) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "NullOperand", path + ".base",
+                            "FieldGet expression has null base", "non-null Expr", "null"));
+                        return std::nullopt;
+                    }
+                    const auto base_ty =
+                        check_expr(*node.base, path + ".base", depth + 1, allowed_effects);
+                    if (!base_ty.has_value()) {
+                        return std::nullopt;
+                    }
+                    const TelosType* unwrapped = &(*base_ty);
+                    while ((unwrapped->kind == TypeKind::Own ||
+                            unwrapped->kind == TypeKind::Ref ||
+                            unwrapped->kind == TypeKind::MutRef) &&
+                           unwrapped->elem) {
+                        unwrapped = unwrapped->elem.get();
+                    }
+                    if (unwrapped->kind != TypeKind::Struct) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::TypeMismatch, "TypeMismatch", path + ".base",
+                            "FieldGet base must be a struct (or own/ref/mut_ref to struct)",
+                            "struct | own<struct> | ref<struct> | mut_ref<struct>",
+                            type_to_string(*base_ty)));
+                        return std::nullopt;
+                    }
+                    const auto sit = structs_.find(unwrapped->name);
+                    if (sit == structs_.end()) {
+                        return std::nullopt;
+                    }
+                    std::vector<std::string_view> field_vocab;
+                    field_vocab.reserve(sit->second->fields.size());
+                    for (const auto& f : sit->second->fields) {
+                        field_vocab.emplace_back(f.name);
+                        if (f.name == node.field_name) {
+                            return f.type;
+                        }
+                    }
+                    diags_.push_back(make_diag(
+                        ErrorCode::UnknownAttr, "UnknownField", path + ".field_name",
+                        "Struct '" + unwrapped->name + "' has no field '" + node.field_name + "'",
+                        "declared field of " + unwrapped->name,
+                        node.field_name,
+                        dendron::synth::rank_candidates(node.field_name, field_vocab, 5)));
+                    return std::nullopt;
+                } else if constexpr (std::is_same_v<T, Expr::EnumInit>) {
+                    std::optional<TelosType> payload_ty;
+                    if (node.payload) {
+                        payload_ty =
+                            check_expr(*node.payload, path + ".payload", depth + 1, allowed_effects);
+                    }
+                    const auto eit = enums_.find(node.enum_name);
+                    if (eit == enums_.end()) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::UnknownOp, "UnknownType", path + ".enum_name",
+                            "EnumInit references undeclared enum '" + node.enum_name + "'",
+                            "declared enum name", node.enum_name,
+                            dendron::synth::rank_candidates(node.enum_name, enum_name_vocab_, 5)));
+                        return std::nullopt;
+                    }
+                    const VariantDecl* found_var = nullptr;
+                    std::vector<std::string_view> var_vocab;
+                    var_vocab.reserve(eit->second->variants.size());
+                    for (const auto& v : eit->second->variants) {
+                        var_vocab.emplace_back(v.name);
+                        if (v.name == node.variant_name) {
+                            found_var = &v;
+                        }
+                    }
+                    if (found_var == nullptr) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::UnknownOp, "UnknownVariant", path + ".variant_name",
+                            "Enum '" + node.enum_name + "' has no variant '" + node.variant_name + "'",
+                            "declared variant of " + node.enum_name,
+                            node.variant_name,
+                            dendron::synth::rank_candidates(node.variant_name, var_vocab, 5)));
+                        return std::nullopt;
+                    }
+                    if (found_var->payload.has_value()) {
+                        if (!node.payload) {
+                            diags_.push_back(make_diag(
+                                ErrorCode::TypeMismatch, "TypeMismatch", path + ".payload",
+                                "Variant '" + node.variant_name + "' requires a payload of type '" +
+                                    type_to_string(*found_var->payload) + "'",
+                                type_to_string(*found_var->payload), "missing"));
+                        } else if (payload_ty.has_value() && *payload_ty != *found_var->payload) {
+                            diags_.push_back(make_diag(
+                                ErrorCode::TypeMismatch, "TypeMismatch", path + ".payload",
+                                "Payload type mismatch for variant '" + node.variant_name + "'",
+                                type_to_string(*found_var->payload),
+                                type_to_string(*payload_ty)));
+                        }
+                    } else if (node.payload) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::TypeMismatch, "TypeMismatch", path + ".payload",
+                            "Unit variant '" + node.variant_name + "' must not have a payload",
+                            "no payload",
+                            payload_ty.has_value() ? type_to_string(*payload_ty) : "expression"));
+                    }
+                    return TelosType::make_enum(node.enum_name);
+                } else if constexpr (std::is_same_v<T, Expr::OkExpr>) {
+                    const bool ok_valid =
+                        validate_type(node.ok_type, path + ".ok_type", /*allow_void=*/false, /*forbid_borrow=*/true);
+                    const bool err_valid =
+                        validate_type(node.err_type, path + ".err_type", /*allow_void=*/false, /*forbid_borrow=*/true);
+                    if (!node.value) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "NullOperand", path + ".value",
+                            "Ok expression has null value", "non-null Expr", "null"));
+                    } else {
+                        const auto vty =
+                            check_expr(*node.value, path + ".value", depth + 1, allowed_effects);
+                        if (vty.has_value() && ok_valid && *vty != node.ok_type) {
+                            diags_.push_back(make_diag(
+                                ErrorCode::TypeMismatch, "TypeMismatch", path + ".value",
+                                "Ok value type does not match declared ok_type",
+                                type_to_string(node.ok_type), type_to_string(*vty)));
+                        }
+                    }
+                    if (!ok_valid || !err_valid) {
+                        return std::nullopt;
+                    }
+                    return TelosType::make_result(node.ok_type, node.err_type);
+                } else if constexpr (std::is_same_v<T, Expr::ErrExpr>) {
+                    const bool ok_valid =
+                        validate_type(node.ok_type, path + ".ok_type", /*allow_void=*/false, /*forbid_borrow=*/true);
+                    const bool err_valid =
+                        validate_type(node.err_type, path + ".err_type", /*allow_void=*/false, /*forbid_borrow=*/true);
+                    if (!node.value) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "NullOperand", path + ".value",
+                            "Err expression has null value", "non-null Expr", "null"));
+                    } else {
+                        const auto vty =
+                            check_expr(*node.value, path + ".value", depth + 1, allowed_effects);
+                        if (vty.has_value() && err_valid && *vty != node.err_type) {
+                            diags_.push_back(make_diag(
+                                ErrorCode::TypeMismatch, "TypeMismatch", path + ".value",
+                                "Err value type does not match declared err_type",
+                                type_to_string(node.err_type), type_to_string(*vty)));
+                        }
+                    }
+                    if (!ok_valid || !err_valid) {
+                        return std::nullopt;
+                    }
+                    return TelosType::make_result(node.ok_type, node.err_type);
+                } else if constexpr (std::is_same_v<T, Expr::SliceLen>) {
+                    if (!node.slice) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "NullOperand", path + ".slice",
+                            "SliceLen expression has null slice", "non-null Expr", "null"));
+                        return std::nullopt;
+                    }
+                    const auto sty =
+                        check_expr(*node.slice, path + ".slice", depth + 1, allowed_effects);
+                    if (!sty.has_value()) {
+                        return std::nullopt;
+                    }
+                    if (sty->kind != TypeKind::Slice) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::TypeMismatch, "TypeMismatch", path + ".slice",
+                            "slice_len requires a 'slice<T>' operand",
+                            "slice<T>", type_to_string(*sty)));
+                        return std::nullopt;
+                    }
+                    return TelosType{TypeKind::I64};
+                } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
+                    std::optional<TelosType> sty;
+                    std::optional<TelosType> ity;
+                    if (!node.slice) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "NullOperand", path + ".slice",
+                            "SliceIndex expression has null slice", "non-null Expr", "null"));
+                    } else {
+                        sty = check_expr(*node.slice, path + ".slice", depth + 1, allowed_effects);
+                    }
+                    if (!node.index) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "NullOperand", path + ".index",
+                            "SliceIndex expression has null index", "non-null Expr", "null"));
+                    } else {
+                        ity = check_expr(*node.index, path + ".index", depth + 1, allowed_effects);
+                    }
+                    bool ok = true;
+                    if (sty.has_value() && (sty->kind != TypeKind::Slice || !sty->elem)) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::TypeMismatch, "TypeMismatch", path + ".slice",
+                            "slice_index requires a 'slice<T>' operand",
+                            "slice<T>", type_to_string(*sty)));
+                        ok = false;
+                    }
+                    if (ity.has_value() && !is_signed_int(ity->kind)) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::TypeMismatch, "TypeMismatch", path + ".index",
+                            "slice_index index must have type 'i32' or 'i64'",
+                            "i32 | i64", type_to_string(*ity)));
+                        ok = false;
+                    }
+                    if (!ok || !sty.has_value() || !sty->elem || !ity.has_value()) {
+                        return std::nullopt;
+                    }
+                    return *sty->elem;
+                } else if constexpr (std::is_same_v<T, Expr::Borrow>) {
+                    const auto var_ty = lookup_var(node.var_name);
+                    if (!var_ty.has_value()) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::UnboundVariable, "UnknownVariable", path + ".var_name",
+                            "Borrow of undeclared variable '" + node.var_name + "'",
+                            "declared variable", node.var_name,
+                            rank_visible_var_candidates(node.var_name)));
+                        return std::nullopt;
+                    }
+                    return TelosType::make_ref(*var_ty);
+                } else if constexpr (std::is_same_v<T, Expr::BorrowMut>) {
+                    const auto var_ty = lookup_var(node.var_name);
+                    if (!var_ty.has_value()) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::UnboundVariable, "UnknownVariable", path + ".var_name",
+                            "Mutable borrow of undeclared variable '" + node.var_name + "'",
+                            "declared variable", node.var_name,
+                            rank_visible_var_candidates(node.var_name)));
+                        return std::nullopt;
+                    }
+                    if (var_ty->kind == TypeKind::Ref) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::TypeMismatch, "TypeMismatch", path + ".var_name",
+                            "Cannot mutably borrow immutable reference '" + node.var_name + "'",
+                            "owned variable or mut_ref", type_to_string(*var_ty)));
+                        return std::nullopt;
+                    }
+                    return TelosType::make_mut_ref(*var_ty);
+                } else if constexpr (std::is_same_v<T, Expr::Deref>) {
+                    if (!node.operand) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "NullOperand", path + ".operand",
+                            "Deref expression has null operand", "non-null Expr", "null"));
+                        return std::nullopt;
+                    }
+                    const auto op_ty =
+                        check_expr(*node.operand, path + ".operand", depth + 1, allowed_effects);
+                    if (!op_ty.has_value()) {
+                        return std::nullopt;
+                    }
+                    if ((op_ty->kind != TypeKind::Ref && op_ty->kind != TypeKind::MutRef) || !op_ty->elem) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::TypeMismatch, "TypeMismatch", path + ".operand",
+                            "deref requires 'ref<T>' or 'mut_ref<T>' operand",
+                            "ref<T> | mut_ref<T>", type_to_string(*op_ty)));
+                        return std::nullopt;
+                    }
+                    return *op_ty->elem;
                 }
             },
             expr.node);
@@ -1377,6 +2252,12 @@ private:
 
     const TelosModule& mod_;
     std::vector<RepairDiagnostic> diags_;
+    std::unordered_map<std::string, const StructDecl*> structs_;
+    std::vector<std::string> struct_name_order_;
+    std::vector<std::string_view> struct_name_vocab_;
+    std::unordered_map<std::string, const EnumDecl*> enums_;
+    std::vector<std::string> enum_name_order_;
+    std::vector<std::string_view> enum_name_vocab_;
     std::unordered_map<std::string, SymbolInfo> symbols_;
     std::vector<std::string> symbol_id_order_;
     std::vector<std::string_view> symbol_id_vocab_;

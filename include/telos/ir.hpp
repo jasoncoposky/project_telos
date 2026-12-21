@@ -11,6 +11,8 @@
 
 namespace telos {
 
+inline constexpr uint32_t kMaxTypeDepth = 16;
+
 enum class TypeKind : uint8_t {
     Void,
     Bool,
@@ -20,6 +22,7 @@ enum class TypeKind : uint8_t {
     StrZ,
     Struct,
     Enum,
+    Result,
     Slice,
     Own,
     Ref,
@@ -29,8 +32,71 @@ enum class TypeKind : uint8_t {
 
 struct TelosType {
     TypeKind kind = TypeKind::Void;
+    std::string name;                    // Struct / Enum / Handle tag name
+    std::unique_ptr<TelosType> elem;     // Slice<T>, Own<T>, Ref<T>, MutRef<T>, Result ok T
+    std::unique_ptr<TelosType> err_type; // Result err E
 
-    bool operator==(const TelosType&) const = default;
+    TelosType() = default;
+    TelosType(TypeKind k) : kind(k) {}
+    TelosType(const TelosType& other);
+    TelosType& operator=(const TelosType& other);
+    TelosType(TelosType&& other) noexcept = default;
+    TelosType& operator=(TelosType&& other) noexcept = default;
+    ~TelosType() = default;
+
+    bool operator==(const TelosType& other) const;
+
+    static TelosType make_primitive(TypeKind k) { return TelosType{k}; }
+    static TelosType make_struct(std::string n);
+    static TelosType make_enum(std::string n);
+    static TelosType make_result(TelosType ok_t, TelosType err_t);
+    static TelosType make_slice(TelosType elem_t);
+    static TelosType make_own(TelosType elem_t);
+    static TelosType make_ref(TelosType elem_t);
+    static TelosType make_mut_ref(TelosType elem_t);
+    static TelosType make_handle(std::string tag);
+};
+
+enum class TaintRole : uint8_t {
+    None,
+    Source,
+    Sink,
+    Sanitizer,
+};
+
+enum class TypestateOp : uint8_t {
+    None,
+    Open,
+    Use,
+    Close,
+};
+
+struct FieldDecl {
+    std::string name;
+    TelosType type{};
+
+    bool operator==(const FieldDecl&) const = default;
+};
+
+struct StructDecl {
+    std::string name;
+    std::vector<FieldDecl> fields;
+
+    bool operator==(const StructDecl&) const = default;
+};
+
+struct VariantDecl {
+    std::string name;
+    std::optional<TelosType> payload;
+
+    bool operator==(const VariantDecl&) const = default;
+};
+
+struct EnumDecl {
+    std::string name;
+    std::vector<VariantDecl> variants;
+
+    bool operator==(const EnumDecl&) const = default;
 };
 
 namespace EffectBits {
@@ -120,7 +186,94 @@ struct Expr {
         bool operator==(const Call& other) const;
     };
 
-    using Variant = std::variant<LitBool, LitI32, LitI64, LitStrZ, Var, Unary, Binary, Call>;
+    struct StructInit {
+        std::string type_name;
+        std::vector<Expr> field_values;
+
+        bool operator==(const StructInit& other) const;
+    };
+
+    struct FieldGet {
+        std::unique_ptr<Expr> base;
+        std::string field_name;
+
+        bool operator==(const FieldGet& other) const;
+    };
+
+    struct EnumInit {
+        std::string enum_name;
+        std::string variant_name;
+        std::unique_ptr<Expr> payload;  // null when unit variant
+
+        bool operator==(const EnumInit& other) const;
+    };
+
+    struct OkExpr {
+        TelosType ok_type{};
+        TelosType err_type{};
+        std::unique_ptr<Expr> value;
+
+        bool operator==(const OkExpr& other) const;
+    };
+
+    struct ErrExpr {
+        TelosType ok_type{};
+        TelosType err_type{};
+        std::unique_ptr<Expr> value;
+
+        bool operator==(const ErrExpr& other) const;
+    };
+
+    struct SliceLen {
+        std::unique_ptr<Expr> slice;
+
+        bool operator==(const SliceLen& other) const;
+    };
+
+    struct SliceIndex {
+        std::unique_ptr<Expr> slice;
+        std::unique_ptr<Expr> index;
+
+        bool operator==(const SliceIndex& other) const;
+    };
+
+    struct Borrow {
+        std::string var_name;
+
+        bool operator==(const Borrow&) const = default;
+    };
+
+    struct BorrowMut {
+        std::string var_name;
+
+        bool operator==(const BorrowMut&) const = default;
+    };
+
+    struct Deref {
+        std::unique_ptr<Expr> operand;
+
+        bool operator==(const Deref& other) const;
+    };
+
+    using Variant = std::variant<
+        LitBool,
+        LitI32,
+        LitI64,
+        LitStrZ,
+        Var,
+        Unary,
+        Binary,
+        Call,
+        StructInit,
+        FieldGet,
+        EnumInit,
+        OkExpr,
+        ErrExpr,
+        SliceLen,
+        SliceIndex,
+        Borrow,
+        BorrowMut,
+        Deref>;
 
     Variant node = LitI32{0};
 
@@ -133,6 +286,16 @@ struct Expr {
     Expr(Unary v);
     Expr(Binary v);
     Expr(Call v);
+    Expr(StructInit v);
+    Expr(FieldGet v);
+    Expr(EnumInit v);
+    Expr(OkExpr v);
+    Expr(ErrExpr v);
+    Expr(SliceLen v);
+    Expr(SliceIndex v);
+    Expr(Borrow v);
+    Expr(BorrowMut v);
+    Expr(Deref v);
     explicit Expr(Variant v);
 
     Expr(const Expr& other);
@@ -152,6 +315,38 @@ struct Expr {
     static Expr make_unary(UnaryOp op, Expr operand);
     static Expr make_binary(BinaryOp op, Expr lhs, Expr rhs);
     static Expr make_call(std::string callee_id, std::vector<Expr> args = {});
+    static Expr make_struct_init(std::string type_name, std::vector<Expr> field_values = {});
+    static Expr make_field_get(Expr base, std::string field_name);
+    static Expr make_enum_init(std::string enum_name,
+                               std::string variant_name,
+                               std::optional<Expr> payload = std::nullopt);
+    static Expr make_ok(TelosType ok_type, TelosType err_type, Expr value);
+    static Expr make_err(TelosType ok_type, TelosType err_type, Expr value);
+    static Expr make_slice_len(Expr slice);
+    static Expr make_slice_index(Expr slice, Expr index);
+    static Expr make_borrow(std::string var_name);
+    static Expr make_borrow_mut(std::string var_name);
+    static Expr make_deref(Expr operand);
+};
+
+struct Stmt;
+
+struct MatchArm {
+    std::string variant_name;
+    std::optional<std::string> bind_name;
+    std::vector<Stmt> body;
+
+    MatchArm();
+    MatchArm(std::string variant_name_,
+             std::optional<std::string> bind_name_,
+             std::vector<Stmt> body_);
+    MatchArm(const MatchArm& other);
+    MatchArm& operator=(const MatchArm& other);
+    MatchArm(MatchArm&& other) noexcept;
+    MatchArm& operator=(MatchArm&& other) noexcept;
+    ~MatchArm();
+
+    bool operator==(const MatchArm& other) const;
 };
 
 struct Stmt {
@@ -199,7 +394,38 @@ struct Stmt {
         bool operator==(const ExprStmt& other) const;
     };
 
-    using Variant = std::variant<Let, Assign, If, While, Return, ExprStmt>;
+    struct FieldSet {
+        std::string var_name;
+        std::string field_name;
+        Expr value;
+
+        bool operator==(const FieldSet& other) const;
+    };
+
+    struct DerefAssign {
+        std::string var_name;
+        Expr value;
+
+        bool operator==(const DerefAssign& other) const;
+    };
+
+    struct Match {
+        Expr scrutinee;
+        std::vector<MatchArm> arms;
+
+        bool operator==(const Match& other) const;
+    };
+
+    using Variant = std::variant<
+        Let,
+        Assign,
+        If,
+        While,
+        Return,
+        ExprStmt,
+        FieldSet,
+        DerefAssign,
+        Match>;
 
     Variant node = Return{std::nullopt};
 
@@ -210,6 +436,9 @@ struct Stmt {
     Stmt(While v);
     Stmt(Return v);
     Stmt(ExprStmt v);
+    Stmt(FieldSet v);
+    Stmt(DerefAssign v);
+    Stmt(Match v);
     explicit Stmt(Variant v);
 
     Stmt(const Stmt& other);
@@ -225,6 +454,9 @@ struct Stmt {
                            std::vector<Expr> invariants = {},
                            std::optional<Expr> decreases = std::nullopt,
                            std::vector<Stmt> body = {});
+    static Stmt make_field_set(std::string var_name, std::string field_name, Expr value);
+    static Stmt make_deref_assign(std::string var_name, Expr value);
+    static Stmt make_match(Expr scrutinee, std::vector<MatchArm> arms = {});
 };
 
 struct ParamDecl {
@@ -242,6 +474,8 @@ struct ExternFuncDecl {
     uint32_t effects = EffectBits::Pure;
     std::vector<Expr> requires_exprs{};
     std::vector<Expr> ensures_exprs{};
+    TaintRole taint_role = TaintRole::None;
+    TypestateOp typestate_op = TypestateOp::None;
 
     bool operator==(const ExternFuncDecl&) const = default;
 };
@@ -257,6 +491,8 @@ struct FuncDecl {
     std::vector<Expr> requires_exprs;
     std::vector<Expr> ensures_exprs;
     std::vector<Stmt> body;
+    TaintRole taint_role = TaintRole::None;
+    TypestateOp typestate_op = TypestateOp::None;
 
     bool operator==(const FuncDecl&) const = default;
 };
@@ -277,6 +513,8 @@ struct TelosModule {
     std::vector<ExternFuncDecl> externs;
     std::vector<FuncDecl> functions;
     std::vector<TestDecl> tests{};
+    std::vector<StructDecl> structs{};
+    std::vector<EnumDecl> enums{};
 
     bool operator==(const TelosModule&) const = default;
 };
@@ -295,13 +533,24 @@ struct TelosPatch {
     std::vector<SymbolRename> rename_symbols;
     std::vector<TestDecl> upsert_tests{};
     std::vector<std::string> remove_test_ids{};
+    std::vector<StructDecl> upsert_structs{};
+    std::vector<std::string> remove_struct_names{};
+    std::vector<EnumDecl> upsert_enums{};
+    std::vector<std::string> remove_enum_names{};
 
     bool operator==(const TelosPatch&) const = default;
 };
 
 // Conversion helpers
-[[nodiscard]] std::string_view type_to_string(TelosType t) noexcept;
+[[nodiscard]] std::string_view primitive_type_to_string(TypeKind k) noexcept;
+[[nodiscard]] std::string type_to_string(const TelosType& t);
 [[nodiscard]] std::optional<TelosType> string_to_type(std::string_view s) noexcept;
+
+[[nodiscard]] std::string_view taint_role_to_string(TaintRole role) noexcept;
+[[nodiscard]] std::optional<TaintRole> string_to_taint_role(std::string_view s) noexcept;
+
+[[nodiscard]] std::string_view typestate_op_to_string(TypestateOp op) noexcept;
+[[nodiscard]] std::optional<TypestateOp> string_to_typestate_op(std::string_view s) noexcept;
 
 [[nodiscard]] std::vector<std::string> effects_to_names(uint32_t effects);
 [[nodiscard]] std::optional<uint32_t> name_to_effect_bit(std::string_view name) noexcept;
@@ -314,6 +563,7 @@ struct TelosPatch {
 [[nodiscard]] std::optional<BinaryOp> string_to_binary_op(std::string_view s) noexcept;
 
 [[nodiscard]] bool uses_v2_features(const TelosModule& mod) noexcept;
+[[nodiscard]] bool uses_v3_features(const TelosModule& mod) noexcept;
 
 [[nodiscard]] TelosModule make_hello_world_module();
 

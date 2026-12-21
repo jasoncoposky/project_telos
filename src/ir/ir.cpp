@@ -1,10 +1,21 @@
 #include "telos/ir.hpp"
 
+#include <type_traits>
 #include <utility>
 
 namespace telos {
 
 namespace {
+
+bool type_ptr_equal(const std::unique_ptr<TelosType>& a, const std::unique_ptr<TelosType>& b) {
+    if (a == nullptr && b == nullptr) {
+        return true;
+    }
+    if (a == nullptr || b == nullptr) {
+        return false;
+    }
+    return *a == *b;
+}
 
 bool expr_ptr_equal(const std::unique_ptr<Expr>& a, const std::unique_ptr<Expr>& b) {
     if (a == nullptr && b == nullptr) {
@@ -43,6 +54,66 @@ Expr::Variant clone_expr_variant(const Expr::Variant& v) {
                 copy.args.reserve(node.args.size());
                 for (const auto& arg : node.args) {
                     copy.args.push_back(arg.clone());
+                }
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::StructInit>) {
+                Expr::StructInit copy;
+                copy.type_name = node.type_name;
+                copy.field_values.reserve(node.field_values.size());
+                for (const auto& fv : node.field_values) {
+                    copy.field_values.push_back(fv.clone());
+                }
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::FieldGet>) {
+                Expr::FieldGet copy;
+                copy.field_name = node.field_name;
+                if (node.base) {
+                    copy.base = std::make_unique<Expr>(node.base->clone());
+                }
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::EnumInit>) {
+                Expr::EnumInit copy;
+                copy.enum_name = node.enum_name;
+                copy.variant_name = node.variant_name;
+                if (node.payload) {
+                    copy.payload = std::make_unique<Expr>(node.payload->clone());
+                }
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::OkExpr>) {
+                Expr::OkExpr copy;
+                copy.ok_type = node.ok_type;
+                copy.err_type = node.err_type;
+                if (node.value) {
+                    copy.value = std::make_unique<Expr>(node.value->clone());
+                }
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::ErrExpr>) {
+                Expr::ErrExpr copy;
+                copy.ok_type = node.ok_type;
+                copy.err_type = node.err_type;
+                if (node.value) {
+                    copy.value = std::make_unique<Expr>(node.value->clone());
+                }
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::SliceLen>) {
+                Expr::SliceLen copy;
+                if (node.slice) {
+                    copy.slice = std::make_unique<Expr>(node.slice->clone());
+                }
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
+                Expr::SliceIndex copy;
+                if (node.slice) {
+                    copy.slice = std::make_unique<Expr>(node.slice->clone());
+                }
+                if (node.index) {
+                    copy.index = std::make_unique<Expr>(node.index->clone());
+                }
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::Deref>) {
+                Expr::Deref copy;
+                if (node.operand) {
+                    copy.operand = std::make_unique<Expr>(node.operand->clone());
                 }
                 return copy;
             } else {
@@ -99,14 +170,217 @@ Stmt::Variant clone_stmt_variant(const Stmt::Variant& v) {
                     copy.value = node.value->clone();
                 }
                 return copy;
-            } else {
+            } else if constexpr (std::is_same_v<T, Stmt::ExprStmt>) {
                 return Stmt::ExprStmt{node.expr.clone()};
+            } else if constexpr (std::is_same_v<T, Stmt::FieldSet>) {
+                return Stmt::FieldSet{node.var_name, node.field_name, node.value.clone()};
+            } else if constexpr (std::is_same_v<T, Stmt::DerefAssign>) {
+                return Stmt::DerefAssign{node.var_name, node.value.clone()};
+            } else {
+                // Stmt::Match
+                Stmt::Match copy;
+                copy.scrutinee = node.scrutinee.clone();
+                copy.arms.reserve(node.arms.size());
+                for (const auto& arm : node.arms) {
+                    copy.arms.push_back(arm);
+                }
+                return copy;
             }
         },
         v);
 }
 
+bool is_v3_type(const TelosType& t) noexcept {
+    switch (t.kind) {
+        case TypeKind::Void:
+        case TypeKind::Bool:
+        case TypeKind::I32:
+        case TypeKind::I64:
+        case TypeKind::U8:
+        case TypeKind::StrZ:
+            return false;
+        case TypeKind::Struct:
+        case TypeKind::Enum:
+        case TypeKind::Result:
+        case TypeKind::Slice:
+        case TypeKind::Own:
+        case TypeKind::Ref:
+        case TypeKind::MutRef:
+        case TypeKind::Handle:
+            return true;
+    }
+    return false;
+}
+
+bool expr_uses_v3(const Expr& expr) noexcept {
+    return std::visit(
+        [](const auto& node) -> bool {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, Expr::LitBool> ||
+                          std::is_same_v<T, Expr::LitI32> ||
+                          std::is_same_v<T, Expr::LitI64> ||
+                          std::is_same_v<T, Expr::LitStrZ> ||
+                          std::is_same_v<T, Expr::Var>) {
+                return false;
+            } else if constexpr (std::is_same_v<T, Expr::Unary>) {
+                return node.operand && expr_uses_v3(*node.operand);
+            } else if constexpr (std::is_same_v<T, Expr::Binary>) {
+                return (node.lhs && expr_uses_v3(*node.lhs)) ||
+                       (node.rhs && expr_uses_v3(*node.rhs));
+            } else if constexpr (std::is_same_v<T, Expr::Call>) {
+                for (const auto& a : node.args) {
+                    if (expr_uses_v3(a)) {
+                        return true;
+                    }
+                }
+                return false;
+            } else {
+                return true;
+            }
+        },
+        expr.node);
+}
+
+bool stmts_use_v3(const std::vector<Stmt>& stmts) noexcept {
+    for (const auto& s : stmts) {
+        const bool found = std::visit(
+            [](const auto& node) -> bool {
+                using T = std::decay_t<decltype(node)>;
+                if constexpr (std::is_same_v<T, Stmt::Let>) {
+                    return is_v3_type(node.type) || (node.init.has_value() && expr_uses_v3(*node.init));
+                } else if constexpr (std::is_same_v<T, Stmt::Assign>) {
+                    return expr_uses_v3(node.value);
+                } else if constexpr (std::is_same_v<T, Stmt::If>) {
+                    return expr_uses_v3(node.cond) || stmts_use_v3(node.then_body) ||
+                           stmts_use_v3(node.else_body);
+                } else if constexpr (std::is_same_v<T, Stmt::While>) {
+                    if (expr_uses_v3(node.cond)) return true;
+                    for (const auto& inv : node.invariants) {
+                        if (expr_uses_v3(inv)) return true;
+                    }
+                    if (node.decreases.has_value() && expr_uses_v3(*node.decreases)) return true;
+                    return stmts_use_v3(node.body);
+                } else if constexpr (std::is_same_v<T, Stmt::Return>) {
+                    return node.value.has_value() && expr_uses_v3(*node.value);
+                } else if constexpr (std::is_same_v<T, Stmt::ExprStmt>) {
+                    return expr_uses_v3(node.expr);
+                } else {
+                    return true;
+                }
+            },
+            s.node);
+        if (found) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool stmts_contain_while(const std::vector<Stmt>& stmts) noexcept {
+    for (const auto& s : stmts) {
+        if (std::holds_alternative<Stmt::While>(s.node)) {
+            return true;
+        }
+        if (const auto* if_s = std::get_if<Stmt::If>(&s.node)) {
+            if (stmts_contain_while(if_s->then_body) || stmts_contain_while(if_s->else_body)) {
+                return true;
+            }
+        }
+        if (const auto* match_s = std::get_if<Stmt::Match>(&s.node)) {
+            for (const auto& arm : match_s->arms) {
+                if (stmts_contain_while(arm.body)) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 }  // namespace
+
+// ============================================================================
+// TelosType
+// ============================================================================
+
+TelosType::TelosType(const TelosType& other)
+    : kind(other.kind),
+      name(other.name),
+      elem(other.elem ? std::make_unique<TelosType>(*other.elem) : nullptr),
+      err_type(other.err_type ? std::make_unique<TelosType>(*other.err_type) : nullptr) {}
+
+TelosType& TelosType::operator=(const TelosType& other) {
+    if (this != &other) {
+        kind = other.kind;
+        name = other.name;
+        elem = other.elem ? std::make_unique<TelosType>(*other.elem) : nullptr;
+        err_type = other.err_type ? std::make_unique<TelosType>(*other.err_type) : nullptr;
+    }
+    return *this;
+}
+
+bool TelosType::operator==(const TelosType& other) const {
+    return kind == other.kind && name == other.name &&
+           type_ptr_equal(elem, other.elem) &&
+           type_ptr_equal(err_type, other.err_type);
+}
+
+TelosType TelosType::make_struct(std::string n) {
+    TelosType t;
+    t.kind = TypeKind::Struct;
+    t.name = std::move(n);
+    return t;
+}
+
+TelosType TelosType::make_enum(std::string n) {
+    TelosType t;
+    t.kind = TypeKind::Enum;
+    t.name = std::move(n);
+    return t;
+}
+
+TelosType TelosType::make_result(TelosType ok_t, TelosType err_t) {
+    TelosType t;
+    t.kind = TypeKind::Result;
+    t.elem = std::make_unique<TelosType>(std::move(ok_t));
+    t.err_type = std::make_unique<TelosType>(std::move(err_t));
+    return t;
+}
+
+TelosType TelosType::make_slice(TelosType elem_t) {
+    TelosType t;
+    t.kind = TypeKind::Slice;
+    t.elem = std::make_unique<TelosType>(std::move(elem_t));
+    return t;
+}
+
+TelosType TelosType::make_own(TelosType elem_t) {
+    TelosType t;
+    t.kind = TypeKind::Own;
+    t.elem = std::make_unique<TelosType>(std::move(elem_t));
+    return t;
+}
+
+TelosType TelosType::make_ref(TelosType elem_t) {
+    TelosType t;
+    t.kind = TypeKind::Ref;
+    t.elem = std::make_unique<TelosType>(std::move(elem_t));
+    return t;
+}
+
+TelosType TelosType::make_mut_ref(TelosType elem_t) {
+    TelosType t;
+    t.kind = TypeKind::MutRef;
+    t.elem = std::make_unique<TelosType>(std::move(elem_t));
+    return t;
+}
+
+TelosType TelosType::make_handle(std::string tag) {
+    TelosType t;
+    t.kind = TypeKind::Handle;
+    t.name = std::move(tag);
+    return t;
+}
 
 // ============================================================================
 // Expr
@@ -124,6 +398,41 @@ bool Expr::Call::operator==(const Call& other) const {
     return callee_id == other.callee_id && args == other.args;
 }
 
+bool Expr::StructInit::operator==(const StructInit& other) const {
+    return type_name == other.type_name && field_values == other.field_values;
+}
+
+bool Expr::FieldGet::operator==(const FieldGet& other) const {
+    return field_name == other.field_name && expr_ptr_equal(base, other.base);
+}
+
+bool Expr::EnumInit::operator==(const EnumInit& other) const {
+    return enum_name == other.enum_name && variant_name == other.variant_name &&
+           expr_ptr_equal(payload, other.payload);
+}
+
+bool Expr::OkExpr::operator==(const OkExpr& other) const {
+    return ok_type == other.ok_type && err_type == other.err_type &&
+           expr_ptr_equal(value, other.value);
+}
+
+bool Expr::ErrExpr::operator==(const ErrExpr& other) const {
+    return ok_type == other.ok_type && err_type == other.err_type &&
+           expr_ptr_equal(value, other.value);
+}
+
+bool Expr::SliceLen::operator==(const SliceLen& other) const {
+    return expr_ptr_equal(slice, other.slice);
+}
+
+bool Expr::SliceIndex::operator==(const SliceIndex& other) const {
+    return expr_ptr_equal(slice, other.slice) && expr_ptr_equal(index, other.index);
+}
+
+bool Expr::Deref::operator==(const Deref& other) const {
+    return expr_ptr_equal(operand, other.operand);
+}
+
 Expr::Expr() = default;
 Expr::Expr(LitBool v) : node(std::move(v)) {}
 Expr::Expr(LitI32 v) : node(std::move(v)) {}
@@ -133,6 +442,16 @@ Expr::Expr(Var v) : node(std::move(v)) {}
 Expr::Expr(Unary v) : node(std::move(v)) {}
 Expr::Expr(Binary v) : node(std::move(v)) {}
 Expr::Expr(Call v) : node(std::move(v)) {}
+Expr::Expr(StructInit v) : node(std::move(v)) {}
+Expr::Expr(FieldGet v) : node(std::move(v)) {}
+Expr::Expr(EnumInit v) : node(std::move(v)) {}
+Expr::Expr(OkExpr v) : node(std::move(v)) {}
+Expr::Expr(ErrExpr v) : node(std::move(v)) {}
+Expr::Expr(SliceLen v) : node(std::move(v)) {}
+Expr::Expr(SliceIndex v) : node(std::move(v)) {}
+Expr::Expr(Borrow v) : node(std::move(v)) {}
+Expr::Expr(BorrowMut v) : node(std::move(v)) {}
+Expr::Expr(Deref v) : node(std::move(v)) {}
 Expr::Expr(Variant v) : node(std::move(v)) {}
 
 Expr::Expr(const Expr& other) : node(clone_expr_variant(other.node)) {}
@@ -156,25 +475,11 @@ bool Expr::operator==(const Expr& other) const {
     return node == other.node;
 }
 
-Expr Expr::make_bool(bool value) {
-    return Expr(LitBool{value});
-}
-
-Expr Expr::make_i32(int32_t value) {
-    return Expr(LitI32{value});
-}
-
-Expr Expr::make_i64(int64_t value) {
-    return Expr(LitI64{value});
-}
-
-Expr Expr::make_str_z(std::string value) {
-    return Expr(LitStrZ{std::move(value)});
-}
-
-Expr Expr::make_var(std::string name) {
-    return Expr(Var{std::move(name)});
-}
+Expr Expr::make_bool(bool value) { return Expr(LitBool{value}); }
+Expr Expr::make_i32(int32_t value) { return Expr(LitI32{value}); }
+Expr Expr::make_i64(int64_t value) { return Expr(LitI64{value}); }
+Expr Expr::make_str_z(std::string value) { return Expr(LitStrZ{std::move(value)}); }
+Expr Expr::make_var(std::string name) { return Expr(Var{std::move(name)}); }
 
 Expr Expr::make_unary(UnaryOp op, Expr operand) {
     return Expr(Unary{op, std::make_unique<Expr>(std::move(operand))});
@@ -192,9 +497,84 @@ Expr Expr::make_call(std::string callee_id, std::vector<Expr> args) {
     return Expr(Call{std::move(callee_id), std::move(args)});
 }
 
+Expr Expr::make_struct_init(std::string type_name, std::vector<Expr> field_values) {
+    return Expr(StructInit{std::move(type_name), std::move(field_values)});
+}
+
+Expr Expr::make_field_get(Expr base, std::string field_name) {
+    return Expr(FieldGet{std::make_unique<Expr>(std::move(base)), std::move(field_name)});
+}
+
+Expr Expr::make_enum_init(std::string enum_name,
+                          std::string variant_name,
+                          std::optional<Expr> payload) {
+    return Expr(EnumInit{
+        std::move(enum_name),
+        std::move(variant_name),
+        payload.has_value() ? std::make_unique<Expr>(std::move(*payload)) : nullptr,
+    });
+}
+
+Expr Expr::make_ok(TelosType ok_type, TelosType err_type, Expr value) {
+    return Expr(OkExpr{
+        std::move(ok_type),
+        std::move(err_type),
+        std::make_unique<Expr>(std::move(value)),
+    });
+}
+
+Expr Expr::make_err(TelosType ok_type, TelosType err_type, Expr value) {
+    return Expr(ErrExpr{
+        std::move(ok_type),
+        std::move(err_type),
+        std::make_unique<Expr>(std::move(value)),
+    });
+}
+
+Expr Expr::make_slice_len(Expr slice) {
+    return Expr(SliceLen{std::make_unique<Expr>(std::move(slice))});
+}
+
+Expr Expr::make_slice_index(Expr slice, Expr index) {
+    return Expr(SliceIndex{
+        std::make_unique<Expr>(std::move(slice)),
+        std::make_unique<Expr>(std::move(index)),
+    });
+}
+
+Expr Expr::make_borrow(std::string var_name) {
+    return Expr(Borrow{std::move(var_name)});
+}
+
+Expr Expr::make_borrow_mut(std::string var_name) {
+    return Expr(BorrowMut{std::move(var_name)});
+}
+
+Expr Expr::make_deref(Expr operand) {
+    return Expr(Deref{std::make_unique<Expr>(std::move(operand))});
+}
+
 // ============================================================================
-// Stmt
+// MatchArm & Stmt
 // ============================================================================
+
+MatchArm::MatchArm() = default;
+MatchArm::MatchArm(std::string variant_name_,
+                   std::optional<std::string> bind_name_,
+                   std::vector<Stmt> body_)
+    : variant_name(std::move(variant_name_)),
+      bind_name(std::move(bind_name_)),
+      body(std::move(body_)) {}
+MatchArm::MatchArm(const MatchArm& other) = default;
+MatchArm& MatchArm::operator=(const MatchArm& other) = default;
+MatchArm::MatchArm(MatchArm&& other) noexcept = default;
+MatchArm& MatchArm::operator=(MatchArm&& other) noexcept = default;
+MatchArm::~MatchArm() = default;
+
+bool MatchArm::operator==(const MatchArm& other) const {
+    return variant_name == other.variant_name && bind_name == other.bind_name &&
+           body == other.body;
+}
 
 bool Stmt::Let::operator==(const Let& other) const {
     return name == other.name && type == other.type && init == other.init;
@@ -221,6 +601,18 @@ bool Stmt::ExprStmt::operator==(const ExprStmt& other) const {
     return expr == other.expr;
 }
 
+bool Stmt::FieldSet::operator==(const FieldSet& other) const {
+    return var_name == other.var_name && field_name == other.field_name && value == other.value;
+}
+
+bool Stmt::DerefAssign::operator==(const DerefAssign& other) const {
+    return var_name == other.var_name && value == other.value;
+}
+
+bool Stmt::Match::operator==(const Match& other) const {
+    return scrutinee == other.scrutinee && arms == other.arms;
+}
+
 Stmt::Stmt() = default;
 Stmt::Stmt(Let v) : node(std::move(v)) {}
 Stmt::Stmt(Assign v) : node(std::move(v)) {}
@@ -228,6 +620,9 @@ Stmt::Stmt(If v) : node(std::move(v)) {}
 Stmt::Stmt(While v) : node(std::move(v)) {}
 Stmt::Stmt(Return v) : node(std::move(v)) {}
 Stmt::Stmt(ExprStmt v) : node(std::move(v)) {}
+Stmt::Stmt(FieldSet v) : node(std::move(v)) {}
+Stmt::Stmt(DerefAssign v) : node(std::move(v)) {}
+Stmt::Stmt(Match v) : node(std::move(v)) {}
 Stmt::Stmt(Variant v) : node(std::move(v)) {}
 
 Stmt::Stmt(const Stmt& other) : node(clone_stmt_variant(other.node)) {}
@@ -263,12 +658,24 @@ Stmt Stmt::make_while(Expr cond,
     });
 }
 
+Stmt Stmt::make_field_set(std::string var_name, std::string field_name, Expr value) {
+    return Stmt(FieldSet{std::move(var_name), std::move(field_name), std::move(value)});
+}
+
+Stmt Stmt::make_deref_assign(std::string var_name, Expr value) {
+    return Stmt(DerefAssign{std::move(var_name), std::move(value)});
+}
+
+Stmt Stmt::make_match(Expr scrutinee, std::vector<MatchArm> arms) {
+    return Stmt(Match{std::move(scrutinee), std::move(arms)});
+}
+
 // ============================================================================
 // Conversion Helpers
 // ============================================================================
 
-std::string_view type_to_string(TelosType t) noexcept {
-    switch (t.kind) {
+std::string_view primitive_type_to_string(TypeKind k) noexcept {
+    switch (k) {
         case TypeKind::Void:   return "void";
         case TypeKind::Bool:   return "bool";
         case TypeKind::I32:    return "i32";
@@ -277,11 +684,43 @@ std::string_view type_to_string(TelosType t) noexcept {
         case TypeKind::StrZ:   return "str_z";
         case TypeKind::Struct: return "struct";
         case TypeKind::Enum:   return "enum";
+        case TypeKind::Result: return "result";
         case TypeKind::Slice:  return "slice";
         case TypeKind::Own:    return "own";
         case TypeKind::Ref:    return "ref";
         case TypeKind::MutRef: return "mut_ref";
         case TypeKind::Handle: return "handle";
+    }
+    return "void";
+}
+
+std::string type_to_string(const TelosType& t) {
+    switch (t.kind) {
+        case TypeKind::Void:   return "void";
+        case TypeKind::Bool:   return "bool";
+        case TypeKind::I32:    return "i32";
+        case TypeKind::I64:    return "i64";
+        case TypeKind::U8:     return "u8";
+        case TypeKind::StrZ:   return "str_z";
+        case TypeKind::Struct:
+            return t.name.empty() ? "struct" : ("struct:" + t.name);
+        case TypeKind::Enum:
+            return t.name.empty() ? "enum" : ("enum:" + t.name);
+        case TypeKind::Result:
+            if (!t.elem || !t.err_type) {
+                return "result";
+            }
+            return "result<" + type_to_string(*t.elem) + "," + type_to_string(*t.err_type) + ">";
+        case TypeKind::Slice:
+            return t.elem ? ("slice<" + type_to_string(*t.elem) + ">") : "slice";
+        case TypeKind::Own:
+            return t.elem ? ("own<" + type_to_string(*t.elem) + ">") : "own";
+        case TypeKind::Ref:
+            return t.elem ? ("ref<" + type_to_string(*t.elem) + ">") : "ref";
+        case TypeKind::MutRef:
+            return t.elem ? ("mut_ref<" + type_to_string(*t.elem) + ">") : "mut_ref";
+        case TypeKind::Handle:
+            return t.name.empty() ? "handle" : ("handle<" + t.name + ">");
     }
     return "void";
 }
@@ -295,11 +734,48 @@ std::optional<TelosType> string_to_type(std::string_view s) noexcept {
     if (s == "str_z")   return TelosType{TypeKind::StrZ};
     if (s == "struct")  return TelosType{TypeKind::Struct};
     if (s == "enum")    return TelosType{TypeKind::Enum};
+    if (s == "result")  return TelosType{TypeKind::Result};
     if (s == "slice")   return TelosType{TypeKind::Slice};
     if (s == "own")     return TelosType{TypeKind::Own};
     if (s == "ref")     return TelosType{TypeKind::Ref};
     if (s == "mut_ref") return TelosType{TypeKind::MutRef};
     if (s == "handle")  return TelosType{TypeKind::Handle};
+    return std::nullopt;
+}
+
+std::string_view taint_role_to_string(TaintRole role) noexcept {
+    switch (role) {
+        case TaintRole::None:      return "none";
+        case TaintRole::Source:    return "source";
+        case TaintRole::Sink:      return "sink";
+        case TaintRole::Sanitizer: return "sanitizer";
+    }
+    return "none";
+}
+
+std::optional<TaintRole> string_to_taint_role(std::string_view s) noexcept {
+    if (s == "none")      return TaintRole::None;
+    if (s == "source")    return TaintRole::Source;
+    if (s == "sink")      return TaintRole::Sink;
+    if (s == "sanitizer") return TaintRole::Sanitizer;
+    return std::nullopt;
+}
+
+std::string_view typestate_op_to_string(TypestateOp op) noexcept {
+    switch (op) {
+        case TypestateOp::None:  return "none";
+        case TypestateOp::Open:  return "open";
+        case TypestateOp::Use:   return "use";
+        case TypestateOp::Close: return "close";
+    }
+    return "none";
+}
+
+std::optional<TypestateOp> string_to_typestate_op(std::string_view s) noexcept {
+    if (s == "none")  return TypestateOp::None;
+    if (s == "open")  return TypestateOp::Open;
+    if (s == "use")   return TypestateOp::Use;
+    if (s == "close") return TypestateOp::Close;
     return std::nullopt;
 }
 
@@ -386,24 +862,6 @@ std::optional<BinaryOp> string_to_binary_op(std::string_view s) noexcept {
     return std::nullopt;
 }
 
-namespace {
-
-bool stmts_contain_while(const std::vector<Stmt>& stmts) noexcept {
-    for (const auto& s : stmts) {
-        if (std::holds_alternative<Stmt::While>(s.node)) {
-            return true;
-        }
-        if (const auto* if_s = std::get_if<Stmt::If>(&s.node)) {
-            if (stmts_contain_while(if_s->then_body) || stmts_contain_while(if_s->else_body)) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-}  // namespace
-
 bool uses_v2_features(const TelosModule& mod) noexcept {
     if (!mod.tests.empty()) {
         return true;
@@ -415,6 +873,62 @@ bool uses_v2_features(const TelosModule& mod) noexcept {
     }
     for (const auto& fn : mod.functions) {
         if (stmts_contain_while(fn.body)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool uses_v3_features(const TelosModule& mod) noexcept {
+    if (!mod.structs.empty() || !mod.enums.empty()) {
+        return true;
+    }
+    for (const auto& ext : mod.externs) {
+        if (ext.taint_role != TaintRole::None || ext.typestate_op != TypestateOp::None) {
+            return true;
+        }
+        if (is_v3_type(ext.ret_type)) {
+            return true;
+        }
+        for (const auto& p : ext.params) {
+            if (is_v3_type(p.type)) {
+                return true;
+            }
+        }
+        for (const auto& e : ext.requires_exprs) {
+            if (expr_uses_v3(e)) return true;
+        }
+        for (const auto& e : ext.ensures_exprs) {
+            if (expr_uses_v3(e)) return true;
+        }
+    }
+    for (const auto& fn : mod.functions) {
+        if (fn.taint_role != TaintRole::None || fn.typestate_op != TypestateOp::None) {
+            return true;
+        }
+        if (is_v3_type(fn.ret_type)) {
+            return true;
+        }
+        for (const auto& p : fn.params) {
+            if (is_v3_type(p.type)) {
+                return true;
+            }
+        }
+        for (const auto& e : fn.requires_exprs) {
+            if (expr_uses_v3(e)) return true;
+        }
+        for (const auto& e : fn.ensures_exprs) {
+            if (expr_uses_v3(e)) return true;
+        }
+        if (stmts_use_v3(fn.body)) {
+            return true;
+        }
+    }
+    for (const auto& t : mod.tests) {
+        for (const auto& a : t.args) {
+            if (expr_uses_v3(a)) return true;
+        }
+        if (t.expected_ret.has_value() && expr_uses_v3(*t.expected_ret)) {
             return true;
         }
     }

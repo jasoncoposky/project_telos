@@ -674,6 +674,10 @@ private:
                         return tag(builder_.CreateCall(callee, arg_vals));
                     }
                     return tag(builder_.CreateCall(callee, arg_vals, "call"));
+                } else {
+                    (void)node;
+                    set_error("Unsupported TelosIR v0.3 expression in LLVM lowering");
+                    return nullptr;
                 }
             },
             expr.node);
@@ -848,6 +852,10 @@ private:
                     } else if constexpr (std::is_same_v<T, Stmt::ExprStmt>) {
                         llvm::Value* v = lower_expr(node.expr, cur_fn, scopes, depth + 1);
                         return v != nullptr;
+                    } else {
+                        (void)node;
+                        set_error("Unsupported TelosIR v0.3 statement in LLVM lowering");
+                        return false;
                     }
                 },
                 stmt.node);
@@ -1093,7 +1101,7 @@ bool run_optimization_pipeline(llvm::Module& mod,
     return true;
 }
 
-std::string_view c_abi_type_name(TelosType t) noexcept {
+std::string_view c_abi_type_name(const TelosType& t) noexcept {
     switch (t.kind) {
         case TypeKind::Void: return "void";
         case TypeKind::Bool: return "bool";

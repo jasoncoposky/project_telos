@@ -1372,19 +1372,19 @@ void test_typecheck_duplicate_symbols() {
         CHECK(res.diagnostics[0].json_path == "$.functions[1].name");
     }
 
-    // 4. Module version, empty module_name, unsupported Milestone 3+ type, invalid effect bits, void/dup params
+    // 4. Module version (99), empty module_name, undeclared/invalid compound types, invalid effect bits, void/dup params
     {
         TelosModule mod;
-        mod.ir_version = 3;
+        mod.ir_version = 99;
         mod.module_name = "";
         ExternFuncDecl ext;
         ext.id = "extern:bad";
         ext.c_name = "bad";
         ext.params = {
             ParamDecl{"p", TelosType{TypeKind::Void}},
-            ParamDecl{"p", TelosType{TypeKind::Struct}},
+            ParamDecl{"p", TelosType::make_struct("UndeclaredStruct")},
         };
-        ext.ret_type = TelosType{TypeKind::Handle};
+        ext.ret_type = TelosType::make_handle("");
         ext.effects = 0x8000u;
         mod.externs.push_back(std::move(ext));
 
@@ -1392,20 +1392,23 @@ void test_typecheck_duplicate_symbols() {
         CHECK(!res.ok);
         bool has_ver = false;
         bool has_mod_name = false;
-        bool has_unsupported = false;
+        bool has_unknown_type = false;
+        bool has_invalid_type = false;
         bool has_invalid_eff = false;
         bool has_dup_param = false;
         for (const auto& d : res.diagnostics) {
             CHECK(d.stage == SynthStage::Validate);
             if (d.json_path == "$.ir_version") has_ver = true;
             if (d.json_path == "$.module_name") has_mod_name = true;
-            if (d.code == "UnsupportedType") has_unsupported = true;
+            if (d.code == "UnknownType") has_unknown_type = true;
+            if (d.code == "InvalidType") has_invalid_type = true;
             if (d.json_path == "$.externs[0].effects") has_invalid_eff = true;
             if (d.json_path == "$.externs[0].params[1].name") has_dup_param = true;
         }
         CHECK(has_ver);
         CHECK(has_mod_name);
-        CHECK(has_unsupported);
+        CHECK(has_unknown_type);
+        CHECK(has_invalid_type);
         CHECK(has_invalid_eff);
         CHECK(has_dup_param);
     }
@@ -2021,17 +2024,17 @@ void test_v2_while_extern_contracts_and_tests_bijection() {
         check_bijection(deep_while);
     }
 
-    // 5. Invalid ir_version (0, 3) & duplicate (ir_version ...) rejected
+    // 5. Invalid ir_version (0, 4) & duplicate (ir_version ...) rejected
     {
-        const auto rj = decode_json(R"({"ir_version":3,"module_name":"bad","externs":[],"functions":[]})");
+        const auto rj = decode_json(R"({"ir_version":4,"module_name":"bad","externs":[],"functions":[]})");
         CHECK(!rj.ok);
         CHECK(!rj.diagnostics.empty());
         CHECK(rj.diagnostics[0].code == "UnsupportedIrVersion");
 
-        const auto rs3 = decode_sexpr(R"lisp((module "bad" (ir_version 3)))lisp");
-        CHECK(!rs3.ok);
-        CHECK(!rs3.diagnostics.empty());
-        CHECK(rs3.diagnostics[0].code == "UnsupportedIrVersion");
+        const auto rs4 = decode_sexpr(R"lisp((module "bad" (ir_version 4)))lisp");
+        CHECK(!rs4.ok);
+        CHECK(!rs4.diagnostics.empty());
+        CHECK(rs4.diagnostics[0].code == "UnsupportedIrVersion");
 
         const auto rs_dup = decode_sexpr(R"lisp((module "bad" (ir_version 2) (ir_version 2)))lisp");
         CHECK(!rs_dup.ok);
@@ -2408,6 +2411,258 @@ void test_typecheck_while_and_tests() {
     }
 }
 
+void test_v3_tri_format_bijection_and_type_depth_limit() {
+    using namespace telos;
+    using dendron::synth::SynthStage;
+
+    // 1. Rich v0.3 module exercising every v3 type, decl, role, expr, and stmt
+    TelosModule v3;
+    v3.ir_version = 3;
+    v3.module_name = "v3_full_bijection";
+
+    v3.structs.push_back(StructDecl{
+        "Point",
+        {
+            FieldDecl{"x", TelosType{TypeKind::I32}},
+            FieldDecl{"y", TelosType{TypeKind::I32}},
+        },
+    });
+    v3.structs.push_back(StructDecl{
+        "Buf",
+        {
+            FieldDecl{"data", TelosType::make_slice(TelosType{TypeKind::I32})},
+            FieldDecl{"tag", TelosType::make_handle("File")},
+        },
+    });
+    v3.enums.push_back(EnumDecl{
+        "Status",
+        {
+            VariantDecl{"Ok", std::nullopt},
+            VariantDecl{"Fail", TelosType{TypeKind::I32}},
+        },
+    });
+
+    ExternFuncDecl ext_src;
+    ext_src.id = "extern:read_untrusted";
+    ext_src.c_name = "read_untrusted";
+    ext_src.ret_type = TelosType::make_handle("File");
+    ext_src.effects = EffectBits::Ffi | EffectBits::Io;
+    ext_src.taint_role = TaintRole::Source;
+    ext_src.typestate_op = TypestateOp::Open;
+    v3.externs.push_back(std::move(ext_src));
+
+    ExternFuncDecl ext_sink;
+    ext_sink.id = "extern:close_file";
+    ext_sink.c_name = "close_file";
+    ext_sink.params = {ParamDecl{"f", TelosType::make_handle("File")}};
+    ext_sink.ret_type = TelosType{TypeKind::Void};
+    ext_sink.effects = EffectBits::Ffi | EffectBits::Io;
+    ext_sink.taint_role = TaintRole::Sink;
+    ext_sink.typestate_op = TypestateOp::Close;
+    v3.externs.push_back(std::move(ext_sink));
+
+    ExternFuncDecl ext_san;
+    ext_san.id = "extern:sanitize";
+    ext_san.c_name = "sanitize";
+    ext_san.params = {ParamDecl{"p", TelosType::make_ref(TelosType::make_struct("Point"))},
+                      ParamDecl{"q", TelosType::make_mut_ref(TelosType::make_struct("Point"))}};
+    ext_san.ret_type = TelosType::make_own(TelosType::make_struct("Point"));
+    ext_san.effects = EffectBits::Ffi | EffectBits::WriteMem;
+    ext_san.taint_role = TaintRole::Sanitizer;
+    ext_san.typestate_op = TypestateOp::Use;
+    v3.externs.push_back(std::move(ext_san));
+
+    FuncDecl fn;
+    fn.id = "fn:demo_v3";
+    fn.name = "demo_v3";
+    fn.export_c = true;
+    fn.params = {
+        ParamDecl{"s", TelosType::make_slice(TelosType{TypeKind::I32})},
+        ParamDecl{"r", TelosType::make_mut_ref(TelosType{TypeKind::I32})},
+    };
+    fn.ret_type = TelosType::make_result(TelosType{TypeKind::I32}, TelosType{TypeKind::I32});
+    fn.effects = EffectBits::Ffi | EffectBits::Io | EffectBits::WriteMem;
+    fn.taint_role = TaintRole::Sanitizer;
+    fn.typestate_op = TypestateOp::Use;
+
+    fn.body.push_back(Stmt::Let{
+        "p",
+        TelosType::make_struct("Point"),
+        Expr::make_struct_init("Point", {Expr::make_i32(1), Expr::make_i32(2)}),
+    });
+    fn.body.push_back(Stmt::make_field_set("p", "x", Expr::make_i32(10)));
+    fn.body.push_back(Stmt::make_deref_assign(
+        "r", Expr::make_binary(BinaryOp::Add, Expr::make_deref(Expr::make_var("r")), Expr::make_i32(1))));
+    fn.body.push_back(Stmt::Let{
+        "st",
+        TelosType::make_enum("Status"),
+        Expr::make_enum_init("Status", "Fail", Expr::make_i32(7)),
+    });
+    fn.body.push_back(Stmt::Let{
+        "st_ok",
+        TelosType::make_enum("Status"),
+        Expr::make_enum_init("Status", "Ok", std::nullopt),
+    });
+    fn.body.push_back(Stmt::Let{
+        "n",
+        TelosType{TypeKind::I64},
+        Expr::make_slice_len(Expr::make_var("s")),
+    });
+    fn.body.push_back(Stmt::Let{
+        "v0",
+        TelosType{TypeKind::I32},
+        Expr::make_slice_index(Expr::make_var("s"), Expr::make_i64(0)),
+    });
+    fn.body.push_back(Stmt::Let{
+        "p2",
+        TelosType::make_struct("Point"),
+        Expr::make_struct_init("Point", {Expr::make_i32(3), Expr::make_i32(4)}),
+    });
+    fn.body.push_back(Stmt::ExprStmt{
+        Expr::make_call("extern:sanitize", {Expr::make_borrow("p"), Expr::make_borrow_mut("p2")}),
+    });
+    fn.body.push_back(Stmt::make_match(
+        Expr::make_var("st"),
+        {
+            MatchArm{
+                "Ok",
+                std::nullopt,
+                {Stmt::Return{Expr::make_ok(
+                    TelosType{TypeKind::I32},
+                    TelosType{TypeKind::I32},
+                    Expr::make_binary(
+                        BinaryOp::Add,
+                        Expr::make_field_get(Expr::make_var("p"), "x"),
+                        Expr::make_var("v0")))}},
+            },
+            MatchArm{
+                "Fail",
+                "code",
+                {Stmt::Return{Expr::make_err(
+                    TelosType{TypeKind::I32},
+                    TelosType{TypeKind::I32},
+                    Expr::make_var("code"))}},
+            },
+        }));
+    v3.functions.push_back(std::move(fn));
+
+    CHECK(uses_v3_features(v3));
+    CHECK(!uses_v3_features(make_hello_world_module()));
+
+    // Type-check passes
+    const auto tc = TelosTypeChecker{}.check(v3);
+    CHECK(tc.ok);
+    CHECK(tc.diagnostics.empty());
+
+    // JSON round-trip
+    const std::string j = encode_json(v3);
+    const auto dj = decode_json(j);
+    CHECK(dj.ok);
+    CHECK(dj.diagnostics.empty());
+    CHECK(dj.value == v3);
+    CHECK(encode_json(dj.value) == j);
+
+    // Direct Lite3 round-trip
+    const auto l3 = encode_lite3(v3);
+    CHECK(l3.ok);
+    CHECK(l3.diagnostics.empty());
+    const auto dl3 = decode_lite3(l3.value);
+    CHECK(dl3.ok);
+    CHECK(dl3.diagnostics.empty());
+    CHECK(dl3.value == v3);
+
+    // Canonical S-expr round-trip
+    const std::string sx = encode_sexpr(v3);
+    CHECK(sx.find("(struct \"Point\"") != std::string::npos);
+    CHECK(sx.find("(enum \"Status\"") != std::string::npos);
+    CHECK(sx.find("(taint source)") != std::string::npos);
+    CHECK(sx.find("(typestate open)") != std::string::npos);
+    CHECK(sx.find("(slice_len ") != std::string::npos);
+    CHECK(sx.find("(slice_index ") != std::string::npos);
+    CHECK(sx.find("(field_set ") != std::string::npos);
+    CHECK(sx.find("(deref_set ") != std::string::npos);
+    CHECK(sx.find("(match ") != std::string::npos);
+    CHECK(sx.find("(ir_version") == std::string::npos);  // inferred as 3!
+    const auto dsx = decode_sexpr(sx);
+    CHECK(dsx.ok);
+    CHECK(dsx.diagnostics.empty());
+    CHECK(dsx.value == v3);
+    CHECK(encode_sexpr(dsx.value) == sx);
+
+    // 2. Type nesting depth > kMaxTypeDepth rejected across JSON, Lite3, and S-expr
+    {
+        TelosType deep_t{TypeKind::I32};
+        for (uint32_t i = 0; i <= kMaxTypeDepth + 1; ++i) {
+            deep_t = TelosType::make_own(std::move(deep_t));
+        }
+        TelosModule mod;
+        mod.ir_version = 3;
+        mod.module_name = "deep_type";
+        FuncDecl f;
+        f.id = "fn:dt";
+        f.name = "dt";
+        f.params = {ParamDecl{"x", deep_t}};
+        f.ret_type = TelosType{TypeKind::Void};
+        f.body.push_back(Stmt::Return{std::nullopt});
+        mod.functions.push_back(std::move(f));
+
+        // JSON decode rejects depth > kMaxTypeDepth
+        const auto dj_deep = decode_json(encode_json(mod));
+        CHECK(!dj_deep.ok);
+        CHECK(!dj_deep.diagnostics.empty());
+        CHECK(dj_deep.diagnostics[0].stage == SynthStage::Decode);
+        CHECK(dj_deep.diagnostics[0].code == "DepthLimitExceeded");
+
+        // S-expr decode rejects depth > kMaxTypeDepth
+        const auto dsx_deep = decode_sexpr(encode_sexpr(mod));
+        CHECK(!dsx_deep.ok);
+        CHECK(!dsx_deep.diagnostics.empty());
+        CHECK(dsx_deep.diagnostics[0].stage == SynthStage::Decode);
+        CHECK(dsx_deep.diagnostics[0].code == "DepthLimitExceeded");
+
+        // Lite3 encode rejects depth > kMaxTypeDepth
+        const auto el3_deep = encode_lite3(mod);
+        CHECK(!el3_deep.ok);
+        CHECK(!el3_deep.diagnostics.empty());
+        CHECK(el3_deep.diagnostics[0].code == "DepthLimitExceeded");
+
+        // Hand-crafted Lite3 buffer with type depth > kMaxTypeDepth rejected by decode_lite3
+        lite3cpp::Buffer raw(4096);
+        raw.init_object();
+        raw.set_i64(0, lite3cpp::HashedKey("ir_version"), 3);
+        raw.set_str(0, lite3cpp::HashedKey("module_name"), "deep_l3_type");
+        raw.set_arr(0, lite3cpp::HashedKey("externs"));
+        const size_t fns = raw.set_arr(0, lite3cpp::HashedKey("functions"));
+        const size_t f0 = raw.arr_append_obj(fns);
+        raw.set_str(f0, lite3cpp::HashedKey("id"), "fn:dt");
+        raw.set_str(f0, lite3cpp::HashedKey("name"), "dt");
+        raw.set_arr(f0, lite3cpp::HashedKey("params"));
+        size_t t_ofs = raw.set_obj(f0, lite3cpp::HashedKey("ret_type"));
+        for (uint32_t i = 0; i <= kMaxTypeDepth + 1; ++i) {
+            raw.set_str(t_ofs, lite3cpp::HashedKey("kind"), "own");
+            t_ofs = raw.set_obj(t_ofs, lite3cpp::HashedKey("elem"));
+        }
+        raw.set_str(t_ofs, lite3cpp::HashedKey("kind"), "handle");
+        raw.set_str(t_ofs, lite3cpp::HashedKey("name"), "Leaf");
+        raw.set_arr(f0, lite3cpp::HashedKey("body"));
+
+        const auto dl3_deep = decode_lite3(raw);
+        CHECK(!dl3_deep.ok);
+        CHECK(!dl3_deep.diagnostics.empty());
+        CHECK(dl3_deep.diagnostics[0].stage == SynthStage::Decode);
+        CHECK(dl3_deep.diagnostics[0].code == "DepthLimitExceeded");
+    }
+
+    // 3. v3 grammar spec documents new constructs
+    {
+        const std::string g = sexpr_grammar_spec();
+        CHECK(g.find("(struct") != std::string::npos);
+        CHECK(g.find("(enum") != std::string::npos);
+        CHECK(g.find("(match") != std::string::npos);
+        CHECK(g.find("kMaxTypeDepth") != std::string::npos);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2435,6 +2690,7 @@ int main() {
     test_v2_while_extern_contracts_and_tests_bijection();
     test_v2_patch_tests_json_roundtrip();
     test_typecheck_while_and_tests();
+    test_v3_tri_format_bijection_and_type_depth_limit();
 
     std::cout << "test_telos_ir: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

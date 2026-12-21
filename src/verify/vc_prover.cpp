@@ -986,6 +986,9 @@ private:
                     }
 
                     return ret_sym;
+                } else {
+                    (void)node;
+                    return SymVal{TelosType{TypeKind::Void}, std::nullopt};
                 }
             },
             expr.node);
@@ -1142,6 +1145,9 @@ private:
                     return false;
                 } else if constexpr (std::is_same_v<T, Stmt::While>) {
                     return exec_while(node, stmt_path, env, pc, extra_pc);
+                } else {
+                    (void)node;
+                    return false;
                 }
             },
             stmt.node);

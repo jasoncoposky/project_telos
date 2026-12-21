@@ -312,6 +312,9 @@ public:
                     }
 
                     return ret_sym;
+                } else {
+                    (void)node;
+                    return SymVal{TelosType{TypeKind::Void}, std::nullopt};
                 }
             },
             expr.node);

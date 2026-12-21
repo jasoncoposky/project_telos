@@ -33,6 +33,7 @@ add_library(telos_ir STATIC
     src/ir/codec_lite3.cpp
     src/ir/codec_sexpr.cpp
     src/ir/typecheck.cpp
+    src/ir/borrow_check.cpp
 )
 target_include_directories(telos_ir PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -50,6 +51,11 @@ add_executable(test_telos_ir tests/test_telos_ir.cpp)
 target_link_libraries(test_telos_ir PRIVATE telos_ir)
 target_compile_options(test_telos_ir PRIVATE -Wall -Wextra)
 add_test(NAME test_telos_ir COMMAND test_telos_ir)
+
+add_executable(test_telos_borrow tests/test_telos_borrow.cpp)
+target_link_libraries(test_telos_borrow PRIVATE telos_verify)
+target_compile_options(test_telos_borrow PRIVATE -Wall -Wextra)
+add_test(NAME test_telos_borrow COMMAND test_telos_borrow)
 
 add_library(telos_verify STATIC
     src/verify/graph_lower.cpp
