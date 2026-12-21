@@ -26,7 +26,7 @@ inline constexpr size_t kMaxMcpLineBytes = 1048576;  // 1 MiB
 inline constexpr size_t kMaxMcpJsonNestingDepth =
     static_cast<size_t>(telos::kMaxIrDepth) * 4 + 64;
 inline constexpr size_t kMaxKeyFileBytes = 65536;
-inline constexpr const char* kTelosVersion = "0.1.0";
+inline constexpr const char* kTelosVersion = "0.2.0";
 
 bool check_mcp_json_nesting(std::string_view line, size_t max_depth) noexcept;
 int64_t current_time_ms();
@@ -79,6 +79,9 @@ OrderedJson diagnostics_to_json(const std::vector<dendron::synth::RepairDiagnost
 OrderedJson report_to_json(const telos::TelosVerificationReport& r);
 OrderedJson certificate_to_json(const dendron::synth::VerificationCertificate& cert);
 OrderedJson blast_radius_to_json(const telos::PatchBlastRadius& br);
+OrderedJson coverage_to_json(const telos::PathCoverageReport& cov);
+OrderedJson test_suite_result_to_json(const telos::TestSuiteRunResult& res);
+OrderedJson test_decls_to_json(const std::vector<telos::TestDecl>& tests);
 
 struct LoadedVerifiedModule {
     bool ok = false;
@@ -102,5 +105,27 @@ struct CapturedJitResult {
 CapturedJitResult run_jit_capturing_stdout(const telos::VerifiedTelosModule& verified,
                                            std::string_view fn_name,
                                            const telos::CodegenOptions& opts);
+
+struct CapturedTestSuiteResult {
+    telos::TestSuiteRunResult run;
+    std::string captured_stdout;
+    bool capture_ok = true;
+    std::string capture_error;
+};
+
+CapturedTestSuiteResult run_tests_jit_capturing_stdout(const telos::VerifiedTelosModule& verified,
+                                                       const telos::CodegenOptions& opts);
+
+struct CapturedTestSynthResult {
+    telos::TestSynthesisResult synth;
+    std::string captured_stdout;
+    bool capture_ok = true;
+    std::string capture_error;
+};
+
+CapturedTestSynthResult synthesize_tests_jit_capturing_stdout(
+    const telos::VerifiedTelosModule& verified,
+    std::string_view fn_filter,
+    const telos::CodegenOptions& opts);
 
 }  // namespace telos::cli

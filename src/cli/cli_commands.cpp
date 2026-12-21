@@ -30,6 +30,8 @@ void print_usage(std::ostream& os) {
        << "  telos fmt --input <file|-> --to json|sexpr|lite3 [--out <file>]\n"
        << "  telos verify --input <file|-> [--author <id>] [--key-file <path> | --allow-unkeyed]\n"
        << "               [--key-id <id>] [--out <bundle.l3b>]\n"
+       << "               [--require-path-complete] [--strict-overflow-all]\n"
+       << "               [--no-strict-tautological-ensures]\n"
        << "               [--no-strict-dead-branches] [--no-strict-dead-code]\n"
        << "  telos patch --base <file> --patch <file> [--to json|sexpr] [--out <file>]\n"
        << "              [--no-strict-dead-branches] [--no-strict-dead-code]\n"
@@ -38,6 +40,10 @@ void print_usage(std::ostream& os) {
        << "  telos build --input <file|bundle.l3b> [--out <bin>] [--emit-ir <out.ll>]\n"
        << "              [--emit-obj <out.o>] [--emit-header <out.h>] [--target <triple>]\n"
        << "              [-O0|-O2] [--key-file <path> | --allow-unkeyed] [--key-id <id>]\n"
+       << "  telos test --input <file|bundle.l3b> [--require-path-complete] [--strict-overflow-all]\n"
+       << "             [--key-file <path> | --allow-unkeyed] [--key-id <id>] [-O0|-O2]\n"
+       << "  telos synth-tests --input <file> [--fn <symbol_id>] [--out <file>]\n"
+       << "                    [--to sexpr|json] [-O0|-O2]\n"
        << "  telos --stdio [--key-file <path> | --allow-unkeyed] [--key-id <id>]\n";
 }
 
@@ -233,6 +239,12 @@ int cmd_verify(int argc, char** argv) {
                 return 1;
             }
             out_path = argv[++i];
+        } else if (arg == "--require-path-complete") {
+            verify_opts.require_path_complete_tests = true;
+        } else if (arg == "--strict-overflow-all") {
+            verify_opts.verify_all_functions_overflow = true;
+        } else if (arg == "--no-strict-tautological-ensures") {
+            verify_opts.strict_tautological_ensures = false;
         } else if (arg == "--no-strict-dead-branches") {
             verify_opts.strict_dead_branches = false;
         } else if (arg == "--no-strict-dead-code") {
@@ -692,6 +704,243 @@ int cmd_build(int argc, char** argv) {
         }
     }
 
+    return 0;
+}
+
+// ============================================================================
+// Subcommand 7: telos test
+// ============================================================================
+
+int cmd_test(int argc, char** argv) {
+    std::string input;
+    SealerConfig sealer_cfg;
+    telos::CodegenOptions codegen_opts;
+    telos::TelosVerifyOptions verify_opts;
+    bool require_path_complete = false;
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--input" || arg == "-i") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --input requires a file path\n";
+                return 1;
+            }
+            input = argv[++i];
+        } else if (arg == "--require-path-complete") {
+            require_path_complete = true;
+            verify_opts.require_path_complete_tests = true;
+        } else if (arg == "--strict-overflow-all") {
+            verify_opts.verify_all_functions_overflow = true;
+        } else if (arg == "--no-strict-tautological-ensures") {
+            verify_opts.strict_tautological_ensures = false;
+        } else if (arg == "--no-strict-dead-branches") {
+            verify_opts.strict_dead_branches = false;
+        } else if (arg == "--no-strict-dead-code") {
+            verify_opts.strict_dead_code = false;
+        } else if (arg == "--key-file") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --key-file requires a path\n";
+                return 1;
+            }
+            sealer_cfg.key_file = argv[++i];
+        } else if (arg == "--key-id") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --key-id requires a string\n";
+                return 1;
+            }
+            sealer_cfg.key_id = argv[++i];
+        } else if (arg == "--allow-unkeyed") {
+            sealer_cfg.allow_unkeyed = true;
+        } else if (arg == "-O0") {
+            codegen_opts.opt_level = telos::OptLevel::O0;
+        } else if (arg == "-O2") {
+            codegen_opts.opt_level = telos::OptLevel::O2;
+        } else {
+            std::cerr << "Error: unknown argument '" << arg << "' for 'test'\n";
+            return 1;
+        }
+    }
+
+    if (input.empty()) {
+        std::cerr << "Error: 'telos test' requires --input <file|bundle.l3b>\n";
+        return 1;
+    }
+
+    const LoadedVerifiedModule loaded = load_and_verify_input(input, sealer_cfg, verify_opts);
+    if (!loaded.ok) {
+        if (loaded.exit_code == 2) {
+            OrderedJson out = OrderedJson::object();
+            out["ok"] = false;
+            out["diagnostics"] = diagnostics_to_json(loaded.diagnostics);
+            std::cout << out.dump(2) << "\n";
+            return 2;
+        }
+        std::cerr << "Error: " << loaded.error << "\n";
+        return 1;
+    }
+
+    const CapturedTestSuiteResult cap =
+        run_tests_jit_capturing_stdout(*loaded.verified, codegen_opts);
+    if (!cap.capture_ok) {
+        std::cerr << "Error: Failed to capture JIT stdout: " << cap.capture_error << "\n";
+        return 1;
+    }
+    if (!cap.run.error.empty()) {
+        std::cerr << "Error: JIT test execution failed: " << cap.run.error << "\n";
+        return 1;
+    }
+
+    const bool overall_ok =
+        cap.run.ok && (!require_path_complete || cap.run.coverage.uncovered_paths.empty());
+
+    OrderedJson out = test_suite_result_to_json(cap.run);
+    out["ok"] = overall_ok;
+    out["report"] = report_to_json(loaded.verified->report());
+    out["diagnostics"] = OrderedJson::array();
+    std::cout << out.dump(2) << "\n";
+    return overall_ok ? 0 : 2;
+}
+
+// ============================================================================
+// Subcommand 8: telos synth-tests
+// ============================================================================
+
+int cmd_synth_tests(int argc, char** argv) {
+    std::string input;
+    std::string fn_filter;
+    std::optional<std::string> out_path;
+    std::optional<std::string> to_format;
+    telos::CodegenOptions codegen_opts;
+    telos::TelosVerifyOptions verify_opts;
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--input" || arg == "-i") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --input requires a file path\n";
+                return 1;
+            }
+            input = argv[++i];
+        } else if (arg == "--fn") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --fn requires a function symbol id\n";
+                return 1;
+            }
+            fn_filter = argv[++i];
+        } else if (arg == "--out" || arg == "-o") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --out requires a file path\n";
+                return 1;
+            }
+            out_path = argv[++i];
+        } else if (arg == "--to") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --to requires sexpr|json\n";
+                return 1;
+            }
+            to_format = argv[++i];
+        } else if (arg == "-O0") {
+            codegen_opts.opt_level = telos::OptLevel::O0;
+        } else if (arg == "-O2") {
+            codegen_opts.opt_level = telos::OptLevel::O2;
+        } else if (arg == "--strict-overflow-all") {
+            verify_opts.verify_all_functions_overflow = true;
+        } else if (arg == "--no-strict-tautological-ensures") {
+            verify_opts.strict_tautological_ensures = false;
+        } else if (arg == "--no-strict-dead-branches") {
+            verify_opts.strict_dead_branches = false;
+        } else if (arg == "--no-strict-dead-code") {
+            verify_opts.strict_dead_code = false;
+        } else {
+            std::cerr << "Error: unknown argument '" << arg << "' for 'synth-tests'\n";
+            return 1;
+        }
+    }
+
+    if (input.empty()) {
+        std::cerr << "Error: 'telos synth-tests' requires --input <file>\n";
+        return 1;
+    }
+    if (to_format.has_value() && *to_format != "sexpr" && *to_format != "json") {
+        std::cerr << "Error: invalid --to format '" << *to_format
+                  << "' (expected 'sexpr' or 'json')\n";
+        return 1;
+    }
+
+    const ReadResult rr = read_file_bounded(input, telos::kMaxWireBytes);
+    if (!rr.ok) {
+        std::cerr << "Error: " << rr.error << "\n";
+        return 1;
+    }
+
+    const std::string_view text(reinterpret_cast<const char*>(rr.bytes.data()), rr.bytes.size());
+    const auto dec = telos::decode_telos_auto(text);
+    if (!dec.ok) {
+        OrderedJson out = OrderedJson::object();
+        out["ok"] = false;
+        out["diagnostics"] = diagnostics_to_json(dec.diagnostics);
+        std::cout << out.dump(2) << "\n";
+        return 2;
+    }
+
+    const auto ver = telos::TelosVerifier::verify(dec.value, verify_opts);
+    if (!ver.ok || !ver.verified.has_value()) {
+        OrderedJson out = OrderedJson::object();
+        out["ok"] = false;
+        out["diagnostics"] = diagnostics_to_json(ver.diagnostics);
+        std::cout << out.dump(2) << "\n";
+        return 2;
+    }
+
+    const CapturedTestSynthResult cap =
+        synthesize_tests_jit_capturing_stdout(*ver.verified, fn_filter, codegen_opts);
+    if (!cap.capture_ok) {
+        std::cerr << "Error: Failed to capture JIT stdout: " << cap.capture_error << "\n";
+        return 1;
+    }
+    if (!cap.synth.ok) {
+        std::cerr << "Error: Test synthesis failed: " << cap.synth.error << "\n";
+        return 1;
+    }
+
+    telos::TelosPatch patch;
+    patch.upsert_tests = cap.synth.synthesized_tests;
+    telos::TelosVerifyOptions post_opts = verify_opts;
+    post_opts.require_path_complete_tests = fn_filter.empty();
+
+    const telos::PatchOutcome patched =
+        telos::TelosVerifier::apply_and_verify_patch(dec.value, patch, post_opts);
+    if (!patched.ok || !patched.verified.has_value()) {
+        OrderedJson out = OrderedJson::object();
+        out["ok"] = false;
+        out["diagnostics"] = diagnostics_to_json(patched.diagnostics);
+        std::cout << out.dump(2) << "\n";
+        return 2;
+    }
+
+    const std::string chosen_fmt =
+        to_format.value_or(looks_like_sexpr_text(text) ? "sexpr" : "json");
+    const std::string encoded = (chosen_fmt == "sexpr")
+                                    ? telos::encode_sexpr(patched.verified->module())
+                                    : telos::encode_json(patched.verified->module());
+
+    if (out_path.has_value()) {
+        std::string err;
+        if (!write_file_text(*out_path, encoded, err)) {
+            std::cerr << "Error: " << err << "\n";
+            return 1;
+        }
+    }
+
+    OrderedJson out = OrderedJson::object();
+    out["ok"] = true;
+    out["synthesized_count"] = cap.synth.synthesized_tests.size();
+    out["before_coverage"] = coverage_to_json(cap.synth.before_coverage);
+    out["after_coverage"] = coverage_to_json(cap.synth.after_coverage);
+    out["coverage"] = coverage_to_json(cap.synth.after_coverage);
+    out["tests"] = test_decls_to_json(cap.synth.synthesized_tests);
+    out["module"] = encoded;
+    std::cout << out.dump(2) << "\n";
     return 0;
 }
 

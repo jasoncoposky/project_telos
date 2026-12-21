@@ -14,6 +14,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <thread>
 #include <unistd.h>
 #include <utility>
@@ -351,6 +352,12 @@ OrderedJson report_to_json(const telos::TelosVerificationReport& r) {
     obj["unreferenced_internal_symbols"] = r.unreferenced_internal_symbols;
     obj["checked_branches"] = r.checked_branches;
     obj["dead_symbol_names"] = r.dead_symbol_names;
+    obj["vc_checks_passed"] = r.vc_checks_passed;
+    obj["vc_checks_failed"] = r.vc_checks_failed;
+    obj["loops_proved"] = r.loops_proved;
+    obj["tests_audited"] = r.tests_audited;
+    obj["feasible_paths"] = r.feasible_paths;
+    obj["covered_paths"] = r.covered_paths;
     return obj;
 }
 
@@ -384,6 +391,60 @@ OrderedJson blast_radius_to_json(const telos::PatchBlastRadius& br) {
     obj["forward_slice_nodes"] = br.forward_slice_nodes;
     obj["backward_slice_nodes"] = br.backward_slice_nodes;
     return obj;
+}
+
+OrderedJson coverage_to_json(const telos::PathCoverageReport& cov) {
+    OrderedJson obj = OrderedJson::object();
+    obj["total_feasible_paths"] = cov.total_feasible_paths;
+    obj["covered_paths"] = cov.covered_paths;
+    obj["coverage_pct"] = cov.coverage_pct;
+    OrderedJson uncovered = OrderedJson::array();
+    for (const auto& u : cov.uncovered_paths) {
+        OrderedJson item = OrderedJson::object();
+        item["path_id"] = u.path_id;
+        item["function_id"] = u.function_id;
+        item["witness_json"] = u.witness_json;
+        uncovered.push_back(std::move(item));
+    }
+    obj["uncovered_paths"] = std::move(uncovered);
+    return obj;
+}
+
+OrderedJson test_suite_result_to_json(const telos::TestSuiteRunResult& res) {
+    OrderedJson obj = OrderedJson::object();
+    obj["ok"] = res.ok;
+    obj["total_tests"] = res.results.size();
+    obj["passed_tests"] = res.passed_tests;
+    obj["failed_tests"] = res.failed_tests;
+    obj["coverage"] = coverage_to_json(res.coverage);
+    OrderedJson results = OrderedJson::array();
+    for (const auto& r : res.results) {
+        OrderedJson item = OrderedJson::object();
+        item["test_id"] = r.test_id;
+        item["target_fn_id"] = r.target_fn_id;
+        item["passed"] = r.passed;
+        item["expected"] = r.expected_str;
+        item["actual"] = r.actual_str;
+        item["error"] = r.error;
+        results.push_back(std::move(item));
+    }
+    obj["results"] = std::move(results);
+    obj["error"] = res.error;
+    return obj;
+}
+
+OrderedJson test_decls_to_json(const std::vector<telos::TestDecl>& tests) {
+    if (tests.empty()) {
+        return OrderedJson::array();
+    }
+    telos::TelosPatch patch;
+    patch.upsert_tests = tests;
+    auto parsed = OrderedJson::parse(telos::encode_patch_json(patch), nullptr, false);
+    if (parsed.is_discarded() || !parsed.is_object() || !parsed.contains("upsert_tests") ||
+        !parsed["upsert_tests"].is_array()) {
+        return OrderedJson::array();
+    }
+    return std::move(parsed["upsert_tests"]);
 }
 
 // ============================================================================
@@ -479,30 +540,31 @@ LoadedVerifiedModule load_and_verify_input(const std::string& input_path,
 }
 
 // ============================================================================
-// Captured-Stdout ORC JIT Runner (Safe for MCP --stdio!)
+// Captured-Stdout ORC JIT Runners (Safe for MCP --stdio!)
 // ============================================================================
 
-CapturedJitResult run_jit_capturing_stdout(const telos::VerifiedTelosModule& verified,
-                                           std::string_view fn_name,
-                                           const telos::CodegenOptions& opts) {
-    CapturedJitResult res;
+namespace {
+
+bool capture_stdout_during(const std::function<void()>& fn,
+                           std::string& captured_stdout,
+                           std::string& capture_err) {
+    captured_stdout.clear();
+    capture_err.clear();
 
     std::fflush(stdout);
 
     int cap_pipe[2] = {-1, -1};
     if (pipe(cap_pipe) != 0) {
-        res.capture_ok = false;
-        res.capture_error = std::string("pipe() failed: ") + std::strerror(errno);
-        return res;
+        capture_err = std::string("pipe() failed: ") + std::strerror(errno);
+        return false;
     }
 
     const int saved_stdout = dup(STDOUT_FILENO);
     if (saved_stdout < 0) {
         close(cap_pipe[0]);
         close(cap_pipe[1]);
-        res.capture_ok = false;
-        res.capture_error = std::string("dup(STDOUT_FILENO) failed: ") + std::strerror(errno);
-        return res;
+        capture_err = std::string("dup(STDOUT_FILENO) failed: ") + std::strerror(errno);
+        return false;
     }
 
     int dup_rc = -1;
@@ -513,9 +575,8 @@ CapturedJitResult run_jit_capturing_stdout(const telos::VerifiedTelosModule& ver
         close(saved_stdout);
         close(cap_pipe[0]);
         close(cap_pipe[1]);
-        res.capture_ok = false;
-        res.capture_error = std::string("dup2() failed: ") + std::strerror(errno);
-        return res;
+        capture_err = std::string("dup2() failed: ") + std::strerror(errno);
+        return false;
     }
     close(cap_pipe[1]);
 
@@ -567,10 +628,47 @@ CapturedJitResult run_jit_capturing_stdout(const telos::VerifiedTelosModule& ver
         }
     });
 
-    res.jit = telos::TelosLlvmBackend::run_jit(verified, fn_name, opts);
+    fn();
     guard.restore();
 
-    res.captured_stdout = std::move(captured);
+    captured_stdout = std::move(captured);
+    return true;
+}
+
+}  // namespace
+
+CapturedJitResult run_jit_capturing_stdout(const telos::VerifiedTelosModule& verified,
+                                           std::string_view fn_name,
+                                           const telos::CodegenOptions& opts) {
+    CapturedJitResult res;
+    res.capture_ok = capture_stdout_during(
+        [&]() { res.jit = telos::TelosLlvmBackend::run_jit(verified, fn_name, opts); },
+        res.captured_stdout,
+        res.capture_error);
+    return res;
+}
+
+CapturedTestSuiteResult run_tests_jit_capturing_stdout(const telos::VerifiedTelosModule& verified,
+                                                       const telos::CodegenOptions& opts) {
+    CapturedTestSuiteResult res;
+    res.capture_ok = capture_stdout_during(
+        [&]() { res.run = telos::TelosLlvmBackend::run_tests_jit(verified, opts); },
+        res.captured_stdout,
+        res.capture_error);
+    return res;
+}
+
+CapturedTestSynthResult synthesize_tests_jit_capturing_stdout(
+    const telos::VerifiedTelosModule& verified,
+    std::string_view fn_filter,
+    const telos::CodegenOptions& opts) {
+    CapturedTestSynthResult res;
+    res.capture_ok = capture_stdout_during(
+        [&]() {
+            res.synth = telos::TelosLlvmBackend::synthesize_tests_jit(verified, fn_filter, opts);
+        },
+        res.captured_stdout,
+        res.capture_error);
     return res;
 }
 

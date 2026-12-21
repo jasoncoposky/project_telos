@@ -63,6 +63,12 @@ int main(int argc, char** argv) {
     if (cmd == "build") {
         return telos::cli::cmd_build(argc, argv);
     }
+    if (cmd == "test") {
+        return telos::cli::cmd_test(argc, argv);
+    }
+    if (cmd == "synth-tests") {
+        return telos::cli::cmd_synth_tests(argc, argv);
+    }
 
     std::cerr << "Error: unknown subcommand '" << cmd << "'\n";
     telos::cli::print_usage(std::cerr);

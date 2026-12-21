@@ -5,12 +5,14 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <poll.h>
 #include <signal.h>
@@ -834,6 +836,7 @@ void test_mcp_stdio_agent_self_repair_loop() {
             CHECK((*resp)["id"] == 1);
             CHECK((*resp)["result"]["protocolVersion"] == "2024-11-05");
             CHECK((*resp)["result"]["serverInfo"]["name"] == "telos");
+            CHECK((*resp)["result"]["serverInfo"]["version"] == "0.2.0");
             CHECK((*resp)["result"]["capabilities"].contains("tools"));
             CHECK((*resp)["result"]["capabilities"].contains("resources"));
         }
@@ -902,7 +905,7 @@ void test_mcp_stdio_agent_self_repair_loop() {
         }
     }
 
-    // 4d. tools/list — assert all 7 tools present
+    // 4d. tools/list — assert all 9 tools present
     {
         const auto resp = mcp.rpc_call({
             {"jsonrpc", "2.0"},
@@ -912,7 +915,7 @@ void test_mcp_stdio_agent_self_repair_loop() {
         CHECK(resp.has_value());
         if (resp.has_value()) {
             const auto& tools = (*resp)["result"]["tools"];
-            CHECK(tools.is_array() && tools.size() == 7);
+            CHECK(tools.is_array() && tools.size() == 9);
             std::vector<std::string> names;
             for (const auto& t : tools) {
                 names.push_back(t["name"].get<std::string>());
@@ -925,6 +928,8 @@ void test_mcp_stdio_agent_self_repair_loop() {
                      "telos_run_jit",
                      "telos_build_native",
                      "telos_inspect_graph",
+                     "telos_run_tests",
+                     "telos_synth_tests",
                  }) {
                 CHECK(std::find(names.begin(), names.end(), expected) != names.end());
             }
@@ -1328,6 +1333,384 @@ void test_mcp_sealing_policy_and_validation() {
     }
 }
 
+// ============================================================================
+// Test 6: CLI Milestone 2 — Contracts, Loops, telos synth-tests & telos test
+// ============================================================================
+
+const std::string kBuggyAbsSexpr = R"sexpr((module "buggy_abs"
+  (ir_version 2)
+  (fn "fn:abs_i32" (name "abs_i32") (export_c true) (params (x i32)) (ret i32) (effects pure)
+    (ensures (gte (var result) (i32 0)))
+    (body
+      (if (lt (var x) (i32 0))
+        (then
+          (ret (neg (var x))))
+        (else
+          (ret (var x)))))))
+)sexpr";
+
+const std::string kSumToSexpr = R"sexpr((module "sum_to_mod"
+  (ir_version 2)
+  (fn "fn:sum_to" (name "sum_to") (export_c true) (params (n i32)) (ret i32) (effects pure)
+    (requires (and (lte (i32 0) (var n)) (lte (var n) (i32 1000))))
+    (ensures
+      (and
+        (eq (mul (i32 2) (var result)) (mul (var n) (add (var n) (i32 1))))
+        (gte (var result) (i32 0))))
+    (body
+      (let i i32 (i32 0))
+      (let acc i32 (i32 0))
+      (while (lt (var i) (var n))
+        (invariant
+          (and
+            (and (lte (i32 0) (var i)) (lte (var i) (var n)))
+            (and
+              (lte (i32 0) (var acc))
+              (eq (mul (i32 2) (var acc)) (mul (var i) (add (var i) (i32 1)))))))
+        (decreases (sub (var n) (var i)))
+        (body
+          (set i (add (var i) (i32 1)))
+          (set acc (add (var acc) (var i)))))
+      (ret (var acc)))))
+)sexpr";
+
+void test_cli_m2_contracts_loops_test_and_synth() {
+    TempDirGuard tmp("telos_e2e_m2_cli");
+
+    const auto buggy_abs_path = tmp.dir / "buggy_abs.telos";
+    const auto sum_to_path = tmp.dir / "sum_to.telos";
+    const auto sum_to_tested_path = tmp.dir / "sum_to_tested.telos";
+    const auto key_path = tmp.dir / "m2_key.txt";
+    const auto sum_to_bundle = tmp.dir / "sum_to.l3b";
+
+    CHECK(write_text_file(buggy_abs_path, kBuggyAbsSexpr));
+    CHECK(write_text_file(sum_to_path, kSumToSexpr));
+    CHECK(write_text_file(key_path, "telos-m2-e2e-secret-hmac-key-2026\n"));
+
+    // 6a. telos verify on buggy_abs.telos -> exit 2, SignedOverflow witness with -2147483648
+    {
+        const ProcResult r =
+            run_telos({"verify", "--input", buggy_abs_path.string(), "--allow-unkeyed"});
+        CHECK(r.spawned);
+        CHECK(r.exit_code == 2);
+        const auto j = nlohmann::json::parse(r.stdout_data, nullptr, false);
+        CHECK(!j.is_discarded());
+        CHECK(j["ok"] == false);
+        CHECK(j["diagnostics"].is_array());
+
+        bool found_overflow_witness = false;
+        for (const auto& d : j["diagnostics"]) {
+            if (d.contains("code") && d["code"] == "SignedOverflow" &&
+                d.contains("witness_json") && d["witness_json"].is_string()) {
+                const std::string w = d["witness_json"].get<std::string>();
+                if (w.find("-2147483648") != std::string::npos) {
+                    found_overflow_witness = true;
+                }
+            }
+        }
+        CHECK(found_overflow_witness);
+    }
+
+    // 6a-2. telos verify --require-path-complete on untested sum_to.telos -> exit 2
+    {
+        const ProcResult r = run_telos({"verify", "--input", sum_to_path.string(),
+                                        "--require-path-complete", "--allow-unkeyed"});
+        CHECK(r.spawned);
+        CHECK(r.exit_code == 2);
+        const auto j = nlohmann::json::parse(r.stdout_data, nullptr, false);
+        CHECK(!j.is_discarded());
+        CHECK(j["ok"] == false);
+    }
+
+    // 6b. telos synth-tests on sum_to.telos -> exit 0, synthesized_count >= 2, 100% coverage
+    {
+        const ProcResult r = run_telos({"synth-tests", "--input", sum_to_path.string(), "--out",
+                                        sum_to_tested_path.string(), "--to", "sexpr"});
+        if (r.exit_code != 0) {
+            std::cerr << "synth-tests stderr: " << r.stderr_data << "\nstdout: " << r.stdout_data
+                      << "\n";
+        }
+        CHECK(r.spawned);
+        CHECK(r.exit_code == 0);
+        CHECK(std::filesystem::exists(sum_to_tested_path));
+
+        const auto j = nlohmann::json::parse(r.stdout_data, nullptr, false);
+        CHECK(!j.is_discarded());
+        CHECK(j["ok"] == true);
+        CHECK(j["synthesized_count"].get<size_t>() >= 2);
+        CHECK(std::fabs(j["coverage"]["coverage_pct"].get<double>() - 100.0) < 1e-9);
+        CHECK(std::fabs(j["after_coverage"]["coverage_pct"].get<double>() - 100.0) < 1e-9);
+        CHECK(j["tests"].is_array() && j["tests"].size() >= 2);
+
+        const auto dec = telos::decode_sexpr(read_text_file(sum_to_tested_path));
+        CHECK(dec.ok);
+        CHECK(dec.value.tests.size() >= 2);
+    }
+
+    // 6c. telos test on sum_to_tested.telos --require-path-complete -> exit 0, 100% coverage
+    {
+        const ProcResult r = run_telos(
+            {"test", "--input", sum_to_tested_path.string(), "--require-path-complete"});
+        if (r.exit_code != 0) {
+            std::cerr << "telos test stderr: " << r.stderr_data << "\nstdout: " << r.stdout_data
+                      << "\n";
+        }
+        CHECK(r.spawned);
+        CHECK(r.exit_code == 0);
+        const auto j = nlohmann::json::parse(r.stdout_data, nullptr, false);
+        CHECK(!j.is_discarded());
+        CHECK(j["ok"] == true);
+        CHECK(j["passed_tests"].get<size_t>() >= 2);
+        CHECK(j["failed_tests"] == 0);
+        CHECK(j["total_tests"].get<size_t>() >= 2);
+        CHECK(std::fabs(j["coverage"]["coverage_pct"].get<double>() - 100.0) < 1e-9);
+        CHECK(j["report"]["loops_proved"] == 1);
+        CHECK(j["report"]["tests_audited"].get<size_t>() >= 2);
+        CHECK(j["report"]["vc_checks_passed"].get<size_t>() > 0);
+        CHECK(j["report"]["vc_checks_failed"] == 0);
+    }
+
+    // 6d. Seal sum_to_tested.telos -> telos test passes with --key-file (exit 0) and fails closed
+    //     without key (exit 1)
+    {
+        const ProcResult v = run_telos({"verify", "--input", sum_to_tested_path.string(),
+                                        "--require-path-complete", "--key-file", key_path.string(),
+                                        "--out", sum_to_bundle.string()});
+        CHECK(v.spawned);
+        CHECK(v.exit_code == 0);
+        CHECK(std::filesystem::exists(sum_to_bundle));
+
+        const ProcResult t_fail = run_telos({"test", "--input", sum_to_bundle.string()});
+        CHECK(t_fail.spawned);
+        CHECK(t_fail.exit_code == 1);
+
+        const ProcResult t_ok = run_telos({"test", "--input", sum_to_bundle.string(), "--key-file",
+                                           key_path.string(), "--require-path-complete"});
+        CHECK(t_ok.spawned);
+        CHECK(t_ok.exit_code == 0);
+        const auto j = nlohmann::json::parse(t_ok.stdout_data, nullptr, false);
+        CHECK(!j.is_discarded());
+        CHECK(j["ok"] == true);
+        CHECK(j["passed_tests"].get<size_t>() >= 2);
+        CHECK(j["failed_tests"] == 0);
+        CHECK(std::fabs(j["coverage"]["coverage_pct"].get<double>() - 100.0) < 1e-9);
+    }
+}
+
+// ============================================================================
+// Test 7: MCP Milestone 2 — Agent Proof-Repair & Test-Synthesis Loop
+// ============================================================================
+
+void test_mcp_m2_agent_proof_repair_and_test_synthesis_loop() {
+    McpSession mcp;
+    CHECK(mcp.start({"--allow-unkeyed"}));
+
+    // 7a. Agent calls telos_verify on buggy abs_i32 -> ok == false, SignedOverflow witness -2147483648
+    {
+        const auto resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 1},
+            {"method", "tools/call"},
+            {"params",
+             {
+                 {"name", "telos_verify"},
+                 {"arguments", {{"input", kBuggyAbsSexpr}, {"author", "mcp-m2"}}},
+             }},
+        });
+        CHECK(resp.has_value());
+        if (resp.has_value()) {
+            CHECK((*resp)["result"]["isError"] == false);
+            const auto inner = nlohmann::json::parse(
+                (*resp)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+            CHECK(!inner.is_discarded());
+            CHECK(inner["ok"] == false);
+
+            bool found_witness = false;
+            for (const auto& d : inner["diagnostics"]) {
+                if (d["code"] == "SignedOverflow" && d["witness_json"].is_string()) {
+                    const auto w = nlohmann::json::parse(
+                        d["witness_json"].get<std::string>(), nullptr, false);
+                    if (!w.is_discarded() && w.contains("x") &&
+                        w["x"].get<int64_t>() == std::numeric_limits<int32_t>::min()) {
+                        found_witness = true;
+                    }
+                }
+            }
+            CHECK(found_witness);
+        }
+    }
+
+    // 7b. Agent repairs abs_i32 via telos_patch_and_verify adding requires (gt (var x) (i32 -2147483648))
+    std::string repaired_module;
+    {
+        telos::TelosPatch repair_patch;
+        telos::FuncDecl fn;
+        fn.id = "fn:abs_i32";
+        fn.name = "abs_i32";
+        fn.export_c = true;
+        fn.params = {telos::ParamDecl{"x", telos::TelosType{telos::TypeKind::I32}}};
+        fn.ret_type = telos::TelosType{telos::TypeKind::I32};
+        fn.requires_exprs.push_back(telos::Expr::make_binary(
+            telos::BinaryOp::Gt,
+            telos::Expr::make_var("x"),
+            telos::Expr::make_i32(std::numeric_limits<int32_t>::min())));
+        fn.ensures_exprs.push_back(telos::Expr::make_binary(
+            telos::BinaryOp::Gte, telos::Expr::make_var("result"), telos::Expr::make_i32(0)));
+        telos::Stmt::If if_neg;
+        if_neg.cond = telos::Expr::make_binary(
+            telos::BinaryOp::Lt, telos::Expr::make_var("x"), telos::Expr::make_i32(0));
+        if_neg.then_body.push_back(
+            telos::Stmt::Return{telos::Expr::make_unary(telos::UnaryOp::Neg, telos::Expr::make_var("x"))});
+        if_neg.else_body.push_back(telos::Stmt::Return{telos::Expr::make_var("x")});
+        fn.body.push_back(std::move(if_neg));
+        repair_patch.upsert_functions.push_back(std::move(fn));
+
+        const auto patch_obj = nlohmann::json::parse(telos::encode_patch_json(repair_patch));
+        const auto resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 2},
+            {"method", "tools/call"},
+            {"params",
+             {
+                 {"name", "telos_patch_and_verify"},
+                 {"arguments",
+                  {{"base", kBuggyAbsSexpr}, {"patch", patch_obj}, {"output_format", "sexpr"}}},
+             }},
+        });
+        CHECK(resp.has_value());
+        if (resp.has_value()) {
+            CHECK((*resp)["result"]["isError"] == false);
+            const auto inner = nlohmann::json::parse(
+                (*resp)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+            CHECK(!inner.is_discarded());
+            CHECK(inner["ok"] == true);
+            repaired_module = inner["module"].get<std::string>();
+            CHECK(!repaired_module.empty());
+        }
+    }
+
+    // 7c. Agent calls telos_synth_tests on repaired abs_i32 -> ok == true, synthesized_count >= 2, 100% coverage
+    std::string tested_module;
+    {
+        const auto resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 3},
+            {"method", "tools/call"},
+            {"params",
+             {
+                 {"name", "telos_synth_tests"},
+                 {"arguments", {{"input", repaired_module}, {"output_format", "sexpr"}}},
+             }},
+        });
+        CHECK(resp.has_value());
+        if (resp.has_value()) {
+            CHECK((*resp)["result"]["isError"] == false);
+            const auto inner = nlohmann::json::parse(
+                (*resp)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+            CHECK(!inner.is_discarded());
+            CHECK(inner["ok"] == true);
+            CHECK(inner["synthesized_count"].get<size_t>() >= 2);
+            CHECK(std::fabs(inner["after_coverage"]["coverage_pct"].get<double>() - 100.0) < 1e-9);
+            CHECK(inner["tests"].is_array() && inner["tests"].size() >= 2);
+            tested_module = inner["module"].get<std::string>();
+            CHECK(!tested_module.empty());
+        }
+    }
+
+    // 7d. Agent calls telos_run_tests with require_path_complete: true -> ok == true, 100% coverage
+    {
+        const auto resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 4},
+            {"method", "tools/call"},
+            {"params",
+             {
+                 {"name", "telos_run_tests"},
+                 {"arguments",
+                  {{"input", tested_module}, {"require_path_complete", true}, {"opt_level", "O2"}}},
+             }},
+        });
+        CHECK(resp.has_value());
+        if (resp.has_value()) {
+            CHECK((*resp)["id"] == 4);
+            CHECK((*resp)["result"]["isError"] == false);
+            const auto inner = nlohmann::json::parse(
+                (*resp)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+            CHECK(!inner.is_discarded());
+            CHECK(inner["ok"] == true);
+            CHECK(inner["passed_tests"].get<size_t>() >= 2);
+            CHECK(inner["failed_tests"] == 0);
+            CHECK(std::fabs(inner["coverage"]["coverage_pct"].get<double>() - 100.0) < 1e-9);
+            CHECK(inner["report"]["vc_checks_passed"].get<size_t>() > 0);
+        }
+    }
+
+    // 7e. Stdout isolation during telos_run_tests when tested function calls puts() + arg validation
+    {
+        const std::string noisy_test_sexpr = R"sexpr((module "noisy_test"
+  (ir_version 2)
+  (extern "extern:puts" (c_name "puts") (params (s str_z)) (ret i32) (effects ffi io))
+  (fn "fn:noisy" (name "noisy") (export_c true) (params (x i32)) (ret i32) (effects ffi io)
+    (body
+      (expr (call "extern:puts" (str_z "NOISY_STDOUT_LINE")))
+      (ret (var x))))
+  (test "test:noisy_1" (target "fn:noisy") (args (i32 7)) (expect (i32 7))))
+)sexpr";
+
+        const auto resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 5},
+            {"method", "tools/call"},
+            {"params",
+             {
+                 {"name", "telos_run_tests"},
+                 {"arguments", {{"input", noisy_test_sexpr}}},
+             }},
+        });
+        CHECK(resp.has_value());
+        if (resp.has_value()) {
+            CHECK((*resp)["id"] == 5);
+            CHECK((*resp)["result"]["isError"] == false);
+            const auto inner = nlohmann::json::parse(
+                (*resp)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+            CHECK(!inner.is_discarded());
+            CHECK(inner["ok"] == true);
+            CHECK(inner["passed_tests"] == 1);
+            CHECK(inner["stdout"] == "NOISY_STDOUT_LINE\n");
+        }
+
+        // Reject non-boolean require_path_complete in telos_verify cleanly
+        const auto bad_verify = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 6},
+            {"method", "tools/call"},
+            {"params",
+             {
+                 {"name", "telos_verify"},
+                 {"arguments", {{"input", kHelloSexpr}, {"require_path_complete", "yes"}}},
+             }},
+        });
+        CHECK(bad_verify.has_value());
+        if (bad_verify.has_value()) {
+            CHECK((*bad_verify)["result"]["isError"] == true);
+        }
+
+        // Verify JSON-RPC framing stayed 100% intact with ping
+        const auto ping_resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 7},
+            {"method", "ping"},
+        });
+        CHECK(ping_resp.has_value());
+        if (ping_resp.has_value()) {
+            CHECK((*ping_resp)["id"] == 7);
+            CHECK((*ping_resp).contains("result"));
+        }
+    }
+
+    CHECK(mcp.close_session() == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -1339,6 +1722,8 @@ int main() {
     test_cli_patch_run_and_build();
     test_mcp_stdio_agent_self_repair_loop();
     test_mcp_sealing_policy_and_validation();
+    test_cli_m2_contracts_loops_test_and_synth();
+    test_mcp_m2_agent_proof_repair_and_test_synthesis_loop();
 
     std::cout << "test_telos_e2e: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;
