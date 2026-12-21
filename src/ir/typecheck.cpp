@@ -225,7 +225,8 @@ private:
                        const std::string& path,
                        bool allow_void,
                        bool forbid_borrow,
-                       uint32_t depth = 0) {
+                       uint32_t depth = 0,
+                       const char* borrow_err_code = "BorrowInAggregate") {
         if (depth > kMaxTypeDepth) {
             diags_.push_back(make_diag(
                 ErrorCode::DepthLimitExceeded,
@@ -301,7 +302,7 @@ private:
                         "Result type missing ok type", "non-void TelosType", "null"));
                     ok = false;
                 } else {
-                    ok = validate_type(*t.elem, path + ".ok", false, true, depth + 1) && ok;
+                    ok = validate_type(*t.elem, path + ".ok", false, true, depth + 1, "BorrowInAggregate") && ok;
                 }
                 if (!t.err_type) {
                     diags_.push_back(make_diag(
@@ -309,7 +310,7 @@ private:
                         "Result type missing err type", "non-void TelosType", "null"));
                     ok = false;
                 } else {
-                    ok = validate_type(*t.err_type, path + ".err", false, true, depth + 1) && ok;
+                    ok = validate_type(*t.err_type, path + ".err", false, true, depth + 1, "BorrowInAggregate") && ok;
                 }
                 return ok;
             }
@@ -320,7 +321,7 @@ private:
                         "Slice type missing element type", "non-void TelosType", "null"));
                     return false;
                 }
-                return validate_type(*t.elem, path + ".elem", false, true, depth + 1);
+                return validate_type(*t.elem, path + ".elem", false, true, depth + 1, "BorrowInAggregate");
             case TypeKind::Own:
                 if (!t.elem) {
                     diags_.push_back(make_diag(
@@ -328,16 +329,16 @@ private:
                         "Own type missing inner type", "non-void TelosType", "null"));
                     return false;
                 }
-                return validate_type(*t.elem, path + ".elem", false, true, depth + 1);
+                return validate_type(*t.elem, path + ".elem", false, true, depth + 1, "BorrowInAggregate");
             case TypeKind::Ref:
             case TypeKind::MutRef:
                 if (forbid_borrow) {
                     diags_.push_back(make_diag(
                         ErrorCode::DomainValidationFailed,
-                        "BorrowInAggregate",
+                        borrow_err_code,
                         path,
                         "Borrow type '" + type_to_string(t) +
-                            "' cannot be stored inside a struct, enum, result, own, or slice",
+                            "' is not permitted here (borrows are second-class: parameters and call arguments only)",
                         "non-borrow value type",
                         type_to_string(t)));
                     return false;
@@ -348,7 +349,7 @@ private:
                         "Borrow type missing target type", "non-void TelosType", "null"));
                     return false;
                 }
-                return validate_type(*t.elem, path + ".elem", false, false, depth + 1);
+                return validate_type(*t.elem, path + ".elem", false, true, depth + 1, "NestedBorrow");
         }
         return false;
     }
@@ -708,7 +709,18 @@ private:
             }
 
             validate_params(ext.params, path);
-            (void)validate_type(ext.ret_type, path + ".ret_type", /*allow_void=*/true, /*forbid_borrow=*/false);
+            if (ext.ret_type.kind == TypeKind::Ref || ext.ret_type.kind == TypeKind::MutRef) {
+                diags_.push_back(make_diag(
+                    ErrorCode::DomainValidationFailed,
+                    "EscapingBorrow",
+                    path + ".ret_type",
+                    "Extern function '" + ext.c_name + "' cannot return borrowed type '" +
+                        type_to_string(ext.ret_type) + "'",
+                    "owned or copy return type",
+                    type_to_string(ext.ret_type)));
+            } else {
+                (void)validate_type(ext.ret_type, path + ".ret_type", /*allow_void=*/true, /*forbid_borrow=*/false);
+            }
             validate_effects_field(ext.effects, path);
         }
 
@@ -1161,7 +1173,8 @@ private:
                 using T = std::decay_t<decltype(node)>;
                 if constexpr (std::is_same_v<T, Stmt::Let>) {
                     const bool valid_var_type =
-                        validate_type(node.type, path + ".type", /*allow_void=*/false, /*forbid_borrow=*/false);
+                        validate_type(node.type, path + ".type", /*allow_void=*/false,
+                                      /*forbid_borrow=*/true, 0, "EscapingBorrow");
 
                     // Type-check init BEFORE binding `name` so `let x = x` cannot self-resolve.
                     if (node.init.has_value()) {
@@ -2096,9 +2109,11 @@ private:
                     return TelosType::make_enum(node.enum_name);
                 } else if constexpr (std::is_same_v<T, Expr::OkExpr>) {
                     const bool ok_valid =
-                        validate_type(node.ok_type, path + ".ok_type", /*allow_void=*/false, /*forbid_borrow=*/true);
+                        validate_type(node.ok_type, path + ".ok_type", /*allow_void=*/false,
+                                      /*forbid_borrow=*/true, /*depth=*/1, "BorrowInAggregate");
                     const bool err_valid =
-                        validate_type(node.err_type, path + ".err_type", /*allow_void=*/false, /*forbid_borrow=*/true);
+                        validate_type(node.err_type, path + ".err_type", /*allow_void=*/false,
+                                      /*forbid_borrow=*/true, /*depth=*/1, "BorrowInAggregate");
                     if (!node.value) {
                         diags_.push_back(make_diag(
                             ErrorCode::DomainValidationFailed, "NullOperand", path + ".value",
@@ -2119,9 +2134,11 @@ private:
                     return TelosType::make_result(node.ok_type, node.err_type);
                 } else if constexpr (std::is_same_v<T, Expr::ErrExpr>) {
                     const bool ok_valid =
-                        validate_type(node.ok_type, path + ".ok_type", /*allow_void=*/false, /*forbid_borrow=*/true);
+                        validate_type(node.ok_type, path + ".ok_type", /*allow_void=*/false,
+                                      /*forbid_borrow=*/true, /*depth=*/1, "BorrowInAggregate");
                     const bool err_valid =
-                        validate_type(node.err_type, path + ".err_type", /*allow_void=*/false, /*forbid_borrow=*/true);
+                        validate_type(node.err_type, path + ".err_type", /*allow_void=*/false,
+                                      /*forbid_borrow=*/true, /*depth=*/1, "BorrowInAggregate");
                     if (!node.value) {
                         diags_.push_back(make_diag(
                             ErrorCode::DomainValidationFailed, "NullOperand", path + ".value",
@@ -2206,6 +2223,14 @@ private:
                             rank_visible_var_candidates(node.var_name)));
                         return std::nullopt;
                     }
+                    if (var_ty->kind == TypeKind::Ref || var_ty->kind == TypeKind::MutRef) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "NestedBorrow", path + ".var_name",
+                            "Cannot borrow variable '" + node.var_name + "' of borrow type '" +
+                                type_to_string(*var_ty) + "' (nested borrows are forbidden)",
+                            "owned or copy variable", type_to_string(*var_ty)));
+                        return std::nullopt;
+                    }
                     return TelosType::make_ref(*var_ty);
                 } else if constexpr (std::is_same_v<T, Expr::BorrowMut>) {
                     const auto var_ty = lookup_var(node.var_name);
@@ -2217,11 +2242,13 @@ private:
                             rank_visible_var_candidates(node.var_name)));
                         return std::nullopt;
                     }
-                    if (var_ty->kind == TypeKind::Ref) {
+                    if (var_ty->kind == TypeKind::Ref || var_ty->kind == TypeKind::MutRef) {
                         diags_.push_back(make_diag(
-                            ErrorCode::TypeMismatch, "TypeMismatch", path + ".var_name",
-                            "Cannot mutably borrow immutable reference '" + node.var_name + "'",
-                            "owned variable or mut_ref", type_to_string(*var_ty)));
+                            ErrorCode::DomainValidationFailed, "NestedBorrow", path + ".var_name",
+                            "Cannot mutably borrow variable '" + node.var_name +
+                                "' of borrow type '" + type_to_string(*var_ty) +
+                                "' (nested borrows are forbidden)",
+                            "owned variable", type_to_string(*var_ty)));
                         return std::nullopt;
                     }
                     return TelosType::make_mut_ref(*var_ty);

@@ -634,6 +634,561 @@ void test_match_recursive_borrow_in_aggregate_and_patch() {
     }
 }
 
+// 9. Second-class scoped borrows: local let ref/mut_ref, extern ret ref/mut_ref, nested borrows
+void test_second_class_scoped_borrows() {
+    // 9a. Local `let r: ref<i32>` & `let m: mut_ref<i32>` rejected
+    {
+        TelosModule mod;
+        mod.ir_version = 3;
+        mod.module_name = "local_borrow_bad";
+        FuncDecl fn;
+        fn.id = "fn:bad_local_ref";
+        fn.name = "bad_local_ref";
+        fn.ret_type = TelosType{TypeKind::Void};
+        fn.body.push_back(Stmt::Let{"x", TelosType{TypeKind::I32}, Expr::make_i32(1)});
+        fn.body.push_back(Stmt::Let{
+            "r", TelosType::make_ref(TelosType{TypeKind::I32}), Expr::make_borrow("x")});
+        fn.body.push_back(Stmt::Let{
+            "m", TelosType::make_mut_ref(TelosType{TypeKind::I32}), Expr::make_borrow_mut("x")});
+        fn.body.push_back(Stmt::Return{std::nullopt});
+        mod.functions.push_back(std::move(fn));
+
+        const auto tc = TelosTypeChecker{}.check(mod);
+        CHECK(!tc.ok);
+        CHECK(has_diag_code(tc.diagnostics, "EscapingBorrow"));
+
+        const auto bc = TelosBorrowChecker{}.check(mod);
+        CHECK(!bc.ok);
+        CHECK(has_diag_code(bc.diagnostics, "EscapingBorrow"));
+    }
+
+    // 9b. ExternFuncDecl returning ref/mut_ref rejected
+    {
+        TelosModule mod;
+        mod.ir_version = 3;
+        mod.module_name = "extern_ret_borrow_bad";
+        ExternFuncDecl ext;
+        ext.id = "extern:bad_ret";
+        ext.c_name = "bad_ret";
+        ext.ret_type = TelosType::make_mut_ref(TelosType{TypeKind::I32});
+        ext.effects = EffectBits::Ffi;
+        mod.externs.push_back(std::move(ext));
+
+        const auto tc = TelosTypeChecker{}.check(mod);
+        CHECK(!tc.ok);
+        CHECK(has_diag_code(tc.diagnostics, "EscapingBorrow"));
+
+        const auto bc = TelosBorrowChecker{}.check(mod);
+        CHECK(!bc.ok);
+        CHECK(has_diag_code(bc.diagnostics, "EscapingBorrow"));
+    }
+
+    // 9c. Nested borrow param type `ref<mut_ref<i32>>` AND `borrow(r)` on a ref param rejected
+    {
+        TelosModule mod;
+        mod.ir_version = 3;
+        mod.module_name = "nested_borrow_bad";
+
+        FuncDecl f1;
+        f1.id = "fn:nested_param";
+        f1.name = "nested_param";
+        f1.params = {ParamDecl{"p", TelosType::make_ref(TelosType::make_mut_ref(TelosType{TypeKind::I32}))}};
+        f1.ret_type = TelosType{TypeKind::Void};
+        f1.body.push_back(Stmt::Return{std::nullopt});
+        mod.functions.push_back(std::move(f1));
+
+        ExternFuncDecl sink;
+        sink.id = "extern:sink";
+        sink.c_name = "sink";
+        sink.params = {ParamDecl{"a", TelosType::make_ref(TelosType{TypeKind::I32})}};
+        sink.ret_type = TelosType{TypeKind::Void};
+        sink.effects = EffectBits::Ffi;
+        mod.externs.push_back(std::move(sink));
+
+        FuncDecl f2;
+        f2.id = "fn:reborrow_param";
+        f2.name = "reborrow_param";
+        f2.params = {ParamDecl{"r", TelosType::make_ref(TelosType{TypeKind::I32})}};
+        f2.ret_type = TelosType{TypeKind::Void};
+        f2.effects = EffectBits::Ffi;
+        f2.body.push_back(Stmt::ExprStmt{Expr::make_call("extern:sink", {Expr::make_borrow("r")})});
+        f2.body.push_back(Stmt::Return{std::nullopt});
+        mod.functions.push_back(std::move(f2));
+
+        const auto tc = TelosTypeChecker{}.check(mod);
+        CHECK(!tc.ok);
+        CHECK(has_diag_code(tc.diagnostics, "NestedBorrow"));
+
+        const auto bc = TelosBorrowChecker{}.check(mod);
+        CHECK(!bc.ok);
+        CHECK(has_diag_code(bc.diagnostics, "NestedBorrow"));
+    }
+}
+
+// 10. Simultaneous borrow(p) + moving var(p) on affine p -> BorrowConflict; borrow(p) + Copy field passes
+void test_shared_borrow_plus_affine_move_conflict() {
+    TelosModule mod;
+    mod.ir_version = 3;
+    mod.module_name = "shared_plus_move";
+    mod.structs.push_back(make_point_struct());
+
+    ExternFuncDecl take_both;
+    take_both.id = "extern:take_both";
+    take_both.c_name = "take_both";
+    take_both.params = {
+        ParamDecl{"r", TelosType::make_ref(TelosType::make_own(TelosType::make_struct("Point")))},
+        ParamDecl{"v", TelosType::make_own(TelosType::make_struct("Point"))},
+    };
+    take_both.ret_type = TelosType{TypeKind::Void};
+    take_both.effects = EffectBits::Ffi;
+    mod.externs.push_back(std::move(take_both));
+
+    ExternFuncDecl take_ref_and_i32;
+    take_ref_and_i32.id = "extern:take_ref_and_i32";
+    take_ref_and_i32.c_name = "take_ref_and_i32";
+    take_ref_and_i32.params = {
+        ParamDecl{"r", TelosType::make_ref(TelosType::make_own(TelosType::make_struct("Point")))},
+        ParamDecl{"x", TelosType{TypeKind::I32}},
+    };
+    take_ref_and_i32.ret_type = TelosType{TypeKind::Void};
+    take_ref_and_i32.effects = EffectBits::Ffi;
+    mod.externs.push_back(std::move(take_ref_and_i32));
+
+    // Valid: shared borrow(p) + Copy field read p.x
+    {
+        TelosModule ok_mod = mod;
+        FuncDecl fn;
+        fn.id = "fn:ok_read";
+        fn.name = "ok_read";
+        fn.params = {ParamDecl{"p", TelosType::make_own(TelosType::make_struct("Point"))}};
+        fn.ret_type = TelosType{TypeKind::Void};
+        fn.effects = EffectBits::Ffi;
+        fn.body.push_back(Stmt::ExprStmt{
+            Expr::make_call("extern:take_ref_and_i32",
+                            {Expr::make_borrow("p"), Expr::make_field_get(Expr::make_var("p"), "x")}),
+        });
+        fn.body.push_back(Stmt::Return{std::nullopt});
+        ok_mod.functions.push_back(std::move(fn));
+
+        CHECK(TelosTypeChecker{}.check(ok_mod).ok);
+        CHECK(TelosBorrowChecker{}.check(ok_mod).ok);
+    }
+
+    // Invalid: shared borrow(p) + moving var(p) -> BorrowConflict
+    {
+        TelosModule bad_mod = mod;
+        FuncDecl fn;
+        fn.id = "fn:bad_move";
+        fn.name = "bad_move";
+        fn.params = {ParamDecl{"p", TelosType::make_own(TelosType::make_struct("Point"))}};
+        fn.ret_type = TelosType{TypeKind::Void};
+        fn.effects = EffectBits::Ffi;
+        fn.body.push_back(Stmt::ExprStmt{
+            Expr::make_call("extern:take_both", {Expr::make_borrow("p"), Expr::make_var("p")}),
+        });
+        fn.body.push_back(Stmt::Return{std::nullopt});
+        bad_mod.functions.push_back(std::move(fn));
+
+        CHECK(TelosTypeChecker{}.check(bad_mod).ok);
+        const auto bc = TelosBorrowChecker{}.check(bad_mod);
+        CHECK(!bc.ok);
+        CHECK(has_diag_code(bc.diagnostics, "BorrowConflict"));
+    }
+}
+
+// 11. Nested FieldGet: double-move o.inner.h -> UseAfterMove, valid Copy leaf r.box.x, invalid r.inner.h -> MoveOutOfBorrow
+void test_nested_field_get_moves_and_copy_leaf_through_borrow() {
+    // 11a. Double-move through nested field projection o.inner.h
+    {
+        TelosModule mod;
+        mod.ir_version = 3;
+        mod.module_name = "nested_field_double_move";
+        mod.structs.push_back(StructDecl{
+            "Inner", {FieldDecl{"h", TelosType::make_handle("File")}}});
+        mod.structs.push_back(StructDecl{
+            "Outer", {FieldDecl{"inner", TelosType::make_struct("Inner")}}});
+
+        FuncDecl fn;
+        fn.id = "fn:double_move";
+        fn.name = "double_move";
+        fn.params = {ParamDecl{"o", TelosType::make_struct("Outer")}};
+        fn.ret_type = TelosType::make_handle("File");
+        fn.body.push_back(Stmt::Let{
+            "h1",
+            TelosType::make_handle("File"),
+            Expr::make_field_get(Expr::make_field_get(Expr::make_var("o"), "inner"), "h"),
+        });
+        fn.body.push_back(Stmt::Let{
+            "h2",
+            TelosType::make_handle("File"),
+            Expr::make_field_get(Expr::make_field_get(Expr::make_var("o"), "inner"), "h"),
+        });
+        fn.body.push_back(Stmt::Return{Expr::make_var("h2")});
+        mod.functions.push_back(std::move(fn));
+
+        CHECK(TelosTypeChecker{}.check(mod).ok);
+        const auto bc = TelosBorrowChecker{}.check(mod);
+        CHECK(!bc.ok);
+        CHECK(has_diag_code(bc.diagnostics, "UseAfterMove"));
+    }
+
+    // 11b. Valid Copy leaf through ref<Outer> where Outer { box: own<Point> }, Point { x: i32 }
+    {
+        TelosModule mod;
+        mod.ir_version = 3;
+        mod.module_name = "copy_leaf_through_borrow";
+        mod.structs.push_back(make_point_struct());
+        mod.structs.push_back(StructDecl{
+            "Outer", {FieldDecl{"box", TelosType::make_own(TelosType::make_struct("Point"))}}});
+
+        FuncDecl fn;
+        fn.id = "fn:read_x";
+        fn.name = "read_x";
+        fn.params = {ParamDecl{"r", TelosType::make_ref(TelosType::make_struct("Outer"))}};
+        fn.ret_type = TelosType{TypeKind::I32};
+        fn.body.push_back(Stmt::Return{
+            Expr::make_field_get(Expr::make_field_get(Expr::make_var("r"), "box"), "x"),
+        });
+        mod.functions.push_back(std::move(fn));
+
+        CHECK(TelosTypeChecker{}.check(mod).ok);
+        const auto bc = TelosBorrowChecker{}.check(mod);
+        CHECK(bc.ok);
+        CHECK(bc.diagnostics.empty());
+    }
+
+    // 11c. Non-Copy nested leaf through ref<Outer> -> MoveOutOfBorrow
+    {
+        TelosModule mod;
+        mod.ir_version = 3;
+        mod.module_name = "nested_move_out_of_borrow";
+        mod.structs.push_back(StructDecl{
+            "Inner", {FieldDecl{"h", TelosType::make_handle("File")}}});
+        mod.structs.push_back(StructDecl{
+            "Outer", {FieldDecl{"inner", TelosType::make_struct("Inner")}}});
+
+        FuncDecl fn;
+        fn.id = "fn:steal";
+        fn.name = "steal";
+        fn.params = {ParamDecl{"r", TelosType::make_ref(TelosType::make_struct("Outer"))}};
+        fn.ret_type = TelosType::make_handle("File");
+        fn.body.push_back(Stmt::Return{
+            Expr::make_field_get(Expr::make_field_get(Expr::make_var("r"), "inner"), "h"),
+        });
+        mod.functions.push_back(std::move(fn));
+
+        CHECK(TelosTypeChecker{}.check(mod).ok);
+        const auto bc = TelosBorrowChecker{}.check(mod);
+        CHECK(!bc.ok);
+        CHECK(has_diag_code(bc.diagnostics, "MoveOutOfBorrow"));
+    }
+}
+
+// 12. FieldSet/DerefAssign RHS moving receiver, If/Match MaybeMoved vs early-return, While re-init,
+//     SliceIndex MoveOutOfBorrow, and shadowed scopes
+void test_rhs_move_branch_joins_while_reinit_slice_and_shadowing() {
+    // 12a. FieldSet moving receiver in RHS -> UseAfterMove
+    {
+        TelosModule mod;
+        mod.ir_version = 3;
+        mod.module_name = "fieldset_rhs_move";
+        mod.structs.push_back(StructDecl{
+            "Holder",
+            {
+                FieldDecl{"x", TelosType{TypeKind::I32}},
+                FieldDecl{"h", TelosType::make_handle("File")},
+            },
+        });
+        ExternFuncDecl eat;
+        eat.id = "extern:eat";
+        eat.c_name = "eat";
+        eat.params = {ParamDecl{"v", TelosType::make_struct("Holder")}};
+        eat.ret_type = TelosType{TypeKind::I32};
+        eat.effects = EffectBits::Ffi;
+        mod.externs.push_back(std::move(eat));
+
+        FuncDecl fn;
+        fn.id = "fn:bad_fs";
+        fn.name = "bad_fs";
+        fn.params = {ParamDecl{"p", TelosType::make_struct("Holder")}};
+        fn.ret_type = TelosType{TypeKind::Void};
+        fn.effects = EffectBits::Ffi;
+        fn.body.push_back(Stmt::make_field_set(
+            "p", "x", Expr::make_call("extern:eat", {Expr::make_var("p")})));
+        fn.body.push_back(Stmt::Return{std::nullopt});
+        mod.functions.push_back(std::move(fn));
+
+        CHECK(TelosTypeChecker{}.check(mod).ok);
+        const auto bc = TelosBorrowChecker{}.check(mod);
+        CHECK(!bc.ok);
+        CHECK(has_diag_code(bc.diagnostics, "UseAfterMove"));
+    }
+
+    // 12b. DerefAssign moving mut_ref receiver in RHS -> UseAfterMove
+    {
+        TelosModule mod;
+        mod.ir_version = 3;
+        mod.module_name = "derefassign_rhs_move";
+        ExternFuncDecl eat_ref;
+        eat_ref.id = "extern:eat_ref";
+        eat_ref.c_name = "eat_ref";
+        eat_ref.params = {ParamDecl{"r", TelosType::make_mut_ref(TelosType{TypeKind::I32})}};
+        eat_ref.ret_type = TelosType{TypeKind::I32};
+        eat_ref.effects = EffectBits::Ffi;
+        mod.externs.push_back(std::move(eat_ref));
+
+        FuncDecl fn;
+        fn.id = "fn:bad_da";
+        fn.name = "bad_da";
+        fn.params = {ParamDecl{"r", TelosType::make_mut_ref(TelosType{TypeKind::I32})}};
+        fn.ret_type = TelosType{TypeKind::Void};
+        fn.effects = EffectBits::Ffi | EffectBits::WriteMem;
+        fn.body.push_back(Stmt::make_deref_assign(
+            "r", Expr::make_call("extern:eat_ref", {Expr::make_var("r")})));
+        fn.body.push_back(Stmt::Return{std::nullopt});
+        mod.functions.push_back(std::move(fn));
+
+        CHECK(TelosTypeChecker{}.check(mod).ok);
+        const auto bc = TelosBorrowChecker{}.check(mod);
+        CHECK(!bc.ok);
+        CHECK(has_diag_code(bc.diagnostics, "UseAfterMove"));
+    }
+
+    // 12c. Conditional move in If -> MaybeMoved -> UseAfterMove, vs early-return arm -> OK
+    {
+        TelosModule mod;
+        mod.ir_version = 3;
+        mod.module_name = "cond_move_join";
+        ExternFuncDecl drop_h;
+        drop_h.id = "extern:drop_h";
+        drop_h.c_name = "drop_h";
+        drop_h.params = {ParamDecl{"h", TelosType::make_handle("File")}};
+        drop_h.ret_type = TelosType{TypeKind::Void};
+        drop_h.effects = EffectBits::Ffi;
+        mod.externs.push_back(std::move(drop_h));
+
+        FuncDecl fn_bad;
+        fn_bad.id = "fn:maybe_moved";
+        fn_bad.name = "maybe_moved";
+        fn_bad.params = {
+            ParamDecl{"cond", TelosType{TypeKind::Bool}},
+            ParamDecl{"h", TelosType::make_handle("File")},
+        };
+        fn_bad.ret_type = TelosType{TypeKind::Void};
+        fn_bad.effects = EffectBits::Ffi;
+        fn_bad.body.push_back(Stmt::If{
+            Expr::make_var("cond"),
+            {Stmt::ExprStmt{Expr::make_call("extern:drop_h", {Expr::make_var("h")})}},
+            {},
+        });
+        fn_bad.body.push_back(Stmt::ExprStmt{Expr::make_call("extern:drop_h", {Expr::make_var("h")})});
+        fn_bad.body.push_back(Stmt::Return{std::nullopt});
+        mod.functions.push_back(std::move(fn_bad));
+
+        CHECK(TelosTypeChecker{}.check(mod).ok);
+        const auto bc_bad = TelosBorrowChecker{}.check(mod);
+        CHECK(!bc_bad.ok);
+        CHECK(has_diag_code(bc_bad.diagnostics, "UseAfterMove"));
+
+        // Add early Return in then_body -> else fallthrough keeps h Owned -> OK!
+        auto& if_s = std::get<Stmt::If>(mod.functions[0].body[0].node);
+        if_s.then_body.push_back(Stmt::Return{std::nullopt});
+        const auto bc_ok = TelosBorrowChecker{}.check(mod);
+        CHECK(bc_ok.ok);
+        CHECK(bc_ok.diagnostics.empty());
+    }
+
+    // 12c-ii. Conditional move in Match -> MaybeMoved -> UseAfterMove, vs early-return arm -> OK
+    {
+        TelosModule mod;
+        mod.ir_version = 3;
+        mod.module_name = "match_cond_move_join";
+        mod.enums.push_back(EnumDecl{
+            "Flag",
+            {
+                VariantDecl{"Yes", std::nullopt},
+                VariantDecl{"No", std::nullopt},
+            },
+        });
+        ExternFuncDecl drop_h;
+        drop_h.id = "extern:drop_h";
+        drop_h.c_name = "drop_h";
+        drop_h.params = {ParamDecl{"h", TelosType::make_handle("File")}};
+        drop_h.ret_type = TelosType{TypeKind::Void};
+        drop_h.effects = EffectBits::Ffi;
+        mod.externs.push_back(std::move(drop_h));
+
+        FuncDecl fn;
+        fn.id = "fn:match_maybe_moved";
+        fn.name = "match_maybe_moved";
+        fn.params = {
+            ParamDecl{"f", TelosType::make_enum("Flag")},
+            ParamDecl{"h", TelosType::make_handle("File")},
+        };
+        fn.ret_type = TelosType{TypeKind::Void};
+        fn.effects = EffectBits::Ffi;
+        fn.body.push_back(Stmt::make_match(
+            Expr::make_var("f"),
+            {
+                MatchArm{"Yes", std::nullopt,
+                         {Stmt::ExprStmt{Expr::make_call("extern:drop_h", {Expr::make_var("h")})}}},
+                MatchArm{"No", std::nullopt, {}},
+            }));
+        fn.body.push_back(Stmt::ExprStmt{Expr::make_call("extern:drop_h", {Expr::make_var("h")})});
+        fn.body.push_back(Stmt::Return{std::nullopt});
+        mod.functions.push_back(std::move(fn));
+
+        CHECK(TelosTypeChecker{}.check(mod).ok);
+        const auto bc_bad = TelosBorrowChecker{}.check(mod);
+        CHECK(!bc_bad.ok);
+        CHECK(has_diag_code(bc_bad.diagnostics, "UseAfterMove"));
+
+        // Early Return in Yes arm leaves only No arm falling through -> h stays Owned -> OK!
+        auto& ms = std::get<Stmt::Match>(mod.functions[0].body[0].node);
+        ms.arms[0].body.push_back(Stmt::Return{std::nullopt});
+        const auto bc_ok = TelosBorrowChecker{}.check(mod);
+        CHECK(bc_ok.ok);
+        CHECK(bc_ok.diagnostics.empty());
+    }
+
+    // 12g. Fail-closed depth limits: is_copy_type returns false > kMaxTypeDepth, borrow check emits DepthLimitExceeded > kMaxIrDepth
+    {
+        TelosModule mod;
+        mod.ir_version = 3;
+        mod.module_name = "depth_fail_closed";
+
+        TelosType deep_res{TypeKind::I32};
+        for (uint32_t i = 0; i <= kMaxTypeDepth + 1; ++i) {
+            deep_res = TelosType::make_result(std::move(deep_res), TelosType{TypeKind::I32});
+        }
+        CHECK(!is_copy_type(deep_res, mod));
+
+        Expr deep_expr = Expr::make_i32(1);
+        for (uint32_t i = 0; i <= kMaxIrDepth + 2; ++i) {
+            deep_expr = Expr::make_unary(UnaryOp::Neg, std::move(deep_expr));
+        }
+        FuncDecl fn;
+        fn.id = "fn:deep_e";
+        fn.name = "deep_e";
+        fn.ret_type = TelosType{TypeKind::I32};
+        fn.body.push_back(Stmt::Return{std::move(deep_expr)});
+        mod.functions.push_back(std::move(fn));
+
+        const auto bc = TelosBorrowChecker{}.check(mod);
+        CHECK(!bc.ok);
+        CHECK(has_diag_code(bc.diagnostics, "DepthLimitExceeded"));
+    }
+
+    // 12d. Valid re-initialization inside While loop
+    {
+        TelosModule mod;
+        mod.ir_version = 3;
+        mod.module_name = "while_reinit_ok";
+        ExternFuncDecl mk;
+        mk.id = "extern:mk";
+        mk.c_name = "mk";
+        mk.ret_type = TelosType::make_handle("File");
+        mk.effects = EffectBits::Ffi;
+        mod.externs.push_back(std::move(mk));
+        ExternFuncDecl drop_h;
+        drop_h.id = "extern:drop_h";
+        drop_h.c_name = "drop_h";
+        drop_h.params = {ParamDecl{"h", TelosType::make_handle("File")}};
+        drop_h.ret_type = TelosType{TypeKind::Void};
+        drop_h.effects = EffectBits::Ffi;
+        mod.externs.push_back(std::move(drop_h));
+
+        FuncDecl fn;
+        fn.id = "fn:reinit_loop";
+        fn.name = "reinit_loop";
+        fn.params = {ParamDecl{"n", TelosType{TypeKind::I32}}};
+        fn.ret_type = TelosType{TypeKind::Void};
+        fn.effects = EffectBits::Ffi;
+        fn.body.push_back(Stmt::Let{"h", TelosType::make_handle("File"), Expr::make_call("extern:mk", {})});
+        fn.body.push_back(Stmt::Let{"i", TelosType{TypeKind::I32}, Expr::make_i32(0)});
+        fn.body.push_back(Stmt::make_while(
+            Expr::make_binary(BinaryOp::Lt, Expr::make_var("i"), Expr::make_var("n")),
+            {},
+            std::nullopt,
+            {
+                Stmt::ExprStmt{Expr::make_call("extern:drop_h", {Expr::make_var("h")})},
+                Stmt::Assign{"h", Expr::make_call("extern:mk", {})},
+                Stmt::Assign{"i", Expr::make_binary(BinaryOp::Add, Expr::make_var("i"), Expr::make_i32(1))},
+            }));
+        fn.body.push_back(Stmt::ExprStmt{Expr::make_call("extern:drop_h", {Expr::make_var("h")})});
+        fn.body.push_back(Stmt::Return{std::nullopt});
+        mod.functions.push_back(std::move(fn));
+
+        CHECK(TelosTypeChecker{}.check(mod).ok);
+        const auto bc = TelosBorrowChecker{}.check(mod);
+        CHECK(bc.ok);
+        CHECK(bc.diagnostics.empty());
+    }
+
+    // 12e. SliceIndex on slice<own<i32>> -> MoveOutOfBorrow
+    {
+        TelosModule mod;
+        mod.ir_version = 3;
+        mod.module_name = "slice_move_out";
+        FuncDecl fn;
+        fn.id = "fn:bad_slice_idx";
+        fn.name = "bad_slice_idx";
+        fn.params = {ParamDecl{"s", TelosType::make_slice(TelosType::make_own(TelosType{TypeKind::I32}))}};
+        fn.ret_type = TelosType::make_own(TelosType{TypeKind::I32});
+        fn.body.push_back(Stmt::Return{Expr::make_slice_index(Expr::make_var("s"), Expr::make_i64(0))});
+        mod.functions.push_back(std::move(fn));
+
+        CHECK(TelosTypeChecker{}.check(mod).ok);
+        const auto bc = TelosBorrowChecker{}.check(mod);
+        CHECK(!bc.ok);
+        CHECK(has_diag_code(bc.diagnostics, "MoveOutOfBorrow"));
+    }
+
+    // 12f. Shadowed variables across nested scopes: moving inner `h` leaves outer `h` Owned
+    {
+        TelosModule mod;
+        mod.ir_version = 3;
+        mod.module_name = "shadowed_affine";
+        ExternFuncDecl mk;
+        mk.id = "extern:mk";
+        mk.c_name = "mk";
+        mk.ret_type = TelosType::make_handle("File");
+        mk.effects = EffectBits::Ffi;
+        mod.externs.push_back(std::move(mk));
+        ExternFuncDecl drop_h;
+        drop_h.id = "extern:drop_h";
+        drop_h.c_name = "drop_h";
+        drop_h.params = {ParamDecl{"h", TelosType::make_handle("File")}};
+        drop_h.ret_type = TelosType{TypeKind::Void};
+        drop_h.effects = EffectBits::Ffi;
+        mod.externs.push_back(std::move(drop_h));
+
+        FuncDecl fn;
+        fn.id = "fn:shadow_ok";
+        fn.name = "shadow_ok";
+        fn.params = {ParamDecl{"cond", TelosType{TypeKind::Bool}}};
+        fn.ret_type = TelosType{TypeKind::Void};
+        fn.effects = EffectBits::Ffi;
+        fn.body.push_back(Stmt::Let{"h", TelosType::make_handle("File"), Expr::make_call("extern:mk", {})});
+        fn.body.push_back(Stmt::If{
+            Expr::make_var("cond"),
+            {
+                Stmt::Let{"h", TelosType::make_handle("File"), Expr::make_call("extern:mk", {})},
+                Stmt::ExprStmt{Expr::make_call("extern:drop_h", {Expr::make_var("h")})},
+            },
+            {},
+        });
+        fn.body.push_back(Stmt::ExprStmt{Expr::make_call("extern:drop_h", {Expr::make_var("h")})});
+        fn.body.push_back(Stmt::Return{std::nullopt});
+        mod.functions.push_back(std::move(fn));
+
+        CHECK(TelosTypeChecker{}.check(mod).ok);
+        const auto bc = TelosBorrowChecker{}.check(mod);
+        CHECK(bc.ok);
+        CHECK(bc.diagnostics.empty());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -645,6 +1200,10 @@ int main() {
     test_move_out_of_borrow();
     test_valid_reinit_after_move_and_mut_ref_write_mem();
     test_match_recursive_borrow_in_aggregate_and_patch();
+    test_second_class_scoped_borrows();
+    test_shared_borrow_plus_affine_move_conflict();
+    test_nested_field_get_moves_and_copy_leaf_through_borrow();
+    test_rhs_move_branch_joins_while_reinit_slice_and_shadowing();
 
     std::cout << "test_telos_borrow: " << g_pass << " passed, " << g_fail << " failed\n";
     return g_fail == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

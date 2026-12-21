@@ -24,12 +24,12 @@ inline constexpr std::array<std::string_view, 14> kTypeVocab = {{
     "struct", "enum", "result", "slice", "own", "ref", "mut_ref", "handle",
 }};
 
-inline constexpr std::array<std::string_view, 4> kTaintRoleVocab = {{
-    "none", "source", "sink", "sanitizer",
+inline constexpr std::array<std::string_view, 3> kTaintRoleVocab = {{
+    "source", "sink", "sanitizer",
 }};
 
-inline constexpr std::array<std::string_view, 4> kTypestateOpVocab = {{
-    "none", "open", "use", "close",
+inline constexpr std::array<std::string_view, 3> kTypestateOpVocab = {{
+    "open", "use", "close",
 }};
 
 inline constexpr std::array<std::string_view, 7> kEffectVocab = {{
@@ -1227,8 +1227,8 @@ bool decode_expr_sexpr(const SExpr& node,
         TelosType ok_t;
         TelosType err_t;
         Expr val;
-        bool ok = decode_type_sexpr(node.items[1], path + ".ok_type", ok_t, diags);
-        ok = decode_type_sexpr(node.items[2], path + ".err_type", err_t, diags) && ok;
+        bool ok = decode_type_sexpr(node.items[1], path + ".ok_type", ok_t, diags, /*type_depth=*/1);
+        ok = decode_type_sexpr(node.items[2], path + ".err_type", err_t, diags, /*type_depth=*/1) && ok;
         ok = decode_expr_sexpr(node.items[3], path + ".value", depth + 1, val, diags) && ok;
         if (!ok) return false;
         out = (head == "ok") ? Expr::make_ok(std::move(ok_t), std::move(err_t), std::move(val))
@@ -1336,7 +1336,7 @@ bool decode_stmt_sexpr(const SExpr& node,
             path,
             "Statement must be a non-empty list starting with a statement keyword at line " +
                 std::to_string(node.line),
-            "(let|set|if|while|ret|expr ...)"));
+            "(let|set|if|while|ret|expr|field_set|deref_set|match ...)"));
         return false;
     }
 
@@ -1789,7 +1789,7 @@ bool decode_extern_sexpr(const SExpr& node,
             diags.push_back(make_diag(
                 ErrorCode::WireDecodeError, "InvalidClause", path,
                 "Extern clause must be a list starting with a clause name",
-                "(c_name|params|ret|effects|requires|ensures ...)"));
+                "(c_name|params|ret|effects|taint|typestate|requires|ensures ...)"));
             ok = false;
             continue;
         }
@@ -1845,7 +1845,7 @@ bool decode_extern_sexpr(const SExpr& node,
                 std::string role;
                 if (expect_atom(clause.items[1], path + ".taint_role", role, diags)) {
                     const auto parsed = string_to_taint_role(role);
-                    if (!parsed.has_value()) {
+                    if (!parsed.has_value() || *parsed == TaintRole::None) {
                         diags.push_back(make_diag(
                             ErrorCode::EnumConstraintViolation, "UnknownTaintRole", path + ".taint_role",
                             "Unknown taint role '" + role + "'", "source | sink | sanitizer", role, kTaintRoleVocab));
@@ -1868,7 +1868,7 @@ bool decode_extern_sexpr(const SExpr& node,
                 std::string op;
                 if (expect_atom(clause.items[1], path + ".typestate_op", op, diags)) {
                     const auto parsed = string_to_typestate_op(op);
-                    if (!parsed.has_value()) {
+                    if (!parsed.has_value() || *parsed == TypestateOp::None) {
                         diags.push_back(make_diag(
                             ErrorCode::EnumConstraintViolation, "UnknownTypestateOp", path + ".typestate_op",
                             "Unknown typestate op '" + op + "'", "open | use | close", op, kTypestateOpVocab));
@@ -1928,7 +1928,7 @@ bool decode_extern_sexpr(const SExpr& node,
             diags.push_back(make_diag(
                 ErrorCode::UnknownAttr, "UnknownClause", path + "." + cname,
                 "Unknown extern clause '" + cname + "'",
-                "c_name | params | ret | effects | requires | ensures",
+                "c_name | params | ret | effects | taint | typestate | requires | ensures",
                 cname,
                 kExternClauseVocab));
             ok = false;
@@ -2081,7 +2081,7 @@ bool decode_fn_sexpr(const SExpr& node,
                 std::string role;
                 if (expect_atom(clause.items[1], path + ".taint_role", role, diags)) {
                     const auto parsed = string_to_taint_role(role);
-                    if (!parsed.has_value()) {
+                    if (!parsed.has_value() || *parsed == TaintRole::None) {
                         diags.push_back(make_diag(
                             ErrorCode::EnumConstraintViolation, "UnknownTaintRole", path + ".taint_role",
                             "Unknown taint role '" + role + "'", "source | sink | sanitizer", role, kTaintRoleVocab));
@@ -2104,7 +2104,7 @@ bool decode_fn_sexpr(const SExpr& node,
                 std::string op;
                 if (expect_atom(clause.items[1], path + ".typestate_op", op, diags)) {
                     const auto parsed = string_to_typestate_op(op);
-                    if (!parsed.has_value()) {
+                    if (!parsed.has_value() || *parsed == TypestateOp::None) {
                         diags.push_back(make_diag(
                             ErrorCode::EnumConstraintViolation, "UnknownTypestateOp", path + ".typestate_op",
                             "Unknown typestate op '" + op + "'", "open | use | close", op, kTypestateOpVocab));
@@ -2186,7 +2186,7 @@ bool decode_fn_sexpr(const SExpr& node,
             diags.push_back(make_diag(
                 ErrorCode::UnknownAttr, "UnknownClause", path + "." + cname,
                 "Unknown function clause '" + cname + "'",
-                "name | export_c | origin | params | ret | effects | requires | ensures | body",
+                "name | export_c | origin | params | ret | effects | taint | typestate | requires | ensures | body",
                 cname,
                 kFnClauseVocab));
             ok = false;
@@ -2355,11 +2355,10 @@ std::string encode_sexpr(const TelosModule& mod) {
 
     const bool has_v3 = uses_v3_features(mod);
     const bool has_v2 = uses_v2_features(mod);
-    const uint32_t effective_ver = has_v3 ? std::max(mod.ir_version, 3U) : mod.ir_version;
     const uint32_t inferred_ver = has_v3 ? 3U : (has_v2 ? 2U : 1U);
-    if (effective_ver != inferred_ver) {
+    if (mod.ir_version != inferred_ver) {
         out.append("\n  (ir_version ");
-        out.append(std::to_string(effective_ver));
+        out.append(std::to_string(mod.ir_version));
         out.push_back(')');
     }
 

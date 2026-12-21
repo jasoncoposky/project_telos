@@ -1291,7 +1291,7 @@ bool decode_expr_json(const Json& j,
                 kind + " expression requires 'ok_type'", "TelosType"));
             ok = false;
         } else {
-            ok = decode_type_value(*ok_it, path + ".ok_type", ok_t, diags) && ok;
+            ok = decode_type_value(*ok_it, path + ".ok_type", ok_t, diags, /*type_depth=*/1) && ok;
         }
         auto err_it = j.find("err_type");
         if (err_it == j.end()) {
@@ -1300,7 +1300,7 @@ bool decode_expr_json(const Json& j,
                 kind + " expression requires 'err_type'", "TelosType"));
             ok = false;
         } else {
-            ok = decode_type_value(*err_it, path + ".err_type", err_t, diags) && ok;
+            ok = decode_type_value(*err_it, path + ".err_type", err_t, diags, /*type_depth=*/1) && ok;
         }
         auto val_it = j.find("value");
         if (val_it == j.end()) {
@@ -2241,6 +2241,9 @@ bool encode_type_l3(lite3cpp::Buffer& buf,
         case TypeKind::Struct:
         case TypeKind::Enum:
         case TypeKind::Handle:
+            if (!check_encode_size_l3(buf, t.name.size(), path + ".name", diags)) {
+                return false;
+            }
             buf.set_str(t_ofs, kL3Name, t.name);
             return check_encode_size_l3(buf, 0, path, diags);
         case TypeKind::Result: {
@@ -2270,11 +2273,17 @@ bool encode_struct_l3(lite3cpp::Buffer& buf,
                       const StructDecl& s,
                       const std::string& path,
                       std::vector<RepairDiagnostic>& diags) {
+    if (!check_encode_size_l3(buf, s.name.size(), path + ".name", diags)) {
+        return false;
+    }
     buf.set_str(obj_ofs, kL3Name, s.name);
     const size_t arr_ofs = buf.set_arr(obj_ofs, kL3Fields);
     for (size_t i = 0; i < s.fields.size(); ++i) {
-        const size_t f_ofs = buf.arr_append_obj(arr_ofs);
         const std::string fpath = path + ".fields[" + std::to_string(i) + "]";
+        if (!check_encode_size_l3(buf, s.fields[i].name.size(), fpath + ".name", diags)) {
+            return false;
+        }
+        const size_t f_ofs = buf.arr_append_obj(arr_ofs);
         buf.set_str(f_ofs, kL3Name, s.fields[i].name);
         if (!encode_type_l3(buf, f_ofs, kL3Type, s.fields[i].type, fpath + ".type", 0, diags)) {
             return false;
@@ -2288,11 +2297,17 @@ bool encode_enum_l3(lite3cpp::Buffer& buf,
                     const EnumDecl& e,
                     const std::string& path,
                     std::vector<RepairDiagnostic>& diags) {
+    if (!check_encode_size_l3(buf, e.name.size(), path + ".name", diags)) {
+        return false;
+    }
     buf.set_str(obj_ofs, kL3Name, e.name);
     const size_t arr_ofs = buf.set_arr(obj_ofs, kL3Variants);
     for (size_t i = 0; i < e.variants.size(); ++i) {
-        const size_t v_ofs = buf.arr_append_obj(arr_ofs);
         const std::string vpath = path + ".variants[" + std::to_string(i) + "]";
+        if (!check_encode_size_l3(buf, e.variants[i].name.size(), vpath + ".name", diags)) {
+            return false;
+        }
+        const size_t v_ofs = buf.arr_append_obj(arr_ofs);
         buf.set_str(v_ofs, kL3Name, e.variants[i].name);
         if (e.variants[i].payload.has_value()) {
             if (!encode_type_l3(buf, v_ofs, kL3Payload, *e.variants[i].payload, vpath + ".payload", 0, diags)) {
@@ -2402,6 +2417,9 @@ bool encode_expr_l3(lite3cpp::Buffer& buf,
                 }
                 return check_encode_size_l3(buf, 0, path, diags);
             } else if constexpr (std::is_same_v<T, Expr::StructInit>) {
+                if (!check_encode_size_l3(buf, node.type_name.size(), path + ".type_name", diags)) {
+                    return false;
+                }
                 buf.set_str(obj_ofs, kL3Kind, "struct_init");
                 buf.set_str(obj_ofs, kL3TypeName, node.type_name);
                 const size_t vals_ofs = buf.set_arr(obj_ofs, kL3FieldValues);
@@ -2421,6 +2439,9 @@ bool encode_expr_l3(lite3cpp::Buffer& buf,
                         "FieldGet expression has null base"));
                     return false;
                 }
+                if (!check_encode_size_l3(buf, node.field_name.size(), path + ".field_name", diags)) {
+                    return false;
+                }
                 buf.set_str(obj_ofs, kL3Kind, "field_get");
                 const size_t base_ofs = buf.set_obj(obj_ofs, kL3Base);
                 if (!encode_expr_l3(buf, base_ofs, *node.base, path + ".base", depth + 1, diags)) {
@@ -2429,6 +2450,10 @@ bool encode_expr_l3(lite3cpp::Buffer& buf,
                 buf.set_str(obj_ofs, kL3FieldName, node.field_name);
                 return check_encode_size_l3(buf, 0, path, diags);
             } else if constexpr (std::is_same_v<T, Expr::EnumInit>) {
+                if (!check_encode_size_l3(buf, node.enum_name.size(), path + ".enum_name", diags) ||
+                    !check_encode_size_l3(buf, node.variant_name.size(), path + ".variant_name", diags)) {
+                    return false;
+                }
                 buf.set_str(obj_ofs, kL3Kind, "enum_init");
                 buf.set_str(obj_ofs, kL3EnumName, node.enum_name);
                 buf.set_str(obj_ofs, kL3VariantName, node.variant_name);
@@ -2447,8 +2472,8 @@ bool encode_expr_l3(lite3cpp::Buffer& buf,
                     return false;
                 }
                 buf.set_str(obj_ofs, kL3Kind, "ok");
-                if (!encode_type_l3(buf, obj_ofs, kL3OkType, node.ok_type, path + ".ok_type", 0, diags) ||
-                    !encode_type_l3(buf, obj_ofs, kL3ErrType, node.err_type, path + ".err_type", 0, diags)) {
+                if (!encode_type_l3(buf, obj_ofs, kL3OkType, node.ok_type, path + ".ok_type", 1, diags) ||
+                    !encode_type_l3(buf, obj_ofs, kL3ErrType, node.err_type, path + ".err_type", 1, diags)) {
                     return false;
                 }
                 const size_t v_ofs = buf.set_obj(obj_ofs, kL3Value);
@@ -2461,8 +2486,8 @@ bool encode_expr_l3(lite3cpp::Buffer& buf,
                     return false;
                 }
                 buf.set_str(obj_ofs, kL3Kind, "err");
-                if (!encode_type_l3(buf, obj_ofs, kL3OkType, node.ok_type, path + ".ok_type", 0, diags) ||
-                    !encode_type_l3(buf, obj_ofs, kL3ErrType, node.err_type, path + ".err_type", 0, diags)) {
+                if (!encode_type_l3(buf, obj_ofs, kL3OkType, node.ok_type, path + ".ok_type", 1, diags) ||
+                    !encode_type_l3(buf, obj_ofs, kL3ErrType, node.err_type, path + ".err_type", 1, diags)) {
                     return false;
                 }
                 const size_t v_ofs = buf.set_obj(obj_ofs, kL3Value);
@@ -2492,10 +2517,16 @@ bool encode_expr_l3(lite3cpp::Buffer& buf,
                 const size_t i_ofs = buf.set_obj(obj_ofs, kL3Index);
                 return encode_expr_l3(buf, i_ofs, *node.index, path + ".index", depth + 1, diags);
             } else if constexpr (std::is_same_v<T, Expr::Borrow>) {
+                if (!check_encode_size_l3(buf, node.var_name.size(), path + ".var_name", diags)) {
+                    return false;
+                }
                 buf.set_str(obj_ofs, kL3Kind, "borrow");
                 buf.set_str(obj_ofs, kL3VarName, node.var_name);
                 return check_encode_size_l3(buf, 0, path, diags);
             } else if constexpr (std::is_same_v<T, Expr::BorrowMut>) {
+                if (!check_encode_size_l3(buf, node.var_name.size(), path + ".var_name", diags)) {
+                    return false;
+                }
                 buf.set_str(obj_ofs, kL3Kind, "borrow_mut");
                 buf.set_str(obj_ofs, kL3VarName, node.var_name);
                 return check_encode_size_l3(buf, 0, path, diags);
@@ -2633,12 +2664,19 @@ bool encode_stmt_l3(lite3cpp::Buffer& buf,
                 const size_t expr_ofs = buf.set_obj(obj_ofs, kL3Expr);
                 return encode_expr_l3(buf, expr_ofs, node.expr, path + ".expr", depth + 1, diags);
             } else if constexpr (std::is_same_v<T, Stmt::FieldSet>) {
+                if (!check_encode_size_l3(buf, node.var_name.size(), path + ".var_name", diags) ||
+                    !check_encode_size_l3(buf, node.field_name.size(), path + ".field_name", diags)) {
+                    return false;
+                }
                 buf.set_str(obj_ofs, kL3Kind, "field_set");
                 buf.set_str(obj_ofs, kL3VarName, node.var_name);
                 buf.set_str(obj_ofs, kL3FieldName, node.field_name);
                 const size_t val_ofs = buf.set_obj(obj_ofs, kL3Value);
                 return encode_expr_l3(buf, val_ofs, node.value, path + ".value", depth + 1, diags);
             } else if constexpr (std::is_same_v<T, Stmt::DerefAssign>) {
+                if (!check_encode_size_l3(buf, node.var_name.size(), path + ".var_name", diags)) {
+                    return false;
+                }
                 buf.set_str(obj_ofs, kL3Kind, "deref_assign");
                 buf.set_str(obj_ofs, kL3VarName, node.var_name);
                 const size_t val_ofs = buf.set_obj(obj_ofs, kL3Value);
@@ -2651,8 +2689,15 @@ bool encode_stmt_l3(lite3cpp::Buffer& buf,
                 }
                 const size_t arms_ofs = buf.set_arr(obj_ofs, kL3Arms);
                 for (size_t i = 0; i < node.arms.size(); ++i) {
-                    const size_t a_ofs = buf.arr_append_obj(arms_ofs);
                     const std::string apath = path + ".arms[" + std::to_string(i) + "]";
+                    if (!check_encode_size_l3(buf, node.arms[i].variant_name.size(), apath + ".variant_name", diags)) {
+                        return false;
+                    }
+                    if (node.arms[i].bind_name.has_value() &&
+                        !check_encode_size_l3(buf, node.arms[i].bind_name->size(), apath + ".bind_name", diags)) {
+                        return false;
+                    }
+                    const size_t a_ofs = buf.arr_append_obj(arms_ofs);
                     buf.set_str(a_ofs, kL3VariantName, node.arms[i].variant_name);
                     if (node.arms[i].bind_name.has_value()) {
                         buf.set_str(a_ofs, kL3BindName, *node.arms[i].bind_name);
@@ -3713,8 +3758,8 @@ bool decode_expr_l3(Lite3DecodeCtx& ctx,
         bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
         TelosType ok_t;
         TelosType err_t;
-        ok = decode_type_field_l3(ctx, obj_ofs, kL3OkType, path, ok_t) && ok;
-        ok = decode_type_field_l3(ctx, obj_ofs, kL3ErrType, path, err_t) && ok;
+        ok = decode_type_field_l3(ctx, obj_ofs, kL3OkType, path, ok_t, /*type_depth=*/1) && ok;
+        ok = decode_type_field_l3(ctx, obj_ofs, kL3ErrType, path, err_t, /*type_depth=*/1) && ok;
         const auto val_ofs = view.try_get_obj(obj_ofs, kL3Value);
         Expr val;
         if (!val_ofs.has_value()) {
@@ -4806,11 +4851,8 @@ CodecResult<TelosModule> decode_lite3_view(const lite3cpp::BufferView& view) {
 // ============================================================================
 
 std::string encode_json(const TelosModule& mod) {
-    const uint32_t effective_ver =
-        uses_v3_features(mod) ? std::max(mod.ir_version, 3U) : mod.ir_version;
-
     OrderedJson root = OrderedJson::object();
-    root["ir_version"] = effective_ver;
+    root["ir_version"] = mod.ir_version;
     root["module_name"] = mod.module_name;
 
     if (!mod.structs.empty()) {
@@ -4841,7 +4883,7 @@ std::string encode_json(const TelosModule& mod) {
     }
     root["functions"] = std::move(functions);
 
-    if (!mod.tests.empty() || effective_ver != 1) {
+    if (!mod.tests.empty() || mod.ir_version != 1) {
         OrderedJson tests = OrderedJson::array();
         for (const auto& t : mod.tests) {
             tests.push_back(encode_test_json(t));
@@ -5047,12 +5089,9 @@ CodecResult<TelosModule> decode_json(std::string_view json) {
 CodecResult<lite3cpp::Buffer> encode_lite3(const TelosModule& mod) {
     CodecResult<lite3cpp::Buffer> res;
     try {
-        const uint32_t effective_ver =
-            uses_v3_features(mod) ? std::max(mod.ir_version, 3U) : mod.ir_version;
-
         lite3cpp::Buffer buf(1024);
         buf.init_object();
-        buf.set_i64(0, kL3IrVersion, static_cast<int64_t>(effective_ver));
+        buf.set_i64(0, kL3IrVersion, static_cast<int64_t>(mod.ir_version));
         buf.set_str(0, kL3ModuleName, mod.module_name);
 
         if (!mod.structs.empty()) {
@@ -5101,7 +5140,7 @@ CodecResult<lite3cpp::Buffer> encode_lite3(const TelosModule& mod) {
             }
         }
 
-        if (!mod.tests.empty() || effective_ver != 1) {
+        if (!mod.tests.empty() || mod.ir_version != 1) {
             const size_t test_arr = buf.set_arr(0, kL3Tests);
             for (size_t i = 0; i < mod.tests.size(); ++i) {
                 const size_t t_ofs = buf.arr_append_obj(test_arr);

@@ -2661,6 +2661,153 @@ void test_v3_tri_format_bijection_and_type_depth_limit() {
         CHECK(g.find("(match") != std::string::npos);
         CHECK(g.find("kMaxTypeDepth") != std::string::npos);
     }
+
+    // 4. Strict ir_version tri-format bijection:
+    //    (a) ir_version == 1 with v3 features preserves ir_version == 1 across JSON, Lite3, S-expr
+    //    (b) ir_version == 3 without v3 features preserves ir_version == 3 across JSON, Lite3, S-expr
+    {
+        TelosModule v1_with_v3 = v3;
+        v1_with_v3.ir_version = 1;
+        CHECK(uses_v3_features(v1_with_v3));
+
+        const std::string j1 = encode_json(v1_with_v3);
+        const auto dj1 = decode_json(j1);
+        CHECK(dj1.ok);
+        CHECK(dj1.value == v1_with_v3);
+
+        const auto l3_1 = encode_lite3(v1_with_v3);
+        CHECK(l3_1.ok);
+        const auto dl3_1 = decode_lite3(l3_1.value);
+        CHECK(dl3_1.ok);
+        CHECK(dl3_1.value == v1_with_v3);
+
+        const std::string sx1 = encode_sexpr(v1_with_v3);
+        CHECK(sx1.find("(ir_version 1)") != std::string::npos);
+        const auto dsx1 = decode_sexpr(sx1);
+        CHECK(dsx1.ok);
+        CHECK(dsx1.value == v1_with_v3);
+        CHECK(encode_sexpr(dsx1.value) == sx1);
+
+        TelosModule v3_plain = make_hello_world_module();
+        v3_plain.ir_version = 3;
+        CHECK(!uses_v3_features(v3_plain));
+
+        const auto dj3 = decode_json(encode_json(v3_plain));
+        CHECK(dj3.ok);
+        CHECK(dj3.value == v3_plain);
+
+        const auto l3_3 = encode_lite3(v3_plain);
+        CHECK(l3_3.ok);
+        const auto dl3_3 = decode_lite3(l3_3.value);
+        CHECK(dl3_3.ok);
+        CHECK(dl3_3.value == v3_plain);
+
+        const std::string sx3 = encode_sexpr(v3_plain);
+        CHECK(sx3.find("(ir_version 3)") != std::string::npos);
+        const auto dsx3 = decode_sexpr(sx3);
+        CHECK(dsx3.ok);
+        CHECK(dsx3.value == v3_plain);
+        CHECK(encode_sexpr(dsx3.value) == sx3);
+    }
+
+    // 5. OkExpr / ErrExpr inner type_depth == 1 boundary:
+    //    15 own wrappers inside Result<ok_type, i32> -> max depth 16 (accepted);
+    //    16 own wrappers inside Result<ok_type, i32> -> depth 17 > kMaxTypeDepth (rejected).
+    {
+        auto make_ok_depth_mod = [](uint32_t own_layers) {
+            TelosType inner{TypeKind::I32};
+            for (uint32_t i = 0; i < own_layers; ++i) {
+                inner = TelosType::make_own(std::move(inner));
+            }
+            TelosModule mod;
+            mod.ir_version = 3;
+            mod.module_name = "ok_depth_test";
+            FuncDecl f;
+            f.id = "fn:ok_d";
+            f.name = "ok_d";
+            f.params = {ParamDecl{"v", inner}};
+            f.ret_type = TelosType::make_result(inner, TelosType{TypeKind::I32});
+            f.body.push_back(Stmt::Return{
+                Expr::make_ok(inner, TelosType{TypeKind::I32}, Expr::make_var("v")),
+            });
+            mod.functions.push_back(std::move(f));
+            return mod;
+        };
+
+        // 15 wrappers -> Result(own^15(i32), i32) hits depth 16 == kMaxTypeDepth -> PASSES
+        const TelosModule ok_max = make_ok_depth_mod(kMaxTypeDepth - 1);
+        CHECK(decode_json(encode_json(ok_max)).ok);
+        CHECK(decode_sexpr(encode_sexpr(ok_max)).ok);
+        const auto el3_ok = encode_lite3(ok_max);
+        CHECK(el3_ok.ok);
+        if (el3_ok.ok) {
+            CHECK(decode_lite3(el3_ok.value).ok);
+        }
+        CHECK(TelosTypeChecker{}.check(ok_max).ok);
+
+        // 16 wrappers -> Result(own^16(i32), i32) hits depth 17 > kMaxTypeDepth -> REJECTED
+        // Use a simple i32 param & ret_type so only OkExpr::ok_type exceeds kMaxTypeDepth!
+        TelosType inner16{TypeKind::I32};
+        for (uint32_t i = 0; i < kMaxTypeDepth; ++i) {
+            inner16 = TelosType::make_own(std::move(inner16));
+        }
+        TelosModule ok_over;
+        ok_over.ir_version = 3;
+        ok_over.module_name = "ok_depth_over";
+        FuncDecl fo;
+        fo.id = "fn:ok_over";
+        fo.name = "ok_over";
+        fo.ret_type = TelosType{TypeKind::Void};
+        fo.body.push_back(Stmt::ExprStmt{
+            Expr::make_ok(inner16, TelosType{TypeKind::I32}, Expr::make_i32(0)),
+        });
+        fo.body.push_back(Stmt::Return{std::nullopt});
+        ok_over.functions.push_back(std::move(fo));
+
+        const auto dj_over = decode_json(encode_json(ok_over));
+        CHECK(!dj_over.ok);
+        CHECK(!dj_over.diagnostics.empty());
+        CHECK(dj_over.diagnostics[0].code == "DepthLimitExceeded");
+
+        const auto dsx_over = decode_sexpr(encode_sexpr(ok_over));
+        CHECK(!dsx_over.ok);
+        CHECK(!dsx_over.diagnostics.empty());
+        CHECK(dsx_over.diagnostics[0].code == "DepthLimitExceeded");
+
+        const auto el3_over = encode_lite3(ok_over);
+        CHECK(!el3_over.ok);
+        CHECK(!el3_over.diagnostics.empty());
+        CHECK(el3_over.diagnostics[0].code == "DepthLimitExceeded");
+
+        const auto tc_over = TelosTypeChecker{}.check(ok_over);
+        CHECK(!tc_over.ok);
+        bool saw_depth_tc = false;
+        for (const auto& d : tc_over.diagnostics) {
+            if (d.code == "DepthLimitExceeded") {
+                saw_depth_tc = true;
+            }
+        }
+        CHECK(saw_depth_tc);
+    }
+
+    // 6. Non-canonical S-expr `(taint none)` and `(typestate none)` rejected
+    {
+        const std::string bad_taint =
+            "(module \"bad_taint\" "
+            "(fn \"fn:f\" (name \"f\") (params) (ret void) (taint none) (body (ret))))";
+        const auto r1 = decode_sexpr(bad_taint);
+        CHECK(!r1.ok);
+        CHECK(!r1.diagnostics.empty());
+        CHECK(r1.diagnostics[0].code == "UnknownTaintRole");
+
+        const std::string bad_ts =
+            "(module \"bad_ts\" "
+            "(extern \"extern:e\" (c_name \"e\") (params) (ret void) (effects ffi) (typestate none)))";
+        const auto r2 = decode_sexpr(bad_ts);
+        CHECK(!r2.ok);
+        CHECK(!r2.diagnostics.empty());
+        CHECK(r2.diagnostics[0].code == "UnknownTypestateOp");
+    }
 }
 
 }  // namespace

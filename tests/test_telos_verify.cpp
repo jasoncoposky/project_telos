@@ -894,26 +894,64 @@ void test_dendron_synth_profile_sealed_bundle() {
         CHECK(parsed["properties"]["ir_version"].contains("enum"));
         CHECK(parsed["properties"]["ir_version"]["enum"] == nlohmann::json::array({1, 2, 3}));
         CHECK(parsed["properties"].contains("module_name"));
+        CHECK(parsed["properties"].contains("structs"));
+        CHECK(parsed["properties"].contains("enums"));
         CHECK(parsed["properties"].contains("externs"));
         CHECK(parsed["properties"].contains("functions"));
         CHECK(parsed["properties"].contains("tests"));
         CHECK(parsed.contains("$defs"));
         CHECK(parsed["$defs"].contains("TelosType"));
+        CHECK(parsed["$defs"]["TelosType"].contains("oneOf"));
+        CHECK(parsed["$defs"].contains("StructDecl"));
+        CHECK(parsed["$defs"].contains("EnumDecl"));
+        CHECK(parsed["$defs"].contains("TaintRole"));
+        CHECK(parsed["$defs"].contains("TypestateOp"));
+        CHECK(parsed["$defs"].contains("MatchArm"));
         CHECK(parsed["$defs"].contains("ExternFuncDecl"));
         CHECK(parsed["$defs"]["ExternFuncDecl"]["properties"].contains("requires"));
         CHECK(parsed["$defs"]["ExternFuncDecl"]["properties"].contains("ensures"));
+        CHECK(parsed["$defs"]["ExternFuncDecl"]["properties"].contains("taint_role"));
+        CHECK(parsed["$defs"]["ExternFuncDecl"]["properties"].contains("typestate_op"));
+        CHECK(parsed["$defs"].contains("FuncDecl"));
+        CHECK(parsed["$defs"]["FuncDecl"]["properties"].contains("taint_role"));
+        CHECK(parsed["$defs"]["FuncDecl"]["properties"].contains("typestate_op"));
         CHECK(parsed["$defs"].contains("TestDecl"));
         CHECK(parsed["$defs"].contains("Stmt"));
         CHECK(parsed["$defs"].contains("Expr"));
         bool has_while_variant = false;
+        bool has_match_variant = false;
+        bool has_field_set_variant = false;
+        bool has_deref_assign_variant = false;
         for (const auto& variant : parsed["$defs"]["Stmt"]["oneOf"]) {
             if (variant.contains("properties") && variant["properties"].contains("kind") &&
-                variant["properties"]["kind"].contains("const") &&
-                variant["properties"]["kind"]["const"] == "while") {
-                has_while_variant = true;
+                variant["properties"]["kind"].contains("const")) {
+                const auto& k = variant["properties"]["kind"]["const"];
+                if (k == "while") has_while_variant = true;
+                if (k == "match") has_match_variant = true;
+                if (k == "field_set") has_field_set_variant = true;
+                if (k == "deref_assign") has_deref_assign_variant = true;
             }
         }
         CHECK(has_while_variant);
+        CHECK(has_match_variant);
+        CHECK(has_field_set_variant);
+        CHECK(has_deref_assign_variant);
+
+        bool has_struct_init_expr = false;
+        bool has_slice_index_expr = false;
+        bool has_borrow_mut_expr = false;
+        for (const auto& variant : parsed["$defs"]["Expr"]["oneOf"]) {
+            if (variant.contains("properties") && variant["properties"].contains("kind") &&
+                variant["properties"]["kind"].contains("const")) {
+                const auto& k = variant["properties"]["kind"]["const"];
+                if (k == "struct_init") has_struct_init_expr = true;
+                if (k == "slice_index") has_slice_index_expr = true;
+                if (k == "borrow_mut") has_borrow_mut_expr = true;
+            }
+        }
+        CHECK(has_struct_init_expr);
+        CHECK(has_slice_index_expr);
+        CHECK(has_borrow_mut_expr);
     }
 
     const TelosModule hw = make_hello_world_module();
