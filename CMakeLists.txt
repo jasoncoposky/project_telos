@@ -106,7 +106,12 @@ target_link_libraries(test_telos_llvm PRIVATE telos_llvm)
 target_compile_options(test_telos_llvm PRIVATE -Wall -Wextra)
 add_test(NAME test_telos_llvm COMMAND test_telos_llvm)
 
-add_executable(telos src/cli/main.cpp)
+add_executable(telos
+    src/cli/main.cpp
+    src/cli/cli_common.cpp
+    src/cli/cli_commands.cpp
+    src/cli/mcp_server.cpp
+)
 target_link_libraries(telos PRIVATE telos_llvm Threads::Threads)
 target_compile_options(telos PRIVATE -Wall -Wextra)
 

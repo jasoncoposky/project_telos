@@ -1,0 +1,995 @@
+#include "mcp_server.hpp"
+
+#include "telos/codec.hpp"
+#include "telos/graph_lower.hpp"
+#include "telos/ir.hpp"
+#include "telos/llvm_codegen.hpp"
+#include "telos/synth_profile.hpp"
+#include "telos/verifier.hpp"
+
+#include "dendron/synth.hpp"
+
+#include <cerrno>
+#include <csignal>
+#include <cstring>
+#include <exception>
+#include <iostream>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unistd.h>
+#include <utility>
+
+namespace telos::cli {
+
+BoundedLineReader::BoundedLineReader(int fd, size_t max_bytes)
+    : fd_(fd), max_bytes_(max_bytes) {}
+
+LineReadStatus BoundedLineReader::read_line(std::string& out_line) {
+    out_line.clear();
+    bool discarding = false;
+
+    for (;;) {
+        if (pos_ >= len_) {
+            const ssize_t n = read(fd_, buf_.data(), buf_.size());
+            if (n > 0) {
+                pos_ = 0;
+                len_ = static_cast<size_t>(n);
+            } else if (n == 0) {
+                if (discarding) {
+                    return LineReadStatus::LineTooLong;
+                }
+                if (!out_line.empty()) {
+                    if (out_line.back() == '\r') {
+                        out_line.pop_back();
+                    }
+                    return LineReadStatus::Ok;
+                }
+                return LineReadStatus::Eof;
+            } else if (errno == EINTR) {
+                continue;
+            } else {
+                return LineReadStatus::IoError;
+            }
+        }
+
+        while (pos_ < len_) {
+            const char c = buf_[pos_++];
+            if (c == '\n') {
+                if (discarding) {
+                    return LineReadStatus::LineTooLong;
+                }
+                if (!out_line.empty() && out_line.back() == '\r') {
+                    out_line.pop_back();
+                }
+                return LineReadStatus::Ok;
+            }
+            if (!discarding) {
+                if (out_line.size() >= max_bytes_) {
+                    out_line.clear();
+                    discarding = true;
+                } else {
+                    out_line.push_back(c);
+                }
+            }
+        }
+    }
+}
+
+namespace {
+
+bool send_mcp_json(const OrderedJson& msg) {
+    std::string line = msg.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+    line.push_back('\n');
+    return write_all_fd(STDOUT_FILENO, line);
+}
+
+bool send_rpc_result(const Json& id, OrderedJson result) {
+    OrderedJson resp = OrderedJson::object();
+    resp["jsonrpc"] = "2.0";
+    resp["id"] = OrderedJson::parse(id.dump());
+    resp["result"] = std::move(result);
+    return send_mcp_json(resp);
+}
+
+bool send_rpc_error(const Json& id, int code, const std::string& message) {
+    OrderedJson resp = OrderedJson::object();
+    resp["jsonrpc"] = "2.0";
+    resp["id"] = id.is_null() ? OrderedJson(nullptr) : OrderedJson::parse(id.dump());
+    resp["error"] = OrderedJson{{"code", code}, {"message", message}};
+    return send_mcp_json(resp);
+}
+
+OrderedJson make_tool_result(const OrderedJson& payload, bool is_error) {
+    OrderedJson content_item = OrderedJson::object();
+    content_item["type"] = "text";
+    content_item["text"] = payload.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+
+    OrderedJson res = OrderedJson::object();
+    res["content"] = OrderedJson::array({std::move(content_item)});
+    res["isError"] = is_error;
+    return res;
+}
+
+OrderedJson make_tool_error(const std::string& message) {
+    OrderedJson payload = OrderedJson::object();
+    payload["ok"] = false;
+    payload["error"] = message;
+    return make_tool_result(payload, true);
+}
+
+OrderedJson build_tools_list() {
+    OrderedJson tools = OrderedJson::array();
+
+    // 1. telos_get_schema
+    tools.push_back(OrderedJson{
+        {"name", "telos_get_schema"},
+        {"description",
+         "Return the canonical Telos IR v1 JSON Schema or lossless S-expression grammar specification."},
+        {"inputSchema",
+         {
+             {"type", "object"},
+             {"properties",
+              {{"format",
+                {{"type", "string"},
+                 {"enum", OrderedJson::array({"json-schema", "sexpr-spec"})},
+                 {"default", "json-schema"}}}}},
+             {"additionalProperties", false},
+         }},
+    });
+
+    // 2. telos_convert_format
+    tools.push_back(OrderedJson{
+        {"name", "telos_convert_format"},
+        {"description",
+         "Convert a TelosModule between S-expression, JSON, and base64-encoded Lite3 wire formats."},
+        {"inputSchema",
+         {
+             {"type", "object"},
+             {"properties",
+              {
+                  {"input", {{"type", "string"}, {"description", "S-expr, JSON, or base64 Lite3"}}},
+                  {"to",
+                   {{"type", "string"},
+                    {"enum", OrderedJson::array({"json", "sexpr", "lite3_base64"})}}},
+              }},
+             {"required", OrderedJson::array({"input", "to"})},
+             {"additionalProperties", false},
+         }},
+    });
+
+    // 3. telos_verify
+    tools.push_back(OrderedJson{
+        {"name", "telos_verify"},
+        {"description",
+         "Type-check, lower to InsightGraph, run IFDS + Z3 SMT + GraphStats pre-commit verification, "
+         "and seal a cryptographically verifiable ExecutableBundle (telos.ir.v1)."},
+        {"inputSchema",
+         {
+             {"type", "object"},
+             {"properties",
+              {
+                  {"input", {{"type", "string"}, {"description", "TelosModule in S-expr or JSON"}}},
+                  {"author", {{"type", "string"}, {"default", "mcp-agent"}}},
+                  {"strict_dead_branches", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_dead_code", {{"type", "boolean"}, {"default", true}}},
+              }},
+             {"required", OrderedJson::array({"input"})},
+             {"additionalProperties", false},
+         }},
+    });
+
+    // 4. telos_patch_and_verify
+    tools.push_back(OrderedJson{
+        {"name", "telos_patch_and_verify"},
+        {"description",
+         "Apply a speculative TelosPatch to a base TelosModule, compute SDGSlicer blast radius, "
+         "and verify before returning the updated module (fails closed on regressions)."},
+        {"inputSchema",
+         {
+             {"type", "object"},
+             {"properties",
+              {
+                  {"base", {{"type", "string"}, {"description", "Base TelosModule in S-expr or JSON"}}},
+                  {"patch",
+                   {{"description", "TelosPatch as a JSON object or JSON string"}}},
+                  {"output_format",
+                   {{"type", "string"}, {"enum", OrderedJson::array({"sexpr", "json"})}}},
+                  {"strict_dead_branches", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_dead_code", {{"type", "boolean"}, {"default", true}}},
+              }},
+             {"required", OrderedJson::array({"base", "patch"})},
+             {"additionalProperties", false},
+         }},
+    });
+
+    // 5. telos_run_jit
+    tools.push_back(OrderedJson{
+        {"name", "telos_run_jit"},
+        {"description",
+         "Verify a TelosModule and execute an entry function natively in-process via LLVM 18 ORC JIT "
+         "with captured stdout."},
+        {"inputSchema",
+         {
+             {"type", "object"},
+             {"properties",
+              {
+                  {"input", {{"type", "string"}, {"description", "TelosModule in S-expr or JSON"}}},
+                  {"fn", {{"type", "string"}, {"default", "main"}}},
+                  {"opt_level",
+                   {{"type", "string"},
+                    {"enum", OrderedJson::array({"O0", "O2"})},
+                    {"default", "O2"}}},
+              }},
+             {"required", OrderedJson::array({"input"})},
+             {"additionalProperties", false},
+         }},
+    });
+
+    // 6. telos_build_native
+    tools.push_back(OrderedJson{
+        {"name", "telos_build_native"},
+        {"description",
+         "Verify a TelosModule and compile AOT via LLVM 18 to a native executable, LLVM IR, "
+         "object file, and/or C ABI header."},
+        {"inputSchema",
+         {
+             {"type", "object"},
+             {"properties",
+              {
+                  {"input", {{"type", "string"}, {"description", "TelosModule in S-expr or JSON"}}},
+                  {"out_path", {{"type", "string"}}},
+                  {"emit_ir_path", {{"type", "string"}}},
+                  {"emit_obj_path", {{"type", "string"}}},
+                  {"emit_header_path", {{"type", "string"}}},
+                  {"target_triple", {{"type", "string"}}},
+                  {"opt_level",
+                   {{"type", "string"},
+                    {"enum", OrderedJson::array({"O0", "O2"})},
+                    {"default", "O2"}}},
+              }},
+             {"required", OrderedJson::array({"input"})},
+             {"additionalProperties", false},
+         }},
+    });
+
+    // 7. telos_inspect_graph
+    tools.push_back(OrderedJson{
+        {"name", "telos_inspect_graph"},
+        {"description",
+         "Lower a TelosModule to InsightGraph (CFG+DFG) and inspect nodes, edges, symbols, "
+         "branches, and verification metrics."},
+        {"inputSchema",
+         {
+             {"type", "object"},
+             {"properties",
+              {
+                  {"input", {{"type", "string"}, {"description", "TelosModule in S-expr or JSON"}}},
+              }},
+             {"required", OrderedJson::array({"input"})},
+             {"additionalProperties", false},
+         }},
+    });
+
+    return OrderedJson{{"tools", std::move(tools)}};
+}
+
+OrderedJson build_resources_list() {
+    OrderedJson resources = OrderedJson::array({
+        OrderedJson{
+            {"uri", "telos://schema"},
+            {"name", "Telos IR v1 JSON Schema"},
+            {"description", "Draft-2020-12 JSON Schema for canonical TelosModule (telos.ir.v1)"},
+            {"mimeType", "application/schema+json"},
+        },
+        OrderedJson{
+            {"uri", "telos://sexpr-grammar"},
+            {"name", "Telos IR v0.1 S-Expression Grammar"},
+            {"description", "Canonical lossless bijective S-expression syntax specification"},
+            {"mimeType", "text/plain"},
+        },
+    });
+    return OrderedJson{{"resources", std::move(resources)}};
+}
+
+OrderedJson handle_tool_call(const std::string& name,
+                             const Json& args,
+                             const dendron::synth::IBundleSealer* sealer,
+                             const std::string& sealer_error,
+                             bool& unknown_tool_out) {
+    unknown_tool_out = false;
+    if (!args.is_object()) {
+        return make_tool_error("Tool 'arguments' must be a JSON object");
+    }
+
+    if (name == "telos_get_schema") {
+        std::string format = "json-schema";
+        if (args.contains("format")) {
+            if (!args["format"].is_string()) {
+                return make_tool_error("'format' must be a string");
+            }
+            format = args["format"].get<std::string>();
+        }
+        if (format == "json-schema") {
+            return make_tool_result(
+                OrderedJson{{"ok", true}, {"format", format}, {"schema", telos::build_telos_json_schema()}},
+                false);
+        }
+        if (format == "sexpr-spec") {
+            return make_tool_result(
+                OrderedJson{{"ok", true}, {"format", format}, {"spec", telos::sexpr_grammar_spec()}},
+                false);
+        }
+        return make_tool_error("Unknown format '" + format + "' (expected json-schema or sexpr-spec)");
+    }
+
+    if (name == "telos_convert_format") {
+        if (!args.contains("input") || !args["input"].is_string() || !args.contains("to") ||
+            !args["to"].is_string()) {
+            return make_tool_error("telos_convert_format requires string 'input' and 'to'");
+        }
+        const std::string input = args["input"].get<std::string>();
+        const std::string to = args["to"].get<std::string>();
+        if (to != "json" && to != "sexpr" && to != "lite3_base64") {
+            return make_tool_error("Invalid 'to' format (expected json, sexpr, or lite3_base64)");
+        }
+
+        const std::span<const uint8_t> raw_bytes(
+            reinterpret_cast<const uint8_t*>(input.data()), input.size());
+        telos::CodecResult<telos::TelosModule> decoded;
+        if (looks_like_text_telos(raw_bytes)) {
+            decoded = telos::decode_telos_auto(input);
+        } else if (auto b64 = dendron::synth::base64_decode(input); b64.has_value()) {
+            decoded = telos::decode_lite3(std::span<const uint8_t>(b64->data(), b64->size()));
+        } else {
+            decoded = telos::decode_telos_auto(input);
+        }
+
+        if (!decoded.ok) {
+            return make_tool_result(
+                OrderedJson{{"ok", false}, {"diagnostics", diagnostics_to_json(decoded.diagnostics)}},
+                false);
+        }
+
+        if (to == "lite3_base64") {
+            const auto enc = telos::encode_lite3(decoded.value);
+            if (!enc.ok) {
+                return make_tool_result(
+                    OrderedJson{{"ok", false}, {"diagnostics", diagnostics_to_json(enc.diagnostics)}},
+                    false);
+            }
+            const std::string b64 = dendron::synth::base64_encode(
+                std::span<const uint8_t>(enc.value.data(), enc.value.size()));
+            return make_tool_result(OrderedJson{{"ok", true}, {"format", to}, {"output", b64}},
+                                    false);
+        }
+
+        const std::string out_text = (to == "json") ? telos::encode_json(decoded.value)
+                                                    : telos::encode_sexpr(decoded.value);
+        return make_tool_result(OrderedJson{{"ok", true}, {"format", to}, {"output", out_text}},
+                                false);
+    }
+
+    if (name == "telos_verify") {
+        if (sealer == nullptr) {
+            return make_tool_error(sealer_error.empty()
+                                       ? "No bundle sealer configured (start with --key-file, "
+                                         "TELOS_HMAC_KEY, or --allow-unkeyed)"
+                                       : sealer_error);
+        }
+        if (!args.contains("input") || !args["input"].is_string()) {
+            return make_tool_error("telos_verify requires string 'input'");
+        }
+        const std::string input = args["input"].get<std::string>();
+        std::string author = "mcp-agent";
+        if (args.contains("author")) {
+            if (!args["author"].is_string() || args["author"].get<std::string>().empty()) {
+                return make_tool_error("'author' must be a non-empty string");
+            }
+            author = args["author"].get<std::string>();
+        }
+        telos::TelosVerifyOptions verify_opts;
+        if (args.contains("strict_dead_branches")) {
+            if (!args["strict_dead_branches"].is_boolean()) {
+                return make_tool_error("'strict_dead_branches' must be a boolean");
+            }
+            verify_opts.strict_dead_branches = args["strict_dead_branches"].get<bool>();
+        }
+        if (args.contains("strict_dead_code")) {
+            if (!args["strict_dead_code"].is_boolean()) {
+                return make_tool_error("'strict_dead_code' must be a boolean");
+            }
+            verify_opts.strict_dead_code = args["strict_dead_code"].get<bool>();
+        }
+
+        telos::TelosVerificationReport report;
+        dendron::synth::SynthesisRegistry registry;
+        telos::register_telos_synth_profile(
+            registry,
+            verify_opts,
+            [&report](const telos::TelosVerificationReport& r) { report = r; });
+        dendron::synth::SynthesisPipeline pipeline(registry);
+
+        dendron::synth::SynthesisRequest req;
+        req.profile_name = std::string(telos::kTelosSynthProfileName);
+        req.payload_json = input;
+        req.author_id = author;
+
+        const dendron::synth::SynthesisResult synth_res =
+            pipeline.verify_and_package(req, *sealer, current_time_ms());
+
+        if (!synth_res.ok) {
+            OrderedJson out = OrderedJson::object();
+            out["ok"] = false;
+            out["diagnostics"] = diagnostics_to_json(synth_res.diagnostics);
+            return make_tool_result(out, false);
+        }
+
+        OrderedJson out = OrderedJson::object();
+        out["ok"] = true;
+        out["bundle_id"] = synth_res.bundle_id;
+        out["bundle_base64"] = dendron::synth::base64_encode(synth_res.bundle_lite3);
+        out["candidate_sha256"] = synth_res.candidate_sha256;
+        out["status"] = std::string(dendron::synth::bundle_status_name(synth_res.status));
+        out["keyed"] = synth_res.keyed_seal;
+        out["report"] = report_to_json(report);
+        out["certificate"] = certificate_to_json(synth_res.certificate);
+        out["diagnostics"] = OrderedJson::array();
+        return make_tool_result(out, false);
+    }
+
+    if (name == "telos_patch_and_verify") {
+        if (!args.contains("base") || !args["base"].is_string() || !args.contains("patch")) {
+            return make_tool_error("telos_patch_and_verify requires string 'base' and 'patch'");
+        }
+        const std::string base_text = args["base"].get<std::string>();
+        std::string patch_text;
+        if (args["patch"].is_string()) {
+            patch_text = args["patch"].get<std::string>();
+        } else if (args["patch"].is_object()) {
+            patch_text = args["patch"].dump();
+        } else {
+            return make_tool_error("'patch' must be a JSON object or JSON string");
+        }
+
+        std::string out_fmt = looks_like_sexpr_text(base_text) ? "sexpr" : "json";
+        if (args.contains("output_format")) {
+            if (!args["output_format"].is_string()) {
+                return make_tool_error("'output_format' must be a string");
+            }
+            out_fmt = args["output_format"].get<std::string>();
+            if (out_fmt != "sexpr" && out_fmt != "json") {
+                return make_tool_error("'output_format' must be 'sexpr' or 'json'");
+            }
+        }
+
+        telos::TelosVerifyOptions verify_opts;
+        if (args.contains("strict_dead_branches")) {
+            if (!args["strict_dead_branches"].is_boolean()) {
+                return make_tool_error("'strict_dead_branches' must be a boolean");
+            }
+            verify_opts.strict_dead_branches = args["strict_dead_branches"].get<bool>();
+        }
+        if (args.contains("strict_dead_code")) {
+            if (!args["strict_dead_code"].is_boolean()) {
+                return make_tool_error("'strict_dead_code' must be a boolean");
+            }
+            verify_opts.strict_dead_code = args["strict_dead_code"].get<bool>();
+        }
+
+        const auto base_dec = telos::decode_telos_auto(base_text);
+        if (!base_dec.ok) {
+            return make_tool_result(
+                OrderedJson{{"ok", false}, {"diagnostics", diagnostics_to_json(base_dec.diagnostics)}},
+                false);
+        }
+        const auto patch_dec = telos::decode_patch_json(patch_text);
+        if (!patch_dec.ok) {
+            return make_tool_result(
+                OrderedJson{{"ok", false}, {"diagnostics", diagnostics_to_json(patch_dec.diagnostics)}},
+                false);
+        }
+
+        const telos::PatchOutcome res =
+            telos::TelosVerifier::apply_and_verify_patch(base_dec.value, patch_dec.value, verify_opts);
+        if (!res.ok || !res.verified.has_value()) {
+            OrderedJson out = OrderedJson::object();
+            out["ok"] = false;
+            out["blast_radius"] = blast_radius_to_json(res.blast_radius);
+            out["diagnostics"] = diagnostics_to_json(res.diagnostics);
+            return make_tool_result(out, false);
+        }
+
+        const std::string encoded = (out_fmt == "sexpr")
+                                        ? telos::encode_sexpr(res.verified->module())
+                                        : telos::encode_json(res.verified->module());
+        OrderedJson out = OrderedJson::object();
+        out["ok"] = true;
+        out["blast_radius"] = blast_radius_to_json(res.blast_radius);
+        out["output_format"] = out_fmt;
+        out["module"] = encoded;
+        out["diagnostics"] = OrderedJson::array();
+        return make_tool_result(out, false);
+    }
+
+    if (name == "telos_run_jit") {
+        if (!args.contains("input") || !args["input"].is_string()) {
+            return make_tool_error("telos_run_jit requires string 'input'");
+        }
+        const std::string input = args["input"].get<std::string>();
+        std::string fn_name = "main";
+        if (args.contains("fn")) {
+            if (!args["fn"].is_string()) {
+                return make_tool_error("'fn' must be a string");
+            }
+            fn_name = args["fn"].get<std::string>();
+        }
+        telos::CodegenOptions cg_opts;
+        if (args.contains("opt_level")) {
+            if (!args["opt_level"].is_string()) {
+                return make_tool_error("'opt_level' must be 'O0' or 'O2'");
+            }
+            const std::string ol = args["opt_level"].get<std::string>();
+            if (ol == "O0") {
+                cg_opts.opt_level = telos::OptLevel::O0;
+            } else if (ol == "O2") {
+                cg_opts.opt_level = telos::OptLevel::O2;
+            } else {
+                return make_tool_error("'opt_level' must be 'O0' or 'O2'");
+            }
+        }
+
+        const auto dec = telos::decode_telos_auto(input);
+        if (!dec.ok) {
+            return make_tool_result(
+                OrderedJson{
+                    {"ok", false},
+                    {"exit_value", 0},
+                    {"stdout", ""},
+                    {"error", ""},
+                    {"diagnostics", diagnostics_to_json(dec.diagnostics)},
+                },
+                false);
+        }
+
+        const auto ver = telos::TelosVerifier::verify(dec.value);
+        if (!ver.ok || !ver.verified.has_value()) {
+            return make_tool_result(
+                OrderedJson{
+                    {"ok", false},
+                    {"exit_value", 0},
+                    {"stdout", ""},
+                    {"error", ""},
+                    {"diagnostics", diagnostics_to_json(ver.diagnostics)},
+                },
+                false);
+        }
+
+        const CapturedJitResult cap = run_jit_capturing_stdout(*ver.verified, fn_name, cg_opts);
+        if (!cap.capture_ok) {
+            return make_tool_error("Failed to capture JIT stdout: " + cap.capture_error);
+        }
+
+        OrderedJson out = OrderedJson::object();
+        out["ok"] = cap.jit.ok;
+        out["exit_value"] = cap.jit.exit_value;
+        out["stdout"] = cap.captured_stdout;
+        out["error"] = cap.jit.error;
+        out["diagnostics"] = OrderedJson::array();
+        return make_tool_result(out, false);
+    }
+
+    if (name == "telos_build_native") {
+        if (!args.contains("input") || !args["input"].is_string()) {
+            return make_tool_error("telos_build_native requires string 'input'");
+        }
+        const std::string input = args["input"].get<std::string>();
+        std::optional<std::string> out_path;
+        std::optional<std::string> emit_ir_path;
+        std::optional<std::string> emit_obj_path;
+        std::optional<std::string> emit_header_path;
+        telos::CodegenOptions cg_opts;
+
+        auto read_opt_str = [&](const char* key, std::optional<std::string>& dst) -> bool {
+            if (!args.contains(key) || args[key].is_null()) {
+                return true;
+            }
+            if (!args[key].is_string()) {
+                return false;
+            }
+            const std::string v = args[key].get<std::string>();
+            if (!v.empty()) {
+                dst = v;
+            }
+            return true;
+        };
+
+        if (!read_opt_str("out_path", out_path) || !read_opt_str("emit_ir_path", emit_ir_path) ||
+            !read_opt_str("emit_obj_path", emit_obj_path) ||
+            !read_opt_str("emit_header_path", emit_header_path)) {
+            return make_tool_error("Path arguments must be strings");
+        }
+        if (args.contains("target_triple") && !args["target_triple"].is_null()) {
+            if (!args["target_triple"].is_string()) {
+                return make_tool_error("'target_triple' must be a string");
+            }
+            cg_opts.target_triple = args["target_triple"].get<std::string>();
+        }
+        if (args.contains("opt_level")) {
+            if (!args["opt_level"].is_string()) {
+                return make_tool_error("'opt_level' must be 'O0' or 'O2'");
+            }
+            const std::string ol = args["opt_level"].get<std::string>();
+            if (ol == "O0") {
+                cg_opts.opt_level = telos::OptLevel::O0;
+            } else if (ol == "O2") {
+                cg_opts.opt_level = telos::OptLevel::O2;
+            } else {
+                return make_tool_error("'opt_level' must be 'O0' or 'O2'");
+            }
+        }
+        if (!out_path.has_value() && !emit_ir_path.has_value() && !emit_obj_path.has_value() &&
+            !emit_header_path.has_value()) {
+            return make_tool_error(
+                "telos_build_native requires at least one of out_path, emit_ir_path, "
+                "emit_obj_path, or emit_header_path");
+        }
+
+        const auto dec = telos::decode_telos_auto(input);
+        if (!dec.ok) {
+            return make_tool_result(
+                OrderedJson{
+                    {"ok", false},
+                    {"out_path", out_path.value_or("")},
+                    {"error", ""},
+                    {"diagnostics", diagnostics_to_json(dec.diagnostics)},
+                },
+                false);
+        }
+
+        const auto ver = telos::TelosVerifier::verify(dec.value);
+        if (!ver.ok || !ver.verified.has_value()) {
+            return make_tool_result(
+                OrderedJson{
+                    {"ok", false},
+                    {"out_path", out_path.value_or("")},
+                    {"error", ""},
+                    {"diagnostics", diagnostics_to_json(ver.diagnostics)},
+                },
+                false);
+        }
+
+        const std::string header = telos::TelosLlvmBackend::emit_c_header(*ver.verified);
+        if (emit_header_path.has_value()) {
+            std::string err;
+            if (!write_file_text(*emit_header_path, header, err)) {
+                return make_tool_result(
+                    OrderedJson{{"ok", false},
+                                {"out_path", out_path.value_or("")},
+                                {"error", err},
+                                {"diagnostics", OrderedJson::array()}},
+                    false);
+            }
+        }
+
+        const bool need_obj = emit_obj_path.has_value() || out_path.has_value();
+        if (need_obj) {
+            TempObjFileGuard temp_obj;
+            std::string obj_path;
+            if (emit_obj_path.has_value()) {
+                obj_path = *emit_obj_path;
+            } else {
+                std::string err;
+                if (!temp_obj.create(err)) {
+                    return make_tool_result(
+                        OrderedJson{{"ok", false},
+                                    {"out_path", out_path.value_or("")},
+                                    {"error", err},
+                                    {"diagnostics", OrderedJson::array()}},
+                        false);
+                }
+                obj_path = temp_obj.path;
+            }
+
+            const auto obj_res =
+                telos::TelosLlvmBackend::emit_object(*ver.verified, obj_path, cg_opts);
+            if (!obj_res.ok) {
+                return make_tool_result(
+                    OrderedJson{{"ok", false},
+                                {"out_path", out_path.value_or("")},
+                                {"error", obj_res.error},
+                                {"diagnostics", OrderedJson::array()}},
+                    false);
+            }
+
+            if (emit_ir_path.has_value()) {
+                std::string err;
+                if (!write_file_text(*emit_ir_path, obj_res.llvm_ir, err)) {
+                    return make_tool_result(
+                        OrderedJson{{"ok", false},
+                                    {"out_path", out_path.value_or("")},
+                                    {"error", err},
+                                    {"diagnostics", OrderedJson::array()}},
+                        false);
+                }
+            }
+
+            if (out_path.has_value()) {
+                const auto link_res =
+                    telos::TelosLlvmBackend::link_executable(obj_path, *out_path);
+                if (!link_res.ok) {
+                    return make_tool_result(
+                        OrderedJson{{"ok", false},
+                                    {"out_path", *out_path},
+                                    {"error", link_res.error},
+                                    {"diagnostics", OrderedJson::array()}},
+                        false);
+                }
+            }
+        } else if (emit_ir_path.has_value()) {
+            const auto ir_res = telos::TelosLlvmBackend::emit_ir(*ver.verified, cg_opts);
+            if (!ir_res.ok) {
+                return make_tool_result(
+                    OrderedJson{{"ok", false},
+                                {"out_path", ""},
+                                {"error", ir_res.error},
+                                {"diagnostics", OrderedJson::array()}},
+                    false);
+            }
+            std::string err;
+            if (!write_file_text(*emit_ir_path, ir_res.llvm_ir, err)) {
+                return make_tool_result(
+                    OrderedJson{{"ok", false},
+                                {"out_path", ""},
+                                {"error", err},
+                                {"diagnostics", OrderedJson::array()}},
+                    false);
+            }
+        }
+
+        OrderedJson out = OrderedJson::object();
+        out["ok"] = true;
+        out["out_path"] = out_path.value_or("");
+        out["header"] = header;
+        out["error"] = "";
+        out["diagnostics"] = OrderedJson::array();
+        return make_tool_result(out, false);
+    }
+
+    if (name == "telos_inspect_graph") {
+        if (!args.contains("input") || !args["input"].is_string()) {
+            return make_tool_error("telos_inspect_graph requires string 'input'");
+        }
+        const std::string input = args["input"].get<std::string>();
+        const auto dec = telos::decode_telos_auto(input);
+        if (!dec.ok) {
+            return make_tool_result(
+                OrderedJson{{"ok", false}, {"diagnostics", diagnostics_to_json(dec.diagnostics)}},
+                false);
+        }
+
+        const telos::TelosModule& mod = dec.value;
+        const telos::LoweredGraph lowered = telos::lower_to_insight_graph(mod);
+        const telos::TelosVerifyOutcome ver = telos::TelosVerifier::verify(mod);
+
+        OrderedJson symbols = OrderedJson::array();
+        for (const auto& ext : mod.externs) {
+            OrderedJson s = OrderedJson::object();
+            s["id"] = ext.id;
+            s["name"] = ext.c_name;
+            s["kind"] = "extern";
+            s["ret_type"] = std::string(telos::type_to_string(ext.ret_type));
+            s["effects"] = telos::effects_to_names(ext.effects);
+            if (auto it = lowered.symbol_id_to_node_id.find(ext.id);
+                it != lowered.symbol_id_to_node_id.end()) {
+                s["node_id"] = it->second;
+            }
+            symbols.push_back(std::move(s));
+        }
+        for (const auto& fn : mod.functions) {
+            OrderedJson s = OrderedJson::object();
+            s["id"] = fn.id;
+            s["name"] = fn.name;
+            s["kind"] = "function";
+            s["export_c"] = fn.export_c;
+            s["ret_type"] = std::string(telos::type_to_string(fn.ret_type));
+            s["effects"] = telos::effects_to_names(fn.effects);
+            if (auto it = lowered.symbol_id_to_node_id.find(fn.id);
+                it != lowered.symbol_id_to_node_id.end()) {
+                s["node_id"] = it->second;
+            }
+            symbols.push_back(std::move(s));
+        }
+
+        OrderedJson branches = OrderedJson::array();
+        for (const auto& br : lowered.branches) {
+            OrderedJson bj = OrderedJson::object();
+            bj["function_id"] = br.function_id;
+            bj["branch_node"] = br.branch_node;
+            bj["condition_expr"] = br.condition_expr;
+            bj["json_path"] = br.json_path;
+            branches.push_back(std::move(bj));
+        }
+
+        OrderedJson out = OrderedJson::object();
+        out["ok"] = ver.ok;
+        out["report"] = report_to_json(ver.report);
+        out["nodes_count"] = lowered.graph.node_count();
+        out["edges_count"] = lowered.graph.edge_count();
+        out["symbols"] = std::move(symbols);
+        out["branches"] = std::move(branches);
+        out["diagnostics"] = diagnostics_to_json(ver.diagnostics);
+        return make_tool_result(out, false);
+    }
+
+    unknown_tool_out = true;
+    return {};
+}
+
+}  // namespace
+
+int run_mcp_stdio(const SealerConfig& sealer_cfg) {
+    // Resolve sealer upfront: conflicting flags or explicit invalid --key-file fail fast;
+    // missing key still allows read-only tools while telos_verify fails closed.
+    const ResolvedSealer sr = resolve_sealer(sealer_cfg, /*required=*/false);
+    if (!sr.ok) {
+        std::cerr << "Error: " << sr.error << "\n";
+        return 1;
+    }
+
+    // Ignore SIGPIPE so closed client stdout breaks cleanly instead of terminating the process
+    std::signal(SIGPIPE, SIG_IGN);
+
+    BoundedLineReader reader(STDIN_FILENO, kMaxMcpLineBytes);
+    std::string line;
+
+    for (;;) {
+        const LineReadStatus st = reader.read_line(line);
+        if (st == LineReadStatus::Eof) {
+            break;
+        }
+        if (st == LineReadStatus::IoError) {
+            std::cerr << "MCP stdio read error: " << std::strerror(errno) << "\n";
+            return 1;
+        }
+        if (st == LineReadStatus::LineTooLong) {
+            if (!send_rpc_error(Json(nullptr), -32600,
+                                "Invalid Request: line exceeds 1 MiB limit")) {
+                break;
+            }
+            continue;
+        }
+
+        if (trim_whitespace(line).empty()) {
+            continue;
+        }
+
+        if (!check_mcp_json_nesting(line, kMaxMcpJsonNestingDepth)) {
+            if (!send_rpc_error(Json(nullptr), -32600,
+                                "Invalid Request: JSON nesting depth exceeds limit")) {
+                break;
+            }
+            continue;
+        }
+
+        const Json req = Json::parse(line, nullptr, false);
+        if (req.is_discarded()) {
+            if (!send_rpc_error(Json(nullptr), -32700, "Parse error: invalid JSON")) {
+                break;
+            }
+            continue;
+        }
+        if (!req.is_object()) {
+            if (!send_rpc_error(Json(nullptr), -32600, "Invalid Request: expected JSON object")) {
+                break;
+            }
+            continue;
+        }
+
+        const bool has_id = req.contains("id");
+        const Json id = has_id ? req["id"] : Json(nullptr);
+
+        if (!req.contains("jsonrpc") || !req["jsonrpc"].is_string() ||
+            req["jsonrpc"].get<std::string>() != "2.0" || !req.contains("method") ||
+            !req["method"].is_string()) {
+            const Json err_id = has_id ? id : Json(nullptr);
+            if (!send_rpc_error(err_id, -32600,
+                                "Invalid Request: missing jsonrpc '2.0' or method")) {
+                break;
+            }
+            continue;
+        }
+
+        const std::string method = req["method"].get<std::string>();
+        const Json params = req.contains("params") ? req["params"] : Json::object();
+
+        // Notifications have no id and MUST NOT produce a response
+        if (!has_id) {
+            continue;
+        }
+
+        bool write_ok = true;
+        try {
+            if (method == "initialize") {
+                OrderedJson result = OrderedJson::object();
+                result["protocolVersion"] = "2024-11-05";
+                result["capabilities"] = OrderedJson{
+                    {"tools", OrderedJson::object()},
+                    {"resources", OrderedJson::object()},
+                };
+                result["serverInfo"] = OrderedJson{
+                    {"name", "telos"},
+                    {"version", kTelosVersion},
+                };
+                write_ok = send_rpc_result(id, std::move(result));
+            } else if (method == "ping") {
+                write_ok = send_rpc_result(id, OrderedJson::object());
+            } else if (method == "resources/list") {
+                write_ok = send_rpc_result(id, build_resources_list());
+            } else if (method == "resources/read") {
+                if (!params.is_object() || !params.contains("uri") || !params["uri"].is_string()) {
+                    write_ok = send_rpc_error(id, -32602, "Invalid params: 'uri' string is required");
+                } else {
+                    const std::string uri = params["uri"].get<std::string>();
+                    if (uri == "telos://schema") {
+                        OrderedJson res = OrderedJson::object();
+                        res["contents"] = OrderedJson::array({
+                            OrderedJson{
+                                {"uri", uri},
+                                {"mimeType", "application/schema+json"},
+                                {"text", telos::build_telos_json_schema()},
+                            },
+                        });
+                        write_ok = send_rpc_result(id, std::move(res));
+                    } else if (uri == "telos://sexpr-grammar") {
+                        OrderedJson res = OrderedJson::object();
+                        res["contents"] = OrderedJson::array({
+                            OrderedJson{
+                                {"uri", uri},
+                                {"mimeType", "text/plain"},
+                                {"text", telos::sexpr_grammar_spec()},
+                            },
+                        });
+                        write_ok = send_rpc_result(id, std::move(res));
+                    } else {
+                        write_ok = send_rpc_error(id, -32602, "Unknown resource URI: " + uri);
+                    }
+                }
+            } else if (method == "tools/list") {
+                write_ok = send_rpc_result(id, build_tools_list());
+            } else if (method == "tools/call") {
+                if (!params.is_object() || !params.contains("name") || !params["name"].is_string()) {
+                    write_ok =
+                        send_rpc_error(id, -32602, "Invalid params: tool 'name' string is required");
+                } else {
+                    const std::string tool_name = params["name"].get<std::string>();
+                    const Json tool_args =
+                        params.contains("arguments") ? params["arguments"] : Json::object();
+
+                    bool unknown_tool = false;
+                    OrderedJson tool_res = handle_tool_call(
+                        tool_name, tool_args, sr.sealer.get(), sr.error, unknown_tool);
+                    if (unknown_tool) {
+                        write_ok = send_rpc_error(id, -32602, "Unknown tool: " + tool_name);
+                    } else {
+                        write_ok = send_rpc_result(id, std::move(tool_res));
+                    }
+                }
+            } else {
+                write_ok = send_rpc_error(id, -32601, "Method not found: " + method);
+            }
+        } catch (const std::exception& ex) {
+            std::cerr << "MCP internal error handling '" << method << "': " << ex.what() << "\n";
+            write_ok = send_rpc_error(id, -32603, std::string("Internal error: ") + ex.what());
+        }
+
+        if (!write_ok) {
+            break;
+        }
+    }
+
+    return 0;
+}
+
+}  // namespace telos::cli

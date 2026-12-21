@@ -1,0 +1,106 @@
+#pragma once
+
+#include "telos/codec.hpp"
+#include "telos/llvm_codegen.hpp"
+#include "telos/verifier.hpp"
+
+#include "dendron/synth.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace telos::cli {
+
+using Json = nlohmann::json;
+using OrderedJson = nlohmann::ordered_json;
+
+inline constexpr size_t kMaxMcpLineBytes = 1048576;  // 1 MiB
+inline constexpr size_t kMaxMcpJsonNestingDepth =
+    static_cast<size_t>(telos::kMaxIrDepth) * 4 + 64;
+inline constexpr size_t kMaxKeyFileBytes = 65536;
+inline constexpr const char* kTelosVersion = "0.1.0";
+
+bool check_mcp_json_nesting(std::string_view line, size_t max_depth) noexcept;
+int64_t current_time_ms();
+std::string trim_whitespace(std::string_view sv);
+
+bool has_extension_ci(std::string_view path, std::string_view ext) noexcept;
+bool has_text_telos_extension(std::string_view path) noexcept;
+bool has_lite3_module_extension(std::string_view path) noexcept;
+bool looks_like_text_telos(std::span<const uint8_t> bytes) noexcept;
+bool looks_like_sexpr_text(std::string_view text) noexcept;
+
+struct ReadResult {
+    bool ok = false;
+    std::vector<uint8_t> bytes;
+    std::string error;
+};
+
+ReadResult read_stdin_bounded(size_t max_bytes);
+ReadResult read_file_bounded(const std::string& path_or_dash, size_t max_bytes);
+bool write_file_bytes(const std::string& path, std::span<const uint8_t> bytes, std::string& err);
+bool write_file_text(const std::string& path, std::string_view text, std::string& err);
+bool write_all_fd(int fd, std::string_view data);
+
+struct TempObjFileGuard {
+    std::string path;
+
+    bool create(std::string& err);
+    ~TempObjFileGuard();
+
+    TempObjFileGuard() = default;
+    TempObjFileGuard(const TempObjFileGuard&) = delete;
+    TempObjFileGuard& operator=(const TempObjFileGuard&) = delete;
+};
+
+struct SealerConfig {
+    std::optional<std::string> key_file;
+    std::optional<std::string> key_id;
+    bool allow_unkeyed = false;
+};
+
+struct ResolvedSealer {
+    bool ok = false;
+    std::unique_ptr<dendron::synth::IBundleSealer> sealer;
+    std::string error;
+};
+
+ResolvedSealer resolve_sealer(const SealerConfig& cfg, bool required = true);
+
+OrderedJson diagnostics_to_json(const std::vector<dendron::synth::RepairDiagnostic>& diags);
+OrderedJson report_to_json(const telos::TelosVerificationReport& r);
+OrderedJson certificate_to_json(const dendron::synth::VerificationCertificate& cert);
+OrderedJson blast_radius_to_json(const telos::PatchBlastRadius& br);
+
+struct LoadedVerifiedModule {
+    bool ok = false;
+    int exit_code = 1;  // 1 = IO/usage/sealer/unpack error, 2 = repairable diagnostics
+    std::optional<telos::VerifiedTelosModule> verified;
+    std::vector<dendron::synth::RepairDiagnostic> diagnostics;
+    std::string error;
+};
+
+LoadedVerifiedModule load_and_verify_input(const std::string& input_path,
+                                           const SealerConfig& sealer_cfg,
+                                           telos::TelosVerifyOptions verify_opts);
+
+struct CapturedJitResult {
+    telos::JitRunResult jit;
+    std::string captured_stdout;
+    bool capture_ok = true;
+    std::string capture_error;
+};
+
+CapturedJitResult run_jit_capturing_stdout(const telos::VerifiedTelosModule& verified,
+                                           std::string_view fn_name,
+                                           const telos::CodegenOptions& opts);
+
+}  // namespace telos::cli
