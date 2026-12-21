@@ -1,2 +1,3 @@
 # project_telos
-A project_telos repository
+
+Stub README for project_telos.
