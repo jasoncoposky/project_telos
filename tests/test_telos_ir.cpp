@@ -1,5 +1,6 @@
 #include "telos/codec.hpp"
 #include "telos/ir.hpp"
+#include "telos/typecheck.hpp"
 
 #include "buffer.hpp"
 #include "node.hpp"
@@ -1029,6 +1030,634 @@ void test_conversion_helpers() {
     CHECK(!string_to_binary_op("xor").has_value());
 }
 
+void test_typecheck_hello_world_ok() {
+    using namespace telos;
+
+    TelosTypeChecker tc;
+    const auto hello_res = tc.check(make_hello_world_module());
+    CHECK(hello_res.ok);
+    CHECK(hello_res.diagnostics.empty());
+
+    const auto complex_res = tc.check(make_complex_module());
+    CHECK(complex_res.ok);
+    CHECK(complex_res.diagnostics.empty());
+}
+
+void test_typecheck_effect_violation() {
+    using namespace telos;
+    using dendron::synth::SynthStage;
+
+    TelosModule mod = make_hello_world_module();
+    mod.functions[0].effects = EffectBits::Pure;  // pure main calling extern:puts (ffi | io)
+
+    TelosTypeChecker tc;
+    const auto res = tc.check(mod);
+    CHECK(!res.ok);
+    CHECK(res.diagnostics.size() == 1);
+    CHECK(res.diagnostics[0].stage == SynthStage::Validate);
+    CHECK(res.diagnostics[0].code == "EffectViolation");
+    CHECK(res.diagnostics[0].json_path == "$.functions[0].body[0].expr");
+    CHECK(res.diagnostics[0].actual == "ffi, io");
+}
+
+void test_typecheck_transitive_effect_violation() {
+    using namespace telos;
+    using dendron::synth::SynthStage;
+
+    TelosModule mod;
+    mod.ir_version = 1;
+    mod.module_name = "transitive_effects";
+
+    ExternFuncDecl ext_puts;
+    ext_puts.id = "extern:puts";
+    ext_puts.c_name = "puts";
+    ext_puts.params = {ParamDecl{"s", TelosType{TypeKind::StrZ}}};
+    ext_puts.ret_type = TelosType{TypeKind::I32};
+    ext_puts.effects = EffectBits::Ffi | EffectBits::Io;
+    mod.externs.push_back(std::move(ext_puts));
+
+    FuncDecl caller;
+    caller.id = "fn:caller";
+    caller.name = "caller";
+    caller.ret_type = TelosType{TypeKind::Void};
+    caller.effects = EffectBits::Pure;
+    caller.body.push_back(Stmt::ExprStmt{Expr::make_call("fn:helper", {})});
+    caller.body.push_back(Stmt::Return{std::nullopt});
+    mod.functions.push_back(std::move(caller));
+
+    FuncDecl helper;
+    helper.id = "fn:helper";
+    helper.name = "helper";
+    helper.ret_type = TelosType{TypeKind::Void};
+    helper.effects = EffectBits::Io;
+    helper.body.push_back(Stmt::Return{std::nullopt});
+    mod.functions.push_back(std::move(helper));
+
+    TelosTypeChecker tc;
+    const auto res = tc.check(mod);
+    CHECK(!res.ok);
+    CHECK(res.diagnostics.size() == 1);
+    CHECK(res.diagnostics[0].stage == SynthStage::Validate);
+    CHECK(res.diagnostics[0].code == "EffectViolation");
+    CHECK(res.diagnostics[0].json_path == "$.functions[0].body[0].expr");
+    CHECK(res.diagnostics[0].actual == "io");
+
+    // Adding EffectBits::Io to caller allows calling helper
+    mod.functions[0].effects = EffectBits::Io;
+    const auto ok_res = tc.check(mod);
+    CHECK(ok_res.ok);
+    CHECK(ok_res.diagnostics.empty());
+}
+
+void test_typecheck_unknown_callee_candidates() {
+    using namespace telos;
+    using dendron::synth::SynthStage;
+
+    TelosModule mod = make_hello_world_module();
+    mod.functions[0].body[0] = Stmt::ExprStmt{
+        Expr::make_call("extern:put", {Expr::make_str_z("hi")}),
+    };
+
+    TelosTypeChecker tc;
+    const auto res = tc.check(mod);
+    CHECK(!res.ok);
+    CHECK(res.diagnostics.size() == 1);
+    CHECK(res.diagnostics[0].stage == SynthStage::Validate);
+    CHECK(res.diagnostics[0].code == "UnknownCallee");
+    CHECK(res.diagnostics[0].json_path == "$.functions[0].body[0].expr.callee_id");
+    CHECK(!res.diagnostics[0].candidates.empty());
+    CHECK(res.diagnostics[0].candidates[0] == "extern:puts");
+}
+
+void test_typecheck_unknown_variable_candidates() {
+    using namespace telos;
+    using dendron::synth::SynthStage;
+
+    TelosModule mod;
+    mod.ir_version = 1;
+    mod.module_name = "var_typo";
+
+    FuncDecl fn;
+    fn.id = "fn:inc";
+    fn.name = "inc";
+    fn.params = {ParamDecl{"counter", TelosType{TypeKind::I32}}};
+    fn.ret_type = TelosType{TypeKind::I32};
+    fn.body.push_back(Stmt::Return{Expr::make_var("countr")});
+    mod.functions.push_back(std::move(fn));
+
+    TelosTypeChecker tc;
+    const auto res = tc.check(mod);
+    CHECK(!res.ok);
+    CHECK(res.diagnostics.size() == 1);
+    CHECK(res.diagnostics[0].stage == SynthStage::Validate);
+    CHECK(res.diagnostics[0].code == "UnknownVariable");
+    CHECK(res.diagnostics[0].json_path == "$.functions[0].body[0].value.name");
+    CHECK(!res.diagnostics[0].candidates.empty());
+    CHECK(res.diagnostics[0].candidates[0] == "counter");
+
+    // Also test Assign to misspelled variable
+    mod.functions[0].body.clear();
+    mod.functions[0].body.push_back(Stmt::Assign{"countr", Expr::make_i32(1)});
+    mod.functions[0].body.push_back(Stmt::Return{Expr::make_var("counter")});
+    const auto res_assign = tc.check(mod);
+    CHECK(!res_assign.ok);
+    CHECK(res_assign.diagnostics.size() == 1);
+    CHECK(res_assign.diagnostics[0].code == "UnknownVariable");
+    CHECK(res_assign.diagnostics[0].json_path == "$.functions[0].body[0].name");
+    CHECK(!res_assign.diagnostics[0].candidates.empty());
+    CHECK(res_assign.diagnostics[0].candidates[0] == "counter");
+}
+
+void test_typecheck_missing_return() {
+    using namespace telos;
+    using dendron::synth::SynthStage;
+
+    TelosModule mod;
+    mod.ir_version = 1;
+    mod.module_name = "ret_paths";
+
+    FuncDecl fn;
+    fn.id = "fn:choose";
+    fn.name = "choose";
+    fn.params = {ParamDecl{"cond", TelosType{TypeKind::Bool}}};
+    fn.ret_type = TelosType{TypeKind::I32};
+    fn.body.push_back(Stmt::If{
+        Expr::make_var("cond"),
+        {Stmt::Return{Expr::make_i32(1)}},
+        {},  // else lacks Return
+    });
+    mod.functions.push_back(std::move(fn));
+
+    TelosTypeChecker tc;
+    const auto res_fail = tc.check(mod);
+    CHECK(!res_fail.ok);
+    CHECK(res_fail.diagnostics.size() == 1);
+    CHECK(res_fail.diagnostics[0].stage == SynthStage::Validate);
+    CHECK(res_fail.diagnostics[0].code == "MissingReturn");
+    CHECK(res_fail.diagnostics[0].json_path == "$.functions[0].body");
+
+    // When both branches return, passes!
+    auto& if_stmt = std::get<Stmt::If>(mod.functions[0].body[0].node);
+    if_stmt.else_body.push_back(Stmt::Return{Expr::make_i32(0)});
+    const auto res_ok = tc.check(mod);
+    CHECK(res_ok.ok);
+    CHECK(res_ok.diagnostics.empty());
+}
+
+void test_typecheck_if_non_bool_cond() {
+    using namespace telos;
+    using dendron::synth::SynthStage;
+
+    TelosModule mod;
+    mod.ir_version = 1;
+    mod.module_name = "if_cond";
+
+    FuncDecl fn;
+    fn.id = "fn:f";
+    fn.name = "f";
+    fn.ret_type = TelosType{TypeKind::I32};
+    fn.body.push_back(Stmt::If{
+        Expr::make_i32(1),
+        {Stmt::Return{Expr::make_i32(10)}},
+        {Stmt::Return{Expr::make_i32(20)}},
+    });
+    mod.functions.push_back(std::move(fn));
+
+    TelosTypeChecker tc;
+    const auto res = tc.check(mod);
+    CHECK(!res.ok);
+    CHECK(res.diagnostics.size() == 1);
+    CHECK(res.diagnostics[0].stage == SynthStage::Validate);
+    CHECK(res.diagnostics[0].code == "TypeMismatch");
+    CHECK(res.diagnostics[0].json_path == "$.functions[0].body[0].cond");
+    CHECK(res.diagnostics[0].expected == "bool");
+    CHECK(res.diagnostics[0].actual == "i32");
+}
+
+void test_typecheck_static_div_by_zero() {
+    using namespace telos;
+    using dendron::synth::SynthStage;
+
+    TelosTypeChecker tc;
+
+    // 1. i32 division by literal 0
+    {
+        TelosModule mod;
+        mod.ir_version = 1;
+        mod.module_name = "div0_i32";
+        FuncDecl fn;
+        fn.id = "fn:d32";
+        fn.name = "d32";
+        fn.ret_type = TelosType{TypeKind::I32};
+        fn.body.push_back(Stmt::Return{
+            Expr::make_binary(BinaryOp::Div, Expr::make_i32(10), Expr::make_i32(0)),
+        });
+        mod.functions.push_back(std::move(fn));
+
+        const auto res = tc.check(mod);
+        CHECK(!res.ok);
+        CHECK(res.diagnostics.size() == 1);
+        CHECK(res.diagnostics[0].stage == SynthStage::Validate);
+        CHECK(res.diagnostics[0].code == "StaticDivByZero");
+        CHECK(res.diagnostics[0].json_path == "$.functions[0].body[0].value");
+    }
+
+    // 2. i64 division by literal 0
+    {
+        TelosModule mod;
+        mod.ir_version = 1;
+        mod.module_name = "div0_i64";
+        FuncDecl fn;
+        fn.id = "fn:d64";
+        fn.name = "d64";
+        fn.ret_type = TelosType{TypeKind::I64};
+        fn.body.push_back(Stmt::Return{
+            Expr::make_binary(BinaryOp::Div, Expr::make_i64(10), Expr::make_i64(0)),
+        });
+        mod.functions.push_back(std::move(fn));
+
+        const auto res = tc.check(mod);
+        CHECK(!res.ok);
+        CHECK(res.diagnostics.size() == 1);
+        CHECK(res.diagnostics[0].stage == SynthStage::Validate);
+        CHECK(res.diagnostics[0].code == "StaticDivByZero");
+        CHECK(res.diagnostics[0].json_path == "$.functions[0].body[0].value");
+    }
+}
+
+void test_typecheck_duplicate_symbols() {
+    using namespace telos;
+    using dendron::synth::SynthStage;
+
+    TelosTypeChecker tc;
+
+    // 1. Duplicate symbol_id across extern and function
+    {
+        TelosModule mod;
+        mod.ir_version = 1;
+        mod.module_name = "dup_id";
+        mod.externs.push_back(ExternFuncDecl{"sym:foo", "c_foo", {}, TelosType{TypeKind::Void}, EffectBits::Pure});
+        FuncDecl fn;
+        fn.id = "sym:foo";
+        fn.name = "fn_foo";
+        fn.ret_type = TelosType{TypeKind::Void};
+        mod.functions.push_back(std::move(fn));
+
+        const auto res = tc.check(mod);
+        CHECK(!res.ok);
+        CHECK(res.diagnostics.size() == 1);
+        CHECK(res.diagnostics[0].stage == SynthStage::Validate);
+        CHECK(res.diagnostics[0].code == "DuplicateSymbolId");
+        CHECK(res.diagnostics[0].json_path == "$.functions[0].id");
+    }
+
+    // 2. Conflicting C ABI symbol name between extern c_name and export_c function
+    {
+        TelosModule mod;
+        mod.ir_version = 1;
+        mod.module_name = "dup_csym";
+        mod.externs.push_back(ExternFuncDecl{"extern:puts", "puts", {}, TelosType{TypeKind::Void}, EffectBits::Ffi});
+        FuncDecl fn;
+        fn.id = "fn:puts_impl";
+        fn.name = "puts";
+        fn.export_c = true;
+        fn.ret_type = TelosType{TypeKind::Void};
+        mod.functions.push_back(std::move(fn));
+
+        const auto res = tc.check(mod);
+        CHECK(!res.ok);
+        CHECK(res.diagnostics.size() == 1);
+        CHECK(res.diagnostics[0].stage == SynthStage::Validate);
+        CHECK(res.diagnostics[0].code == "DuplicateCSymbol");
+        CHECK(res.diagnostics[0].json_path == "$.functions[0].name");
+    }
+
+    // 3. Conflicting "main" functions even with export_c == false
+    {
+        TelosModule mod;
+        mod.ir_version = 1;
+        mod.module_name = "dup_main";
+        FuncDecl f1;
+        f1.id = "fn:main1";
+        f1.name = "main";
+        f1.export_c = false;
+        f1.ret_type = TelosType{TypeKind::Void};
+        FuncDecl f2;
+        f2.id = "fn:main2";
+        f2.name = "main";
+        f2.export_c = false;
+        f2.ret_type = TelosType{TypeKind::Void};
+        mod.functions.push_back(std::move(f1));
+        mod.functions.push_back(std::move(f2));
+
+        const auto res = tc.check(mod);
+        CHECK(!res.ok);
+        CHECK(res.diagnostics.size() == 1);
+        CHECK(res.diagnostics[0].code == "DuplicateCSymbol");
+        CHECK(res.diagnostics[0].json_path == "$.functions[1].name");
+    }
+
+    // 4. Module version, empty module_name, unsupported Milestone 3+ type, invalid effect bits, void/dup params
+    {
+        TelosModule mod;
+        mod.ir_version = 2;
+        mod.module_name = "";
+        ExternFuncDecl ext;
+        ext.id = "extern:bad";
+        ext.c_name = "bad";
+        ext.params = {
+            ParamDecl{"p", TelosType{TypeKind::Void}},
+            ParamDecl{"p", TelosType{TypeKind::Struct}},
+        };
+        ext.ret_type = TelosType{TypeKind::Handle};
+        ext.effects = 0x8000u;
+        mod.externs.push_back(std::move(ext));
+
+        const auto res = tc.check(mod);
+        CHECK(!res.ok);
+        bool has_ver = false;
+        bool has_mod_name = false;
+        bool has_unsupported = false;
+        bool has_invalid_eff = false;
+        bool has_dup_param = false;
+        for (const auto& d : res.diagnostics) {
+            CHECK(d.stage == SynthStage::Validate);
+            if (d.json_path == "$.ir_version") has_ver = true;
+            if (d.json_path == "$.module_name") has_mod_name = true;
+            if (d.code == "UnsupportedType") has_unsupported = true;
+            if (d.json_path == "$.externs[0].effects") has_invalid_eff = true;
+            if (d.json_path == "$.externs[0].params[1].name") has_dup_param = true;
+        }
+        CHECK(has_ver);
+        CHECK(has_mod_name);
+        CHECK(has_unsupported);
+        CHECK(has_invalid_eff);
+        CHECK(has_dup_param);
+    }
+}
+
+void test_typecheck_scoping_and_uninit_let() {
+    using namespace telos;
+    using dendron::synth::SynthStage;
+
+    TelosTypeChecker tc;
+
+    // 1. Uninitialized Let followed by Return(Var) PASSES type checking (left for Task 4 IFDS)
+    {
+        TelosModule mod;
+        mod.ir_version = 1;
+        mod.module_name = "uninit_ok";
+        FuncDecl fn;
+        fn.id = "fn:u";
+        fn.name = "u";
+        fn.ret_type = TelosType{TypeKind::I32};
+        fn.body.push_back(Stmt::Let{"x", TelosType{TypeKind::I32}, std::nullopt});
+        fn.body.push_back(Stmt::Return{Expr::make_var("x")});
+        mod.functions.push_back(std::move(fn));
+
+        const auto res = tc.check(mod);
+        CHECK(res.ok);
+        CHECK(res.diagnostics.empty());
+    }
+
+    // 2. Variable declared inside then_body is NOT visible after If OR inside else_body
+    {
+        TelosModule mod;
+        mod.ir_version = 1;
+        mod.module_name = "scope_leak";
+        FuncDecl fn;
+        fn.id = "fn:s";
+        fn.name = "s";
+        fn.ret_type = TelosType{TypeKind::I32};
+        fn.body.push_back(Stmt::If{
+            Expr::make_bool(true),
+            {Stmt::Let{"inner", TelosType{TypeKind::I32}, Expr::make_i32(42)}},
+            {Stmt::ExprStmt{Expr::make_var("inner")}},
+        });
+        fn.body.push_back(Stmt::Return{Expr::make_var("inner")});
+        mod.functions.push_back(std::move(fn));
+
+        const auto res = tc.check(mod);
+        CHECK(!res.ok);
+        CHECK(res.diagnostics.size() == 2);
+        CHECK(res.diagnostics[0].code == "UnknownVariable");
+        CHECK(res.diagnostics[0].json_path == "$.functions[0].body[0].else_body[0].expr.name");
+        CHECK(res.diagnostics[1].code == "UnknownVariable");
+        CHECK(res.diagnostics[1].json_path == "$.functions[0].body[1].value.name");
+    }
+
+    // 3. Self-referential `let x = x` fails with UnknownVariable
+    {
+        TelosModule mod;
+        mod.ir_version = 1;
+        mod.module_name = "self_let";
+        FuncDecl fn;
+        fn.id = "fn:self";
+        fn.name = "self";
+        fn.ret_type = TelosType{TypeKind::I32};
+        fn.body.push_back(Stmt::Let{"x", TelosType{TypeKind::I32}, Expr::make_var("x")});
+        fn.body.push_back(Stmt::Return{Expr::make_var("x")});
+        mod.functions.push_back(std::move(fn));
+
+        const auto res = tc.check(mod);
+        CHECK(!res.ok);
+        CHECK(res.diagnostics.size() == 1);
+        CHECK(res.diagnostics[0].code == "UnknownVariable");
+        CHECK(res.diagnostics[0].json_path == "$.functions[0].body[0].init.name");
+    }
+
+    // 4. Duplicate Let in same scope fails with DuplicateVariable; inner scope shadowing passes
+    {
+        TelosModule mod;
+        mod.ir_version = 1;
+        mod.module_name = "dup_var";
+        FuncDecl fn;
+        fn.id = "fn:dv";
+        fn.name = "dv";
+        fn.ret_type = TelosType{TypeKind::I32};
+        fn.body.push_back(Stmt::Let{"x", TelosType{TypeKind::I32}, Expr::make_i32(1)});
+        fn.body.push_back(Stmt::Let{"x", TelosType{TypeKind::I32}, Expr::make_i32(2)});
+        fn.body.push_back(Stmt::Return{Expr::make_var("x")});
+        mod.functions.push_back(std::move(fn));
+
+        const auto res = tc.check(mod);
+        CHECK(!res.ok);
+        CHECK(res.diagnostics.size() == 1);
+        CHECK(res.diagnostics[0].code == "DuplicateVariable");
+        CHECK(res.diagnostics[0].json_path == "$.functions[0].body[1].name");
+
+        // Shadowing in inner If scope is allowed
+        mod.functions[0].body[1] = Stmt::If{
+            Expr::make_bool(true),
+            {Stmt::Let{"x", TelosType{TypeKind::Bool}, Expr::make_bool(false)}},
+            {},
+        };
+        const auto res_shadow = tc.check(mod);
+        CHECK(res_shadow.ok);
+        CHECK(res_shadow.diagnostics.empty());
+    }
+
+    // 5. Arg count mismatch, arg type mismatch, void/non-void return mismatches, unary/binary type mismatches
+    {
+        TelosModule mod;
+        mod.ir_version = 1;
+        mod.module_name = "mismatches";
+        mod.externs.push_back(ExternFuncDecl{
+            "extern:puts", "puts", {ParamDecl{"s", TelosType{TypeKind::StrZ}}},
+            TelosType{TypeKind::I32}, EffectBits::Ffi | EffectBits::Io});
+
+        // f0: arg count mismatch + arg type mismatch + unary/binary mismatches + non-void bare return
+        FuncDecl f0;
+        f0.id = "fn:f0";
+        f0.name = "f0";
+        f0.ret_type = TelosType{TypeKind::I32};
+        f0.effects = EffectBits::Ffi | EffectBits::Io;
+        f0.body.push_back(Stmt::ExprStmt{Expr::make_call("extern:puts", {})});
+        f0.body.push_back(Stmt::ExprStmt{Expr::make_call("extern:puts", {Expr::make_i32(5)})});
+        f0.body.push_back(Stmt::ExprStmt{Expr::make_unary(UnaryOp::Neg, Expr::make_bool(true))});
+        f0.body.push_back(Stmt::ExprStmt{Expr::make_unary(UnaryOp::Not, Expr::make_i32(1))});
+        f0.body.push_back(Stmt::ExprStmt{Expr::make_binary(BinaryOp::Add, Expr::make_i32(1), Expr::make_i64(2))});
+        f0.body.push_back(Stmt::ExprStmt{Expr::make_binary(BinaryOp::And, Expr::make_bool(true), Expr::make_i32(0))});
+        f0.body.push_back(Stmt::ExprStmt{Expr::make_binary(BinaryOp::Eq, Expr::make_str_z("a"), Expr::make_str_z("b"))});
+        f0.body.push_back(Stmt::Return{std::nullopt});
+        mod.functions.push_back(std::move(f0));
+
+        // f1: void function returning a value
+        FuncDecl f1;
+        f1.id = "fn:f1";
+        f1.name = "f1";
+        f1.ret_type = TelosType{TypeKind::Void};
+        f1.body.push_back(Stmt::Return{Expr::make_i32(0)});
+        mod.functions.push_back(std::move(f1));
+
+        // f2: contracts (requires non-bool, ensures with `result` valid + impure call rejected)
+        FuncDecl f2;
+        f2.id = "fn:f2";
+        f2.name = "f2";
+        f2.params = {ParamDecl{"x", TelosType{TypeKind::I32}}};
+        f2.ret_type = TelosType{TypeKind::I32};
+        f2.effects = EffectBits::Ffi | EffectBits::Io;
+        f2.requires_exprs.push_back(Expr::make_var("x"));  // i32 != bool
+        f2.ensures_exprs.push_back(
+            Expr::make_binary(BinaryOp::Gte, Expr::make_var("result"), Expr::make_i32(0)));  // valid
+        f2.ensures_exprs.push_back(Expr::make_binary(
+            BinaryOp::Eq,
+            Expr::make_call("extern:puts", {Expr::make_str_z("impure")}),
+            Expr::make_i32(0)));  // impure contract -> EffectViolation
+        f2.body.push_back(Stmt::Return{Expr::make_var("x")});
+        mod.functions.push_back(std::move(f2));
+
+        const auto res = tc.check(mod);
+        CHECK(!res.ok);
+
+        auto has_diag = [&](std::string_view code, std::string_view path) {
+            for (const auto& d : res.diagnostics) {
+                if (d.code == code && d.json_path == path) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        CHECK(has_diag("ArgCountMismatch", "$.functions[0].body[0].expr.args"));
+        CHECK(has_diag("TypeMismatch", "$.functions[0].body[1].expr.args[0]"));
+        CHECK(has_diag("TypeMismatch", "$.functions[0].body[2].expr.operand"));
+        CHECK(has_diag("TypeMismatch", "$.functions[0].body[3].expr.operand"));
+        CHECK(has_diag("TypeMismatch", "$.functions[0].body[4].expr.rhs"));
+        CHECK(has_diag("TypeMismatch", "$.functions[0].body[5].expr.rhs"));
+        CHECK(has_diag("TypeMismatch", "$.functions[0].body[6].expr.lhs"));
+        CHECK(has_diag("TypeMismatch", "$.functions[0].body[7]"));
+        CHECK(has_diag("TypeMismatch", "$.functions[1].body[0].value"));
+        CHECK(has_diag("TypeMismatch", "$.functions[2].requires[0]"));
+        CHECK(has_diag("EffectViolation", "$.functions[2].ensures[1].lhs"));
+    }
+
+    // 6. Null operand & depth limit fail closed
+    {
+        TelosModule mod;
+        mod.ir_version = 1;
+        mod.module_name = "null_and_deep";
+        FuncDecl f_null;
+        f_null.id = "fn:null";
+        f_null.name = "null_op";
+        f_null.ret_type = TelosType{TypeKind::I32};
+        f_null.body.push_back(Stmt::Return{Expr(Expr::Unary{UnaryOp::Neg, nullptr})});
+        mod.functions.push_back(std::move(f_null));
+
+        Expr deep = Expr::make_i32(1);
+        for (uint32_t i = 0; i <= kMaxIrDepth; ++i) {
+            deep = Expr::make_unary(UnaryOp::Neg, std::move(deep));
+        }
+        FuncDecl f_deep;
+        f_deep.id = "fn:deep";
+        f_deep.name = "deep_op";
+        f_deep.ret_type = TelosType{TypeKind::I32};
+        f_deep.body.push_back(Stmt::Return{std::move(deep)});
+        mod.functions.push_back(std::move(f_deep));
+
+        const auto res = tc.check(mod);
+        CHECK(!res.ok);
+        bool saw_null = false;
+        bool saw_depth = false;
+        for (const auto& d : res.diagnostics) {
+            CHECK(d.stage == SynthStage::Validate);
+            if (d.code == "NullOperand" && d.json_path == "$.functions[0].body[0].value.operand") {
+                saw_null = true;
+            }
+            if (d.code == "DepthLimitExceeded") {
+                saw_depth = true;
+            }
+        }
+        CHECK(saw_null);
+        CHECK(saw_depth);
+    }
+
+    // 7. Let Void type, Let init mismatch, Assign type mismatch, Binary null operands, and valid U8 Eq/Neq
+    {
+        TelosModule mod;
+        mod.ir_version = 1;
+        mod.module_name = "extra_edge_cases";
+
+        FuncDecl f_ok;
+        f_ok.id = "fn:u8eq";
+        f_ok.name = "u8eq";
+        f_ok.params = {ParamDecl{"a", TelosType{TypeKind::U8}}, ParamDecl{"b", TelosType{TypeKind::U8}}};
+        f_ok.ret_type = TelosType{TypeKind::Bool};
+        f_ok.body.push_back(Stmt::Return{Expr::make_binary(BinaryOp::Eq, Expr::make_var("a"), Expr::make_var("b"))});
+        mod.functions.push_back(std::move(f_ok));
+
+        const auto res_u8 = tc.check(mod);
+        CHECK(res_u8.ok);
+        CHECK(res_u8.diagnostics.empty());
+
+        FuncDecl f_bad;
+        f_bad.id = "fn:bad";
+        f_bad.name = "bad";
+        f_bad.ret_type = TelosType{TypeKind::Void};
+        f_bad.body.push_back(Stmt::Let{"v", TelosType{TypeKind::Void}, std::nullopt});
+        f_bad.body.push_back(Stmt::Let{"n", TelosType{TypeKind::I32}, Expr::make_bool(true)});
+        f_bad.body.push_back(Stmt::Assign{"n", Expr::make_str_z("oops")});
+        f_bad.body.push_back(Stmt::ExprStmt{Expr(Expr::Binary{BinaryOp::Add, nullptr, nullptr})});
+        mod.functions.push_back(std::move(f_bad));
+
+        const auto res_bad = tc.check(mod);
+        CHECK(!res_bad.ok);
+        auto has_diag = [&](std::string_view code, std::string_view path) {
+            for (const auto& d : res_bad.diagnostics) {
+                if (d.code == code && d.json_path == path) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        CHECK(has_diag("TypeMismatch", "$.functions[1].body[0].type"));
+        CHECK(has_diag("TypeMismatch", "$.functions[1].body[1].init"));
+        CHECK(has_diag("TypeMismatch", "$.functions[1].body[2].value"));
+        CHECK(has_diag("NullOperand", "$.functions[1].body[3].expr.lhs"));
+        CHECK(has_diag("NullOperand", "$.functions[1].body[3].expr.rhs"));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1042,6 +1671,16 @@ int main() {
     test_oversized_wire_bytes_and_comment_auto_decode();
     test_validation_and_edge_cases();
     test_patch_json_roundtrip();
+    test_typecheck_hello_world_ok();
+    test_typecheck_effect_violation();
+    test_typecheck_transitive_effect_violation();
+    test_typecheck_unknown_callee_candidates();
+    test_typecheck_unknown_variable_candidates();
+    test_typecheck_missing_return();
+    test_typecheck_if_non_bool_cond();
+    test_typecheck_static_div_by_zero();
+    test_typecheck_duplicate_symbols();
+    test_typecheck_scoping_and_uninit_let();
 
     std::cout << "test_telos_ir: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

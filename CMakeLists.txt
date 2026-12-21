@@ -32,6 +32,7 @@ add_library(telos_ir STATIC
     src/ir/ir.cpp
     src/ir/codec_lite3.cpp
     src/ir/codec_sexpr.cpp
+    src/ir/typecheck.cpp
 )
 target_include_directories(telos_ir PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
