@@ -100,24 +100,40 @@ std::vector<insight::NodeId> find_shortest_cfg_path(const insight::InsightGraph&
     return path;
 }
 
-std::vector<std::vector<insight::NodeId>> find_cfg_prefix_paths(const insight::InsightGraph& graph,
-                                                                insight::NodeId start,
-                                                                insight::NodeId target,
-                                                                size_t max_paths = 16,
-                                                                size_t max_depth = 128) {
-    if (start == target) {
-        return {{start}};
-    }
+struct PrefixPathSearchResult {
     std::vector<std::vector<insight::NodeId>> paths;
+    bool truncated = false;
+};
+
+PrefixPathSearchResult find_cfg_prefix_paths(const insight::InsightGraph& graph,
+                                             insight::NodeId start,
+                                             insight::NodeId target,
+                                             size_t max_paths = 16,
+                                             size_t max_depth = 512) {
+    PrefixPathSearchResult result;
+    if (start == target) {
+        result.paths.push_back({start});
+        return result;
+    }
+
     std::vector<insight::NodeId> current = {start};
     std::unordered_set<insight::NodeId> on_path = {start};
 
     std::function<void(insight::NodeId)> dfs = [&](insight::NodeId u) {
-        if (paths.size() >= max_paths || current.size() >= max_depth) {
+        if (u == target) {
+            if (result.paths.size() < max_paths) {
+                result.paths.push_back(current);
+            } else {
+                result.truncated = true;
+            }
             return;
         }
-        if (u == target) {
-            paths.push_back(current);
+        if (result.paths.size() >= max_paths) {
+            result.truncated = true;
+            return;
+        }
+        if (current.size() >= max_depth) {
+            result.truncated = true;
             return;
         }
         for (const auto& edge : graph.get_outgoing_edges(u)) {
@@ -129,18 +145,22 @@ std::vector<std::vector<insight::NodeId>> find_cfg_prefix_paths(const insight::I
                 dfs(edge.target);
                 current.pop_back();
                 on_path.erase(edge.target);
+                if (result.truncated && result.paths.size() >= max_paths) {
+                    return;
+                }
             }
         }
     };
 
     dfs(start);
-    if (paths.empty()) {
+    if (result.paths.empty()) {
         auto shortest = find_shortest_cfg_path(graph, start, target);
         if (!shortest.empty()) {
-            paths.push_back(std::move(shortest));
+            result.paths.push_back(std::move(shortest));
+            result.truncated = true;
         }
     }
-    return paths;
+    return result;
 }
 
 uint64_t elapsed_ms_since(std::chrono::steady_clock::time_point start) noexcept {
@@ -269,37 +289,75 @@ TelosVerifyOutcome TelosVerifier::verify(const TelosModule& mod, TelosVerifyOpti
                 const auto t0 = std::chrono::steady_clock::now();
                 outcome.report.checked_branches.push_back(br.json_path + ": " + br.condition_expr);
 
-                const auto prefixes = find_cfg_prefix_paths(lowered.graph, br.fn_entry, br.branch_node);
+                // 1. Standalone local branch feasibility (always catches local contradictions even
+                //    in deep/branchy functions where prefix enumeration is truncated).
+                const insight::PathFeasibilityResult local_then =
+                    smt.verify_path({br.branch_node, br.then_entry}, lowered.graph, icfg);
+                const insight::PathFeasibilityResult local_else =
+                    smt.verify_path({br.branch_node, br.else_entry}, lowered.graph, icfg);
 
-                insight::PathFeasibilityResult then_res;
-                insight::PathFeasibilityResult else_res;
+                const bool local_then_dead = (local_then.status == insight::PathFeasibility::Infeasible);
+                const bool local_else_dead = (local_else.status == insight::PathFeasibility::Infeasible);
 
-                if (prefixes.empty()) {
-                    then_res.status = insight::PathFeasibility::Infeasible;
-                    then_res.unsat_proof = "UNSAT: branch unreachable from function entry";
-                    else_res.status = insight::PathFeasibility::Infeasible;
-                    else_res.unsat_proof = "UNSAT: branch unreachable from function entry";
-                } else {
-                    std::vector<std::vector<insight::NodeId>> then_paths;
-                    std::vector<std::vector<insight::NodeId>> else_paths;
-                    then_paths.reserve(prefixes.size());
-                    else_paths.reserve(prefixes.size());
-                    for (const auto& pref : prefixes) {
-                        auto tp = pref;
-                        tp.push_back(br.then_entry);
-                        then_paths.push_back(std::move(tp));
+                // 2. Path-sensitive prefix feasibility check (with sound truncation downgrade).
+                const PrefixPathSearchResult prefix_res =
+                    find_cfg_prefix_paths(lowered.graph, br.fn_entry, br.branch_node);
 
-                        auto ep = pref;
-                        ep.push_back(br.else_entry);
-                        else_paths.push_back(std::move(ep));
+                insight::PathFeasibilityResult then_res = local_then;
+                insight::PathFeasibilityResult else_res = local_else;
+
+                if (prefix_res.paths.empty()) {
+                    if (!prefix_res.truncated) {
+                        then_res.status = insight::PathFeasibility::Infeasible;
+                        then_res.unsat_proof = "UNSAT: branch unreachable from function entry";
+                        else_res.status = insight::PathFeasibility::Infeasible;
+                        else_res.unsat_proof = "UNSAT: branch unreachable from function entry";
+                    } else {
+                        if (!local_then_dead) {
+                            then_res.status = insight::PathFeasibility::Unknown;
+                        }
+                        if (!local_else_dead) {
+                            else_res.status = insight::PathFeasibility::Unknown;
+                        }
                     }
-                    then_res = smt.verify_candidate_paths(then_paths, lowered.graph, icfg);
-                    else_res = smt.verify_candidate_paths(else_paths, lowered.graph, icfg);
+                } else {
+                    if (!local_then_dead) {
+                        std::vector<std::vector<insight::NodeId>> then_paths;
+                        then_paths.reserve(prefix_res.paths.size());
+                        for (const auto& pref : prefix_res.paths) {
+                            auto tp = pref;
+                            tp.push_back(br.then_entry);
+                            then_paths.push_back(std::move(tp));
+                        }
+                        then_res = smt.verify_candidate_paths(then_paths, lowered.graph, icfg);
+                        if (prefix_res.truncated &&
+                            then_res.status == insight::PathFeasibility::Infeasible) {
+                            then_res.status = insight::PathFeasibility::Unknown;
+                        }
+                    }
+                    if (!local_else_dead) {
+                        std::vector<std::vector<insight::NodeId>> else_paths;
+                        else_paths.reserve(prefix_res.paths.size());
+                        for (const auto& pref : prefix_res.paths) {
+                            auto ep = pref;
+                            ep.push_back(br.else_entry);
+                            else_paths.push_back(std::move(ep));
+                        }
+                        else_res = smt.verify_candidate_paths(else_paths, lowered.graph, icfg);
+                        if (prefix_res.truncated &&
+                            else_res.status == insight::PathFeasibility::Infeasible) {
+                            else_res.status = insight::PathFeasibility::Unknown;
+                        }
+                    }
                 }
 
                 const uint64_t elapsed = elapsed_ms_since(t0);
-                const bool then_dead = (then_res.status == insight::PathFeasibility::Infeasible);
-                const bool else_dead = (else_res.status == insight::PathFeasibility::Infeasible);
+                const bool then_dead =
+                    local_then_dead ||
+                    (!prefix_res.truncated && then_res.status == insight::PathFeasibility::Infeasible);
+                const bool else_dead =
+                    local_else_dead ||
+                    (!prefix_res.truncated && else_res.status == insight::PathFeasibility::Infeasible);
 
                 if (then_dead || else_dead) {
                     ++outcome.report.dead_branches;

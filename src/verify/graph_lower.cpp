@@ -7,6 +7,7 @@
 
 #include <cctype>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <string>
@@ -22,6 +23,8 @@ namespace telos {
 
 namespace {
 
+using VarNameResolver = std::function<std::string(std::string_view)>;
+
 std::string sanitize_smt_ident(std::string_view name) {
     if (name.empty() || name == "true" || name == "false" || name == "nullptr" || name == "NULL") {
         return "__var_" + std::string(name);
@@ -29,12 +32,12 @@ std::string sanitize_smt_ident(std::string_view name) {
     std::string out;
     out.reserve(name.size() + 2);
     const unsigned char first = static_cast<unsigned char>(name[0]);
-    if (!std::isalpha(first) && name[0] != '_' && name[0] != ':') {
+    if (!std::isalpha(first) && name[0] != '_') {
         out.push_back('_');
     }
     for (char c : name) {
         const unsigned char uc = static_cast<unsigned char>(c);
-        if (std::isalnum(uc) || c == '_' || c == ':') {
+        if (std::isalnum(uc) || c == '_') {
             out.push_back(c);
         } else {
             out.push_back('_');
@@ -43,7 +46,10 @@ std::string sanitize_smt_ident(std::string_view name) {
     return out;
 }
 
-std::string format_smt_expr_impl(const Expr& expr, size_t& opaque_counter, uint32_t depth) {
+std::string format_smt_expr_impl(const Expr& expr,
+                                 size_t& opaque_counter,
+                                 uint32_t depth,
+                                 const VarNameResolver& var_resolver) {
     if (depth > kMaxIrDepth) {
         return "__depth_" + std::to_string(opaque_counter++);
     }
@@ -71,12 +77,13 @@ std::string format_smt_expr_impl(const Expr& expr, size_t& opaque_counter, uint3
             } else if constexpr (std::is_same_v<T, Expr::LitStrZ>) {
                 return "__str_" + std::to_string(opaque_counter++);
             } else if constexpr (std::is_same_v<T, Expr::Var>) {
-                return sanitize_smt_ident(node.name);
+                return var_resolver ? var_resolver(node.name) : sanitize_smt_ident(node.name);
             } else if constexpr (std::is_same_v<T, Expr::Unary>) {
                 if (!node.operand) {
                     return "0";
                 }
-                const std::string sub = format_smt_expr_impl(*node.operand, opaque_counter, depth + 1);
+                const std::string sub =
+                    format_smt_expr_impl(*node.operand, opaque_counter, depth + 1, var_resolver);
                 switch (node.op) {
                     case UnaryOp::Neg:
                         return "(- " + sub + ")";
@@ -88,8 +95,10 @@ std::string format_smt_expr_impl(const Expr& expr, size_t& opaque_counter, uint3
                 if (!node.lhs || !node.rhs) {
                     return "0";
                 }
-                const std::string lhs = format_smt_expr_impl(*node.lhs, opaque_counter, depth + 1);
-                const std::string rhs = format_smt_expr_impl(*node.rhs, opaque_counter, depth + 1);
+                const std::string lhs =
+                    format_smt_expr_impl(*node.lhs, opaque_counter, depth + 1, var_resolver);
+                const std::string rhs =
+                    format_smt_expr_impl(*node.rhs, opaque_counter, depth + 1, var_resolver);
                 std::string_view op_str;
                 switch (node.op) {
                     case BinaryOp::Add: op_str = "+"; break;
@@ -114,6 +123,11 @@ std::string format_smt_expr_impl(const Expr& expr, size_t& opaque_counter, uint3
             }
         },
         expr.node);
+}
+
+std::string format_smt_condition_scoped(const Expr& expr, const VarNameResolver& var_resolver) {
+    size_t opaque_counter = 0;
+    return format_smt_expr_impl(expr, opaque_counter, 0, var_resolver);
 }
 
 std::string format_effects_attr(uint32_t effects) {
@@ -227,6 +241,8 @@ private:
                 out_.node_id_to_json_path[param_node] =
                     fn_path + ".params[" + std::to_string(p_idx) + "]";
                 fn_param_scopes_[i][p.name] = param_node;
+                var_ssa_version_[param_node] = 0;
+                var_next_version_[param_node] = 1;
             }
         }
     }
@@ -354,6 +370,8 @@ private:
                         out_.graph.add_edge(fn_sym, var_id, insight::EdgeKind::CONTAINS);
                         out_.node_id_to_json_path[var_id] = stmt_path;
                         scopes.back()[node.name] = var_id;
+                        var_ssa_version_[var_id] = 0;
+                        var_next_version_[var_id] = 1;
 
                         const insight::NodeId decl_bb = add_bb(
                             fn_sym,
@@ -391,6 +409,11 @@ private:
                             for (insight::NodeId u : used_nodes) {
                                 out_.graph.add_edge(u, *target_var_id, insight::EdgeKind::DFG);
                             }
+                            uint32_t& next_v = var_next_version_[*target_var_id];
+                            if (next_v == 0) {
+                                next_v = 1;
+                            }
+                            var_ssa_version_[*target_var_id] = next_v++;
                         }
                         curr_tail = assign_bb;
                     } else if constexpr (std::is_same_v<T, Stmt::If>) {
@@ -404,7 +427,17 @@ private:
                         std::vector<insight::NodeId> used_nodes;
                         collect_expr_deps(node.cond, cond_bb, scopes, seen_uses, used_nodes, depth + 1);
 
-                        const std::string cond_str = format_smt_condition(node.cond);
+                        const auto smt_var_resolver = [&](std::string_view vname) -> std::string {
+                            if (const auto vid = lookup_var(scopes, std::string(vname)); vid.has_value()) {
+                                const auto ver_it = var_ssa_version_.find(*vid);
+                                const uint32_t ver = (ver_it != var_ssa_version_.end()) ? ver_it->second : 0U;
+                                return sanitize_smt_ident(vname) + "__n" + std::to_string(*vid) +
+                                       "_v" + std::to_string(ver);
+                            }
+                            return sanitize_smt_ident(vname);
+                        };
+
+                        const std::string cond_str = format_smt_condition_scoped(node.cond, smt_var_resolver);
                         const insight::NodeId branch_node = out_.graph.add_control(
                             insight::ControlKind::Branch,
                             "if_branch_" + std::to_string(block_counter_++));
@@ -443,6 +476,8 @@ private:
                             stmt_path,
                         });
 
+                        const auto pre_versions = var_ssa_version_;
+
                         scopes.emplace_back();
                         const auto then_tail = lower_stmt_list(
                             node.then_body,
@@ -455,6 +490,9 @@ private:
                             scopes,
                             depth + 1);
                         scopes.pop_back();
+                        const auto then_versions = var_ssa_version_;
+
+                        var_ssa_version_ = pre_versions;
 
                         scopes.emplace_back();
                         const auto else_tail = lower_stmt_list(
@@ -468,8 +506,42 @@ private:
                             scopes,
                             depth + 1);
                         scopes.pop_back();
+                        const auto else_versions = var_ssa_version_;
 
                         if (then_tail.has_value() || else_tail.has_value()) {
+                            if (then_tail.has_value() && else_tail.has_value()) {
+                                var_ssa_version_ = pre_versions;
+                                for (const auto& [vid, pre_v] : pre_versions) {
+                                    const auto tit = then_versions.find(vid);
+                                    const auto eit = else_versions.find(vid);
+                                    const uint32_t tv = (tit != then_versions.end()) ? tit->second : pre_v;
+                                    const uint32_t ev = (eit != else_versions.end()) ? eit->second : pre_v;
+                                    if (tv != pre_v || ev != pre_v) {
+                                        uint32_t& next_v = var_next_version_[vid];
+                                        if (next_v == 0) {
+                                            next_v = 1;
+                                        }
+                                        var_ssa_version_[vid] = next_v++;
+                                    }
+                                }
+                            } else if (then_tail.has_value()) {
+                                var_ssa_version_ = pre_versions;
+                                for (const auto& [vid, pre_v] : pre_versions) {
+                                    const auto tit = then_versions.find(vid);
+                                    if (tit != then_versions.end()) {
+                                        var_ssa_version_[vid] = tit->second;
+                                    }
+                                }
+                            } else {
+                                var_ssa_version_ = pre_versions;
+                                for (const auto& [vid, pre_v] : pre_versions) {
+                                    const auto eit = else_versions.find(vid);
+                                    if (eit != else_versions.end()) {
+                                        var_ssa_version_[vid] = eit->second;
+                                    }
+                                }
+                            }
+
                             const insight::NodeId merge_bb = add_bb(
                                 fn_sym,
                                 "if_merge_" + std::to_string(block_counter_++),
@@ -482,6 +554,7 @@ private:
                             }
                             curr_tail = merge_bb;
                         } else {
+                            var_ssa_version_ = pre_versions;
                             curr_tail = std::nullopt;
                         }
                     } else if constexpr (std::is_same_v<T, Stmt::Return>) {
@@ -554,6 +627,8 @@ private:
     std::vector<insight::NodeId> fn_entry_by_index_;
     std::vector<insight::NodeId> fn_exit_by_index_;
     std::vector<ScopeMap> fn_param_scopes_;
+    std::unordered_map<insight::NodeId, uint32_t> var_ssa_version_;
+    std::unordered_map<insight::NodeId, uint32_t> var_next_version_;
     uint64_t block_counter_ = 0;
     uint64_t callsite_counter_ = 0;
 };
@@ -562,7 +637,7 @@ private:
 
 std::string format_smt_condition(const Expr& expr) {
     size_t opaque_counter = 0;
-    return format_smt_expr_impl(expr, opaque_counter, 0);
+    return format_smt_expr_impl(expr, opaque_counter, 0, {});
 }
 
 LoweredGraph lower_to_insight_graph(const TelosModule& mod) {

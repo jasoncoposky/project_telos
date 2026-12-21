@@ -346,14 +346,24 @@ void register_telos_synth_profile(dendron::synth::SynthesisRegistry& registry,
             return {};
         }
         const auto* verified = static_cast<const VerifiedTelosModule*>(compiled.custom_compiled.get());
-        if (default_opts.strict_dead_branches) {
-            return verified->certificate().checks;
+        std::vector<ProofCheckResult> checks = verified->certificate().checks;
+        if (!default_opts.strict_dead_branches) {
+            bool had_waived_cex = false;
+            for (auto& chk : checks) {
+                if (chk.status == ProofCheckStatus::Counterexample) {
+                    chk.status = ProofCheckStatus::Skipped;
+                    had_waived_cex = true;
+                }
+            }
+            if (had_waived_cex) {
+                for (auto& chk : checks) {
+                    if (chk.status == ProofCheckStatus::Proven) {
+                        chk.status = ProofCheckStatus::Skipped;
+                    }
+                }
+            }
         }
-        ProofCheckResult summary;
-        summary.name = "telos_verifier";
-        summary.status = ProofCheckStatus::Proven;
-        summary.detail = "Verified by TelosVerifier (non-strict dead branch mode)";
-        return {std::move(summary)};
+        return checks;
     };
 
     auto reg_res = registry.replace_profile(std::move(profile));
