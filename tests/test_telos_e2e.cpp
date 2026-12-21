@@ -1,0 +1,1173 @@
+#include "telos/codec.hpp"
+#include "telos/ir.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <optional>
+#include <poll.h>
+#include <signal.h>
+#include <string>
+#include <string_view>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <vector>
+
+#ifndef TELOS_CLI_PATH
+#error "TELOS_CLI_PATH must be defined by CMake"
+#endif
+
+namespace {
+
+int g_passed = 0;
+int g_failed = 0;
+
+void check(bool cond, std::string_view expr, const char* file, int line) {
+    if (cond) {
+        ++g_passed;
+    } else {
+        ++g_failed;
+        std::cerr << "[FAIL] " << file << ":" << line << ": " << expr << "\n";
+    }
+}
+
+#define CHECK(expr) check(static_cast<bool>(expr), #expr, __FILE__, __LINE__)
+
+struct TempDirGuard {
+    std::filesystem::path dir;
+
+    explicit TempDirGuard(std::string prefix) {
+        dir = std::filesystem::path("/tmp") /
+              (prefix + "_" + std::to_string(static_cast<long>(getpid())));
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir, ec);
+    }
+
+    ~TempDirGuard() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+
+    TempDirGuard(const TempDirGuard&) = delete;
+    TempDirGuard& operator=(const TempDirGuard&) = delete;
+};
+
+bool write_text_file(const std::filesystem::path& path, std::string_view text) {
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    if (!ofs) {
+        return false;
+    }
+    ofs.write(text.data(), static_cast<std::streamsize>(text.size()));
+    return static_cast<bool>(ofs);
+}
+
+std::string read_text_file(const std::filesystem::path& path) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) {
+        return {};
+    }
+    return std::string(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+}
+
+bool write_all_fd(int fd, std::string_view data) {
+    size_t offset = 0;
+    while (offset < data.size()) {
+        const ssize_t n = write(fd, data.data() + offset, data.size() - offset);
+        if (n > 0) {
+            offset += static_cast<size_t>(n);
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+struct ProcResult {
+    bool spawned = false;
+    int exit_code = -1;
+    std::string stdout_data;
+    std::string stderr_data;
+};
+
+ProcResult run_exec(const std::vector<std::string>& args,
+                    std::string_view stdin_payload = {},
+                    bool clear_hmac_env = true) {
+    ProcResult res;
+    if (args.empty()) {
+        return res;
+    }
+
+    int in_pipe[2] = {-1, -1};
+    int out_pipe[2] = {-1, -1};
+    int err_pipe[2] = {-1, -1};
+
+    if (pipe(in_pipe) != 0) {
+        return res;
+    }
+    if (pipe(out_pipe) != 0) {
+        close(in_pipe[0]);
+        close(in_pipe[1]);
+        return res;
+    }
+    if (pipe(err_pipe) != 0) {
+        close(in_pipe[0]);
+        close(in_pipe[1]);
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        return res;
+    }
+
+    const pid_t pid = fork();
+    if (pid < 0) {
+        close(in_pipe[0]);
+        close(in_pipe[1]);
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        close(err_pipe[0]);
+        close(err_pipe[1]);
+        return res;
+    }
+
+    if (pid == 0) {
+        close(in_pipe[1]);
+        close(out_pipe[0]);
+        close(err_pipe[0]);
+
+        dup2(in_pipe[0], STDIN_FILENO);
+        dup2(out_pipe[1], STDOUT_FILENO);
+        dup2(err_pipe[1], STDERR_FILENO);
+
+        close(in_pipe[0]);
+        close(out_pipe[1]);
+        close(err_pipe[1]);
+
+        if (clear_hmac_env) {
+            unsetenv("TELOS_HMAC_KEY");
+            unsetenv("TELOS_HMAC_KEY_ID");
+        }
+
+        std::vector<char*> argv;
+        argv.reserve(args.size() + 1);
+        for (const auto& a : args) {
+            argv.push_back(const_cast<char*>(a.c_str()));
+        }
+        argv.push_back(nullptr);
+
+        execv(argv[0], argv.data());
+        _exit(127);
+    }
+
+    res.spawned = true;
+    close(in_pipe[0]);
+    close(out_pipe[1]);
+    close(err_pipe[1]);
+
+    if (!stdin_payload.empty()) {
+        (void)write_all_fd(in_pipe[1], stdin_payload);
+    }
+    close(in_pipe[1]);
+
+    // Safe concurrent draining of stdout and stderr via poll()
+    bool out_open = true;
+    bool err_open = true;
+    char buf[4096];
+
+    while (out_open || err_open) {
+        struct pollfd fds[2];
+        nfds_t nfds = 0;
+        int out_idx = -1;
+        int err_idx = -1;
+
+        if (out_open) {
+            out_idx = static_cast<int>(nfds);
+            fds[nfds].fd = out_pipe[0];
+            fds[nfds].events = POLLIN;
+            fds[nfds].revents = 0;
+            ++nfds;
+        }
+        if (err_open) {
+            err_idx = static_cast<int>(nfds);
+            fds[nfds].fd = err_pipe[0];
+            fds[nfds].events = POLLIN;
+            fds[nfds].revents = 0;
+            ++nfds;
+        }
+
+        const int pr = poll(fds, nfds, 30000);
+        if (pr < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (pr == 0) {
+            break;
+        }
+
+        if (out_idx >= 0 && (fds[out_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
+            const ssize_t n = read(out_pipe[0], buf, sizeof(buf));
+            if (n > 0) {
+                res.stdout_data.append(buf, static_cast<size_t>(n));
+            } else if (n == 0 || (n < 0 && errno != EINTR)) {
+                out_open = false;
+            }
+        }
+        if (err_idx >= 0 && (fds[err_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
+            const ssize_t n = read(err_pipe[0], buf, sizeof(buf));
+            if (n > 0) {
+                res.stderr_data.append(buf, static_cast<size_t>(n));
+            } else if (n == 0 || (n < 0 && errno != EINTR)) {
+                err_open = false;
+            }
+        }
+    }
+
+    close(out_pipe[0]);
+    close(err_pipe[0]);
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            break;
+        }
+    }
+    if (WIFEXITED(status)) {
+        res.exit_code = WEXITSTATUS(status);
+    } else if (WIFSIGNALED(status)) {
+        res.exit_code = 128 + WTERMSIG(status);
+    }
+    return res;
+}
+
+ProcResult run_telos(const std::vector<std::string>& subargs,
+                     std::string_view stdin_payload = {},
+                     bool clear_hmac_env = true) {
+    std::vector<std::string> args;
+    args.reserve(subargs.size() + 1);
+    args.emplace_back(TELOS_CLI_PATH);
+    for (const auto& a : subargs) {
+        args.push_back(a);
+    }
+    return run_exec(args, stdin_payload, clear_hmac_env);
+}
+
+class McpSession {
+public:
+    ~McpSession() { close_session(); }
+
+    bool start(const std::vector<std::string>& extra_args) {
+        int in_pipe[2] = {-1, -1};
+        int out_pipe[2] = {-1, -1};
+        int err_pipe[2] = {-1, -1};
+        if (pipe(in_pipe) != 0) {
+            return false;
+        }
+        if (pipe(out_pipe) != 0) {
+            close(in_pipe[0]);
+            close(in_pipe[1]);
+            return false;
+        }
+        if (pipe(err_pipe) != 0) {
+            close(in_pipe[0]);
+            close(in_pipe[1]);
+            close(out_pipe[0]);
+            close(out_pipe[1]);
+            return false;
+        }
+
+        pid_ = fork();
+        if (pid_ < 0) {
+            close(in_pipe[0]);
+            close(in_pipe[1]);
+            close(out_pipe[0]);
+            close(out_pipe[1]);
+            close(err_pipe[0]);
+            close(err_pipe[1]);
+            return false;
+        }
+
+        if (pid_ == 0) {
+            close(in_pipe[1]);
+            close(out_pipe[0]);
+            close(err_pipe[0]);
+
+            dup2(in_pipe[0], STDIN_FILENO);
+            dup2(out_pipe[1], STDOUT_FILENO);
+            dup2(err_pipe[1], STDERR_FILENO);
+
+            close(in_pipe[0]);
+            close(out_pipe[1]);
+            close(err_pipe[1]);
+
+            unsetenv("TELOS_HMAC_KEY");
+            unsetenv("TELOS_HMAC_KEY_ID");
+
+            std::vector<std::string> args;
+            args.emplace_back(TELOS_CLI_PATH);
+            args.emplace_back("--stdio");
+            for (const auto& a : extra_args) {
+                args.push_back(a);
+            }
+            std::vector<char*> argv;
+            argv.reserve(args.size() + 1);
+            for (const auto& a : args) {
+                argv.push_back(const_cast<char*>(a.c_str()));
+            }
+            argv.push_back(nullptr);
+            execv(argv[0], argv.data());
+            _exit(127);
+        }
+
+        close(in_pipe[0]);
+        close(out_pipe[1]);
+        close(err_pipe[1]);
+        in_fd_ = in_pipe[1];
+        out_fd_ = out_pipe[0];
+        err_fd_ = err_pipe[0];
+        return true;
+    }
+
+    bool send_raw(std::string_view line_with_nl) {
+        return in_fd_ >= 0 && write_all_fd(in_fd_, line_with_nl);
+    }
+
+    bool send_json(const nlohmann::json& msg) {
+        std::string line = msg.dump();
+        line.push_back('\n');
+        return send_raw(line);
+    }
+
+    std::optional<std::string> read_line(int timeout_ms = 15000) {
+        for (;;) {
+            const size_t nl = out_buf_.find('\n');
+            if (nl != std::string::npos) {
+                std::string line = out_buf_.substr(0, nl);
+                if (!line.empty() && line.back() == '\r') {
+                    line.pop_back();
+                }
+                out_buf_.erase(0, nl + 1);
+                return line;
+            }
+
+            struct pollfd fds[2];
+            fds[0].fd = out_fd_;
+            fds[0].events = POLLIN;
+            fds[0].revents = 0;
+            fds[1].fd = err_fd_;
+            fds[1].events = POLLIN;
+            fds[1].revents = 0;
+
+            const int pr = poll(fds, err_fd_ >= 0 ? 2 : 1, timeout_ms);
+            if (pr < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                return std::nullopt;
+            }
+            if (pr == 0) {
+                return std::nullopt;
+            }
+
+            char buf[4096];
+            if (err_fd_ >= 0 && (fds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+                const ssize_t en = read(err_fd_, buf, sizeof(buf));
+                if (en > 0) {
+                    stderr_data_.append(buf, static_cast<size_t>(en));
+                } else if (en == 0) {
+                    close(err_fd_);
+                    err_fd_ = -1;
+                }
+            }
+            if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+                const ssize_t n = read(out_fd_, buf, sizeof(buf));
+                if (n > 0) {
+                    out_buf_.append(buf, static_cast<size_t>(n));
+                } else if (n == 0) {
+                    return std::nullopt;
+                } else if (errno != EINTR) {
+                    return std::nullopt;
+                }
+            }
+        }
+    }
+
+    std::optional<nlohmann::json> rpc_call(const nlohmann::json& req) {
+        if (!send_json(req)) {
+            return std::nullopt;
+        }
+        auto line = read_line();
+        if (!line.has_value()) {
+            return std::nullopt;
+        }
+        auto parsed = nlohmann::json::parse(*line, nullptr, false);
+        if (parsed.is_discarded()) {
+            std::cerr << "[MCP PARSE FAIL] raw line: " << *line << "\n";
+            return std::nullopt;
+        }
+        return parsed;
+    }
+
+    int close_session() {
+        if (in_fd_ >= 0) {
+            close(in_fd_);
+            in_fd_ = -1;
+        }
+        if (out_fd_ >= 0) {
+            close(out_fd_);
+            out_fd_ = -1;
+        }
+        if (err_fd_ >= 0) {
+            close(err_fd_);
+            err_fd_ = -1;
+        }
+        int exit_code = -1;
+        if (pid_ > 0) {
+            int status = 0;
+            while (waitpid(pid_, &status, 0) < 0) {
+                if (errno != EINTR) {
+                    break;
+                }
+            }
+            if (WIFEXITED(status)) {
+                exit_code = WEXITSTATUS(status);
+            }
+            pid_ = -1;
+        }
+        return exit_code;
+    }
+
+    const std::string& stderr_data() const { return stderr_data_; }
+
+private:
+    pid_t pid_ = -1;
+    int in_fd_ = -1;
+    int out_fd_ = -1;
+    int err_fd_ = -1;
+    std::string out_buf_;
+    std::string stderr_data_;
+};
+
+const std::string kHelloSexpr = R"sexpr((module "hello"
+  (extern "extern:puts" (c_name "puts") (params (s str_z)) (ret i32) (effects ffi io))
+  (fn "fn:main" (name "main") (export_c true) (params) (ret i32) (effects ffi io)
+    (body
+      (expr (call "extern:puts" (str_z "Hello, World!")))
+      (ret (i32 0)))))
+)sexpr";
+
+// Broken module: calls "extern:put" (typo -> candidate "extern:puts") AND "extern:puts"
+// from a pure function (EffectViolation)!
+const std::string kBrokenSexpr = R"sexpr((module "hello_broken"
+  (extern "extern:puts" (c_name "puts") (params (s str_z)) (ret i32) (effects ffi io))
+  (fn "fn:main" (name "main") (export_c true) (params) (ret i32) (effects pure)
+    (body
+      (expr (call "extern:put" (str_z "Hello, World!")))
+      (expr (call "extern:puts" (str_z "Hello, World!")))
+      (ret (i32 0)))))
+)sexpr";
+
+// ============================================================================
+// Test 1: telos schema & telos fmt
+// ============================================================================
+
+void test_cli_schema_and_fmt() {
+    TempDirGuard tmp("telos_e2e_schema_fmt");
+
+    // 1a. telos schema --format json-schema
+    {
+        const ProcResult r = run_telos({"schema", "--format", "json-schema"});
+        CHECK(r.spawned);
+        CHECK(r.exit_code == 0);
+        const auto j = nlohmann::json::parse(r.stdout_data, nullptr, false);
+        CHECK(!j.is_discarded());
+        CHECK(j.is_object());
+        CHECK(j.contains("properties"));
+        CHECK(j["properties"].contains("ir_version"));
+    }
+
+    // 1b. telos schema --format sexpr-spec
+    {
+        const ProcResult r = run_telos({"schema", "--format", "sexpr-spec"});
+        CHECK(r.spawned);
+        CHECK(r.exit_code == 0);
+        CHECK(r.stdout_data.find("(module") != std::string::npos);
+        CHECK(r.stdout_data.find("Hello, World!") != std::string::npos);
+    }
+
+    // 1c. Unknown schema format fails with exit 1
+    {
+        const ProcResult r = run_telos({"schema", "--format", "yaml"});
+        CHECK(r.spawned);
+        CHECK(r.exit_code == 1);
+    }
+
+    // 1d. telos fmt: S-expr -> JSON -> Lite3 -> S-expr round-trip
+    const auto sexpr_path = tmp.dir / "hello.telos";
+    const auto json_path = tmp.dir / "hello.json";
+    const auto lite3_path = tmp.dir / "hello.l3";
+    const auto roundtrip_sexpr_path = tmp.dir / "hello_rt.telos";
+    CHECK(write_text_file(sexpr_path, kHelloSexpr));
+
+    {
+        const ProcResult r = run_telos(
+            {"fmt", "--input", sexpr_path.string(), "--to", "json", "--out", json_path.string()});
+        CHECK(r.spawned && r.exit_code == 0);
+        const auto j = nlohmann::json::parse(read_text_file(json_path), nullptr, false);
+        CHECK(!j.is_discarded());
+        CHECK(j["module_name"] == "hello");
+    }
+    {
+        const ProcResult r = run_telos(
+            {"fmt", "--input", json_path.string(), "--to", "lite3", "--out", lite3_path.string()});
+        CHECK(r.spawned && r.exit_code == 0);
+        CHECK(std::filesystem::exists(lite3_path));
+        CHECK(std::filesystem::file_size(lite3_path) > 0);
+    }
+    {
+        const ProcResult r = run_telos({"fmt", "--input", lite3_path.string(), "--to", "sexpr",
+                                        "--out", roundtrip_sexpr_path.string()});
+        CHECK(r.spawned && r.exit_code == 0);
+        const auto dec = telos::decode_sexpr(read_text_file(roundtrip_sexpr_path));
+        CHECK(dec.ok);
+        CHECK(dec.value == telos::make_hello_world_module());
+    }
+    // Stdin ("-") formatting
+    {
+        const ProcResult r = run_telos({"fmt", "--input", "-", "--to", "json"}, kHelloSexpr);
+        CHECK(r.spawned && r.exit_code == 0);
+        const auto dec = telos::decode_json(r.stdout_data);
+        CHECK(dec.ok);
+        CHECK(dec.value == telos::make_hello_world_module());
+    }
+}
+
+// ============================================================================
+// Test 2: telos verify — Repair Diagnostics & Fail-Closed Key Policy
+// ============================================================================
+
+void test_cli_verify_repair_and_key_policy() {
+    TempDirGuard tmp("telos_e2e_verify");
+
+    const auto broken_path = tmp.dir / "broken.telos";
+    const auto hello_path = tmp.dir / "hello.telos";
+    const auto key_path = tmp.dir / "key.txt";
+    const auto unkeyed_bundle = tmp.dir / "hello_unkeyed.l3b";
+    const auto keyed_bundle = tmp.dir / "hello_keyed.l3b";
+
+    CHECK(write_text_file(broken_path, kBrokenSexpr));
+    CHECK(write_text_file(hello_path, kHelloSexpr));
+    CHECK(write_text_file(key_path, "telos-e2e-super-secret-hmac-key-2026\n"));
+
+    // 2a. Broken module with --allow-unkeyed exits 2 with RepairDiagnostics
+    {
+        const ProcResult r = run_telos(
+            {"verify", "--input", broken_path.string(), "--author", "agent:e2e", "--allow-unkeyed"});
+        CHECK(r.spawned);
+        CHECK(r.exit_code == 2);
+        const auto j = nlohmann::json::parse(r.stdout_data, nullptr, false);
+        CHECK(!j.is_discarded());
+        CHECK(j.contains("ok") && j["ok"] == false);
+        CHECK(j.contains("diagnostics") && j["diagnostics"].is_array());
+
+        bool found_puts_candidate = false;
+        bool found_effect_violation = false;
+        for (const auto& d : j["diagnostics"]) {
+            if (d.contains("code") && d["code"] == "EffectViolation") {
+                found_effect_violation = true;
+            }
+            if (d.contains("candidates") && d["candidates"].is_array()) {
+                for (const auto& c : d["candidates"]) {
+                    if (c == "extern:puts") {
+                        found_puts_candidate = true;
+                    }
+                }
+            }
+        }
+        CHECK(found_puts_candidate);
+        CHECK(found_effect_violation);
+    }
+
+    // 2b. Valid Hello, World! WITHOUT key and WITHOUT --allow-unkeyed FAILS CLOSED (exit 1)
+    {
+        const ProcResult r =
+            run_telos({"verify", "--input", hello_path.string(), "--author", "agent:e2e"});
+        CHECK(r.spawned);
+        CHECK(r.exit_code == 1);
+        CHECK(!r.stderr_data.empty());
+    }
+
+    // 2c. Passing BOTH --key-file and --allow-unkeyed fails with exit 1
+    {
+        const ProcResult r = run_telos({"verify", "--input", hello_path.string(), "--author",
+                                        "agent:e2e", "--key-file", key_path.string(),
+                                        "--allow-unkeyed"});
+        CHECK(r.spawned);
+        CHECK(r.exit_code == 1);
+    }
+
+    // 2d. Valid Hello, World! with --allow-unkeyed exits 0, keyed == false
+    {
+        const ProcResult r = run_telos({"verify", "--input", hello_path.string(), "--author",
+                                        "agent:e2e", "--allow-unkeyed", "--out",
+                                        unkeyed_bundle.string()});
+        CHECK(r.spawned);
+        CHECK(r.exit_code == 0);
+        CHECK(std::filesystem::exists(unkeyed_bundle));
+        const auto j = nlohmann::json::parse(r.stdout_data, nullptr, false);
+        CHECK(!j.is_discarded());
+        CHECK(j["ok"] == true);
+        CHECK(j["keyed"] == false);
+        CHECK(j["status"] == "VERIFIED");
+        CHECK(!j["bundle_id"].get<std::string>().empty());
+        CHECK(j["report"]["uninit_warnings"] == 0);
+        CHECK(j["report"]["dead_branches"] == 0);
+        CHECK(j["report"]["unreferenced_internal_symbols"] == 0);
+        CHECK(j["report"]["graph_nodes"].get<size_t>() > 0);
+        CHECK(j["report"]["graph_edges"].get<size_t>() > 0);
+    }
+
+    // 2e. Valid Hello, World! with --key-file exits 0, keyed == true
+    {
+        const ProcResult r = run_telos({"verify", "--input", hello_path.string(), "--author",
+                                        "agent:e2e", "--key-file", key_path.string(), "--out",
+                                        keyed_bundle.string()});
+        CHECK(r.spawned);
+        CHECK(r.exit_code == 0);
+        CHECK(std::filesystem::exists(keyed_bundle));
+        const auto j = nlohmann::json::parse(r.stdout_data, nullptr, false);
+        CHECK(!j.is_discarded());
+        CHECK(j["ok"] == true);
+        CHECK(j["keyed"] == true);
+        CHECK(j["certificate"]["validated"] == true);
+        CHECK(j["certificate"]["z3_status"] == "Proven");
+    }
+}
+
+// ============================================================================
+// Test 3: telos patch, telos run, and telos build (from keyed .l3b bundle)
+// ============================================================================
+
+void test_cli_patch_run_and_build() {
+    TempDirGuard tmp("telos_e2e_patch_run_build");
+
+    const auto hello_path = tmp.dir / "hello.telos";
+    const auto patch_path = tmp.dir / "add_fn.json";
+    const auto patched_path = tmp.dir / "patched.telos";
+    const auto key_path = tmp.dir / "key.txt";
+    const auto keyed_bundle = tmp.dir / "hello_keyed.l3b";
+    const auto hello_bin = tmp.dir / "hello_bin";
+    const auto hello_ir = tmp.dir / "hello.ll";
+    const auto hello_obj = tmp.dir / "hello.o";
+    const auto hello_hdr = tmp.dir / "hello.h";
+
+    CHECK(write_text_file(hello_path, kHelloSexpr));
+    CHECK(write_text_file(key_path, "telos-e2e-build-key-secret-0123456789\n"));
+
+    // Build a patch JSON adding export_c telos_add(a: i32, b: i32) -> i32
+    telos::TelosPatch add_patch;
+    {
+        telos::FuncDecl add_fn;
+        add_fn.id = "fn:telos_add";
+        add_fn.name = "telos_add";
+        add_fn.export_c = true;
+        add_fn.params = {
+            telos::ParamDecl{"a", telos::TelosType{telos::TypeKind::I32}},
+            telos::ParamDecl{"b", telos::TelosType{telos::TypeKind::I32}},
+        };
+        add_fn.ret_type = telos::TelosType{telos::TypeKind::I32};
+        add_fn.body.push_back(telos::Stmt::Return{telos::Expr::make_binary(
+            telos::BinaryOp::Add, telos::Expr::make_var("a"), telos::Expr::make_var("b"))});
+        add_patch.upsert_functions.push_back(std::move(add_fn));
+    }
+    CHECK(write_text_file(patch_path, telos::encode_patch_json(add_patch)));
+
+    // 3a. telos patch
+    {
+        const ProcResult r = run_telos({"patch", "--base", hello_path.string(), "--patch",
+                                        patch_path.string(), "--out", patched_path.string()});
+        CHECK(r.spawned);
+        CHECK(r.exit_code == 0);
+        CHECK(std::filesystem::exists(patched_path));
+        const auto j = nlohmann::json::parse(r.stdout_data, nullptr, false);
+        CHECK(!j.is_discarded());
+        CHECK(j["ok"] == true);
+        CHECK(j.contains("blast_radius"));
+        const auto& added = j["blast_radius"]["added_symbols"];
+        CHECK(added.is_array() && added.size() == 1 && added[0] == "fn:telos_add");
+    }
+
+    // 3b. telos run on hello.telos
+    {
+        const ProcResult r = run_telos({"run", "--input", hello_path.string()});
+        CHECK(r.spawned);
+        CHECK(r.exit_code == 0);
+        CHECK(r.stdout_data == "Hello, World!\n");
+    }
+
+    // 3c. Seal hello.telos with --key-file, verify build fails closed without key,
+    //     then build native executable + IR + obj + header with --key-file and execute it!
+    {
+        const ProcResult v = run_telos({"verify", "--input", hello_path.string(), "--author",
+                                        "agent:e2e", "--key-file", key_path.string(), "--out",
+                                        keyed_bundle.string()});
+        CHECK(v.spawned && v.exit_code == 0);
+    }
+    {
+        // Fail closed when unpacking keyed bundle without key
+        const ProcResult b_fail = run_telos(
+            {"build", "--input", keyed_bundle.string(), "--out", hello_bin.string()});
+        CHECK(b_fail.spawned);
+        CHECK(b_fail.exit_code == 1);
+    }
+    {
+        const ProcResult b = run_telos({
+            "build",
+            "--input",
+            keyed_bundle.string(),
+            "--key-file",
+            key_path.string(),
+            "-O2",
+            "--out",
+            hello_bin.string(),
+            "--emit-ir",
+            hello_ir.string(),
+            "--emit-obj",
+            hello_obj.string(),
+            "--emit-header",
+            hello_hdr.string(),
+        });
+        if (b.exit_code != 0) {
+            std::cerr << "telos build stderr: " << b.stderr_data << "\n";
+        }
+        CHECK(b.spawned);
+        CHECK(b.exit_code == 0);
+        CHECK(std::filesystem::exists(hello_bin));
+        CHECK(std::filesystem::exists(hello_ir));
+        CHECK(std::filesystem::exists(hello_obj));
+        CHECK(std::filesystem::exists(hello_hdr));
+
+        const ProcResult run_bin = run_exec({hello_bin.string()});
+        CHECK(run_bin.spawned);
+        CHECK(run_bin.exit_code == 0);
+        CHECK(run_bin.stdout_data == "Hello, World!\n");
+    }
+}
+
+// ============================================================================
+// Test 4: Persistent MCP --stdio JSON-RPC 2.0 Agent Self-Repair Loop
+// ============================================================================
+
+void test_mcp_stdio_agent_self_repair_loop() {
+    TempDirGuard tmp("telos_e2e_mcp");
+
+    McpSession mcp;
+    CHECK(mcp.start({"--allow-unkeyed"}));
+
+    // 4a. initialize
+    {
+        const auto resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 1},
+            {"method", "initialize"},
+            {"params", {{"protocolVersion", "2024-11-05"}, {"clientInfo", {{"name", "e2e"}}}}},
+        });
+        CHECK(resp.has_value());
+        if (resp.has_value()) {
+            CHECK((*resp)["jsonrpc"] == "2.0");
+            CHECK((*resp)["id"] == 1);
+            CHECK((*resp)["result"]["protocolVersion"] == "2024-11-05");
+            CHECK((*resp)["result"]["serverInfo"]["name"] == "telos");
+            CHECK((*resp)["result"]["capabilities"].contains("tools"));
+            CHECK((*resp)["result"]["capabilities"].contains("resources"));
+        }
+    }
+
+    // 4b. notifications/initialized (no response expected!)
+    CHECK(mcp.send_json({
+        {"jsonrpc", "2.0"},
+        {"method", "notifications/initialized"},
+        {"params", nlohmann::json::object()},
+    }));
+
+    // 4c. resources/list & resources/read
+    {
+        const auto resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 2},
+            {"method", "resources/list"},
+        });
+        CHECK(resp.has_value());
+        if (resp.has_value()) {
+            CHECK((*resp)["id"] == 2);
+            const auto& resources = (*resp)["result"]["resources"];
+            CHECK(resources.is_array() && resources.size() == 2);
+        }
+    }
+    {
+        const auto resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 3},
+            {"method", "resources/read"},
+            {"params", {{"uri", "telos://schema"}}},
+        });
+        CHECK(resp.has_value());
+        if (resp.has_value()) {
+            const std::string text = (*resp)["result"]["contents"][0]["text"];
+            const auto schema_j = nlohmann::json::parse(text, nullptr, false);
+            CHECK(!schema_j.is_discarded());
+            CHECK(schema_j["properties"].contains("ir_version"));
+        }
+    }
+    {
+        const auto resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 4},
+            {"method", "resources/read"},
+            {"params", {{"uri", "telos://sexpr-grammar"}}},
+        });
+        CHECK(resp.has_value());
+        if (resp.has_value()) {
+            const std::string text = (*resp)["result"]["contents"][0]["text"];
+            CHECK(text.find("(module") != std::string::npos);
+        }
+    }
+    {
+        const auto resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 401},
+            {"method", "resources/read"},
+            {"params", {{"uri", "telos://does-not-exist"}}},
+        });
+        CHECK(resp.has_value());
+        if (resp.has_value()) {
+            CHECK((*resp).contains("error"));
+            CHECK((*resp)["error"]["code"] == -32602);
+        }
+    }
+
+    // 4d. tools/list — assert all 7 tools present
+    {
+        const auto resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 5},
+            {"method", "tools/list"},
+        });
+        CHECK(resp.has_value());
+        if (resp.has_value()) {
+            const auto& tools = (*resp)["result"]["tools"];
+            CHECK(tools.is_array() && tools.size() == 7);
+            std::vector<std::string> names;
+            for (const auto& t : tools) {
+                names.push_back(t["name"].get<std::string>());
+            }
+            for (const char* expected : {
+                     "telos_get_schema",
+                     "telos_convert_format",
+                     "telos_verify",
+                     "telos_patch_and_verify",
+                     "telos_run_jit",
+                     "telos_build_native",
+                     "telos_inspect_graph",
+                 }) {
+                CHECK(std::find(names.begin(), names.end(), expected) != names.end());
+            }
+        }
+    }
+
+    // 4d-2. tools/call telos_get_schema & telos_convert_format (sexpr -> lite3_base64 -> json)
+    {
+        const auto sresp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 501},
+            {"method", "tools/call"},
+            {"params",
+             {
+                 {"name", "telos_get_schema"},
+                 {"arguments", {{"format", "sexpr-spec"}}},
+             }},
+        });
+        CHECK(sresp.has_value());
+        if (sresp.has_value()) {
+            CHECK((*sresp)["result"]["isError"] == false);
+            const auto inner = nlohmann::json::parse(
+                (*sresp)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+            CHECK(!inner.is_discarded() && inner["ok"] == true);
+            CHECK(inner["spec"].get<std::string>().find("(module") != std::string::npos);
+        }
+
+        const auto c1 = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 502},
+            {"method", "tools/call"},
+            {"params",
+             {
+                 {"name", "telos_convert_format"},
+                 {"arguments", {{"input", kHelloSexpr}, {"to", "lite3_base64"}}},
+             }},
+        });
+        CHECK(c1.has_value());
+        std::string b64;
+        if (c1.has_value()) {
+            const auto inner = nlohmann::json::parse(
+                (*c1)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+            CHECK(!inner.is_discarded() && inner["ok"] == true);
+            b64 = inner["output"].get<std::string>();
+            CHECK(!b64.empty());
+        }
+
+        const auto c2 = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 503},
+            {"method", "tools/call"},
+            {"params",
+             {
+                 {"name", "telos_convert_format"},
+                 {"arguments", {{"input", b64}, {"to", "json"}}},
+             }},
+        });
+        CHECK(c2.has_value());
+        if (c2.has_value()) {
+            const auto inner = nlohmann::json::parse(
+                (*c2)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+            CHECK(!inner.is_discarded() && inner["ok"] == true);
+            const auto dec = telos::decode_json(inner["output"].get<std::string>());
+            CHECK(dec.ok && dec.value == telos::make_hello_world_module());
+        }
+    }
+
+    // 4e. tools/call telos_verify on broken S-expr -> self-repair diagnostic
+    {
+        const auto resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 6},
+            {"method", "tools/call"},
+            {"params",
+             {
+                 {"name", "telos_verify"},
+                 {"arguments", {{"input", kBrokenSexpr}, {"author", "mcp-e2e"}}},
+             }},
+        });
+        CHECK(resp.has_value());
+        if (resp.has_value()) {
+            CHECK((*resp)["result"]["isError"] == false);
+            const std::string text = (*resp)["result"]["content"][0]["text"];
+            const auto inner = nlohmann::json::parse(text, nullptr, false);
+            CHECK(!inner.is_discarded());
+            CHECK(inner["ok"] == false);
+            bool found_puts = false;
+            for (const auto& d : inner["diagnostics"]) {
+                for (const auto& c : d["candidates"]) {
+                    if (c == "extern:puts") {
+                        found_puts = true;
+                    }
+                }
+            }
+            CHECK(found_puts);
+        }
+    }
+
+    // 4f. tools/call telos_verify on repaired Hello, World! S-expr
+    {
+        const auto resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 7},
+            {"method", "tools/call"},
+            {"params",
+             {
+                 {"name", "telos_verify"},
+                 {"arguments", {{"input", kHelloSexpr}, {"author", "mcp-e2e"}}},
+             }},
+        });
+        CHECK(resp.has_value());
+        if (resp.has_value()) {
+            CHECK((*resp)["result"]["isError"] == false);
+            const auto inner = nlohmann::json::parse(
+                (*resp)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+            CHECK(!inner.is_discarded());
+            CHECK(inner["ok"] == true);
+            CHECK(!inner["bundle_id"].get<std::string>().empty());
+            CHECK(!inner["bundle_base64"].get<std::string>().empty());
+            CHECK(inner["report"]["uninit_warnings"] == 0);
+            CHECK(inner["report"]["dead_branches"] == 0);
+        }
+    }
+
+    // 4g. tools/call telos_inspect_graph
+    {
+        const auto resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 8},
+            {"method", "tools/call"},
+            {"params",
+             {
+                 {"name", "telos_inspect_graph"},
+                 {"arguments", {{"input", kHelloSexpr}}},
+             }},
+        });
+        CHECK(resp.has_value());
+        if (resp.has_value()) {
+            CHECK((*resp)["result"]["isError"] == false);
+            const auto inner = nlohmann::json::parse(
+                (*resp)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+            CHECK(!inner.is_discarded());
+            CHECK(inner["ok"] == true);
+            CHECK(inner["nodes_count"].get<size_t>() > 0);
+            CHECK(inner["edges_count"].get<size_t>() > 0);
+            CHECK(inner["symbols"].is_array() && inner["symbols"].size() == 2);
+        }
+    }
+
+    // 4h. tools/call telos_patch_and_verify adding export_c telos_add
+    {
+        telos::TelosPatch add_patch;
+        telos::FuncDecl add_fn;
+        add_fn.id = "fn:telos_add";
+        add_fn.name = "telos_add";
+        add_fn.export_c = true;
+        add_fn.params = {
+            telos::ParamDecl{"a", telos::TelosType{telos::TypeKind::I32}},
+            telos::ParamDecl{"b", telos::TelosType{telos::TypeKind::I32}},
+        };
+        add_fn.ret_type = telos::TelosType{telos::TypeKind::I32};
+        add_fn.body.push_back(telos::Stmt::Return{telos::Expr::make_binary(
+            telos::BinaryOp::Add, telos::Expr::make_var("a"), telos::Expr::make_var("b"))});
+        add_patch.upsert_functions.push_back(std::move(add_fn));
+
+        const auto patch_obj = nlohmann::json::parse(telos::encode_patch_json(add_patch));
+
+        const auto resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 9},
+            {"method", "tools/call"},
+            {"params",
+             {
+                 {"name", "telos_patch_and_verify"},
+                 {"arguments",
+                  {{"base", kHelloSexpr}, {"patch", patch_obj}, {"output_format", "sexpr"}}},
+             }},
+        });
+        CHECK(resp.has_value());
+        if (resp.has_value()) {
+            CHECK((*resp)["result"]["isError"] == false);
+            const auto inner = nlohmann::json::parse(
+                (*resp)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+            CHECK(!inner.is_discarded());
+            CHECK(inner["ok"] == true);
+            const auto& added = inner["blast_radius"]["added_symbols"];
+            CHECK(added.is_array() && added.size() == 1 && added[0] == "fn:telos_add");
+        }
+    }
+
+    // 4i. tools/call telos_run_jit — MUST capture "Hello, World!\n" cleanly without corrupting JSON-RPC!
+    {
+        const auto resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 10},
+            {"method", "tools/call"},
+            {"params",
+             {
+                 {"name", "telos_run_jit"},
+                 {"arguments", {{"input", kHelloSexpr}, {"fn", "main"}, {"opt_level", "O2"}}},
+             }},
+        });
+        CHECK(resp.has_value());
+        if (resp.has_value()) {
+            CHECK((*resp)["id"] == 10);
+            CHECK((*resp)["result"]["isError"] == false);
+            const auto inner = nlohmann::json::parse(
+                (*resp)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+            CHECK(!inner.is_discarded());
+            CHECK(inner["ok"] == true);
+            CHECK(inner["exit_value"] == 0);
+            CHECK(inner["stdout"] == "Hello, World!\n");
+        }
+    }
+
+    // 4j. tools/call telos_build_native -> execute built ELF binary
+    {
+        const auto out_bin = tmp.dir / "mcp_hello_bin";
+        const auto resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 11},
+            {"method", "tools/call"},
+            {"params",
+             {
+                 {"name", "telos_build_native"},
+                 {"arguments",
+                  {{"input", kHelloSexpr}, {"out_path", out_bin.string()}, {"opt_level", "O2"}}},
+             }},
+        });
+        CHECK(resp.has_value());
+        if (resp.has_value()) {
+            CHECK((*resp)["id"] == 11);
+            CHECK((*resp)["result"]["isError"] == false);
+            const auto inner = nlohmann::json::parse(
+                (*resp)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+            CHECK(!inner.is_discarded());
+            CHECK(inner["ok"] == true);
+            CHECK(std::filesystem::exists(out_bin));
+
+            const ProcResult exec_res = run_exec({out_bin.string()});
+            CHECK(exec_res.spawned);
+            CHECK(exec_res.exit_code == 0);
+            CHECK(exec_res.stdout_data == "Hello, World!\n");
+        }
+    }
+
+    // 4k. Oversized (> 1 MiB) line -> JSON-RPC -32600 error, THEN ping proves session survived!
+    {
+        std::string huge_line(1048576 + 1024, 'x');
+        huge_line.push_back('\n');
+        CHECK(mcp.send_raw(huge_line));
+
+        const auto err_line = mcp.read_line();
+        CHECK(err_line.has_value());
+        if (err_line.has_value()) {
+            const auto err_j = nlohmann::json::parse(*err_line, nullptr, false);
+            CHECK(!err_j.is_discarded());
+            CHECK(err_j["jsonrpc"] == "2.0");
+            CHECK(err_j.contains("error"));
+            CHECK(err_j["error"]["code"] == -32600);
+        }
+
+        const auto ping_resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 12},
+            {"method", "ping"},
+        });
+        CHECK(ping_resp.has_value());
+        if (ping_resp.has_value()) {
+            CHECK((*ping_resp)["id"] == 12);
+            CHECK((*ping_resp).contains("result"));
+        }
+    }
+
+    const int exit_code = mcp.close_session();
+    CHECK(exit_code == 0);
+}
+
+}  // namespace
+
+int main() {
+    // Ignore SIGPIPE so oversized writes or closed child pipes never abort the test runner
+    signal(SIGPIPE, SIG_IGN);
+
+    test_cli_schema_and_fmt();
+    test_cli_verify_repair_and_key_policy();
+    test_cli_patch_run_and_build();
+    test_mcp_stdio_agent_self_repair_loop();
+
+    std::cout << "test_telos_e2e: " << g_passed << " passed, " << g_failed << " failed\n";
+    return g_failed == 0 ? 0 : 1;
+}
