@@ -677,6 +677,50 @@ void test_aot_build_and_c_abi_header() {
             (tmp.dir / "nonexistent.o").string(), (tmp.dir / "nonexistent_exe").string());
         CHECK(!bad_link.ok);
         CHECK(!bad_link.error.empty());
+
+        // Fail closed on linker flag / response-file injection and embedded NUL paths
+        // without invoking `cc` (note: `cc --version` would otherwise succeed with exit 0!)
+        {
+            const std::string out_dummy = (tmp.dir / "injected_out").string();
+
+            const LinkResult flag_obj = TelosLlvmBackend::link_executable("--version", out_dummy);
+            CHECK(!flag_obj.ok);
+            CHECK(!flag_obj.error.empty());
+            CHECK(!std::filesystem::exists(out_dummy));
+
+            const LinkResult resp_obj = TelosLlvmBackend::link_executable("@respfile", out_dummy);
+            CHECK(!resp_obj.ok);
+            CHECK(!resp_obj.error.empty());
+
+            const LinkResult flag_exe = TelosLlvmBackend::link_executable(obj_path.string(), "-o");
+            CHECK(!flag_exe.ok);
+            CHECK(!flag_exe.error.empty());
+
+            const LinkResult resp_exe =
+                TelosLlvmBackend::link_executable(obj_path.string(), "@respfile");
+            CHECK(!resp_exe.ok);
+            CHECK(!resp_exe.error.empty());
+
+            std::string nul_obj = obj_path.string();
+            nul_obj.push_back('\0');
+            nul_obj.append(".extra");
+            const LinkResult nul_obj_res = TelosLlvmBackend::link_executable(nul_obj, out_dummy);
+            CHECK(!nul_obj_res.ok);
+            CHECK(!nul_obj_res.error.empty());
+
+            std::string nul_exe = out_dummy;
+            nul_exe.push_back('\0');
+            nul_exe.append(".extra");
+            const LinkResult nul_exe_res =
+                TelosLlvmBackend::link_executable(obj_path.string(), nul_exe);
+            CHECK(!nul_exe_res.ok);
+            CHECK(!nul_exe_res.error.empty());
+
+            const LinkResult empty_obj = TelosLlvmBackend::link_executable("", out_dummy);
+            CHECK(!empty_obj.ok);
+            const LinkResult empty_exe = TelosLlvmBackend::link_executable(obj_path.string(), "");
+            CHECK(!empty_exe.ok);
+        }
     }
 
     // 3c. Internal helper named "foo" preceding export_c function named "foo" MUST NOT steal @foo!

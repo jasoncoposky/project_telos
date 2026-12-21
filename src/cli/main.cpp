@@ -39,8 +39,42 @@ using Json = nlohmann::json;
 using OrderedJson = nlohmann::ordered_json;
 
 inline constexpr size_t kMaxMcpLineBytes = 1048576;  // 1 MiB
+inline constexpr size_t kMaxMcpJsonNestingDepth =
+    static_cast<size_t>(telos::kMaxIrDepth) * 4 + 64;
 inline constexpr size_t kMaxKeyFileBytes = 65536;
 inline constexpr const char* kTelosVersion = "0.1.0";
+
+bool check_mcp_json_nesting(std::string_view line, size_t max_depth) noexcept {
+    bool in_string = false;
+    bool escaped = false;
+    size_t depth = 0;
+
+    for (const char c : line) {
+        if (in_string) {
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                in_string = false;
+            }
+            continue;
+        }
+        if (c == '"') {
+            in_string = true;
+        } else if (c == '{' || c == '[') {
+            ++depth;
+            if (depth > max_depth) {
+                return false;
+            }
+        } else if (c == '}' || c == ']') {
+            if (depth > 0) {
+                --depth;
+            }
+        }
+    }
+    return true;
+}
 
 int64_t current_time_ms() {
     using namespace std::chrono;
@@ -2146,6 +2180,14 @@ int run_mcp_stdio(int argc, char** argv) {
         }
 
         if (trim_whitespace(line).empty()) {
+            continue;
+        }
+
+        if (!check_mcp_json_nesting(line, kMaxMcpJsonNestingDepth)) {
+            if (!send_rpc_error(Json(nullptr), -32600,
+                                "Invalid Request: JSON nesting depth exceeds limit")) {
+                break;
+            }
             continue;
         }
 

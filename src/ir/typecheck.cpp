@@ -56,6 +56,26 @@ constexpr bool is_eq_scalar(TypeKind k) noexcept {
     return k == TypeKind::Bool || k == TypeKind::I32 || k == TypeKind::I64 || k == TypeKind::U8;
 }
 
+constexpr bool is_ident_start(char c) noexcept {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
+}
+
+constexpr bool is_ident_continue(char c) noexcept {
+    return is_ident_start(c) || (c >= '0' && c <= '9');
+}
+
+constexpr bool is_valid_identifier(std::string_view s) noexcept {
+    if (s.empty() || !is_ident_start(s[0])) {
+        return false;
+    }
+    for (size_t i = 1; i < s.size(); ++i) {
+        if (!is_ident_continue(s[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 std::string format_effects(uint32_t mask) {
     if (mask == EffectBits::Pure) {
         return "pure";
@@ -185,14 +205,25 @@ private:
                     "Parameter name must not be empty",
                     "non-empty identifier",
                     ""));
-            } else if (!seen.insert(p.name).second) {
-                diags_.push_back(make_diag(
-                    ErrorCode::DuplicateDefinition,
-                    "DuplicateParam",
-                    p_path + ".name",
-                    "Duplicate parameter name '" + p.name + "'",
-                    "unique parameter name",
-                    p.name));
+            } else {
+                if (!is_valid_identifier(p.name)) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::DomainValidationFailed,
+                        "InvalidIdentifier",
+                        p_path + ".name",
+                        "Parameter name '" + p.name + "' is not a valid identifier",
+                        "[A-Za-z_][A-Za-z0-9_]*",
+                        p.name));
+                }
+                if (!seen.insert(p.name).second) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::DuplicateDefinition,
+                        "DuplicateParam",
+                        p_path + ".name",
+                        "Duplicate parameter name '" + p.name + "'",
+                        "unique parameter name",
+                        p.name));
+                }
             }
 
             if (!is_supported_v01_type(p.type)) {
@@ -269,17 +300,28 @@ private:
                     "Extern declaration c_name must not be empty",
                     "non-empty C symbol name",
                     ""));
-            } else if (c_symbols_.contains(ext.c_name)) {
-                diags_.push_back(make_diag(
-                    ErrorCode::DuplicateDefinition,
-                    "DuplicateCSymbol",
-                    path + ".c_name",
-                    "Duplicate C ABI symbol name '" + ext.c_name + "' (previously declared at " +
-                        c_symbols_.at(ext.c_name) + ")",
-                    "unique C ABI symbol name",
-                    ext.c_name));
             } else {
-                c_symbols_.emplace(ext.c_name, path);
+                if (!is_valid_identifier(ext.c_name)) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::DomainValidationFailed,
+                        "InvalidIdentifier",
+                        path + ".c_name",
+                        "Extern c_name '" + ext.c_name + "' is not a valid identifier",
+                        "[A-Za-z_][A-Za-z0-9_]*",
+                        ext.c_name));
+                }
+                if (c_symbols_.contains(ext.c_name)) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::DuplicateDefinition,
+                        "DuplicateCSymbol",
+                        path + ".c_name",
+                        "Duplicate C ABI symbol name '" + ext.c_name + "' (previously declared at " +
+                            c_symbols_.at(ext.c_name) + ")",
+                        "unique C ABI symbol name",
+                        ext.c_name));
+                } else {
+                    c_symbols_.emplace(ext.c_name, path);
+                }
             }
 
             validate_params(ext.params, path);
@@ -327,18 +369,29 @@ private:
                     "Function name must not be empty",
                     "non-empty function name",
                     ""));
-            } else if (fn.export_c || fn.name == "main") {
-                if (c_symbols_.contains(fn.name)) {
+            } else {
+                if (!is_valid_identifier(fn.name)) {
                     diags_.push_back(make_diag(
-                        ErrorCode::DuplicateDefinition,
-                        "DuplicateCSymbol",
+                        ErrorCode::DomainValidationFailed,
+                        "InvalidIdentifier",
                         path + ".name",
-                        "Duplicate C ABI symbol name '" + fn.name +
-                            "' (previously declared at " + c_symbols_.at(fn.name) + ")",
-                        "unique C ABI symbol name",
+                        "Function name '" + fn.name + "' is not a valid identifier",
+                        "[A-Za-z_][A-Za-z0-9_]*",
                         fn.name));
-                } else {
-                    c_symbols_.emplace(fn.name, path);
+                }
+                if (fn.export_c || fn.name == "main") {
+                    if (c_symbols_.contains(fn.name)) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DuplicateDefinition,
+                            "DuplicateCSymbol",
+                            path + ".name",
+                            "Duplicate C ABI symbol name '" + fn.name +
+                                "' (previously declared at " + c_symbols_.at(fn.name) + ")",
+                            "unique C ABI symbol name",
+                            fn.name));
+                    } else {
+                        c_symbols_.emplace(fn.name, path);
+                    }
                 }
             }
 
@@ -519,16 +572,27 @@ private:
                             "Variable name in 'let' statement must not be empty",
                             "non-empty variable name",
                             ""));
-                    } else if (scopes_.back().contains(node.name)) {
-                        diags_.push_back(make_diag(
-                            ErrorCode::DuplicateDefinition,
-                            "DuplicateVariable",
-                            path + ".name",
-                            "Variable '" + node.name + "' is already declared in the current scope",
-                            "unique variable name in scope",
-                            node.name));
-                    } else if (valid_var_type) {
-                        scopes_.back().emplace(node.name, node.type);
+                    } else {
+                        if (!is_valid_identifier(node.name)) {
+                            diags_.push_back(make_diag(
+                                ErrorCode::DomainValidationFailed,
+                                "InvalidIdentifier",
+                                path + ".name",
+                                "Variable name '" + node.name + "' is not a valid identifier",
+                                "[A-Za-z_][A-Za-z0-9_]*",
+                                node.name));
+                        }
+                        if (scopes_.back().contains(node.name)) {
+                            diags_.push_back(make_diag(
+                                ErrorCode::DuplicateDefinition,
+                                "DuplicateVariable",
+                                path + ".name",
+                                "Variable '" + node.name + "' is already declared in the current scope",
+                                "unique variable name in scope",
+                                node.name));
+                        } else if (valid_var_type) {
+                            scopes_.back().emplace(node.name, node.type);
+                        }
                     }
                 } else if constexpr (std::is_same_v<T, Stmt::Assign>) {
                     const auto val_ty =

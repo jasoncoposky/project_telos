@@ -1199,6 +1199,42 @@ void test_mcp_stdio_agent_self_repair_loop() {
         }
     }
 
+    // 4l. Deeply nested JSON (1,000 nested '[' / ']') -> JSON-RPC -32600 pre-parse guard,
+    //     THEN ping (including a string containing 1,000 '[' + escaped quotes) proves session
+    //     stays alive and the scanner is properly quote-aware!
+    {
+        std::string deep_line;
+        deep_line.reserve(2001);
+        deep_line.append(1000, '[');
+        deep_line.append(1000, ']');
+        deep_line.push_back('\n');
+        CHECK(mcp.send_raw(deep_line));
+
+        const auto err_line = mcp.read_line();
+        CHECK(err_line.has_value());
+        if (err_line.has_value()) {
+            const auto err_j = nlohmann::json::parse(*err_line, nullptr, false);
+            CHECK(!err_j.is_discarded());
+            CHECK(err_j["jsonrpc"] == "2.0");
+            CHECK(err_j.contains("error"));
+            CHECK(err_j["error"]["code"] == -32600);
+        }
+
+        const std::string brackets_in_string =
+            std::string(500, '[') + "\"escaped\\\"" + std::string(500, '[');
+        const auto ping_resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 13},
+            {"method", "ping"},
+            {"params", {{"payload", brackets_in_string}}},
+        });
+        CHECK(ping_resp.has_value());
+        if (ping_resp.has_value()) {
+            CHECK((*ping_resp)["id"] == 13);
+            CHECK((*ping_resp).contains("result"));
+        }
+    }
+
     const int exit_code = mcp.close_session();
     CHECK(exit_code == 0);
 }

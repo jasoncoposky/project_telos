@@ -890,13 +890,31 @@ CodegenResult TelosLlvmBackend::emit_object(const VerifiedTelosModule& verified,
 
 LinkResult TelosLlvmBackend::link_executable(const std::string& obj_path,
                                              const std::string& exe_path) {
-    if (obj_path.empty() || exe_path.empty()) {
-        return LinkResult{false, "Object path and executable path must not be empty"};
+    auto validate_link_path = [](const std::string& path,
+                                 std::string_view label) -> std::optional<std::string> {
+        if (path.empty()) {
+            return std::string(label) + " must not be empty";
+        }
+        if (path.find('\0') != std::string::npos) {
+            return std::string(label) + " must not contain embedded NUL bytes";
+        }
+        if (path.front() == '-' || path.front() == '@') {
+            return std::string(label) +
+                   " must not start with '-' or '@' (disallowed linker flag or response file)";
+        }
+        return std::nullopt;
+    };
+
+    if (auto err = validate_link_path(obj_path, "Object path"); err.has_value()) {
+        return LinkResult{false, std::move(*err)};
+    }
+    if (auto err = validate_link_path(exe_path, "Executable path"); err.has_value()) {
+        return LinkResult{false, std::move(*err)};
     }
 
     int err_pipe[2] = {-1, -1};
     if (pipe(err_pipe) != 0) {
-        return LinkResult{false, "Failed to create pipe for linker stderr capture"};
+        return LinkResult{false, "Failed to create pipe for linker output capture"};
     }
 
     const pid_t pid = fork();
@@ -908,7 +926,8 @@ LinkResult TelosLlvmBackend::link_executable(const std::string& obj_path,
 
     if (pid == 0) {
         close(err_pipe[0]);
-        dup2(err_pipe[1], STDERR_FILENO);
+        while (dup2(err_pipe[1], STDOUT_FILENO) < 0 && errno == EINTR) {}
+        while (dup2(err_pipe[1], STDERR_FILENO) < 0 && errno == EINTR) {}
         close(err_pipe[1]);
 
         char* argv[] = {

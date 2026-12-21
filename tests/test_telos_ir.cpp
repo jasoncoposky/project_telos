@@ -1673,6 +1673,154 @@ void test_typecheck_scoping_and_uninit_let() {
     }
 }
 
+void test_typecheck_identifier_validation() {
+    using namespace telos;
+    using dendron::ErrorCode;
+    using dendron::synth::SynthStage;
+
+    TelosTypeChecker tc;
+
+    // 1. C-header injection attempts in fn.name and param.name (both FuncDecl and ExternFuncDecl)
+    {
+        TelosModule mod;
+        mod.ir_version = 1;
+        mod.module_name = "ident_injection";
+
+        ExternFuncDecl ext;
+        ext.id = "extern:bad_param";
+        ext.c_name = "valid_ext";
+        ext.params = {ParamDecl{"p); #include <evil.h> //", TelosType{TypeKind::I32}}};
+        ext.ret_type = TelosType{TypeKind::Void};
+        ext.effects = EffectBits::Ffi;
+        mod.externs.push_back(std::move(ext));
+
+        FuncDecl fn;
+        fn.id = "fn:injected";
+        fn.name = "foo() { }\n#include <evil.h>";
+        fn.export_c = true;
+        fn.params = {ParamDecl{"a); #include <evil.h> //", TelosType{TypeKind::I32}}};
+        fn.ret_type = TelosType{TypeKind::I32};
+        fn.body.push_back(Stmt::Return{Expr::make_i32(0)});
+        mod.functions.push_back(std::move(fn));
+
+        const auto res = tc.check(mod);
+        CHECK(!res.ok);
+
+        auto has_invalid_ident = [&](std::string_view path) {
+            for (const auto& d : res.diagnostics) {
+                if (d.stage == SynthStage::Validate &&
+                    d.error_code == ErrorCode::DomainValidationFailed &&
+                    d.code == "InvalidIdentifier" &&
+                    d.json_path == path &&
+                    d.expected == "[A-Za-z_][A-Za-z0-9_]*") {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        CHECK(has_invalid_ident("$.externs[0].params[0].name"));
+        CHECK(has_invalid_ident("$.functions[0].name"));
+        CHECK(has_invalid_ident("$.functions[0].params[0].name"));
+    }
+
+    // 2. Space/paren in let.name and invalid ext.c_name
+    {
+        TelosModule mod;
+        mod.ir_version = 1;
+        mod.module_name = "ident_bad_let_and_extern";
+
+        ExternFuncDecl ext1;
+        ext1.id = "extern:num";
+        ext1.c_name = "123bad";
+        ext1.ret_type = TelosType{TypeKind::Void};
+        ext1.effects = EffectBits::Ffi;
+        mod.externs.push_back(std::move(ext1));
+
+        ExternFuncDecl ext2;
+        ext2.id = "extern:semi";
+        ext2.c_name = "puts;evil";
+        ext2.ret_type = TelosType{TypeKind::Void};
+        ext2.effects = EffectBits::Ffi;
+        mod.externs.push_back(std::move(ext2));
+
+        FuncDecl fn;
+        fn.id = "fn:bad_lets";
+        fn.name = "bad_lets";
+        fn.ret_type = TelosType{TypeKind::I32};
+        fn.body.push_back(Stmt::Let{"bad name", TelosType{TypeKind::I32}, Expr::make_i32(1)});
+        fn.body.push_back(Stmt::Let{"a(b)", TelosType{TypeKind::I32}, Expr::make_i32(2)});
+        fn.body.push_back(Stmt::Return{Expr::make_i32(0)});
+        mod.functions.push_back(std::move(fn));
+
+        const auto res = tc.check(mod);
+        CHECK(!res.ok);
+
+        auto has_invalid_ident = [&](std::string_view path, std::string_view actual) {
+            for (const auto& d : res.diagnostics) {
+                if (d.stage == SynthStage::Validate &&
+                    d.error_code == ErrorCode::DomainValidationFailed &&
+                    d.code == "InvalidIdentifier" &&
+                    d.json_path == path &&
+                    d.expected == "[A-Za-z_][A-Za-z0-9_]*" &&
+                    d.actual == actual) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        CHECK(has_invalid_ident("$.externs[0].c_name", "123bad"));
+        CHECK(has_invalid_ident("$.externs[1].c_name", "puts;evil"));
+        CHECK(has_invalid_ident("$.functions[0].body[0].name", "bad name"));
+        CHECK(has_invalid_ident("$.functions[0].body[1].name", "a(b)"));
+    }
+
+    // 3. Valid identifiers with underscores and digits (plus colon-namespaced symbol ids) pass cleanly
+    {
+        TelosModule mod;
+        mod.ir_version = 1;
+        mod.module_name = "ident_valid";
+
+        ExternFuncDecl ext;
+        ext.id = "extern:_c_helper_1";
+        ext.c_name = "_c_helper_1";
+        ext.params = {ParamDecl{"_arg_0", TelosType{TypeKind::I32}}};
+        ext.ret_type = TelosType{TypeKind::I32};
+        ext.effects = EffectBits::Ffi;
+        mod.externs.push_back(std::move(ext));
+
+        FuncDecl helper;
+        helper.id = "fn:_helper_2";
+        helper.name = "_helper_2";
+        helper.export_c = false;
+        helper.params = {ParamDecl{"_x1", TelosType{TypeKind::I32}}};
+        helper.ret_type = TelosType{TypeKind::I32};
+        helper.body.push_back(Stmt::Let{"_tmp_9", TelosType{TypeKind::I32}, Expr::make_var("_x1")});
+        helper.body.push_back(Stmt::Return{Expr::make_var("_tmp_9")});
+        mod.functions.push_back(std::move(helper));
+
+        FuncDecl add_fn;
+        add_fn.id = "fn:telos_add";
+        add_fn.name = "telos_add";
+        add_fn.export_c = true;
+        add_fn.params = {
+            ParamDecl{"a_1", TelosType{TypeKind::I32}},
+            ParamDecl{"b_2", TelosType{TypeKind::I32}},
+        };
+        add_fn.ret_type = TelosType{TypeKind::I32};
+        add_fn.body.push_back(Stmt::Return{Expr::make_binary(
+            BinaryOp::Add,
+            Expr::make_call("fn:_helper_2", {Expr::make_var("a_1")}),
+            Expr::make_var("b_2"))});
+        mod.functions.push_back(std::move(add_fn));
+
+        const auto res = tc.check(mod);
+        CHECK(res.ok);
+        CHECK(res.diagnostics.empty());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1696,6 +1844,7 @@ int main() {
     test_typecheck_static_div_by_zero();
     test_typecheck_duplicate_symbols();
     test_typecheck_scoping_and_uninit_let();
+    test_typecheck_identifier_validation();
 
     std::cout << "test_telos_ir: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;
