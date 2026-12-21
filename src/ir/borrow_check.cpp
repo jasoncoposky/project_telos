@@ -479,7 +479,17 @@ private:
                 } else if constexpr (std::is_same_v<T, Stmt::Assign>) {
                     (void)check_expr(node.value, path + ".value", scopes, /*allow_move=*/true, depth + 1);
                     if (VarSlot* slot = lookup_var(scopes, node.name)) {
-                        slot->state = MoveState::Owned;
+                        if (slot->type.kind == TypeKind::Ref || slot->type.kind == TypeKind::MutRef) {
+                            diags_.push_back(make_diag(
+                                "EscapingBorrow",
+                                path + ".name",
+                                "Cannot rebind scoped borrow parameter '" + node.name +
+                                    "' via assignment; mutate through mut_ref via field_set or deref_assign",
+                                "non-borrow assignable variable",
+                                type_to_string(slot->type)));
+                        } else {
+                            slot->state = MoveState::Owned;
+                        }
                     }
                     return false;
                 } else if constexpr (std::is_same_v<T, Stmt::FieldSet>) {

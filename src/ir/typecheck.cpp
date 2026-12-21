@@ -1234,6 +1234,15 @@ private:
                             "declared variable",
                             node.name,
                             rank_visible_var_candidates(node.name)));
+                    } else if (var_ty->kind == TypeKind::Ref || var_ty->kind == TypeKind::MutRef) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed,
+                            "EscapingBorrow",
+                            path + ".name",
+                            "Cannot rebind scoped borrow parameter '" + node.name +
+                                "' via assignment; mutate through mut_ref via field_set or deref_assign",
+                            "non-borrow assignable variable",
+                            std::string(type_to_string(*var_ty))));
                     } else if (val_ty.has_value() && *val_ty != *var_ty) {
                         diags_.push_back(make_diag(
                             ErrorCode::TypeMismatch,

@@ -723,6 +723,40 @@ void test_second_class_scoped_borrows() {
         CHECK(!bc.ok);
         CHECK(has_diag_code(bc.diagnostics, "NestedBorrow"));
     }
+
+    // 9d. Rebinding `ref<i32>` or `mut_ref<i32>` parameter via Stmt::Assign rejected as EscapingBorrow
+    {
+        for (const bool is_mut : {false, true}) {
+            TelosModule mod;
+            mod.ir_version = 3;
+            mod.module_name = is_mut ? "rebind_mut_ref_bad" : "rebind_ref_bad";
+
+            FuncDecl fn;
+            fn.id = "fn:rebind";
+            fn.name = "rebind";
+            fn.params = {ParamDecl{
+                "r",
+                is_mut ? TelosType::make_mut_ref(TelosType{TypeKind::I32})
+                       : TelosType::make_ref(TelosType{TypeKind::I32}),
+            }};
+            fn.ret_type = TelosType{TypeKind::Void};
+            fn.body.push_back(Stmt::Let{"local_x", TelosType{TypeKind::I32}, Expr::make_i32(7)});
+            fn.body.push_back(Stmt::Assign{
+                "r",
+                is_mut ? Expr::make_borrow_mut("local_x") : Expr::make_borrow("local_x"),
+            });
+            fn.body.push_back(Stmt::Return{std::nullopt});
+            mod.functions.push_back(std::move(fn));
+
+            const auto tc = TelosTypeChecker{}.check(mod);
+            CHECK(!tc.ok);
+            CHECK(has_diag_code(tc.diagnostics, "EscapingBorrow"));
+
+            const auto bc = TelosBorrowChecker{}.check(mod);
+            CHECK(!bc.ok);
+            CHECK(has_diag_code(bc.diagnostics, "EscapingBorrow"));
+        }
+    }
 }
 
 // 10. Simultaneous borrow(p) + moving var(p) on affine p -> BorrowConflict; borrow(p) + Copy field passes
