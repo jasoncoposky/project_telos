@@ -986,6 +986,303 @@ void test_vc_vacuity_tautology_recursion_and_i64() {
     }
 }
 
+// ============================================================================
+// Test 7: Cyclic Contracts, Non-Poisoned Loop Invariants, ProofTimeout & Secondary Paths
+// ============================================================================
+
+void test_vc_review_regression_hardening() {
+    using namespace telos;
+    using dendron::synth::ProofCheckStatus;
+    using dendron::synth::SynthStage;
+
+    // 7a. Self-recursive extern contract (extern:self_ext referencing itself in ensures) ->
+    //     fail-closed RecursionUnsupported with zero stack overflow
+    {
+        TelosModule mod;
+        mod.ir_version = 2;
+        mod.module_name = "cyclic_extern_mod";
+
+        ExternFuncDecl ext;
+        ext.id = "extern:self_ext";
+        ext.c_name = "self_ext";
+        ext.params = {ParamDecl{"x", TelosType{TypeKind::I32}}};
+        ext.ret_type = TelosType{TypeKind::I32};
+        ext.effects = EffectBits::Pure;
+        ext.ensures_exprs.push_back(Expr::make_binary(
+            BinaryOp::Eq,
+            Expr::make_var("result"),
+            Expr::make_call("extern:self_ext", {Expr::make_var("x")})));
+        mod.externs.push_back(std::move(ext));
+
+        FuncDecl caller;
+        caller.id = "fn:call_self_ext";
+        caller.name = "call_self_ext";
+        caller.export_c = true;
+        caller.params = {ParamDecl{"x", TelosType{TypeKind::I32}}};
+        caller.ret_type = TelosType{TypeKind::I32};
+        caller.body.push_back(
+            Stmt::Return{Expr::make_call("extern:self_ext", {Expr::make_var("x")})});
+        mod.functions.push_back(std::move(caller));
+
+        const TelosVerifyOutcome res = TelosVerifier::verify(mod);
+        CHECK(!res.ok);
+        CHECK(!res.verified.has_value());
+        const auto* d = find_diag(res.diagnostics, "RecursionUnsupported");
+        CHECK(d != nullptr);
+        if (d != nullptr) {
+            CHECK(d->stage == SynthStage::FormalProof);
+        }
+    }
+
+    // 7b. Non-cyclic fn:caller invoking fn:cyclic whose ensures calls fn:cyclic ->
+    //     fail-closed RecursionUnsupported with zero stack overflow
+    {
+        TelosModule mod;
+        mod.ir_version = 2;
+        mod.module_name = "cyclic_ensures_caller_mod";
+
+        FuncDecl cyc;
+        cyc.id = "fn:cyclic";
+        cyc.name = "cyclic";
+        cyc.export_c = false;
+        cyc.params = {ParamDecl{"x", TelosType{TypeKind::I32}}};
+        cyc.ret_type = TelosType{TypeKind::I32};
+        cyc.ensures_exprs.push_back(Expr::make_binary(
+            BinaryOp::Eq,
+            Expr::make_var("result"),
+            Expr::make_call("fn:cyclic", {Expr::make_var("x")})));
+        cyc.body.push_back(Stmt::Return{Expr::make_var("x")});
+
+        FuncDecl caller;
+        caller.id = "fn:caller";
+        caller.name = "caller";
+        caller.export_c = true;
+        caller.params = {ParamDecl{"x", TelosType{TypeKind::I32}}};
+        caller.ret_type = TelosType{TypeKind::I32};
+        caller.body.push_back(
+            Stmt::Return{Expr::make_call("fn:cyclic", {Expr::make_var("x")})});
+
+        mod.functions.push_back(std::move(cyc));
+        mod.functions.push_back(std::move(caller));
+
+        const TelosVerifyOutcome res = TelosVerifier::verify(mod);
+        CHECK(!res.ok);
+        CHECK(!res.verified.has_value());
+        const auto* d = find_diag(res.diagnostics, "RecursionUnsupported");
+        CHECK(d != nullptr);
+        if (d != nullptr) {
+            CHECK(d->stage == SynthStage::FormalProof);
+        }
+    }
+
+    // 7c. Multi-invariant while where invariant[0] fails preservation AND decreases also fails ->
+    //     BOTH LoopInvariantPreserved AND LoopTermination MUST be reported (failed inv must NOT
+    //     poison after_pc!)
+    {
+        FuncDecl fn;
+        fn.id = "fn:multi_inv_both_fail";
+        fn.name = "multi_inv_both_fail";
+        fn.export_c = true;
+        fn.params = {ParamDecl{"n", TelosType{TypeKind::I32}}};
+        fn.ret_type = TelosType{TypeKind::I32};
+        fn.requires_exprs.push_back(Expr::make_binary(
+            BinaryOp::And,
+            Expr::make_binary(BinaryOp::Gte, Expr::make_var("n"), Expr::make_i32(0)),
+            Expr::make_binary(BinaryOp::Lte, Expr::make_var("n"), Expr::make_i32(100))));
+        fn.body.push_back(Stmt::Let{"i", TelosType{TypeKind::I32}, Expr::make_i32(0)});
+        fn.body.push_back(Stmt::Let{"k", TelosType{TypeKind::I32}, Expr::make_i32(0)});
+
+        // invariant[0]: k == 0 (fails preservation because body sets k = 1, contradicting k == 0!)
+        // invariant[1]: 0 <= i && i <= n
+        // decreases: n - i (fails termination because i is unchanged!)
+        std::vector<Expr> invs;
+        invs.push_back(Expr::make_binary(BinaryOp::Eq, Expr::make_var("k"), Expr::make_i32(0)));
+        invs.push_back(Expr::make_binary(
+            BinaryOp::And,
+            Expr::make_binary(BinaryOp::Gte, Expr::make_var("i"), Expr::make_i32(0)),
+            Expr::make_binary(BinaryOp::Lte, Expr::make_var("i"), Expr::make_var("n"))));
+
+        std::vector<Stmt> wbody;
+        wbody.push_back(Stmt::Assign{"k", Expr::make_i32(1)});
+
+        fn.body.push_back(Stmt::make_while(
+            Expr::make_binary(BinaryOp::Lt, Expr::make_var("i"), Expr::make_var("n")),
+            std::move(invs),
+            Expr::make_binary(BinaryOp::Sub, Expr::make_var("n"), Expr::make_var("i")),
+            std::move(wbody)));
+        fn.body.push_back(Stmt::Return{Expr::make_var("i")});
+
+        const VcProofSummary vc = TelosVcProver::verify_module(make_v2_module(std::move(fn)));
+        CHECK(vc.loops_proved == 0);
+        CHECK(find_diag(vc.diagnostics, "LoopInvariantPreserved") != nullptr);
+        CHECK(find_diag(vc.diagnostics, "LoopTermination") != nullptr);
+    }
+
+    // 7d. Fail-closed ProofTimeout (z3::unknown) on hard nonlinear 64-bit semiprime factoring
+    {
+        FuncDecl fn;
+        fn.id = "fn:hard_semiprime";
+        fn.name = "hard_semiprime";
+        fn.export_c = true;
+        fn.params = {
+            ParamDecl{"a", TelosType{TypeKind::I64}},
+            ParamDecl{"b", TelosType{TypeKind::I64}},
+        };
+        fn.ret_type = TelosType{TypeKind::I64};
+        fn.requires_exprs.push_back(Expr::make_binary(
+            BinaryOp::And,
+            Expr::make_binary(
+                BinaryOp::And,
+                Expr::make_binary(BinaryOp::Gt, Expr::make_var("a"), Expr::make_i64(1)),
+                Expr::make_binary(BinaryOp::Lte, Expr::make_var("a"), Expr::make_i64(2147483647LL))),
+            Expr::make_binary(
+                BinaryOp::And,
+                Expr::make_binary(BinaryOp::Gt, Expr::make_var("b"), Expr::make_i64(1)),
+                Expr::make_binary(BinaryOp::Lte, Expr::make_var("b"), Expr::make_i64(2147483647LL)))));
+        // 2147483647 * 2147483629 = 4611685977767673863 (62-bit semiprime)
+        fn.ensures_exprs.push_back(Expr::make_binary(
+            BinaryOp::Neq, Expr::make_var("result"), Expr::make_i64(4611685977767673863LL)));
+        fn.body.push_back(Stmt::Return{
+            Expr::make_binary(BinaryOp::Mul, Expr::make_var("a"), Expr::make_var("b")),
+        });
+
+        const TelosModule mod = make_v2_module(std::move(fn));
+
+        VcProofOptions vc_opts;
+        vc_opts.check_overflow = false;
+        vc_opts.timeout_ms = 1;
+        const VcProofSummary vc = TelosVcProver::verify_module(mod, vc_opts);
+        CHECK(vc.checks_failed >= 1);
+        CHECK(find_diag(vc.diagnostics, "ProofTimeout") != nullptr);
+        const bool has_unknown_check = std::any_of(
+            vc.proof_checks.begin(),
+            vc.proof_checks.end(),
+            [](const dendron::synth::ProofCheckResult& c) {
+                return c.status == ProofCheckStatus::Unknown;
+            });
+        CHECK(has_unknown_check);
+
+        TelosVerifyOptions v_opts;
+        v_opts.strict_overflow_checks = false;
+        v_opts.smt_timeout_ms = 1;
+        const TelosVerifyOutcome res = TelosVerifier::verify(mod, v_opts);
+        CHECK(!res.ok);
+        CHECK(!res.verified.has_value());
+        CHECK(find_diag(res.diagnostics, "ProofTimeout") != nullptr);
+    }
+
+    // 7e. BinaryOp::Or short-circuit safety: (b == 0) || (100 / b > 5) proves DivByZero-free!
+    {
+        FuncDecl fn;
+        fn.id = "fn:short_circuit_or_div";
+        fn.name = "short_circuit_or_div";
+        fn.export_c = true;
+        fn.params = {ParamDecl{"b", TelosType{TypeKind::I32}}};
+        fn.ret_type = TelosType{TypeKind::I32};
+
+        Stmt::If if_s;
+        if_s.cond = Expr::make_binary(
+            BinaryOp::Or,
+            Expr::make_binary(BinaryOp::Eq, Expr::make_var("b"), Expr::make_i32(0)),
+            Expr::make_binary(
+                BinaryOp::Gt,
+                Expr::make_binary(BinaryOp::Div, Expr::make_i32(100), Expr::make_var("b")),
+                Expr::make_i32(5)));
+        if_s.then_body.push_back(Stmt::Return{Expr::make_i32(1)});
+        if_s.else_body.push_back(Stmt::Return{Expr::make_i32(0)});
+        fn.body.push_back(std::move(if_s));
+
+        const TelosVerifyOutcome res = TelosVerifier::verify(make_v2_module(std::move(fn)));
+        CHECK(res.ok);
+        CHECK(res.verified.has_value());
+        CHECK(res.report.vc_checks_failed == 0);
+    }
+
+    // 7f. BinaryOp::Sub & BinaryOp::Mul signed overflow/underflow checks
+    {
+        FuncDecl fn_sub;
+        fn_sub.id = "fn:sub_ovf";
+        fn_sub.name = "sub_ovf";
+        fn_sub.export_c = true;
+        fn_sub.params = {
+            ParamDecl{"a", TelosType{TypeKind::I32}},
+            ParamDecl{"b", TelosType{TypeKind::I32}},
+        };
+        fn_sub.ret_type = TelosType{TypeKind::I32};
+        fn_sub.requires_exprs.push_back(
+            Expr::make_binary(BinaryOp::Gt, Expr::make_var("b"), Expr::make_i32(0)));
+        fn_sub.body.push_back(Stmt::Return{
+            Expr::make_binary(BinaryOp::Sub, Expr::make_var("a"), Expr::make_var("b")),
+        });
+        const TelosVerifyOutcome sub_res = TelosVerifier::verify(make_v2_module(std::move(fn_sub)));
+        CHECK(!sub_res.ok);
+        CHECK(find_diag(sub_res.diagnostics, "SignedOverflow") != nullptr);
+
+        FuncDecl fn_mul;
+        fn_mul.id = "fn:mul_ovf";
+        fn_mul.name = "mul_ovf";
+        fn_mul.export_c = true;
+        fn_mul.params = {
+            ParamDecl{"a", TelosType{TypeKind::I32}},
+            ParamDecl{"b", TelosType{TypeKind::I32}},
+        };
+        fn_mul.ret_type = TelosType{TypeKind::I32};
+        fn_mul.requires_exprs.push_back(
+            Expr::make_binary(BinaryOp::Gt, Expr::make_var("a"), Expr::make_i32(0)));
+        fn_mul.body.push_back(Stmt::Return{
+            Expr::make_binary(BinaryOp::Mul, Expr::make_var("a"), Expr::make_var("b")),
+        });
+        const TelosVerifyOutcome mul_res = TelosVerifier::verify(make_v2_module(std::move(fn_mul)));
+        CHECK(!mul_res.ok);
+        CHECK(find_diag(mul_res.diagnostics, "SignedOverflow") != nullptr);
+    }
+
+    // 7g. Void function with ensures (implicit fallthrough failure & success)
+    {
+        FuncDecl fn_fail;
+        fn_fail.id = "fn:void_ens_fail";
+        fn_fail.name = "void_ens_fail";
+        fn_fail.export_c = true;
+        fn_fail.params = {ParamDecl{"x", TelosType{TypeKind::I32}}};
+        fn_fail.ret_type = TelosType{TypeKind::Void};
+        fn_fail.requires_exprs.push_back(
+            Expr::make_binary(BinaryOp::Gte, Expr::make_var("x"), Expr::make_i32(0)));
+        fn_fail.ensures_exprs.push_back(
+            Expr::make_binary(BinaryOp::Gt, Expr::make_var("x"), Expr::make_i32(0)));
+        // Empty body -> implicit Void fallthrough; x == 0 violates ensures (x > 0)
+        const TelosVerifyOutcome fail_res =
+            TelosVerifier::verify(make_v2_module(std::move(fn_fail)));
+        CHECK(!fail_res.ok);
+        const auto* d = find_diag(fail_res.diagnostics, "PostconditionNotMet");
+        CHECK(d != nullptr);
+        if (d != nullptr) {
+            CHECK(d->json_path == "$.functions[0].body");
+            const auto w = nlohmann::json::parse(d->witness_json, nullptr, false);
+            CHECK(!w.is_discarded());
+            if (w.contains("x")) {
+                CHECK(w["x"].get<int64_t>() == 0);
+            }
+        }
+
+        FuncDecl fn_ok;
+        fn_ok.id = "fn:void_ens_ok";
+        fn_ok.name = "void_ens_ok";
+        fn_ok.export_c = true;
+        fn_ok.params = {ParamDecl{"x", TelosType{TypeKind::I32}}};
+        fn_ok.ret_type = TelosType{TypeKind::Void};
+        fn_ok.requires_exprs.push_back(
+            Expr::make_binary(BinaryOp::Gt, Expr::make_var("x"), Expr::make_i32(0)));
+        fn_ok.ensures_exprs.push_back(
+            Expr::make_binary(BinaryOp::Gte, Expr::make_var("x"), Expr::make_i32(1)));
+        TelosVerifyOptions lenient;
+        lenient.strict_tautological_ensures = false;
+        const TelosVerifyOutcome ok_res =
+            TelosVerifier::verify(make_v2_module(std::move(fn_ok)), lenient);
+        CHECK(ok_res.ok);
+        CHECK(ok_res.verified.has_value());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -995,6 +1292,7 @@ int main() {
     test_vc_verified_while_sum_to_and_loop_failures();
     test_vc_modular_interprocedural_calls();
     test_vc_vacuity_tautology_recursion_and_i64();
+    test_vc_review_regression_hardening();
 
     std::cout << "test_telos_vc: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

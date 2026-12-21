@@ -13,6 +13,7 @@ struct VcProofOptions {
     bool check_overflow = true;
     bool check_all_functions_overflow = false;
     bool strict_tautological_ensures = true;
+    // Per-check Z3 solver timeout in milliseconds (0 disables the Z3 timeout limit).
     unsigned timeout_ms = 5000;
 };
 
@@ -25,6 +26,8 @@ struct VcProofSummary {
     std::vector<dendron::synth::RepairDiagnostic> diagnostics;
 };
 
+// Modular Z3 bitvector Verification Condition (VC) prover.
+// Precondition: `mod` must already have passed `TelosTypeChecker`.
 class TelosVcProver {
 public:
     [[nodiscard]] static VcProofSummary verify_module(

@@ -224,39 +224,77 @@ void collect_modified_outer_vars_block(
 // Tarjan SCC Recursion Detection
 // ============================================================================
 
+struct CyclicSite {
+    std::string symbol_id;
+    std::string symbol_name;
+    std::string call_path;
+};
+
 struct RecursionCheckResult {
-    std::unordered_set<size_t> cyclic_fns;
-    std::vector<std::pair<size_t, std::string>> cyclic_call_sites;
+    std::unordered_set<size_t> cyclic_fn_indices;
+    std::unordered_set<std::string> cyclic_symbol_ids;
+    std::vector<CyclicSite> cyclic_sites;
 };
 
 RecursionCheckResult detect_recursion(const TelosModule& mod) {
-    const size_t n = mod.functions.size();
-    std::unordered_map<std::string, size_t> fn_id_to_idx;
-    fn_id_to_idx.reserve(n);
-    for (size_t i = 0; i < n; ++i) {
-        fn_id_to_idx.emplace(mod.functions[i].id, i);
+    const size_t fn_count = mod.functions.size();
+    const size_t ext_count = mod.externs.size();
+    const size_t total = fn_count + ext_count;
+
+    std::unordered_map<std::string, size_t> sym_id_to_idx;
+    sym_id_to_idx.reserve(total);
+    for (size_t i = 0; i < fn_count; ++i) {
+        sym_id_to_idx.emplace(mod.functions[i].id, i);
+    }
+    for (size_t j = 0; j < ext_count; ++j) {
+        sym_id_to_idx.emplace(mod.externs[j].id, fn_count + j);
     }
 
-    std::vector<std::vector<CallEdge>> adj(n);
-    for (size_t i = 0; i < n; ++i) {
+    std::vector<std::vector<CallEdge>> adj(total);
+    for (size_t i = 0; i < fn_count; ++i) {
         const auto& fn = mod.functions[i];
         const std::string fn_path = "$.functions[" + std::to_string(i) + "]";
         for (size_t k = 0; k < fn.requires_exprs.size(); ++k) {
             collect_calls_in_expr(
-                fn.requires_exprs[k], fn_path + ".requires[" + std::to_string(k) + "]", fn_id_to_idx, adj[i]);
+                fn.requires_exprs[k],
+                fn_path + ".requires[" + std::to_string(k) + "]",
+                sym_id_to_idx,
+                adj[i]);
         }
         for (size_t k = 0; k < fn.ensures_exprs.size(); ++k) {
             collect_calls_in_expr(
-                fn.ensures_exprs[k], fn_path + ".ensures[" + std::to_string(k) + "]", fn_id_to_idx, adj[i]);
+                fn.ensures_exprs[k],
+                fn_path + ".ensures[" + std::to_string(k) + "]",
+                sym_id_to_idx,
+                adj[i]);
         }
-        collect_calls_in_block(fn.body, fn_path + ".body", fn_id_to_idx, adj[i]);
+        collect_calls_in_block(fn.body, fn_path + ".body", sym_id_to_idx, adj[i]);
+    }
+    for (size_t j = 0; j < ext_count; ++j) {
+        const auto& ext = mod.externs[j];
+        const size_t node_idx = fn_count + j;
+        const std::string ext_path = "$.externs[" + std::to_string(j) + "]";
+        for (size_t k = 0; k < ext.requires_exprs.size(); ++k) {
+            collect_calls_in_expr(
+                ext.requires_exprs[k],
+                ext_path + ".requires[" + std::to_string(k) + "]",
+                sym_id_to_idx,
+                adj[node_idx]);
+        }
+        for (size_t k = 0; k < ext.ensures_exprs.size(); ++k) {
+            collect_calls_in_expr(
+                ext.ensures_exprs[k],
+                ext_path + ".ensures[" + std::to_string(k) + "]",
+                sym_id_to_idx,
+                adj[node_idx]);
+        }
     }
 
-    std::vector<int> index(n, -1);
-    std::vector<int> lowlink(n, -1);
-    std::vector<bool> on_stack(n, false);
+    std::vector<int> index(total, -1);
+    std::vector<int> lowlink(total, -1);
+    std::vector<bool> on_stack(total, false);
     std::vector<size_t> st;
-    std::vector<int> scc_id(n, -1);
+    std::vector<int> scc_id(total, -1);
     std::vector<size_t> scc_size;
     int next_index = 0;
 
@@ -294,34 +332,46 @@ RecursionCheckResult detect_recursion(const TelosModule& mod) {
         }
     };
 
-    for (size_t i = 0; i < n; ++i) {
+    for (size_t i = 0; i < total; ++i) {
         if (index[i] == -1) {
             strongconnect(strongconnect, i);
         }
     }
 
     RecursionCheckResult res;
-    for (size_t i = 0; i < n; ++i) {
-        bool in_cycle = scc_size[static_cast<size_t>(scc_id[i])] > 1;
+    for (size_t u = 0; u < total; ++u) {
+        bool in_cycle = scc_size[static_cast<size_t>(scc_id[u])] > 1;
         std::string rec_path;
-        for (const auto& edge : adj[i]) {
-            if (edge.callee_idx == i) {
+        for (const auto& edge : adj[u]) {
+            if (edge.callee_idx == u) {
                 in_cycle = true;
                 if (rec_path.empty()) {
                     rec_path = edge.call_path;
                 }
-            } else if (scc_id[edge.callee_idx] == scc_id[i]) {
+            } else if (scc_id[edge.callee_idx] == scc_id[u]) {
                 if (rec_path.empty()) {
                     rec_path = edge.call_path;
                 }
             }
         }
         if (in_cycle) {
-            res.cyclic_fns.insert(i);
-            if (rec_path.empty()) {
-                rec_path = "$.functions[" + std::to_string(i) + "]";
+            if (u < fn_count) {
+                const auto& fn = mod.functions[u];
+                res.cyclic_fn_indices.insert(u);
+                res.cyclic_symbol_ids.insert(fn.id);
+                if (rec_path.empty()) {
+                    rec_path = "$.functions[" + std::to_string(u) + "]";
+                }
+                res.cyclic_sites.push_back(CyclicSite{fn.id, fn.name, std::move(rec_path)});
+            } else {
+                const size_t ext_idx = u - fn_count;
+                const auto& ext = mod.externs[ext_idx];
+                res.cyclic_symbol_ids.insert(ext.id);
+                if (rec_path.empty()) {
+                    rec_path = "$.externs[" + std::to_string(ext_idx) + "]";
+                }
+                res.cyclic_sites.push_back(CyclicSite{ext.id, ext.c_name, std::move(rec_path)});
             }
-            res.cyclic_call_sites.emplace_back(i, std::move(rec_path));
         }
     }
 
@@ -399,12 +449,14 @@ public:
     FunctionVcProver(const FuncDecl& fn,
                      size_t fn_idx,
                      const std::unordered_map<std::string, CalleeContract>& callees,
+                     const std::unordered_set<std::string>& cyclic_symbol_ids,
                      const VcProofOptions& opts,
                      VcProofSummary& summary)
         : fn_(fn),
           fn_idx_(fn_idx),
           fn_path_("$.functions[" + std::to_string(fn_idx) + "]"),
           callees_(callees),
+          cyclic_symbol_ids_(cyclic_symbol_ids),
           opts_(opts),
           summary_(summary),
           ctx_(),
@@ -977,6 +1029,40 @@ private:
                     }
                     const CalleeContract& callee = it->second;
 
+                    // Guard against infinite recursion when expanding callee contracts
+                    const bool is_known_cyclic = cyclic_symbol_ids_.contains(callee.id);
+                    const bool is_active = active_contract_callees_.contains(callee.id);
+                    if (is_known_cyclic || is_active) {
+                        if (!is_known_cyclic) {
+                            ++summary_.checks_failed;
+                            const std::string msg =
+                                "Cyclic contract expansion detected for callee '" + callee.name +
+                                "' (" + callee.id + ")";
+                            summary_.proof_checks.push_back(ProofCheckResult{
+                                path + ":RecursionUnsupported",
+                                ProofCheckStatus::Counterexample,
+                                0,
+                                msg,
+                                "",
+                            });
+                            summary_.diagnostics.push_back(make_vc_diag(
+                                "RecursionUnsupported",
+                                path,
+                                msg,
+                                "acyclic contract call graph",
+                                callee.id));
+                        }
+                        return make_fresh_sym("ret_" + sanitize_ident(callee.id), callee.ret_type);
+                    }
+
+                    struct ActiveContractGuard {
+                        std::unordered_set<std::string>& set;
+                        std::string id;
+                        ~ActiveContractGuard() { set.erase(id); }
+                    };
+                    active_contract_callees_.insert(callee.id);
+                    ActiveContractGuard guard{active_contract_callees_, callee.id};
+
                     SymEnv callee_env;
                     callee_env.push_scope();
                     const size_t n_params = std::min(callee.params->size(), arg_vals.size());
@@ -1052,8 +1138,9 @@ private:
         SymEnv ens_env = entry_env_;
         std::map<std::string, SymVal> tracked = entry_env_.snapshot_visible();
         if (fn_.ret_type.kind != TypeKind::Void && ret_val.has_value() && ret_val->expr.has_value()) {
-            ens_env.scopes.back().emplace("result", *ret_val);
-            tracked["result"] = *ret_val;
+            if (ens_env.scopes.back().emplace("result", *ret_val).second) {
+                tracked["result"] = *ret_val;
+            }
         }
 
         for (size_t k = 0; k < fn_.ensures_exprs.size(); ++k) {
@@ -1270,16 +1357,17 @@ private:
                 const SymVal iv = eval_expr(
                     w.invariants[k], env, base_pc, base_extra, inv_path, /*check_safety=*/true);
                 if (iv.expr.has_value()) {
-                    prove_obligation(
-                        base_pc,
-                        *iv.expr,
-                        base_tracked,
-                        "LoopInvariantInit",
-                        inv_path,
-                        "Loop invariant[" + std::to_string(k) + "] does not hold on loop entry",
-                        "invariant[" + std::to_string(k) + "] holds initially",
-                        inv_path);
-                    base_pc = base_pc && *iv.expr;
+                    if (prove_obligation(
+                            base_pc,
+                            *iv.expr,
+                            base_tracked,
+                            "LoopInvariantInit",
+                            inv_path,
+                            "Loop invariant[" + std::to_string(k) + "] does not hold on loop entry",
+                            "invariant[" + std::to_string(k) + "] holds initially",
+                            inv_path)) {
+                        base_pc = base_pc && *iv.expr;
+                    }
                 }
             }
         }
@@ -1356,17 +1444,18 @@ private:
                         inv_path,
                         /*check_safety=*/true);
                     if (iv_after.expr.has_value()) {
-                        prove_obligation(
-                            after_pc,
-                            *iv_after.expr,
-                            loop_head_tracked,
-                            "LoopInvariantPreserved",
-                            inv_path,
-                            "Loop invariant[" + std::to_string(k) +
-                                "] is not preserved by the loop body",
-                            "invariant[" + std::to_string(k) + "] holds after iteration",
-                            inv_path);
-                        after_pc = after_pc && *iv_after.expr;
+                        if (prove_obligation(
+                                after_pc,
+                                *iv_after.expr,
+                                loop_head_tracked,
+                                "LoopInvariantPreserved",
+                                inv_path,
+                                "Loop invariant[" + std::to_string(k) +
+                                    "] is not preserved by the loop body",
+                                "invariant[" + std::to_string(k) + "] holds after iteration",
+                                inv_path)) {
+                            after_pc = after_pc && *iv_after.expr;
+                        }
                     }
                 }
 
@@ -1419,6 +1508,7 @@ private:
     size_t fn_idx_;
     std::string fn_path_;
     const std::unordered_map<std::string, CalleeContract>& callees_;
+    const std::unordered_set<std::string>& cyclic_symbol_ids_;
     const VcProofOptions& opts_;
     VcProofSummary& summary_;
 
@@ -1426,6 +1516,7 @@ private:
     z3::solver solver_;
     bool check_fn_overflow_ = false;
     SymEnv entry_env_;
+    std::unordered_set<std::string> active_contract_callees_;
     uint64_t fresh_counter_ = 0;
     uint64_t next_str_handle_ = 0;
     std::unordered_map<std::string, uint64_t> str_handles_;
@@ -1464,16 +1555,15 @@ VcProofSummary TelosVcProver::verify_module(const TelosModule& mod, const VcProo
             });
     }
 
-    // 2. Recursion guard via call-graph SCC analysis
+    // 2. Recursion guard via unified call-graph SCC analysis (functions + extern contracts)
     const RecursionCheckResult rec = detect_recursion(mod);
-    for (const auto& [fn_idx, call_path] : rec.cyclic_call_sites) {
-        const auto& fn = mod.functions[fn_idx];
+    for (const auto& site : rec.cyclic_sites) {
         ++summary.checks_failed;
         const std::string msg =
-            "Recursive call cycle detected involving function '" + fn.name +
-            "' (" + fn.id + "); recursion is unsupported in Telos v0.2 VC verification";
+            "Recursive call cycle detected involving symbol '" + site.symbol_name +
+            "' (" + site.symbol_id + "); recursion is unsupported in Telos v0.2 VC verification";
         summary.proof_checks.push_back(ProofCheckResult{
-            call_path + ":RecursionUnsupported",
+            site.call_path + ":RecursionUnsupported",
             ProofCheckStatus::Counterexample,
             0,
             msg,
@@ -1481,18 +1571,19 @@ VcProofSummary TelosVcProver::verify_module(const TelosModule& mod, const VcProo
         });
         summary.diagnostics.push_back(make_vc_diag(
             "RecursionUnsupported",
-            call_path,
+            site.call_path,
             msg,
             "acyclic call graph",
-            fn.id));
+            site.symbol_id));
     }
 
     // 3. Verify each non-cyclic function modularly
     for (size_t i = 0; i < mod.functions.size(); ++i) {
-        if (rec.cyclic_fns.contains(i)) {
+        if (rec.cyclic_fn_indices.contains(i)) {
             continue;
         }
-        FunctionVcProver prover(mod.functions[i], i, callees, opts, summary);
+        FunctionVcProver prover(
+            mod.functions[i], i, callees, rec.cyclic_symbol_ids, opts, summary);
         prover.verify();
     }
 
