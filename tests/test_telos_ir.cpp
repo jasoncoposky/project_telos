@@ -1,6 +1,9 @@
 #include "telos/codec.hpp"
 #include "telos/ir.hpp"
 
+#include "buffer.hpp"
+#include "utils/hash.hpp"
+
 #include <cstdint>
 #include <iostream>
 #include <limits>
@@ -462,6 +465,202 @@ void test_patch_json_roundtrip() {
     CHECK(encode_patch_json(decoded.value) == encoded);
 }
 
+void test_depth_boundaries_and_bijection() {
+    using namespace telos;
+    using dendron::synth::SynthStage;
+
+    // 1. Depth == 70 nested Unary::Neg (exceeds lite3_json's old 64 cap)
+    {
+        Expr e = Expr::make_i32(42);
+        for (uint32_t i = 0; i < 68; ++i) {  // body=1, ret.value=2, +68 = 70
+            e = Expr::make_unary(UnaryOp::Neg, std::move(e));
+        }
+        TelosModule mod;
+        mod.ir_version = 1;
+        mod.module_name = "depth_70";
+        FuncDecl fn;
+        fn.id = "fn:d70";
+        fn.name = "d70";
+        fn.ret_type = TelosType{TypeKind::I32};
+        fn.body.push_back(Stmt::Return{std::move(e)});
+        mod.functions.push_back(std::move(fn));
+
+        const std::string j = encode_json(mod);
+        const auto dj = decode_json(j);
+        CHECK(dj.ok);
+        CHECK(dj.value == mod);
+
+        const auto l3 = encode_lite3(mod);
+        CHECK(l3.ok);
+        const auto dl3 = decode_lite3(l3.value);
+        CHECK(dl3.ok);
+        CHECK(dl3.value == mod);
+        const auto dl3_span = decode_lite3(std::span<const uint8_t>(l3.value.data(), l3.value.size()));
+        CHECK(dl3_span.ok);
+        CHECK(dl3_span.value == mod);
+
+        const std::string sx = encode_sexpr(mod);
+        const auto dsx = decode_sexpr(sx);
+        CHECK(dsx.ok);
+        CHECK(dsx.value == mod);
+    }
+
+    // 2. 85-deep nested If chain (170+ S-expr parens > old kMaxIrDepth+32 cap)
+    {
+        Stmt cur = Stmt::Return{Expr::make_i32(1)};
+        for (uint32_t i = 0; i < 85; ++i) {
+            std::vector<Stmt> then_b;
+            then_b.push_back(std::move(cur));
+            cur = Stmt::If{Expr::make_bool(true), std::move(then_b), {}};
+        }
+        TelosModule mod;
+        mod.ir_version = 1;
+        mod.module_name = "if_chain_85";
+        FuncDecl fn;
+        fn.id = "fn:if85";
+        fn.name = "if85";
+        fn.ret_type = TelosType{TypeKind::I32};
+        fn.body.push_back(std::move(cur));
+        mod.functions.push_back(std::move(fn));
+
+        const std::string j = encode_json(mod);
+        const auto dj = decode_json(j);
+        CHECK(dj.ok);
+        CHECK(dj.value == mod);
+
+        const auto l3 = encode_lite3(mod);
+        CHECK(l3.ok);
+        const auto dl3 = decode_lite3(l3.value);
+        CHECK(dl3.ok);
+        CHECK(dl3.value == mod);
+
+        const std::string sx = encode_sexpr(mod);
+        const auto dsx = decode_sexpr(sx);
+        CHECK(dsx.ok);
+        CHECK(dsx.value == mod);
+    }
+
+    // 3. Depth > kMaxIrDepth fails closed in encode_lite3 AND decode_lite3
+    {
+        Expr e = Expr::make_i32(1);
+        for (uint32_t i = 0; i <= kMaxIrDepth + 2; ++i) {
+            e = Expr::make_unary(UnaryOp::Neg, std::move(e));
+        }
+        TelosModule too_deep;
+        too_deep.ir_version = 1;
+        too_deep.module_name = "too_deep";
+        FuncDecl fn;
+        fn.id = "fn:deep";
+        fn.name = "deep";
+        fn.ret_type = TelosType{TypeKind::I32};
+        fn.body.push_back(Stmt::Return{std::move(e)});
+        too_deep.functions.push_back(std::move(fn));
+
+        const auto enc_res = encode_lite3(too_deep);
+        CHECK(!enc_res.ok);
+        CHECK(!enc_res.diagnostics.empty());
+        CHECK(enc_res.diagnostics[0].stage == SynthStage::Decode);
+        CHECK(enc_res.diagnostics[0].code == "DepthLimitExceeded");
+
+        // Manually construct an over-deep Lite3 buffer (bypassing encode_lite3) and verify decode_lite3 rejects it
+        lite3cpp::Buffer raw_buf(4096);
+        raw_buf.init_object();
+        raw_buf.set_i64(0, lite3cpp::HashedKey("ir_version"), 1);
+        raw_buf.set_str(0, lite3cpp::HashedKey("module_name"), "too_deep");
+        raw_buf.set_arr(0, lite3cpp::HashedKey("externs"));
+        const size_t fns = raw_buf.set_arr(0, lite3cpp::HashedKey("functions"));
+        const size_t f0 = raw_buf.arr_append_obj(fns);
+        raw_buf.set_str(f0, lite3cpp::HashedKey("id"), "fn:deep");
+        raw_buf.set_str(f0, lite3cpp::HashedKey("name"), "deep");
+        raw_buf.set_bool(f0, lite3cpp::HashedKey("export_c"), false);
+        raw_buf.set_arr(f0, lite3cpp::HashedKey("params"));
+        raw_buf.set_str(f0, lite3cpp::HashedKey("ret_type"), "i32");
+        raw_buf.set_arr(f0, lite3cpp::HashedKey("effects"));
+        const size_t body = raw_buf.set_arr(f0, lite3cpp::HashedKey("body"));
+        const size_t s0 = raw_buf.arr_append_obj(body);
+        raw_buf.set_str(s0, lite3cpp::HashedKey("kind"), "return");
+        size_t cur_ofs = raw_buf.set_obj(s0, lite3cpp::HashedKey("value"));
+        for (uint32_t i = 0; i <= kMaxIrDepth + 2; ++i) {
+            raw_buf.set_str(cur_ofs, lite3cpp::HashedKey("kind"), "unary");
+            raw_buf.set_str(cur_ofs, lite3cpp::HashedKey("op"), "neg");
+            cur_ofs = raw_buf.set_obj(cur_ofs, lite3cpp::HashedKey("operand"));
+        }
+        raw_buf.set_str(cur_ofs, lite3cpp::HashedKey("kind"), "lit_i32");
+        raw_buf.set_i64(cur_ofs, lite3cpp::HashedKey("value"), 1);
+
+        const auto dec_res = decode_lite3(raw_buf);
+        CHECK(!dec_res.ok);
+        CHECK(!dec_res.diagnostics.empty());
+        CHECK(dec_res.diagnostics[0].stage == SynthStage::Decode);
+        CHECK(dec_res.diagnostics[0].code == "DepthLimitExceeded");
+    }
+}
+
+void test_oversized_wire_bytes_and_comment_auto_decode() {
+    using namespace telos;
+    using dendron::synth::SynthStage;
+
+    // 1. Oversized inputs (> kMaxWireBytes) rejected across all decoders
+    {
+        const std::string big_json(kMaxWireBytes + 1, ' ');
+        const auto r_json = decode_json(big_json);
+        CHECK(!r_json.ok);
+        CHECK(!r_json.diagnostics.empty());
+        CHECK(r_json.diagnostics[0].stage == SynthStage::Decode);
+        CHECK(r_json.diagnostics[0].code == "InputTooLarge");
+
+        const auto r_patch = decode_patch_json(big_json);
+        CHECK(!r_patch.ok);
+        CHECK(!r_patch.diagnostics.empty());
+        CHECK(r_patch.diagnostics[0].stage == SynthStage::Decode);
+        CHECK(r_patch.diagnostics[0].code == "InputTooLarge");
+
+        const auto r_sexpr = decode_sexpr(big_json);
+        CHECK(!r_sexpr.ok);
+        CHECK(!r_sexpr.diagnostics.empty());
+        CHECK(r_sexpr.diagnostics[0].stage == SynthStage::Decode);
+        CHECK(r_sexpr.diagnostics[0].code == "InputTooLarge");
+
+        const auto r_auto = decode_telos_auto(big_json);
+        CHECK(!r_auto.ok);
+        CHECK(!r_auto.diagnostics.empty());
+        CHECK(r_auto.diagnostics[0].stage == SynthStage::Decode);
+        CHECK(r_auto.diagnostics[0].code == "InputTooLarge");
+
+        std::vector<uint8_t> big_l3_bytes(kMaxWireBytes + 1, 0);
+        const auto r_l3_span = decode_lite3(std::span<const uint8_t>(big_l3_bytes));
+        CHECK(!r_l3_span.ok);
+        CHECK(!r_l3_span.diagnostics.empty());
+        CHECK(r_l3_span.diagnostics[0].stage == SynthStage::Decode);
+        CHECK(r_l3_span.diagnostics[0].code == "InputTooLarge");
+
+        const lite3cpp::Buffer big_l3_buf(big_l3_bytes.data(), big_l3_bytes.size());
+        const auto r_l3_buf = decode_lite3(big_l3_buf);
+        CHECK(!r_l3_buf.ok);
+        CHECK(!r_l3_buf.diagnostics.empty());
+        CHECK(r_l3_buf.diagnostics[0].stage == SynthStage::Decode);
+        CHECK(r_l3_buf.diagnostics[0].code == "InputTooLarge");
+    }
+
+    // 2. decode_telos_auto accepts S-expressions starting with ';' line comments
+    {
+        const std::string_view commented_sexpr = R"lisp(
+  ; Leading comment line 1
+  ; Leading comment line 2
+  (module "hello"
+    (extern "extern:puts" (c_name "puts") (params (s str_z)) (ret i32) (effects ffi io))
+    (fn "fn:main" (name "main") (export_c true) (params) (ret i32) (effects ffi io)
+      (body
+        (expr (call "extern:puts" (str_z "Hello, World!")))
+        (ret (i32 0)))))
+)lisp";
+        const auto res = decode_telos_auto(commented_sexpr);
+        CHECK(res.ok);
+        CHECK(res.diagnostics.empty());
+        CHECK(res.value == make_hello_world_module());
+    }
+}
+
 void test_conversion_helpers() {
     using namespace telos;
 
@@ -517,6 +716,8 @@ int main() {
     test_hello_world_sexpr_roundtrip();
     test_complex_control_flow_and_origin_bijection();
     test_depth_limit_and_malformed_diagnostics();
+    test_depth_boundaries_and_bijection();
+    test_oversized_wire_bytes_and_comment_auto_decode();
     test_patch_json_roundtrip();
 
     std::cout << "test_telos_ir: " << g_passed << " passed, " << g_failed << " failed\n";

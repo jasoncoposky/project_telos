@@ -1,6 +1,7 @@
 #include "telos/codec.hpp"
 
-#include "json.hpp"
+#include "buffer_view.hpp"
+#include "node.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -1178,6 +1179,1280 @@ bool decode_func_json(const Json& j,
     return ok;
 }
 
+// ============================================================================
+// Direct Lite3 Binary Encoder & Decoder (Zero JSON Roundtrip, Bounded Depth)
+// ============================================================================
+
+inline constexpr lite3cpp::HashedKey kL3IrVersion("ir_version");
+inline constexpr lite3cpp::HashedKey kL3ModuleName("module_name");
+inline constexpr lite3cpp::HashedKey kL3Externs("externs");
+inline constexpr lite3cpp::HashedKey kL3Functions("functions");
+inline constexpr lite3cpp::HashedKey kL3Id("id");
+inline constexpr lite3cpp::HashedKey kL3CName("c_name");
+inline constexpr lite3cpp::HashedKey kL3Name("name");
+inline constexpr lite3cpp::HashedKey kL3ExportC("export_c");
+inline constexpr lite3cpp::HashedKey kL3Params("params");
+inline constexpr lite3cpp::HashedKey kL3RetType("ret_type");
+inline constexpr lite3cpp::HashedKey kL3Effects("effects");
+inline constexpr lite3cpp::HashedKey kL3Origin("origin");
+inline constexpr lite3cpp::HashedKey kL3Repo("repo");
+inline constexpr lite3cpp::HashedKey kL3Usr("usr");
+inline constexpr lite3cpp::HashedKey kL3LegacySymbol("legacy_symbol");
+inline constexpr lite3cpp::HashedKey kL3Requires("requires");
+inline constexpr lite3cpp::HashedKey kL3Ensures("ensures");
+inline constexpr lite3cpp::HashedKey kL3Body("body");
+inline constexpr lite3cpp::HashedKey kL3Kind("kind");
+inline constexpr lite3cpp::HashedKey kL3Value("value");
+inline constexpr lite3cpp::HashedKey kL3Op("op");
+inline constexpr lite3cpp::HashedKey kL3Operand("operand");
+inline constexpr lite3cpp::HashedKey kL3Lhs("lhs");
+inline constexpr lite3cpp::HashedKey kL3Rhs("rhs");
+inline constexpr lite3cpp::HashedKey kL3CalleeId("callee_id");
+inline constexpr lite3cpp::HashedKey kL3Args("args");
+inline constexpr lite3cpp::HashedKey kL3Type("type");
+inline constexpr lite3cpp::HashedKey kL3Init("init");
+inline constexpr lite3cpp::HashedKey kL3Cond("cond");
+inline constexpr lite3cpp::HashedKey kL3ThenBody("then_body");
+inline constexpr lite3cpp::HashedKey kL3ElseBody("else_body");
+inline constexpr lite3cpp::HashedKey kL3Expr("expr");
+
+std::string_view l3_type_name(lite3cpp::Type t) noexcept {
+    switch (t) {
+        case lite3cpp::Type::Null:    return "null";
+        case lite3cpp::Type::Bool:    return "boolean";
+        case lite3cpp::Type::Int64:   return "integer";
+        case lite3cpp::Type::Float64: return "float";
+        case lite3cpp::Type::Bytes:   return "bytes";
+        case lite3cpp::Type::String:  return "string";
+        case lite3cpp::Type::Object:  return "object";
+        case lite3cpp::Type::Array:   return "array";
+        default:                      return "invalid";
+    }
+}
+
+bool encode_expr_l3(lite3cpp::Buffer& buf,
+                    size_t obj_ofs,
+                    const Expr& expr,
+                    const std::string& path,
+                    uint32_t depth,
+                    std::vector<RepairDiagnostic>& diags) {
+    if (depth > kMaxIrDepth) {
+        diags.push_back(make_diag(
+            ErrorCode::DepthLimitExceeded,
+            "DepthLimitExceeded",
+            path,
+            "Expression nesting depth exceeds kMaxIrDepth (" + std::to_string(kMaxIrDepth) + ")",
+            "<= " + std::to_string(kMaxIrDepth),
+            std::to_string(depth)));
+        return false;
+    }
+
+    return std::visit(
+        [&](const auto& node) -> bool {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, Expr::LitBool>) {
+                buf.set_str(obj_ofs, kL3Kind, "lit_bool");
+                buf.set_bool(obj_ofs, kL3Value, node.value);
+                return true;
+            } else if constexpr (std::is_same_v<T, Expr::LitI32>) {
+                buf.set_str(obj_ofs, kL3Kind, "lit_i32");
+                buf.set_i64(obj_ofs, kL3Value, static_cast<int64_t>(node.value));
+                return true;
+            } else if constexpr (std::is_same_v<T, Expr::LitI64>) {
+                buf.set_str(obj_ofs, kL3Kind, "lit_i64");
+                buf.set_i64(obj_ofs, kL3Value, node.value);
+                return true;
+            } else if constexpr (std::is_same_v<T, Expr::LitStrZ>) {
+                buf.set_str(obj_ofs, kL3Kind, "lit_str_z");
+                buf.set_str(obj_ofs, kL3Value, node.value);
+                return true;
+            } else if constexpr (std::is_same_v<T, Expr::Var>) {
+                buf.set_str(obj_ofs, kL3Kind, "var");
+                buf.set_str(obj_ofs, kL3Name, node.name);
+                return true;
+            } else if constexpr (std::is_same_v<T, Expr::Unary>) {
+                if (!node.operand) {
+                    diags.push_back(make_diag(
+                        ErrorCode::MissingRequiredAttr,
+                        "NullOperand",
+                        path + ".operand",
+                        "Unary expression has null operand"));
+                    return false;
+                }
+                buf.set_str(obj_ofs, kL3Kind, "unary");
+                buf.set_str(obj_ofs, kL3Op, unary_op_to_string(node.op));
+                const size_t op_ofs = buf.set_obj(obj_ofs, kL3Operand);
+                return encode_expr_l3(buf, op_ofs, *node.operand, path + ".operand", depth + 1, diags);
+            } else if constexpr (std::is_same_v<T, Expr::Binary>) {
+                if (!node.lhs || !node.rhs) {
+                    diags.push_back(make_diag(
+                        ErrorCode::MissingRequiredAttr,
+                        "NullOperand",
+                        path,
+                        "Binary expression has null lhs or rhs"));
+                    return false;
+                }
+                buf.set_str(obj_ofs, kL3Kind, "binary");
+                buf.set_str(obj_ofs, kL3Op, binary_op_to_string(node.op));
+                const size_t lhs_ofs = buf.set_obj(obj_ofs, kL3Lhs);
+                if (!encode_expr_l3(buf, lhs_ofs, *node.lhs, path + ".lhs", depth + 1, diags)) {
+                    return false;
+                }
+                const size_t rhs_ofs = buf.set_obj(obj_ofs, kL3Rhs);
+                return encode_expr_l3(buf, rhs_ofs, *node.rhs, path + ".rhs", depth + 1, diags);
+            } else if constexpr (std::is_same_v<T, Expr::Call>) {
+                buf.set_str(obj_ofs, kL3Kind, "call");
+                buf.set_str(obj_ofs, kL3CalleeId, node.callee_id);
+                const size_t args_ofs = buf.set_arr(obj_ofs, kL3Args);
+                for (size_t i = 0; i < node.args.size(); ++i) {
+                    const size_t elem_ofs = buf.arr_append_obj(args_ofs);
+                    if (!encode_expr_l3(buf,
+                                        elem_ofs,
+                                        node.args[i],
+                                        path + ".args[" + std::to_string(i) + "]",
+                                        depth + 1,
+                                        diags)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+        },
+        expr.node);
+}
+
+bool encode_stmt_l3(lite3cpp::Buffer& buf,
+                    size_t obj_ofs,
+                    const Stmt& stmt,
+                    const std::string& path,
+                    uint32_t depth,
+                    std::vector<RepairDiagnostic>& diags) {
+    if (depth > kMaxIrDepth) {
+        diags.push_back(make_diag(
+            ErrorCode::DepthLimitExceeded,
+            "DepthLimitExceeded",
+            path,
+            "Statement nesting depth exceeds kMaxIrDepth (" + std::to_string(kMaxIrDepth) + ")",
+            "<= " + std::to_string(kMaxIrDepth),
+            std::to_string(depth)));
+        return false;
+    }
+
+    return std::visit(
+        [&](const auto& node) -> bool {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, Stmt::Let>) {
+                buf.set_str(obj_ofs, kL3Kind, "let");
+                buf.set_str(obj_ofs, kL3Name, node.name);
+                buf.set_str(obj_ofs, kL3Type, type_to_string(node.type));
+                if (node.init.has_value()) {
+                    const size_t init_ofs = buf.set_obj(obj_ofs, kL3Init);
+                    return encode_expr_l3(buf, init_ofs, *node.init, path + ".init", depth + 1, diags);
+                }
+                return true;
+            } else if constexpr (std::is_same_v<T, Stmt::Assign>) {
+                buf.set_str(obj_ofs, kL3Kind, "assign");
+                buf.set_str(obj_ofs, kL3Name, node.name);
+                const size_t val_ofs = buf.set_obj(obj_ofs, kL3Value);
+                return encode_expr_l3(buf, val_ofs, node.value, path + ".value", depth + 1, diags);
+            } else if constexpr (std::is_same_v<T, Stmt::If>) {
+                buf.set_str(obj_ofs, kL3Kind, "if");
+                const size_t cond_ofs = buf.set_obj(obj_ofs, kL3Cond);
+                if (!encode_expr_l3(buf, cond_ofs, node.cond, path + ".cond", depth + 1, diags)) {
+                    return false;
+                }
+                const size_t then_ofs = buf.set_arr(obj_ofs, kL3ThenBody);
+                for (size_t i = 0; i < node.then_body.size(); ++i) {
+                    const size_t elem_ofs = buf.arr_append_obj(then_ofs);
+                    if (!encode_stmt_l3(buf,
+                                        elem_ofs,
+                                        node.then_body[i],
+                                        path + ".then_body[" + std::to_string(i) + "]",
+                                        depth + 1,
+                                        diags)) {
+                        return false;
+                    }
+                }
+                const size_t else_ofs = buf.set_arr(obj_ofs, kL3ElseBody);
+                for (size_t i = 0; i < node.else_body.size(); ++i) {
+                    const size_t elem_ofs = buf.arr_append_obj(else_ofs);
+                    if (!encode_stmt_l3(buf,
+                                        elem_ofs,
+                                        node.else_body[i],
+                                        path + ".else_body[" + std::to_string(i) + "]",
+                                        depth + 1,
+                                        diags)) {
+                        return false;
+                    }
+                }
+                return true;
+            } else if constexpr (std::is_same_v<T, Stmt::Return>) {
+                buf.set_str(obj_ofs, kL3Kind, "return");
+                if (node.value.has_value()) {
+                    const size_t val_ofs = buf.set_obj(obj_ofs, kL3Value);
+                    return encode_expr_l3(buf, val_ofs, *node.value, path + ".value", depth + 1, diags);
+                }
+                return true;
+            } else if constexpr (std::is_same_v<T, Stmt::ExprStmt>) {
+                buf.set_str(obj_ofs, kL3Kind, "expr");
+                const size_t expr_ofs = buf.set_obj(obj_ofs, kL3Expr);
+                return encode_expr_l3(buf, expr_ofs, node.expr, path + ".expr", depth + 1, diags);
+            }
+        },
+        stmt.node);
+}
+
+void encode_params_l3(lite3cpp::Buffer& buf, size_t obj_ofs, const std::vector<ParamDecl>& params) {
+    const size_t arr_ofs = buf.set_arr(obj_ofs, kL3Params);
+    for (const auto& p : params) {
+        const size_t p_ofs = buf.arr_append_obj(arr_ofs);
+        buf.set_str(p_ofs, kL3Name, p.name);
+        buf.set_str(p_ofs, kL3Type, type_to_string(p.type));
+    }
+}
+
+void encode_effects_l3(lite3cpp::Buffer& buf, size_t obj_ofs, uint32_t effects) {
+    const size_t arr_ofs = buf.set_arr(obj_ofs, kL3Effects);
+    for (const auto& name : effects_to_names(effects)) {
+        buf.arr_append_str(arr_ofs, name);
+    }
+}
+
+void encode_extern_l3(lite3cpp::Buffer& buf, size_t obj_ofs, const ExternFuncDecl& ext) {
+    buf.set_str(obj_ofs, kL3Id, ext.id);
+    buf.set_str(obj_ofs, kL3CName, ext.c_name);
+    encode_params_l3(buf, obj_ofs, ext.params);
+    buf.set_str(obj_ofs, kL3RetType, type_to_string(ext.ret_type));
+    encode_effects_l3(buf, obj_ofs, ext.effects);
+}
+
+bool encode_func_l3(lite3cpp::Buffer& buf,
+                    size_t obj_ofs,
+                    const FuncDecl& fn,
+                    const std::string& path,
+                    std::vector<RepairDiagnostic>& diags) {
+    buf.set_str(obj_ofs, kL3Id, fn.id);
+    buf.set_str(obj_ofs, kL3Name, fn.name);
+    buf.set_bool(obj_ofs, kL3ExportC, fn.export_c);
+    encode_params_l3(buf, obj_ofs, fn.params);
+    buf.set_str(obj_ofs, kL3RetType, type_to_string(fn.ret_type));
+    encode_effects_l3(buf, obj_ofs, fn.effects);
+    if (fn.origin.has_value()) {
+        const size_t orig_ofs = buf.set_obj(obj_ofs, kL3Origin);
+        buf.set_str(orig_ofs, kL3Repo, fn.origin->repo);
+        buf.set_str(orig_ofs, kL3Usr, fn.origin->usr);
+        buf.set_str(orig_ofs, kL3LegacySymbol, fn.origin->legacy_symbol);
+    }
+    const size_t req_ofs = buf.set_arr(obj_ofs, kL3Requires);
+    for (size_t i = 0; i < fn.requires_exprs.size(); ++i) {
+        const size_t e_ofs = buf.arr_append_obj(req_ofs);
+        if (!encode_expr_l3(buf,
+                            e_ofs,
+                            fn.requires_exprs[i],
+                            path + ".requires[" + std::to_string(i) + "]",
+                            1,
+                            diags)) {
+            return false;
+        }
+    }
+    const size_t ens_ofs = buf.set_arr(obj_ofs, kL3Ensures);
+    for (size_t i = 0; i < fn.ensures_exprs.size(); ++i) {
+        const size_t e_ofs = buf.arr_append_obj(ens_ofs);
+        if (!encode_expr_l3(buf,
+                            e_ofs,
+                            fn.ensures_exprs[i],
+                            path + ".ensures[" + std::to_string(i) + "]",
+                            1,
+                            diags)) {
+            return false;
+        }
+    }
+    const size_t body_ofs = buf.set_arr(obj_ofs, kL3Body);
+    for (size_t i = 0; i < fn.body.size(); ++i) {
+        const size_t s_ofs = buf.arr_append_obj(body_ofs);
+        if (!encode_stmt_l3(buf,
+                            s_ofs,
+                            fn.body[i],
+                            path + ".body[" + std::to_string(i) + "]",
+                            1,
+                            diags)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool reject_unknown_keys_l3(const lite3cpp::BufferView& view,
+                            size_t obj_ofs,
+                            std::span<const std::string_view> allowed,
+                            const std::string& path,
+                            std::vector<RepairDiagnostic>& diags) {
+    bool ok = true;
+    size_t count = 0;
+    constexpr size_t kMaxObjKeys = 256;
+    for (auto it = view.begin(obj_ofs), end = view.end(obj_ofs); it != end; ++it) {
+        if (++count > kMaxObjKeys) {
+            diags.push_back(make_diag(
+                ErrorCode::WireDecodeError,
+                "MalformedLite3",
+                path,
+                "Corrupted Lite3 object exceeded maximum key iteration bound"));
+            return false;
+        }
+        const std::string_view k = it.key();
+        const bool found = std::any_of(
+            allowed.begin(), allowed.end(), [&](std::string_view a) { return a == k; });
+        if (!found) {
+            diags.push_back(make_diag(
+                ErrorCode::UnknownAttr,
+                "UnknownField",
+                path + "." + std::string(k),
+                "Unknown field '" + std::string(k) + "'",
+                "known object field",
+                std::string(k),
+                allowed));
+            ok = false;
+        }
+    }
+    return ok;
+}
+
+bool decode_required_string_l3(const lite3cpp::BufferView& view,
+                               size_t obj_ofs,
+                               const lite3cpp::HashedKey& key,
+                               const std::string& path,
+                               std::string& out,
+                               std::vector<RepairDiagnostic>& diags) {
+    const std::string field_path = path + "." + std::string(key.key);
+    const lite3cpp::Type t = view.get_type_noexcept(obj_ofs, key);
+    if (t == lite3cpp::Type::Invalid) {
+        diags.push_back(make_diag(
+            ErrorCode::MissingRequiredAttr,
+            "MissingField",
+            field_path,
+            "Missing required string field '" + std::string(key.key) + "'",
+            "string"));
+        return false;
+    }
+    if (t != lite3cpp::Type::String) {
+        diags.push_back(make_diag(
+            ErrorCode::AttrTypeMismatch,
+            "TypeMismatch",
+            field_path,
+            "Field '" + std::string(key.key) + "' must be a string",
+            "string",
+            std::string(l3_type_name(t))));
+        return false;
+    }
+    const auto sv = view.try_get_str(obj_ofs, key);
+    if (!sv.has_value()) {
+        diags.push_back(make_diag(
+            ErrorCode::WireDecodeError,
+            "MalformedLite3",
+            field_path,
+            "Corrupted string field '" + std::string(key.key) + "'"));
+        return false;
+    }
+    out.assign(sv->data(), sv->size());
+    return true;
+}
+
+bool decode_type_field_l3(const lite3cpp::BufferView& view,
+                          size_t obj_ofs,
+                          const lite3cpp::HashedKey& key,
+                          const std::string& path,
+                          TelosType& out,
+                          std::vector<RepairDiagnostic>& diags) {
+    std::string s;
+    if (!decode_required_string_l3(view, obj_ofs, key, path, s, diags)) {
+        return false;
+    }
+    const auto parsed = string_to_type(s);
+    if (!parsed.has_value()) {
+        diags.push_back(make_diag(
+            ErrorCode::EnumConstraintViolation,
+            "UnknownType",
+            path + "." + std::string(key.key),
+            "Unknown TelosType '" + s + "'",
+            "valid TelosType",
+            s,
+            kTypeVocab));
+        return false;
+    }
+    out = *parsed;
+    return true;
+}
+
+bool decode_effects_l3(const lite3cpp::BufferView& view,
+                       size_t obj_ofs,
+                       const std::string& path,
+                       uint32_t& out_effects,
+                       std::vector<RepairDiagnostic>& diags) {
+    out_effects = EffectBits::Pure;
+    const lite3cpp::Type t = view.get_type_noexcept(obj_ofs, kL3Effects);
+    if (t == lite3cpp::Type::Invalid) {
+        return true;
+    }
+    const std::string eff_path = path + ".effects";
+    if (t != lite3cpp::Type::Array) {
+        diags.push_back(make_diag(
+            ErrorCode::AttrTypeMismatch,
+            "TypeMismatch",
+            eff_path,
+            "Field 'effects' must be an array of effect names",
+            "array<string>",
+            std::string(l3_type_name(t))));
+        return false;
+    }
+    const auto arr_ofs = view.try_get_arr(obj_ofs, kL3Effects);
+    if (!arr_ofs.has_value()) {
+        diags.push_back(make_diag(
+            ErrorCode::WireDecodeError, "MalformedLite3", eff_path,
+            "Corrupted Lite3 'effects' array"));
+        return false;
+    }
+    const uint32_t count = view.arr_size(*arr_ofs);
+    if (count > view.size()) {
+        diags.push_back(make_diag(
+            ErrorCode::WireDecodeError, "MalformedLite3", eff_path,
+            "Corrupted Lite3 'effects' array length"));
+        return false;
+    }
+    bool ok = true;
+    for (uint32_t i = 0; i < count; ++i) {
+        const std::string elem_path = eff_path + "[" + std::to_string(i) + "]";
+        const auto name_sv = view.arr_try_get_str(*arr_ofs, i);
+        if (!name_sv.has_value()) {
+            diags.push_back(make_diag(
+                ErrorCode::AttrTypeMismatch,
+                "TypeMismatch",
+                elem_path,
+                "Effect entry must be a string",
+                "effect name string"));
+            ok = false;
+            continue;
+        }
+        const auto bit = name_to_effect_bit(*name_sv);
+        if (!bit.has_value()) {
+            const std::string name(*name_sv);
+            diags.push_back(make_diag(
+                ErrorCode::EnumConstraintViolation,
+                "UnknownEffect",
+                elem_path,
+                "Unknown effect name '" + name + "'",
+                "valid effect name",
+                name,
+                kEffectVocab));
+            ok = false;
+            continue;
+        }
+        out_effects |= *bit;
+    }
+    return ok;
+}
+
+bool decode_params_l3(const lite3cpp::BufferView& view,
+                      size_t obj_ofs,
+                      const std::string& path,
+                      std::vector<ParamDecl>& out,
+                      std::vector<RepairDiagnostic>& diags) {
+    const lite3cpp::Type t = view.get_type_noexcept(obj_ofs, kL3Params);
+    if (t == lite3cpp::Type::Invalid) {
+        return true;
+    }
+    const std::string params_path = path + ".params";
+    if (t != lite3cpp::Type::Array) {
+        diags.push_back(make_diag(
+            ErrorCode::AttrTypeMismatch,
+            "TypeMismatch",
+            params_path,
+            "Field 'params' must be an array",
+            "array<ParamDecl>",
+            std::string(l3_type_name(t))));
+        return false;
+    }
+    const auto arr_ofs = view.try_get_arr(obj_ofs, kL3Params);
+    if (!arr_ofs.has_value()) {
+        diags.push_back(make_diag(
+            ErrorCode::WireDecodeError, "MalformedLite3", params_path,
+            "Corrupted Lite3 'params' array"));
+        return false;
+    }
+    const uint32_t count = view.arr_size(*arr_ofs);
+    if (count > view.size()) {
+        diags.push_back(make_diag(
+            ErrorCode::WireDecodeError, "MalformedLite3", params_path,
+            "Corrupted Lite3 'params' array length"));
+        return false;
+    }
+    static constexpr std::array<std::string_view, 2> kParamKeys = {{"name", "type"}};
+    bool ok = true;
+    out.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        const std::string p_path = params_path + "[" + std::to_string(i) + "]";
+        const auto p_ofs = view.arr_try_get_obj(*arr_ofs, i);
+        if (!p_ofs.has_value()) {
+            diags.push_back(make_diag(
+                ErrorCode::AttrTypeMismatch, "TypeMismatch", p_path,
+                "Parameter declaration must be an object", "object"));
+            ok = false;
+            continue;
+        }
+        bool p_ok = reject_unknown_keys_l3(view, *p_ofs, kParamKeys, p_path, diags);
+        ParamDecl decl;
+        p_ok = decode_required_string_l3(view, *p_ofs, kL3Name, p_path, decl.name, diags) && p_ok;
+        p_ok = decode_type_field_l3(view, *p_ofs, kL3Type, p_path, decl.type, diags) && p_ok;
+        if (p_ok) {
+            out.push_back(std::move(decl));
+        } else {
+            ok = false;
+        }
+    }
+    return ok;
+}
+
+bool decode_expr_l3(const lite3cpp::BufferView& view,
+                    size_t obj_ofs,
+                    const std::string& path,
+                    uint32_t depth,
+                    Expr& out,
+                    std::vector<RepairDiagnostic>& diags) {
+    if (depth > kMaxIrDepth) {
+        diags.push_back(make_diag(
+            ErrorCode::DepthLimitExceeded,
+            "DepthLimitExceeded",
+            path,
+            "Expression nesting depth exceeds kMaxIrDepth (" + std::to_string(kMaxIrDepth) + ")",
+            "<= " + std::to_string(kMaxIrDepth),
+            std::to_string(depth)));
+        return false;
+    }
+
+    std::string kind;
+    if (!decode_required_string_l3(view, obj_ofs, kL3Kind, path, kind, diags)) {
+        return false;
+    }
+
+    if (kind == "lit_bool") {
+        static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "value"}};
+        const bool keys_ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        const auto val = view.try_get_bool(obj_ofs, kL3Value);
+        if (!val.has_value()) {
+            diags.push_back(make_diag(
+                ErrorCode::AttrTypeMismatch, "TypeMismatch", path + ".value",
+                "lit_bool requires boolean 'value'", "bool",
+                std::string(l3_type_name(view.get_type_noexcept(obj_ofs, kL3Value)))));
+            return false;
+        }
+        out = Expr::make_bool(*val);
+        return keys_ok;
+    }
+
+    if (kind == "lit_i32") {
+        static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "value"}};
+        const bool keys_ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        const auto val = view.try_get_i64(obj_ofs, kL3Value);
+        if (!val.has_value()) {
+            diags.push_back(make_diag(
+                ErrorCode::AttrTypeMismatch, "TypeMismatch", path + ".value",
+                "lit_i32 requires integer 'value'", "i32",
+                std::string(l3_type_name(view.get_type_noexcept(obj_ofs, kL3Value)))));
+            return false;
+        }
+        if (*val < std::numeric_limits<int32_t>::min() ||
+            *val > std::numeric_limits<int32_t>::max()) {
+            diags.push_back(make_diag(
+                ErrorCode::AttrTypeMismatch, "IntegerOutOfRange", path + ".value",
+                "Integer value out of i32 range", "i32 [-2147483648..2147483647]",
+                std::to_string(*val)));
+            return false;
+        }
+        out = Expr::make_i32(static_cast<int32_t>(*val));
+        return keys_ok;
+    }
+
+    if (kind == "lit_i64") {
+        static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "value"}};
+        const bool keys_ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        const auto val = view.try_get_i64(obj_ofs, kL3Value);
+        if (!val.has_value()) {
+            diags.push_back(make_diag(
+                ErrorCode::AttrTypeMismatch, "TypeMismatch", path + ".value",
+                "lit_i64 requires integer 'value'", "i64",
+                std::string(l3_type_name(view.get_type_noexcept(obj_ofs, kL3Value)))));
+            return false;
+        }
+        out = Expr::make_i64(*val);
+        return keys_ok;
+    }
+
+    if (kind == "lit_str_z") {
+        static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "value"}};
+        const bool keys_ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        std::string val;
+        if (!decode_required_string_l3(view, obj_ofs, kL3Value, path, val, diags)) {
+            return false;
+        }
+        out = Expr::make_str_z(std::move(val));
+        return keys_ok;
+    }
+
+    if (kind == "var") {
+        static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "name"}};
+        const bool keys_ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        std::string name;
+        if (!decode_required_string_l3(view, obj_ofs, kL3Name, path, name, diags)) {
+            return false;
+        }
+        out = Expr::make_var(std::move(name));
+        return keys_ok;
+    }
+
+    if (kind == "unary") {
+        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "op", "operand"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        std::string op_str;
+        if (!decode_required_string_l3(view, obj_ofs, kL3Op, path, op_str, diags)) {
+            return false;
+        }
+        const auto op = string_to_unary_op(op_str);
+        if (!op.has_value()) {
+            diags.push_back(make_diag(
+                ErrorCode::UnknownOp, "UnknownUnaryOp", path + ".op",
+                "Unknown unary operator '" + op_str + "'", "neg | not", op_str, kUnaryOpVocab));
+            return false;
+        }
+        const auto op_ofs = view.try_get_obj(obj_ofs, kL3Operand);
+        if (!op_ofs.has_value()) {
+            diags.push_back(make_diag(
+                ErrorCode::MissingRequiredAttr, "MissingField", path + ".operand",
+                "unary expression requires object 'operand'", "Expr"));
+            return false;
+        }
+        Expr operand;
+        if (!decode_expr_l3(view, *op_ofs, path + ".operand", depth + 1, operand, diags)) {
+            return false;
+        }
+        out = Expr::make_unary(*op, std::move(operand));
+        return ok;
+    }
+
+    if (kind == "binary") {
+        static constexpr std::array<std::string_view, 4> kKeys = {{"kind", "op", "lhs", "rhs"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        std::string op_str;
+        if (!decode_required_string_l3(view, obj_ofs, kL3Op, path, op_str, diags)) {
+            return false;
+        }
+        const auto op = string_to_binary_op(op_str);
+        if (!op.has_value()) {
+            diags.push_back(make_diag(
+                ErrorCode::UnknownOp, "UnknownBinaryOp", path + ".op",
+                "Unknown binary operator '" + op_str + "'", "valid binary op", op_str,
+                kBinaryOpVocab));
+            return false;
+        }
+        const auto lhs_ofs = view.try_get_obj(obj_ofs, kL3Lhs);
+        const auto rhs_ofs = view.try_get_obj(obj_ofs, kL3Rhs);
+        Expr lhs;
+        Expr rhs;
+        if (!lhs_ofs.has_value()) {
+            diags.push_back(make_diag(
+                ErrorCode::MissingRequiredAttr, "MissingField", path + ".lhs",
+                "binary expression requires object 'lhs'", "Expr"));
+            ok = false;
+        } else if (!decode_expr_l3(view, *lhs_ofs, path + ".lhs", depth + 1, lhs, diags)) {
+            ok = false;
+        }
+        if (!rhs_ofs.has_value()) {
+            diags.push_back(make_diag(
+                ErrorCode::MissingRequiredAttr, "MissingField", path + ".rhs",
+                "binary expression requires object 'rhs'", "Expr"));
+            ok = false;
+        } else if (!decode_expr_l3(view, *rhs_ofs, path + ".rhs", depth + 1, rhs, diags)) {
+            ok = false;
+        }
+        if (!ok) {
+            return false;
+        }
+        out = Expr::make_binary(*op, std::move(lhs), std::move(rhs));
+        return true;
+    }
+
+    if (kind == "call") {
+        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "callee_id", "args"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        std::string callee_id;
+        if (!decode_required_string_l3(view, obj_ofs, kL3CalleeId, path, callee_id, diags)) {
+            return false;
+        }
+        std::vector<Expr> args;
+        const lite3cpp::Type args_t = view.get_type_noexcept(obj_ofs, kL3Args);
+        if (args_t != lite3cpp::Type::Invalid) {
+            if (args_t != lite3cpp::Type::Array) {
+                diags.push_back(make_diag(
+                    ErrorCode::AttrTypeMismatch, "TypeMismatch", path + ".args",
+                    "call 'args' must be an array", "array<Expr>",
+                    std::string(l3_type_name(args_t))));
+                return false;
+            }
+            const auto args_ofs = view.try_get_arr(obj_ofs, kL3Args);
+            if (!args_ofs.has_value()) {
+                diags.push_back(make_diag(
+                    ErrorCode::WireDecodeError, "MalformedLite3", path + ".args",
+                    "Corrupted Lite3 'args' array"));
+                return false;
+            }
+            const uint32_t count = view.arr_size(*args_ofs);
+            if (count > view.size()) {
+                diags.push_back(make_diag(
+                    ErrorCode::WireDecodeError, "MalformedLite3", path + ".args",
+                    "Corrupted Lite3 'args' array length"));
+                return false;
+            }
+            args.reserve(count);
+            for (uint32_t i = 0; i < count; ++i) {
+                const std::string arg_path = path + ".args[" + std::to_string(i) + "]";
+                const auto elem_ofs = view.arr_try_get_obj(*args_ofs, i);
+                if (!elem_ofs.has_value()) {
+                    diags.push_back(make_diag(
+                        ErrorCode::AttrTypeMismatch, "TypeMismatch", arg_path,
+                        "Call argument must be an Expr object", "object"));
+                    ok = false;
+                    continue;
+                }
+                Expr arg;
+                if (decode_expr_l3(view, *elem_ofs, arg_path, depth + 1, arg, diags)) {
+                    args.push_back(std::move(arg));
+                } else {
+                    ok = false;
+                }
+            }
+        }
+        if (!ok) {
+            return false;
+        }
+        out = Expr::make_call(std::move(callee_id), std::move(args));
+        return true;
+    }
+
+    diags.push_back(make_diag(
+        ErrorCode::UnknownOp, "UnknownExprKind", path + ".kind",
+        "Unknown expression kind '" + kind + "'", "valid Expr kind", kind, kExprKindVocab));
+    return false;
+}
+
+bool decode_stmt_l3(const lite3cpp::BufferView& view,
+                    size_t obj_ofs,
+                    const std::string& path,
+                    uint32_t depth,
+                    Stmt& out,
+                    std::vector<RepairDiagnostic>& diags) {
+    if (depth > kMaxIrDepth) {
+        diags.push_back(make_diag(
+            ErrorCode::DepthLimitExceeded,
+            "DepthLimitExceeded",
+            path,
+            "Statement nesting depth exceeds kMaxIrDepth (" + std::to_string(kMaxIrDepth) + ")",
+            "<= " + std::to_string(kMaxIrDepth),
+            std::to_string(depth)));
+        return false;
+    }
+
+    std::string kind;
+    if (!decode_required_string_l3(view, obj_ofs, kL3Kind, path, kind, diags)) {
+        return false;
+    }
+
+    if (kind == "let") {
+        static constexpr std::array<std::string_view, 4> kKeys = {{"kind", "name", "type", "init"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        Stmt::Let stmt;
+        ok = decode_required_string_l3(view, obj_ofs, kL3Name, path, stmt.name, diags) && ok;
+        ok = decode_type_field_l3(view, obj_ofs, kL3Type, path, stmt.type, diags) && ok;
+        const lite3cpp::Type init_t = view.get_type_noexcept(obj_ofs, kL3Init);
+        if (init_t != lite3cpp::Type::Invalid && init_t != lite3cpp::Type::Null) {
+            const auto init_ofs = view.try_get_obj(obj_ofs, kL3Init);
+            if (!init_ofs.has_value()) {
+                diags.push_back(make_diag(
+                    ErrorCode::AttrTypeMismatch, "TypeMismatch", path + ".init",
+                    "let 'init' must be an Expr object", "object",
+                    std::string(l3_type_name(init_t))));
+                ok = false;
+            } else {
+                Expr init_expr;
+                if (decode_expr_l3(view, *init_ofs, path + ".init", depth + 1, init_expr, diags)) {
+                    stmt.init = std::move(init_expr);
+                } else {
+                    ok = false;
+                }
+            }
+        }
+        if (!ok) {
+            return false;
+        }
+        out = Stmt(std::move(stmt));
+        return true;
+    }
+
+    if (kind == "assign") {
+        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "name", "value"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        std::string name;
+        ok = decode_required_string_l3(view, obj_ofs, kL3Name, path, name, diags) && ok;
+        const auto val_ofs = view.try_get_obj(obj_ofs, kL3Value);
+        Expr val;
+        if (!val_ofs.has_value()) {
+            diags.push_back(make_diag(
+                ErrorCode::MissingRequiredAttr, "MissingField", path + ".value",
+                "assign statement requires object 'value'", "Expr"));
+            ok = false;
+        } else {
+            ok = decode_expr_l3(view, *val_ofs, path + ".value", depth + 1, val, diags) && ok;
+        }
+        if (!ok) {
+            return false;
+        }
+        out = Stmt(Stmt::Assign{std::move(name), std::move(val)});
+        return true;
+    }
+
+    if (kind == "if") {
+        static constexpr std::array<std::string_view, 4> kKeys = {
+            {"kind", "cond", "then_body", "else_body"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        Stmt::If stmt;
+        const auto cond_ofs = view.try_get_obj(obj_ofs, kL3Cond);
+        if (!cond_ofs.has_value()) {
+            diags.push_back(make_diag(
+                ErrorCode::MissingRequiredAttr, "MissingField", path + ".cond",
+                "if statement requires object 'cond'", "Expr"));
+            ok = false;
+        } else {
+            ok = decode_expr_l3(view, *cond_ofs, path + ".cond", depth + 1, stmt.cond, diags) && ok;
+        }
+
+        const auto then_ofs = view.try_get_arr(obj_ofs, kL3ThenBody);
+        if (!then_ofs.has_value()) {
+            diags.push_back(make_diag(
+                ErrorCode::MissingRequiredAttr, "MissingField", path + ".then_body",
+                "if statement requires array 'then_body'", "array<Stmt>"));
+            ok = false;
+        } else {
+            const uint32_t count = view.arr_size(*then_ofs);
+            if (count > view.size()) {
+                diags.push_back(make_diag(
+                    ErrorCode::WireDecodeError, "MalformedLite3", path + ".then_body",
+                    "Corrupted Lite3 'then_body' array length"));
+                ok = false;
+            } else {
+                stmt.then_body.reserve(count);
+                for (uint32_t i = 0; i < count; ++i) {
+                    const std::string spath = path + ".then_body[" + std::to_string(i) + "]";
+                    const auto elem_ofs = view.arr_try_get_obj(*then_ofs, i);
+                    if (!elem_ofs.has_value()) {
+                        diags.push_back(make_diag(
+                            ErrorCode::AttrTypeMismatch, "TypeMismatch", spath,
+                            "Statement must be an object", "object"));
+                        ok = false;
+                        continue;
+                    }
+                    Stmt s;
+                    if (decode_stmt_l3(view, *elem_ofs, spath, depth + 1, s, diags)) {
+                        stmt.then_body.push_back(std::move(s));
+                    } else {
+                        ok = false;
+                    }
+                }
+            }
+        }
+
+        const lite3cpp::Type else_t = view.get_type_noexcept(obj_ofs, kL3ElseBody);
+        if (else_t != lite3cpp::Type::Invalid && else_t != lite3cpp::Type::Null) {
+            const auto else_ofs = view.try_get_arr(obj_ofs, kL3ElseBody);
+            if (!else_ofs.has_value()) {
+                diags.push_back(make_diag(
+                    ErrorCode::AttrTypeMismatch, "TypeMismatch", path + ".else_body",
+                    "if 'else_body' must be an array", "array<Stmt>",
+                    std::string(l3_type_name(else_t))));
+                ok = false;
+            } else {
+                const uint32_t count = view.arr_size(*else_ofs);
+                if (count > view.size()) {
+                    diags.push_back(make_diag(
+                        ErrorCode::WireDecodeError, "MalformedLite3", path + ".else_body",
+                        "Corrupted Lite3 'else_body' array length"));
+                    ok = false;
+                } else {
+                    stmt.else_body.reserve(count);
+                    for (uint32_t i = 0; i < count; ++i) {
+                        const std::string spath = path + ".else_body[" + std::to_string(i) + "]";
+                        const auto elem_ofs = view.arr_try_get_obj(*else_ofs, i);
+                        if (!elem_ofs.has_value()) {
+                            diags.push_back(make_diag(
+                                ErrorCode::AttrTypeMismatch, "TypeMismatch", spath,
+                                "Statement must be an object", "object"));
+                            ok = false;
+                            continue;
+                        }
+                        Stmt s;
+                        if (decode_stmt_l3(view, *elem_ofs, spath, depth + 1, s, diags)) {
+                            stmt.else_body.push_back(std::move(s));
+                        } else {
+                            ok = false;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!ok) {
+            return false;
+        }
+        out = Stmt(std::move(stmt));
+        return true;
+    }
+
+    if (kind == "return") {
+        static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "value"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        Stmt::Return stmt;
+        const lite3cpp::Type val_t = view.get_type_noexcept(obj_ofs, kL3Value);
+        if (val_t != lite3cpp::Type::Invalid && val_t != lite3cpp::Type::Null) {
+            const auto val_ofs = view.try_get_obj(obj_ofs, kL3Value);
+            if (!val_ofs.has_value()) {
+                diags.push_back(make_diag(
+                    ErrorCode::AttrTypeMismatch, "TypeMismatch", path + ".value",
+                    "return 'value' must be an Expr object", "object",
+                    std::string(l3_type_name(val_t))));
+                return false;
+            }
+            Expr val;
+            if (!decode_expr_l3(view, *val_ofs, path + ".value", depth + 1, val, diags)) {
+                return false;
+            }
+            stmt.value = std::move(val);
+        }
+        out = Stmt(std::move(stmt));
+        return ok;
+    }
+
+    if (kind == "expr") {
+        static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "expr"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        const auto expr_ofs = view.try_get_obj(obj_ofs, kL3Expr);
+        if (!expr_ofs.has_value()) {
+            diags.push_back(make_diag(
+                ErrorCode::MissingRequiredAttr, "MissingField", path + ".expr",
+                "expr statement requires object 'expr'", "Expr"));
+            return false;
+        }
+        Expr expr;
+        if (!decode_expr_l3(view, *expr_ofs, path + ".expr", depth + 1, expr, diags)) {
+            return false;
+        }
+        out = Stmt(Stmt::ExprStmt{std::move(expr)});
+        return ok;
+    }
+
+    diags.push_back(make_diag(
+        ErrorCode::UnknownOp, "UnknownStmtKind", path + ".kind",
+        "Unknown statement kind '" + kind + "'", "valid Stmt kind", kind, kStmtKindVocab));
+    return false;
+}
+
+bool decode_extern_l3(const lite3cpp::BufferView& view,
+                      size_t obj_ofs,
+                      const std::string& path,
+                      ExternFuncDecl& out,
+                      std::vector<RepairDiagnostic>& diags) {
+    static constexpr std::array<std::string_view, 5> kKeys = {
+        {"id", "c_name", "params", "ret_type", "effects"}};
+    bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+    ok = decode_required_string_l3(view, obj_ofs, kL3Id, path, out.id, diags) && ok;
+    ok = decode_required_string_l3(view, obj_ofs, kL3CName, path, out.c_name, diags) && ok;
+    ok = decode_params_l3(view, obj_ofs, path, out.params, diags) && ok;
+    ok = decode_type_field_l3(view, obj_ofs, kL3RetType, path, out.ret_type, diags) && ok;
+    ok = decode_effects_l3(view, obj_ofs, path, out.effects, diags) && ok;
+    return ok;
+}
+
+bool decode_func_l3(const lite3cpp::BufferView& view,
+                    size_t obj_ofs,
+                    const std::string& path,
+                    FuncDecl& out,
+                    std::vector<RepairDiagnostic>& diags) {
+    static constexpr std::array<std::string_view, 10> kKeys = {{
+        "id", "name", "export_c", "params", "ret_type",
+        "effects", "origin", "requires", "ensures", "body",
+    }};
+    bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+    ok = decode_required_string_l3(view, obj_ofs, kL3Id, path, out.id, diags) && ok;
+    ok = decode_required_string_l3(view, obj_ofs, kL3Name, path, out.name, diags) && ok;
+
+    const lite3cpp::Type exp_t = view.get_type_noexcept(obj_ofs, kL3ExportC);
+    if (exp_t != lite3cpp::Type::Invalid) {
+        const auto exp_v = view.try_get_bool(obj_ofs, kL3ExportC);
+        if (!exp_v.has_value()) {
+            diags.push_back(make_diag(
+                ErrorCode::AttrTypeMismatch, "TypeMismatch", path + ".export_c",
+                "Field 'export_c' must be a boolean", "bool",
+                std::string(l3_type_name(exp_t))));
+            ok = false;
+        } else {
+            out.export_c = *exp_v;
+        }
+    }
+
+    ok = decode_params_l3(view, obj_ofs, path, out.params, diags) && ok;
+    ok = decode_type_field_l3(view, obj_ofs, kL3RetType, path, out.ret_type, diags) && ok;
+    ok = decode_effects_l3(view, obj_ofs, path, out.effects, diags) && ok;
+
+    const lite3cpp::Type orig_t = view.get_type_noexcept(obj_ofs, kL3Origin);
+    if (orig_t != lite3cpp::Type::Invalid && orig_t != lite3cpp::Type::Null) {
+        const std::string orig_path = path + ".origin";
+        const auto orig_ofs = view.try_get_obj(obj_ofs, kL3Origin);
+        if (!orig_ofs.has_value()) {
+            diags.push_back(make_diag(
+                ErrorCode::AttrTypeMismatch, "TypeMismatch", orig_path,
+                "Field 'origin' must be an object or null", "LegacyOrigin",
+                std::string(l3_type_name(orig_t))));
+            ok = false;
+        } else {
+            static constexpr std::array<std::string_view, 3> kOrigKeys = {
+                {"repo", "usr", "legacy_symbol"}};
+            bool o_ok = reject_unknown_keys_l3(view, *orig_ofs, kOrigKeys, orig_path, diags);
+            LegacyOrigin orig;
+            o_ok = decode_required_string_l3(view, *orig_ofs, kL3Repo, orig_path, orig.repo, diags) && o_ok;
+            o_ok = decode_required_string_l3(view, *orig_ofs, kL3Usr, orig_path, orig.usr, diags) && o_ok;
+            o_ok = decode_required_string_l3(
+                       view, *orig_ofs, kL3LegacySymbol, orig_path, orig.legacy_symbol, diags) &&
+                   o_ok;
+            if (o_ok) {
+                out.origin = std::move(orig);
+            } else {
+                ok = false;
+            }
+        }
+    }
+
+    auto decode_expr_list_l3 = [&](const lite3cpp::HashedKey& field_key,
+                                   std::vector<Expr>& target) {
+        const lite3cpp::Type lt = view.get_type_noexcept(obj_ofs, field_key);
+        if (lt == lite3cpp::Type::Invalid || lt == lite3cpp::Type::Null) {
+            return;
+        }
+        const std::string list_path = path + "." + std::string(field_key.key);
+        const auto arr_ofs = view.try_get_arr(obj_ofs, field_key);
+        if (!arr_ofs.has_value()) {
+            diags.push_back(make_diag(
+                ErrorCode::AttrTypeMismatch, "TypeMismatch", list_path,
+                "Field '" + std::string(field_key.key) + "' must be an array",
+                "array<Expr>", std::string(l3_type_name(lt))));
+            ok = false;
+            return;
+        }
+        const uint32_t count = view.arr_size(*arr_ofs);
+        if (count > view.size()) {
+            diags.push_back(make_diag(
+                ErrorCode::WireDecodeError, "MalformedLite3", list_path,
+                "Corrupted Lite3 array length"));
+            ok = false;
+            return;
+        }
+        target.reserve(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            const std::string epath = list_path + "[" + std::to_string(i) + "]";
+            const auto elem_ofs = view.arr_try_get_obj(*arr_ofs, i);
+            if (!elem_ofs.has_value()) {
+                diags.push_back(make_diag(
+                    ErrorCode::AttrTypeMismatch, "TypeMismatch", epath,
+                    "Expression must be an object", "object"));
+                ok = false;
+                continue;
+            }
+            Expr e;
+            if (decode_expr_l3(view, *elem_ofs, epath, 1, e, diags)) {
+                target.push_back(std::move(e));
+            } else {
+                ok = false;
+            }
+        }
+    };
+
+    decode_expr_list_l3(kL3Requires, out.requires_exprs);
+    decode_expr_list_l3(kL3Ensures, out.ensures_exprs);
+
+    const auto body_ofs = view.try_get_arr(obj_ofs, kL3Body);
+    if (!body_ofs.has_value()) {
+        diags.push_back(make_diag(
+            ErrorCode::MissingRequiredAttr, "MissingField", path + ".body",
+            "FuncDecl requires array 'body'", "array<Stmt>"));
+        ok = false;
+    } else {
+        const uint32_t count = view.arr_size(*body_ofs);
+        if (count > view.size()) {
+            diags.push_back(make_diag(
+                ErrorCode::WireDecodeError, "MalformedLite3", path + ".body",
+                "Corrupted Lite3 'body' array length"));
+            ok = false;
+        } else {
+            out.body.reserve(count);
+            for (uint32_t i = 0; i < count; ++i) {
+                const std::string spath = path + ".body[" + std::to_string(i) + "]";
+                const auto elem_ofs = view.arr_try_get_obj(*body_ofs, i);
+                if (!elem_ofs.has_value()) {
+                    diags.push_back(make_diag(
+                        ErrorCode::AttrTypeMismatch, "TypeMismatch", spath,
+                        "Statement must be an object", "object"));
+                    ok = false;
+                    continue;
+                }
+                Stmt s;
+                if (decode_stmt_l3(view, *elem_ofs, spath, 1, s, diags)) {
+                    out.body.push_back(std::move(s));
+                } else {
+                    ok = false;
+                }
+            }
+        }
+    }
+
+    return ok;
+}
+
+CodecResult<TelosModule> decode_lite3_view(const lite3cpp::BufferView& view) {
+    CodecResult<TelosModule> res;
+    if (view.size() > kMaxWireBytes) {
+        res.diagnostics.push_back(make_diag(
+            ErrorCode::WireDecodeError,
+            "InputTooLarge",
+            "$",
+            "Lite3 input exceeds kMaxWireBytes (" + std::to_string(kMaxWireBytes) + ")",
+            "<= " + std::to_string(kMaxWireBytes) + " bytes",
+            std::to_string(view.size()) + " bytes"));
+        return res;
+    }
+    if (view.data() == nullptr || view.size() < lite3cpp::config::node_size) {
+        res.diagnostics.push_back(make_diag(
+            ErrorCode::WireDecodeError,
+            "MalformedLite3",
+            "$",
+            "Lite3 buffer is empty or smaller than minimum node header size",
+            ">= " + std::to_string(lite3cpp::config::node_size) + " bytes",
+            std::to_string(view.size()) + " bytes"));
+        return res;
+    }
+
+    const auto* root_packed = reinterpret_cast<const lite3cpp::PackedNodeLayout*>(view.data());
+    if (lite3cpp::NodeView(root_packed).type() != lite3cpp::Type::Object) {
+        res.diagnostics.push_back(make_diag(
+            ErrorCode::WireDecodeError,
+            "MalformedLite3",
+            "$",
+            "Lite3 root node must be an Object",
+            "object"));
+        return res;
+    }
+
+    static constexpr std::array<std::string_view, 4> kRootKeys = {
+        {"ir_version", "module_name", "externs", "functions"}};
+    reject_unknown_keys_l3(view, 0, kRootKeys, "$", res.diagnostics);
+
+    const lite3cpp::Type ver_t = view.get_type_noexcept(0, kL3IrVersion);
+    if (ver_t == lite3cpp::Type::Invalid) {
+        res.diagnostics.push_back(make_diag(
+            ErrorCode::MissingRequiredAttr, "MissingField", "$.ir_version",
+            "Missing required field 'ir_version'", "1"));
+    } else {
+        const auto ver = view.try_get_i64(0, kL3IrVersion);
+        if (!ver.has_value() || *ver != 1) {
+            res.diagnostics.push_back(make_diag(
+                ErrorCode::EnumConstraintViolation, "UnsupportedIrVersion", "$.ir_version",
+                "Unsupported TelosIR version; expected 1", "1",
+                ver.has_value() ? std::to_string(*ver) : std::string(l3_type_name(ver_t))));
+        } else {
+            res.value.ir_version = 1;
+        }
+    }
+
+    decode_required_string_l3(view, 0, kL3ModuleName, "$", res.value.module_name, res.diagnostics);
+
+    const lite3cpp::Type ext_t = view.get_type_noexcept(0, kL3Externs);
+    if (ext_t != lite3cpp::Type::Invalid) {
+        const auto ext_ofs = view.try_get_arr(0, kL3Externs);
+        if (!ext_ofs.has_value()) {
+            res.diagnostics.push_back(make_diag(
+                ErrorCode::AttrTypeMismatch, "TypeMismatch", "$.externs",
+                "Field 'externs' must be an array", "array<ExternFuncDecl>",
+                std::string(l3_type_name(ext_t))));
+        } else {
+            const uint32_t count = view.arr_size(*ext_ofs);
+            if (count > view.size()) {
+                res.diagnostics.push_back(make_diag(
+                    ErrorCode::WireDecodeError, "MalformedLite3", "$.externs",
+                    "Corrupted Lite3 'externs' array length"));
+            } else {
+                res.value.externs.reserve(count);
+                for (uint32_t i = 0; i < count; ++i) {
+                    const std::string epath = "$.externs[" + std::to_string(i) + "]";
+                    const auto elem_ofs = view.arr_try_get_obj(*ext_ofs, i);
+                    if (!elem_ofs.has_value()) {
+                        res.diagnostics.push_back(make_diag(
+                            ErrorCode::AttrTypeMismatch, "TypeMismatch", epath,
+                            "ExternFuncDecl must be an object", "object"));
+                        continue;
+                    }
+                    ExternFuncDecl ext;
+                    if (decode_extern_l3(view, *elem_ofs, epath, ext, res.diagnostics)) {
+                        res.value.externs.push_back(std::move(ext));
+                    }
+                }
+            }
+        }
+    }
+
+    const lite3cpp::Type fn_t = view.get_type_noexcept(0, kL3Functions);
+    if (fn_t != lite3cpp::Type::Invalid) {
+        const auto fn_ofs = view.try_get_arr(0, kL3Functions);
+        if (!fn_ofs.has_value()) {
+            res.diagnostics.push_back(make_diag(
+                ErrorCode::AttrTypeMismatch, "TypeMismatch", "$.functions",
+                "Field 'functions' must be an array", "array<FuncDecl>",
+                std::string(l3_type_name(fn_t))));
+        } else {
+            const uint32_t count = view.arr_size(*fn_ofs);
+            if (count > view.size()) {
+                res.diagnostics.push_back(make_diag(
+                    ErrorCode::WireDecodeError, "MalformedLite3", "$.functions",
+                    "Corrupted Lite3 'functions' array length"));
+            } else {
+                res.value.functions.reserve(count);
+                for (uint32_t i = 0; i < count; ++i) {
+                    const std::string fpath = "$.functions[" + std::to_string(i) + "]";
+                    const auto elem_ofs = view.arr_try_get_obj(*fn_ofs, i);
+                    if (!elem_ofs.has_value()) {
+                        res.diagnostics.push_back(make_diag(
+                            ErrorCode::AttrTypeMismatch, "TypeMismatch", fpath,
+                            "FuncDecl must be an object", "object"));
+                        continue;
+                    }
+                    FuncDecl fn;
+                    if (decode_func_l3(view, *elem_ofs, fpath, fn, res.diagnostics)) {
+                        res.value.functions.push_back(std::move(fn));
+                    }
+                }
+            }
+        }
+    }
+
+    res.ok = res.diagnostics.empty();
+    if (!res.ok) {
+        res.value = TelosModule{};
+    }
+    return res;
+}
+
 }  // namespace
 
 // ============================================================================
@@ -1206,6 +2481,16 @@ std::string encode_json(const TelosModule& mod) {
 
 CodecResult<TelosModule> decode_json(std::string_view json) {
     CodecResult<TelosModule> res;
+    if (json.size() > kMaxWireBytes) {
+        res.diagnostics.push_back(make_diag(
+            ErrorCode::WireDecodeError,
+            "InputTooLarge",
+            "$",
+            "JSON input exceeds kMaxWireBytes (" + std::to_string(kMaxWireBytes) + ")",
+            "<= " + std::to_string(kMaxWireBytes) + " bytes",
+            std::to_string(json.size()) + " bytes"));
+        return res;
+    }
     if (!check_raw_json_nesting(json, kMaxIrDepth * 4 + 32, res.diagnostics)) {
         return res;
     }
@@ -1316,8 +2601,30 @@ CodecResult<TelosModule> decode_json(std::string_view json) {
 CodecResult<lite3cpp::Buffer> encode_lite3(const TelosModule& mod) {
     CodecResult<lite3cpp::Buffer> res;
     try {
-        const std::string json_str = encode_json(mod);
-        res.value = lite3cpp::lite3_json::from_json_string(json_str);
+        lite3cpp::Buffer buf(1024);
+        buf.init_object();
+        buf.set_i64(0, kL3IrVersion, static_cast<int64_t>(mod.ir_version));
+        buf.set_str(0, kL3ModuleName, mod.module_name);
+
+        const size_t ext_arr = buf.set_arr(0, kL3Externs);
+        for (const auto& ext : mod.externs) {
+            const size_t ext_ofs = buf.arr_append_obj(ext_arr);
+            encode_extern_l3(buf, ext_ofs, ext);
+        }
+
+        const size_t fn_arr = buf.set_arr(0, kL3Functions);
+        for (size_t i = 0; i < mod.functions.size(); ++i) {
+            const size_t fn_ofs = buf.arr_append_obj(fn_arr);
+            if (!encode_func_l3(buf,
+                                fn_ofs,
+                                mod.functions[i],
+                                "$.functions[" + std::to_string(i) + "]",
+                                res.diagnostics)) {
+                return res;
+            }
+        }
+
+        res.value = std::move(buf);
         res.ok = true;
     } catch (const std::exception& ex) {
         res.diagnostics.push_back(make_diag(
@@ -1330,47 +2637,11 @@ CodecResult<lite3cpp::Buffer> encode_lite3(const TelosModule& mod) {
 }
 
 CodecResult<TelosModule> decode_lite3(const lite3cpp::Buffer& buf) {
-    CodecResult<TelosModule> res;
-    if (buf.data() == nullptr || buf.size() < lite3cpp::config::node_size) {
-        res.diagnostics.push_back(make_diag(
-            ErrorCode::WireDecodeError,
-            "MalformedLite3",
-            "$",
-            "Lite3 buffer is empty or smaller than minimum node header size",
-            ">= " + std::to_string(lite3cpp::config::node_size) + " bytes",
-            std::to_string(buf.size()) + " bytes"));
-        return res;
-    }
-
-    std::string json_str;
-    try {
-        json_str = lite3cpp::lite3_json::to_json_string(buf);
-    } catch (const std::exception& ex) {
-        res.diagnostics.push_back(make_diag(
-            ErrorCode::WireDecodeError,
-            "MalformedLite3",
-            "$",
-            std::string("Failed to decode Lite3 buffer: ") + ex.what()));
-        return res;
-    }
-
-    return decode_json(json_str);
+    return decode_lite3_view(buf.view());
 }
 
 CodecResult<TelosModule> decode_lite3(std::span<const uint8_t> bytes) {
-    if (bytes.size() < lite3cpp::config::node_size) {
-        CodecResult<TelosModule> res;
-        res.diagnostics.push_back(make_diag(
-            ErrorCode::WireDecodeError,
-            "MalformedLite3",
-            "$",
-            "Lite3 byte span is empty or smaller than minimum node header size",
-            ">= " + std::to_string(lite3cpp::config::node_size) + " bytes",
-            std::to_string(bytes.size()) + " bytes"));
-        return res;
-    }
-    const lite3cpp::Buffer view = lite3cpp::Buffer::from_view(bytes.data(), bytes.size());
-    return decode_lite3(view);
+    return decode_lite3_view(lite3cpp::BufferView(bytes.data(), bytes.size()));
 }
 
 std::string encode_patch_json(const TelosPatch& patch) {
@@ -1408,6 +2679,16 @@ std::string encode_patch_json(const TelosPatch& patch) {
 
 CodecResult<TelosPatch> decode_patch_json(std::string_view json) {
     CodecResult<TelosPatch> res;
+    if (json.size() > kMaxWireBytes) {
+        res.diagnostics.push_back(make_diag(
+            ErrorCode::WireDecodeError,
+            "InputTooLarge",
+            "$",
+            "TelosPatch JSON input exceeds kMaxWireBytes (" + std::to_string(kMaxWireBytes) + ")",
+            "<= " + std::to_string(kMaxWireBytes) + " bytes",
+            std::to_string(json.size()) + " bytes"));
+        return res;
+    }
     if (!check_raw_json_nesting(json, kMaxIrDepth * 4 + 32, res.diagnostics)) {
         return res;
     }

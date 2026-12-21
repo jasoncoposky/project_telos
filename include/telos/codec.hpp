@@ -5,6 +5,7 @@
 #include "buffer.hpp"
 #include "dendron/synth.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -14,6 +15,7 @@
 namespace telos {
 
 inline constexpr uint32_t kMaxIrDepth = 128;
+inline constexpr size_t kMaxWireBytes = 1048576;
 
 template <typename T>
 struct CodecResult {

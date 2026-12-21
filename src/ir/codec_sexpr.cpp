@@ -325,7 +325,7 @@ private:
         const size_t start_col = col_;
         const char c = peek();
         if (c == '(') {
-            if (raw_depth > kMaxIrDepth + 32) {
+            if (raw_depth > kMaxIrDepth * 2 + 32) {
                 diags.push_back(make_diag(
                     ErrorCode::DepthLimitExceeded,
                     "DepthLimitExceeded",
@@ -1381,6 +1381,16 @@ std::string encode_sexpr(const TelosModule& mod) {
 
 CodecResult<TelosModule> decode_sexpr(std::string_view sexpr) {
     CodecResult<TelosModule> res;
+    if (sexpr.size() > kMaxWireBytes) {
+        res.diagnostics.push_back(make_diag(
+            ErrorCode::WireDecodeError,
+            "InputTooLarge",
+            "$",
+            "S-expression input exceeds kMaxWireBytes (" + std::to_string(kMaxWireBytes) + ")",
+            "<= " + std::to_string(kMaxWireBytes) + " bytes",
+            std::to_string(sexpr.size()) + " bytes"));
+        return res;
+    }
     SExprParser parser(sexpr);
     SExpr root;
     if (!parser.parse_single(root, res.diagnostics)) {
@@ -1457,6 +1467,17 @@ CodecResult<TelosModule> decode_sexpr(std::string_view sexpr) {
 }
 
 CodecResult<TelosModule> decode_telos_auto(std::string_view text) {
+    if (text.size() > kMaxWireBytes) {
+        CodecResult<TelosModule> res;
+        res.diagnostics.push_back(make_diag(
+            ErrorCode::WireDecodeError,
+            "InputTooLarge",
+            "$",
+            "Input exceeds kMaxWireBytes (" + std::to_string(kMaxWireBytes) + ")",
+            "<= " + std::to_string(kMaxWireBytes) + " bytes",
+            std::to_string(text.size()) + " bytes"));
+        return res;
+    }
     size_t pos = 0;
     while (pos < text.size() && is_ws(text[pos])) {
         ++pos;
@@ -1471,7 +1492,7 @@ CodecResult<TelosModule> decode_telos_auto(std::string_view text) {
             "'(' or '{'"));
         return res;
     }
-    if (text[pos] == '(') {
+    if (text[pos] == '(' || text[pos] == ';') {
         return decode_sexpr(text);
     }
     if (text[pos] == '{') {
