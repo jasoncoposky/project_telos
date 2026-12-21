@@ -102,7 +102,8 @@ struct ProcResult {
 
 ProcResult run_exec(const std::vector<std::string>& args,
                     std::string_view stdin_payload = {},
-                    bool clear_hmac_env = true) {
+                    bool clear_hmac_env = true,
+                    const std::vector<std::pair<std::string, std::string>>& extra_env = {}) {
     ProcResult res;
     if (args.empty()) {
         return res;
@@ -155,6 +156,9 @@ ProcResult run_exec(const std::vector<std::string>& args,
         if (clear_hmac_env) {
             unsetenv("TELOS_HMAC_KEY");
             unsetenv("TELOS_HMAC_KEY_ID");
+        }
+        for (const auto& kv : extra_env) {
+            setenv(kv.first.c_str(), kv.second.c_str(), 1);
         }
 
         std::vector<char*> argv;
@@ -252,14 +256,15 @@ ProcResult run_exec(const std::vector<std::string>& args,
 
 ProcResult run_telos(const std::vector<std::string>& subargs,
                      std::string_view stdin_payload = {},
-                     bool clear_hmac_env = true) {
+                     bool clear_hmac_env = true,
+                     const std::vector<std::pair<std::string, std::string>>& extra_env = {}) {
     std::vector<std::string> args;
     args.reserve(subargs.size() + 1);
     args.emplace_back(TELOS_CLI_PATH);
     for (const auto& a : subargs) {
         args.push_back(a);
     }
-    return run_exec(args, stdin_payload, clear_hmac_env);
+    return run_exec(args, stdin_payload, clear_hmac_env, extra_env);
 }
 
 class McpSession {
@@ -652,6 +657,23 @@ void test_cli_verify_repair_and_key_policy() {
         CHECK(j["certificate"]["validated"] == true);
         CHECK(j["certificate"]["z3_status"] == "Proven");
     }
+
+    // 2f. Valid Hello, World! with TELOS_HMAC_KEY env var exits 0, keyed == true
+    {
+        const ProcResult r = run_telos(
+            {"verify", "--input", hello_path.string(), "--author", "agent:env"},
+            {},
+            true,
+            {{"TELOS_HMAC_KEY", "telos-env-secret-key-2026"}, {"TELOS_HMAC_KEY_ID", "env-e2e"}});
+        CHECK(r.spawned);
+        CHECK(r.exit_code == 0);
+        const auto j = nlohmann::json::parse(r.stdout_data, nullptr, false);
+        CHECK(!j.is_discarded());
+        CHECK(j["ok"] == true);
+        CHECK(j["keyed"] == true);
+        CHECK(!j["bundle_id"].get<std::string>().empty());
+        CHECK(j["report"]["graph_nodes"].get<size_t>() > 0);
+    }
 }
 
 // ============================================================================
@@ -713,6 +735,30 @@ void test_cli_patch_run_and_build() {
         CHECK(r.spawned);
         CHECK(r.exit_code == 0);
         CHECK(r.stdout_data == "Hello, World!\n");
+    }
+
+    // 3b-2. .telos file with byte-0 typo ("broken(") MUST return exit 2 + RepairDiagnostic
+    //       in telos run & telos build (never misclassified as unkeyed .l3b bundle!)
+    {
+        const auto typo_path = tmp.dir / "typo.telos";
+        CHECK(write_text_file(typo_path, "broken("));
+
+        const ProcResult run_typo = run_telos({"run", "--input", typo_path.string()});
+        CHECK(run_typo.spawned);
+        CHECK(run_typo.exit_code == 2);
+        const auto rj = nlohmann::json::parse(run_typo.stdout_data, nullptr, false);
+        CHECK(!rj.is_discarded());
+        CHECK(rj["ok"] == false);
+        CHECK(rj["diagnostics"].is_array() && !rj["diagnostics"].empty());
+
+        const ProcResult build_typo = run_telos(
+            {"build", "--input", typo_path.string(), "--out", (tmp.dir / "typo_bin").string()});
+        CHECK(build_typo.spawned);
+        CHECK(build_typo.exit_code == 2);
+        const auto bj = nlohmann::json::parse(build_typo.stdout_data, nullptr, false);
+        CHECK(!bj.is_discarded());
+        CHECK(bj["ok"] == false);
+        CHECK(bj["diagnostics"].is_array() && !bj["diagnostics"].empty());
     }
 
     // 3c. Seal hello.telos with --key-file, verify build fails closed without key,
@@ -1157,6 +1203,95 @@ void test_mcp_stdio_agent_self_repair_loop() {
     CHECK(exit_code == 0);
 }
 
+// ============================================================================
+// Test 5: MCP Fail-Closed Sealing Policy, Keyed Sealing & Arg Validation
+// ============================================================================
+
+void test_mcp_sealing_policy_and_validation() {
+    TempDirGuard tmp("telos_e2e_mcp_sealing");
+    const auto key_path = tmp.dir / "mcp_key.txt";
+    CHECK(write_text_file(key_path, "telos-mcp-super-secret-hmac-key-2026\n"));
+
+    // 5a. telos --stdio with NO key and NO --allow-unkeyed:
+    //     read-only tools succeed, telos_verify fails closed, bad boolean arg rejected
+    {
+        McpSession mcp;
+        CHECK(mcp.start({}));
+
+        const auto schema_resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 1},
+            {"method", "tools/call"},
+            {"params", {{"name", "telos_get_schema"}, {"arguments", nlohmann::json::object()}}},
+        });
+        CHECK(schema_resp.has_value());
+        if (schema_resp.has_value()) {
+            CHECK((*schema_resp)["result"]["isError"] == false);
+        }
+
+        const auto verify_resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 2},
+            {"method", "tools/call"},
+            {"params",
+             {{"name", "telos_verify"},
+              {"arguments", {{"input", kHelloSexpr}, {"author", "mcp-nokey"}}}}},
+        });
+        CHECK(verify_resp.has_value());
+        if (verify_resp.has_value()) {
+            CHECK((*verify_resp)["result"]["isError"] == true);
+        }
+
+        const auto bad_bool_resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 3},
+            {"method", "tools/call"},
+            {"params",
+             {{"name", "telos_patch_and_verify"},
+              {"arguments",
+               {{"base", kHelloSexpr},
+                {"patch", nlohmann::json::object()},
+                {"strict_dead_branches", "not-a-bool"}}}}},
+        });
+        CHECK(bad_bool_resp.has_value());
+        if (bad_bool_resp.has_value()) {
+            CHECK((*bad_bool_resp)["result"]["isError"] == true);
+        }
+
+        CHECK(mcp.close_session() == 0);
+    }
+
+    // 5b. telos --stdio --key-file <path>: telos_verify succeeds with keyed == true
+    {
+        McpSession mcp;
+        CHECK(mcp.start({"--key-file", key_path.string()}));
+
+        const auto verify_resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 10},
+            {"method", "tools/call"},
+            {"params",
+             {{"name", "telos_verify"},
+              {"arguments", {{"input", kHelloSexpr}, {"author", "mcp-keyed"}}}}},
+        });
+        CHECK(verify_resp.has_value());
+        if (verify_resp.has_value()) {
+            CHECK((*verify_resp)["result"]["isError"] == false);
+            const auto inner = nlohmann::json::parse(
+                (*verify_resp)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+            CHECK(!inner.is_discarded());
+            CHECK(inner["ok"] == true);
+            CHECK(inner["keyed"] == true);
+            CHECK(!inner["bundle_id"].get<std::string>().empty());
+            CHECK(inner["report"]["graph_nodes"].get<size_t>() > 0);
+            CHECK(inner["report"]["uninit_warnings"] == 0);
+            CHECK(inner["report"]["dead_branches"] == 0);
+        }
+
+        CHECK(mcp.close_session() == 0);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1167,6 +1302,7 @@ int main() {
     test_cli_verify_repair_and_key_policy();
     test_cli_patch_run_and_build();
     test_mcp_stdio_agent_self_repair_loop();
+    test_mcp_sealing_policy_and_validation();
 
     std::cout << "test_telos_e2e: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

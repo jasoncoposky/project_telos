@@ -5,6 +5,7 @@
 #include "dendron/schema.hpp"
 #include "dendron/synth.hpp"
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -17,6 +18,7 @@ inline constexpr std::string_view kTelosSynthProfileName = "telos.ir.v1";
 [[nodiscard]] std::shared_ptr<const dendron::Schema> telos_synth_schema();
 void register_telos_synth_profile(
     dendron::synth::SynthesisRegistry& registry,
-    TelosVerifyOptions default_opts = {});
+    TelosVerifyOptions default_opts = {},
+    std::function<void(const TelosVerificationReport&)> on_verified_report = {});
 
 }  // namespace telos

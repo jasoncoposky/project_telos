@@ -266,8 +266,10 @@ std::shared_ptr<const dendron::Schema> telos_synth_schema() {
     return cached;
 }
 
-void register_telos_synth_profile(dendron::synth::SynthesisRegistry& registry,
-                                  TelosVerifyOptions default_opts) {
+void register_telos_synth_profile(
+    dendron::synth::SynthesisRegistry& registry,
+    TelosVerifyOptions default_opts,
+    std::function<void(const TelosVerificationReport&)> on_verified_report) {
     using namespace dendron::synth;
 
     SynthesisProfile profile;
@@ -287,10 +289,11 @@ void register_telos_synth_profile(dendron::synth::SynthesisRegistry& registry,
     };
 
     profile.custom_envelope_codec =
-        [default_opts](const SynthesisProfile&,
-                       std::string_view input_json,
-                       std::span<const uint8_t> input_lite3,
-                       const dendron::ActiveTypeRegistry*) -> CustomEnvelopeDecodeResult {
+        [default_opts, on_verified_report = std::move(on_verified_report)](
+            const SynthesisProfile&,
+            std::string_view input_json,
+            std::span<const uint8_t> input_lite3,
+            const dendron::ActiveTypeRegistry*) -> CustomEnvelopeDecodeResult {
         CodecResult<TelosModule> decode_res = !input_lite3.empty()
                                                   ? decode_lite3(input_lite3)
                                                   : decode_telos_auto(input_json);
@@ -311,6 +314,10 @@ void register_telos_synth_profile(dendron::synth::SynthesisRegistry& registry,
                 nullptr,
                 std::move(verify_res.diagnostics),
             };
+        }
+
+        if (on_verified_report) {
+            on_verified_report(verify_res.report);
         }
 
         CodecResult<lite3cpp::Buffer> enc_res = encode_lite3(decode_res.value);

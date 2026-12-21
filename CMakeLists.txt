@@ -107,11 +107,12 @@ target_compile_options(test_telos_llvm PRIVATE -Wall -Wextra)
 add_test(NAME test_telos_llvm COMMAND test_telos_llvm)
 
 add_executable(telos src/cli/main.cpp)
-target_link_libraries(telos PRIVATE telos_llvm)
+target_link_libraries(telos PRIVATE telos_llvm Threads::Threads)
 target_compile_options(telos PRIVATE -Wall -Wextra)
 
 add_executable(test_telos_e2e tests/test_telos_e2e.cpp)
 target_link_libraries(test_telos_e2e PRIVATE telos_llvm)
 target_compile_options(test_telos_e2e PRIVATE -Wall -Wextra)
 target_compile_definitions(test_telos_e2e PRIVATE TELOS_CLI_PATH="$<TARGET_FILE:telos>")
+add_dependencies(test_telos_e2e telos)
 add_test(NAME test_telos_e2e COMMAND test_telos_e2e)

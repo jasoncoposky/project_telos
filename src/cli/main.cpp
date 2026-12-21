@@ -12,11 +12,14 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -58,8 +61,28 @@ std::string trim_whitespace(std::string_view sv) {
     return std::string(sv.substr(start, end - start));
 }
 
-bool has_extension(std::string_view path, std::string_view ext) {
-    return path.size() >= ext.size() && path.substr(path.size() - ext.size()) == ext;
+bool has_extension_ci(std::string_view path, std::string_view ext) noexcept {
+    if (path.size() < ext.size()) {
+        return false;
+    }
+    const std::string_view tail = path.substr(path.size() - ext.size());
+    for (size_t i = 0; i < ext.size(); ++i) {
+        const auto a = static_cast<unsigned char>(tail[i]);
+        const auto b = static_cast<unsigned char>(ext[i]);
+        if (std::tolower(a) != std::tolower(b)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool has_text_telos_extension(std::string_view path) noexcept {
+    return has_extension_ci(path, ".telos") || has_extension_ci(path, ".sexpr") ||
+           has_extension_ci(path, ".json");
+}
+
+bool has_lite3_module_extension(std::string_view path) noexcept {
+    return has_extension_ci(path, ".l3") || has_extension_ci(path, ".lite3");
 }
 
 bool has_nul_byte(std::span<const uint8_t> bytes) noexcept {
@@ -392,10 +415,11 @@ LoadedVerifiedModule load_and_verify_file(const std::string& input_path,
     }
 
     const std::span<const uint8_t> bytes(rr.bytes.data(), rr.bytes.size());
+    const bool force_text = has_text_telos_extension(input_path);
+    const bool force_lite3_mod = !force_text && has_lite3_module_extension(input_path);
     const bool treat_as_bundle =
-        has_extension(input_path, ".l3b") || (!has_extension(input_path, ".l3") &&
-                                              !has_extension(input_path, ".lite3") &&
-                                              !looks_like_text_telos(bytes));
+        !force_text && !force_lite3_mod &&
+        (has_extension_ci(input_path, ".l3b") || !looks_like_text_telos(bytes));
 
     telos::TelosModule mod;
     if (treat_as_bundle) {
@@ -428,7 +452,7 @@ LoadedVerifiedModule load_and_verify_file(const std::string& input_path,
             return out;
         }
         mod = std::move(decoded.value);
-    } else if (has_extension(input_path, ".l3") || has_extension(input_path, ".lite3")) {
+    } else if (force_lite3_mod) {
         auto decoded = telos::decode_lite3(bytes);
         if (!decoded.ok) {
             out.exit_code = 2;
@@ -494,7 +518,11 @@ CapturedJitResult run_jit_capturing_stdout(const telos::VerifiedTelosModule& ver
         return res;
     }
 
-    if (dup2(cap_pipe[1], STDOUT_FILENO) < 0) {
+    int dup_rc = -1;
+    do {
+        dup_rc = dup2(cap_pipe[1], STDOUT_FILENO);
+    } while (dup_rc < 0 && errno == EINTR);
+    if (dup_rc < 0) {
         close(saved_stdout);
         close(cap_pipe[0]);
         close(cap_pipe[1]);
@@ -504,9 +532,35 @@ CapturedJitResult run_jit_capturing_stdout(const telos::VerifiedTelosModule& ver
     }
     close(cap_pipe[1]);
 
-    // Drain capture pipe concurrently on a worker thread so JIT output > 64 KiB never deadlocks
+    // Guard saved_stdout & cap_pipe[0] BEFORE launching worker thread so any throw
+    // (including std::thread construction failure) always restores STDOUT_FILENO with zero FD leaks.
     std::string captured;
-    std::thread reader([read_fd = cap_pipe[0], &captured]() {
+    std::thread reader;
+    struct StdoutRestoreGuard {
+        int saved_fd;
+        int read_fd;
+        std::thread& reader_thread;
+        bool active = true;
+
+        void restore() noexcept {
+            if (!active) {
+                return;
+            }
+            active = false;
+            std::fflush(stdout);
+            while (dup2(saved_fd, STDOUT_FILENO) < 0 && errno == EINTR) {}
+            close(saved_fd);
+            if (reader_thread.joinable()) {
+                reader_thread.join();
+            }
+            close(read_fd);
+        }
+
+        ~StdoutRestoreGuard() { restore(); }
+    } guard{saved_stdout, cap_pipe[0], reader, true};
+
+    // Drain capture pipe concurrently on a worker thread so JIT output > 64 KiB never deadlocks
+    reader = std::thread([read_fd = cap_pipe[0], &captured]() {
         char buf[4096];
         for (;;) {
             const ssize_t n = read(read_fd, buf, sizeof(buf));
@@ -525,29 +579,6 @@ CapturedJitResult run_jit_capturing_stdout(const telos::VerifiedTelosModule& ver
             }
         }
     });
-
-    struct StdoutRestoreGuard {
-        int saved_fd;
-        int read_fd;
-        std::thread& reader_thread;
-        bool active = true;
-
-        void restore() {
-            if (!active) {
-                return;
-            }
-            active = false;
-            std::fflush(stdout);
-            dup2(saved_fd, STDOUT_FILENO);
-            close(saved_fd);
-            if (reader_thread.joinable()) {
-                reader_thread.join();
-            }
-            close(read_fd);
-        }
-
-        ~StdoutRestoreGuard() { restore(); }
-    } guard{saved_stdout, cap_pipe[0], reader, true};
 
     res.jit = telos::TelosLlvmBackend::run_jit(verified, fn_name, opts);
     guard.restore();
@@ -670,8 +701,8 @@ int cmd_fmt(int argc, char** argv) {
     }
 
     const std::span<const uint8_t> bytes(rr.bytes.data(), rr.bytes.size());
-    const bool is_lite3 =
-        has_extension(input, ".l3") || has_extension(input, ".lite3") || !looks_like_text_telos(bytes);
+    const bool is_lite3 = !has_text_telos_extension(input) &&
+                          (has_lite3_module_extension(input) || !looks_like_text_telos(bytes));
 
     telos::CodecResult<telos::TelosModule> decoded =
         is_lite3 ? telos::decode_lite3(bytes)
@@ -802,11 +833,15 @@ int cmd_verify(int argc, char** argv) {
     }
 
     const std::span<const uint8_t> bytes(rr.bytes.data(), rr.bytes.size());
-    const bool is_lite3 =
-        has_extension(input, ".l3") || has_extension(input, ".lite3") || !looks_like_text_telos(bytes);
+    const bool is_lite3 = !has_text_telos_extension(input) &&
+                          (has_lite3_module_extension(input) || !looks_like_text_telos(bytes));
 
+    telos::TelosVerificationReport report;
     dendron::synth::SynthesisRegistry registry;
-    telos::register_telos_synth_profile(registry, verify_opts);
+    telos::register_telos_synth_profile(
+        registry,
+        verify_opts,
+        [&report](const telos::TelosVerificationReport& r) { report = r; });
     dendron::synth::SynthesisPipeline pipeline(registry);
 
     dendron::synth::SynthesisRequest req;
@@ -827,17 +862,6 @@ int cmd_verify(int argc, char** argv) {
         out["diagnostics"] = diagnostics_to_json(synth_res.diagnostics);
         std::cout << out.dump(2) << "\n";
         return 2;
-    }
-
-    // Populate TelosVerificationReport for structured CLI output
-    telos::TelosVerificationReport report;
-    {
-        auto decoded = is_lite3 ? telos::decode_lite3(bytes)
-                                : telos::decode_telos_auto(req.payload_json);
-        if (decoded.ok) {
-            const auto ver = telos::TelosVerifier::verify(decoded.value, verify_opts);
-            report = ver.report;
-        }
     }
 
     if (out_path.has_value()) {
@@ -1313,32 +1337,32 @@ private:
     size_t len_ = 0;
 };
 
-void send_mcp_json(const OrderedJson& msg) {
-    std::string line = msg.dump();
+bool send_mcp_json(const OrderedJson& msg) {
+    std::string line = msg.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
     line.push_back('\n');
-    (void)write_all_fd(STDOUT_FILENO, line);
+    return write_all_fd(STDOUT_FILENO, line);
 }
 
-void send_rpc_result(const Json& id, OrderedJson result) {
+bool send_rpc_result(const Json& id, OrderedJson result) {
     OrderedJson resp = OrderedJson::object();
     resp["jsonrpc"] = "2.0";
     resp["id"] = OrderedJson::parse(id.dump());
     resp["result"] = std::move(result);
-    send_mcp_json(resp);
+    return send_mcp_json(resp);
 }
 
-void send_rpc_error(const Json& id, int code, const std::string& message) {
+bool send_rpc_error(const Json& id, int code, const std::string& message) {
     OrderedJson resp = OrderedJson::object();
     resp["jsonrpc"] = "2.0";
     resp["id"] = id.is_null() ? OrderedJson(nullptr) : OrderedJson::parse(id.dump());
     resp["error"] = OrderedJson{{"code", code}, {"message", message}};
-    send_mcp_json(resp);
+    return send_mcp_json(resp);
 }
 
 OrderedJson make_tool_result(const OrderedJson& payload, bool is_error) {
     OrderedJson content_item = OrderedJson::object();
     content_item["type"] = "text";
-    content_item["text"] = payload.dump();
+    content_item["text"] = payload.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 
     OrderedJson res = OrderedJson::object();
     res["content"] = OrderedJson::array({std::move(content_item)});
@@ -1637,8 +1661,12 @@ OrderedJson handle_tool_call(const std::string& name,
             verify_opts.strict_dead_code = args["strict_dead_code"].get<bool>();
         }
 
+        telos::TelosVerificationReport report;
         dendron::synth::SynthesisRegistry registry;
-        telos::register_telos_synth_profile(registry, verify_opts);
+        telos::register_telos_synth_profile(
+            registry,
+            verify_opts,
+            [&report](const telos::TelosVerificationReport& r) { report = r; });
         dendron::synth::SynthesisPipeline pipeline(registry);
 
         dendron::synth::SynthesisRequest req;
@@ -1654,11 +1682,6 @@ OrderedJson handle_tool_call(const std::string& name,
             out["ok"] = false;
             out["diagnostics"] = diagnostics_to_json(synth_res.diagnostics);
             return make_tool_result(out, false);
-        }
-
-        telos::TelosVerificationReport report;
-        if (auto dec = telos::decode_telos_auto(input); dec.ok) {
-            report = telos::TelosVerifier::verify(dec.value, verify_opts).report;
         }
 
         OrderedJson out = OrderedJson::object();
@@ -1700,10 +1723,16 @@ OrderedJson handle_tool_call(const std::string& name,
         }
 
         telos::TelosVerifyOptions verify_opts;
-        if (args.contains("strict_dead_branches") && args["strict_dead_branches"].is_boolean()) {
+        if (args.contains("strict_dead_branches")) {
+            if (!args["strict_dead_branches"].is_boolean()) {
+                return make_tool_error("'strict_dead_branches' must be a boolean");
+            }
             verify_opts.strict_dead_branches = args["strict_dead_branches"].get<bool>();
         }
-        if (args.contains("strict_dead_code") && args["strict_dead_code"].is_boolean()) {
+        if (args.contains("strict_dead_code")) {
+            if (!args["strict_dead_code"].is_boolean()) {
+                return make_tool_error("'strict_dead_code' must be a boolean");
+            }
             verify_opts.strict_dead_code = args["strict_dead_code"].get<bool>();
         }
 
@@ -2085,6 +2114,9 @@ int run_mcp_stdio(int argc, char** argv) {
         return 1;
     }
 
+    // Ignore SIGPIPE so closed client stdout breaks cleanly instead of terminating the process
+    std::signal(SIGPIPE, SIG_IGN);
+
     // Resolve sealer upfront: explicit invalid --key-file fails fast; missing key still allows
     // read-only tools while telos_verify fails closed.
     const SealerResolution sr = resolve_sealer(sealer_opts);
@@ -2106,7 +2138,10 @@ int run_mcp_stdio(int argc, char** argv) {
             return 1;
         }
         if (st == LineReadStatus::LineTooLong) {
-            send_rpc_error(Json(nullptr), -32600, "Invalid Request: line exceeds 1 MiB limit");
+            if (!send_rpc_error(Json(nullptr), -32600,
+                                "Invalid Request: line exceeds 1 MiB limit")) {
+                break;
+            }
             continue;
         }
 
@@ -2116,11 +2151,15 @@ int run_mcp_stdio(int argc, char** argv) {
 
         const Json req = Json::parse(line, nullptr, false);
         if (req.is_discarded()) {
-            send_rpc_error(Json(nullptr), -32700, "Parse error: invalid JSON");
+            if (!send_rpc_error(Json(nullptr), -32700, "Parse error: invalid JSON")) {
+                break;
+            }
             continue;
         }
         if (!req.is_object()) {
-            send_rpc_error(Json(nullptr), -32600, "Invalid Request: expected JSON object");
+            if (!send_rpc_error(Json(nullptr), -32600, "Invalid Request: expected JSON object")) {
+                break;
+            }
             continue;
         }
 
@@ -2130,11 +2169,10 @@ int run_mcp_stdio(int argc, char** argv) {
         if (!req.contains("jsonrpc") || !req["jsonrpc"].is_string() ||
             req["jsonrpc"].get<std::string>() != "2.0" || !req.contains("method") ||
             !req["method"].is_string()) {
-            if (has_id) {
-                send_rpc_error(id, -32600, "Invalid Request: missing jsonrpc '2.0' or method");
-            } else {
-                send_rpc_error(Json(nullptr), -32600,
-                               "Invalid Request: missing jsonrpc '2.0' or method");
+            const Json err_id = has_id ? id : Json(nullptr);
+            if (!send_rpc_error(err_id, -32600,
+                                "Invalid Request: missing jsonrpc '2.0' or method")) {
+                break;
             }
             continue;
         }
@@ -2147,89 +2185,84 @@ int run_mcp_stdio(int argc, char** argv) {
             continue;
         }
 
-        if (method == "initialize") {
-            OrderedJson result = OrderedJson::object();
-            result["protocolVersion"] = "2024-11-05";
-            result["capabilities"] = OrderedJson{
-                {"tools", OrderedJson::object()},
-                {"resources", OrderedJson::object()},
-            };
-            result["serverInfo"] = OrderedJson{
-                {"name", "telos"},
-                {"version", kTelosVersion},
-            };
-            send_rpc_result(id, std::move(result));
-            continue;
-        }
+        bool write_ok = true;
+        try {
+            if (method == "initialize") {
+                OrderedJson result = OrderedJson::object();
+                result["protocolVersion"] = "2024-11-05";
+                result["capabilities"] = OrderedJson{
+                    {"tools", OrderedJson::object()},
+                    {"resources", OrderedJson::object()},
+                };
+                result["serverInfo"] = OrderedJson{
+                    {"name", "telos"},
+                    {"version", kTelosVersion},
+                };
+                write_ok = send_rpc_result(id, std::move(result));
+            } else if (method == "ping") {
+                write_ok = send_rpc_result(id, OrderedJson::object());
+            } else if (method == "resources/list") {
+                write_ok = send_rpc_result(id, build_resources_list());
+            } else if (method == "resources/read") {
+                if (!params.is_object() || !params.contains("uri") || !params["uri"].is_string()) {
+                    write_ok = send_rpc_error(id, -32602, "Invalid params: 'uri' string is required");
+                } else {
+                    const std::string uri = params["uri"].get<std::string>();
+                    if (uri == "telos://schema") {
+                        OrderedJson res = OrderedJson::object();
+                        res["contents"] = OrderedJson::array({
+                            OrderedJson{
+                                {"uri", uri},
+                                {"mimeType", "application/schema+json"},
+                                {"text", telos::build_telos_json_schema()},
+                            },
+                        });
+                        write_ok = send_rpc_result(id, std::move(res));
+                    } else if (uri == "telos://sexpr-grammar") {
+                        OrderedJson res = OrderedJson::object();
+                        res["contents"] = OrderedJson::array({
+                            OrderedJson{
+                                {"uri", uri},
+                                {"mimeType", "text/plain"},
+                                {"text", telos::sexpr_grammar_spec()},
+                            },
+                        });
+                        write_ok = send_rpc_result(id, std::move(res));
+                    } else {
+                        write_ok = send_rpc_error(id, -32602, "Unknown resource URI: " + uri);
+                    }
+                }
+            } else if (method == "tools/list") {
+                write_ok = send_rpc_result(id, build_tools_list());
+            } else if (method == "tools/call") {
+                if (!params.is_object() || !params.contains("name") || !params["name"].is_string()) {
+                    write_ok =
+                        send_rpc_error(id, -32602, "Invalid params: tool 'name' string is required");
+                } else {
+                    const std::string tool_name = params["name"].get<std::string>();
+                    const Json tool_args =
+                        params.contains("arguments") ? params["arguments"] : Json::object();
 
-        if (method == "ping") {
-            send_rpc_result(id, OrderedJson::object());
-            continue;
-        }
-
-        if (method == "resources/list") {
-            send_rpc_result(id, build_resources_list());
-            continue;
-        }
-
-        if (method == "resources/read") {
-            if (!params.is_object() || !params.contains("uri") || !params["uri"].is_string()) {
-                send_rpc_error(id, -32602, "Invalid params: 'uri' string is required");
-                continue;
-            }
-            const std::string uri = params["uri"].get<std::string>();
-            if (uri == "telos://schema") {
-                OrderedJson res = OrderedJson::object();
-                res["contents"] = OrderedJson::array({
-                    OrderedJson{
-                        {"uri", uri},
-                        {"mimeType", "application/schema+json"},
-                        {"text", telos::build_telos_json_schema()},
-                    },
-                });
-                send_rpc_result(id, std::move(res));
-            } else if (uri == "telos://sexpr-grammar") {
-                OrderedJson res = OrderedJson::object();
-                res["contents"] = OrderedJson::array({
-                    OrderedJson{
-                        {"uri", uri},
-                        {"mimeType", "text/plain"},
-                        {"text", telos::sexpr_grammar_spec()},
-                    },
-                });
-                send_rpc_result(id, std::move(res));
+                    bool unknown_tool = false;
+                    OrderedJson tool_res = handle_tool_call(
+                        tool_name, tool_args, sr.sealer.get(), sr.error, unknown_tool);
+                    if (unknown_tool) {
+                        write_ok = send_rpc_error(id, -32602, "Unknown tool: " + tool_name);
+                    } else {
+                        write_ok = send_rpc_result(id, std::move(tool_res));
+                    }
+                }
             } else {
-                send_rpc_error(id, -32602, "Unknown resource URI: " + uri);
+                write_ok = send_rpc_error(id, -32601, "Method not found: " + method);
             }
-            continue;
+        } catch (const std::exception& ex) {
+            std::cerr << "MCP internal error handling '" << method << "': " << ex.what() << "\n";
+            write_ok = send_rpc_error(id, -32603, std::string("Internal error: ") + ex.what());
         }
 
-        if (method == "tools/list") {
-            send_rpc_result(id, build_tools_list());
-            continue;
+        if (!write_ok) {
+            break;
         }
-
-        if (method == "tools/call") {
-            if (!params.is_object() || !params.contains("name") || !params["name"].is_string()) {
-                send_rpc_error(id, -32602, "Invalid params: tool 'name' string is required");
-                continue;
-            }
-            const std::string tool_name = params["name"].get<std::string>();
-            const Json tool_args =
-                params.contains("arguments") ? params["arguments"] : Json::object();
-
-            bool unknown_tool = false;
-            OrderedJson tool_res =
-                handle_tool_call(tool_name, tool_args, sr.sealer.get(), sr.error, unknown_tool);
-            if (unknown_tool) {
-                send_rpc_error(id, -32602, "Unknown tool: " + tool_name);
-            } else {
-                send_rpc_result(id, std::move(tool_res));
-            }
-            continue;
-        }
-
-        send_rpc_error(id, -32601, "Method not found: " + method);
     }
 
     return 0;
