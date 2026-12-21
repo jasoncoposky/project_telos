@@ -594,7 +594,7 @@ private:
                                 "TypeMismatch",
                                 path + ".value",
                                 "Void function '" + fn.name + "' must not return a value",
-                                "void",
+                                "no return value",
                                 val_ty.has_value() ? std::string(type_to_string(*val_ty))
                                                    : std::string("expression")));
                         }

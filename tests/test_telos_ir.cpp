@@ -1089,21 +1089,36 @@ void test_typecheck_transitive_effect_violation() {
     helper.id = "fn:helper";
     helper.name = "helper";
     helper.ret_type = TelosType{TypeKind::Void};
-    helper.effects = EffectBits::Io;
+    helper.effects = EffectBits::Ffi | EffectBits::Io;
+    helper.body.push_back(Stmt::ExprStmt{
+        Expr::make_call("extern:puts", {Expr::make_str_z("hello from helper")}),
+    });
     helper.body.push_back(Stmt::Return{std::nullopt});
     mod.functions.push_back(std::move(helper));
 
     TelosTypeChecker tc;
-    const auto res = tc.check(mod);
-    CHECK(!res.ok);
-    CHECK(res.diagnostics.size() == 1);
-    CHECK(res.diagnostics[0].stage == SynthStage::Validate);
-    CHECK(res.diagnostics[0].code == "EffectViolation");
-    CHECK(res.diagnostics[0].json_path == "$.functions[0].body[0].expr");
-    CHECK(res.diagnostics[0].actual == "io");
 
-    // Adding EffectBits::Io to caller allows calling helper
+    // 1. Pure caller calling helper (ffi | io) fails reporting missing "ffi, io"
+    const auto res_pure = tc.check(mod);
+    CHECK(!res_pure.ok);
+    CHECK(res_pure.diagnostics.size() == 1);
+    CHECK(res_pure.diagnostics[0].stage == SynthStage::Validate);
+    CHECK(res_pure.diagnostics[0].code == "EffectViolation");
+    CHECK(res_pure.diagnostics[0].json_path == "$.functions[0].body[0].expr");
+    CHECK(res_pure.diagnostics[0].actual == "ffi, io");
+
+    // 2. Partial EffectBits::Io caller fails reporting missing "ffi"
     mod.functions[0].effects = EffectBits::Io;
+    const auto res_partial = tc.check(mod);
+    CHECK(!res_partial.ok);
+    CHECK(res_partial.diagnostics.size() == 1);
+    CHECK(res_partial.diagnostics[0].stage == SynthStage::Validate);
+    CHECK(res_partial.diagnostics[0].code == "EffectViolation");
+    CHECK(res_partial.diagnostics[0].json_path == "$.functions[0].body[0].expr");
+    CHECK(res_partial.diagnostics[0].actual == "ffi");
+
+    // 3. Caller declaring EffectBits::Ffi | EffectBits::Io passes
+    mod.functions[0].effects = EffectBits::Ffi | EffectBits::Io;
     const auto ok_res = tc.check(mod);
     CHECK(ok_res.ok);
     CHECK(ok_res.diagnostics.empty());
