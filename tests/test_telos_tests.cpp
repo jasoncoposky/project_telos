@@ -883,6 +883,395 @@ void test_while_aot_c_abi_parity_with_clang() {
     CHECK(run_telos.stdout_data == run_clang.stdout_data);
 }
 
+// ============================================================================
+// Test 5: Expanded Edge Cases (U8, While+If, Internal Fn, INT64_MIN, >64 Paths, Safe Div)
+// ============================================================================
+
+void test_expanded_edge_cases() {
+    using namespace telos;
+
+    // 5a. End-to-end U8 function (verify -> synthesize -> patch -> run_tests_jit)
+    //     + out-of-range U8 test literal rejection (256, -1, Unary::Neg)
+    {
+        FuncDecl fn;
+        fn.id = "fn:pick_u8";
+        fn.name = "pick_u8";
+        fn.export_c = true;
+        fn.params = {
+            ParamDecl{"take_a", TelosType{TypeKind::Bool}},
+            ParamDecl{"a", TelosType{TypeKind::U8}},
+            ParamDecl{"b", TelosType{TypeKind::U8}},
+        };
+        fn.ret_type = TelosType{TypeKind::U8};
+
+        Stmt::If if_s;
+        if_s.cond = Expr::make_var("take_a");
+        if_s.then_body.push_back(Stmt::Return{Expr::make_var("a")});
+        if_s.else_body.push_back(Stmt::Return{Expr::make_var("b")});
+        fn.body.push_back(std::move(if_s));
+
+        const TelosModule base = make_mod_with_fn(std::move(fn));
+        const TelosVerifyOutcome ver = TelosVerifier::verify(base);
+        CHECK(ver.ok && ver.verified.has_value());
+        if (ver.verified.has_value()) {
+            const TestSynthesisResult synth = TelosLlvmBackend::synthesize_tests_jit(*ver.verified);
+            CHECK(synth.ok);
+            CHECK(synth.synthesized_tests.size() == 2);
+            CHECK(std::fabs(synth.after_coverage.coverage_pct - 100.0) < 1e-9);
+
+            TelosPatch patch;
+            patch.upsert_tests = synth.synthesized_tests;
+            TelosVerifyOptions strict_opts;
+            strict_opts.require_path_complete_tests = true;
+            const PatchOutcome patched = TelosVerifier::apply_and_verify_patch(base, patch, strict_opts);
+            CHECK(patched.ok && patched.verified.has_value());
+            if (patched.verified.has_value()) {
+                const TestSuiteRunResult run = TelosLlvmBackend::run_tests_jit(*patched.verified);
+                CHECK(run.ok);
+                CHECK(run.passed_tests == 2);
+                CHECK(run.failed_tests == 0);
+            }
+        }
+
+        // Out-of-range U8 test literals must be rejected by typecheck
+        {
+            TelosModule bad = base;
+            bad.tests.push_back(TestDecl{
+                "test:u8_too_high",
+                "fn:pick_u8",
+                {Expr::make_bool(true), Expr::make_i32(256), Expr::make_i32(0)},
+                Expr::make_i32(0),
+                false,
+            });
+            const TelosVerifyOutcome bad_ver = TelosVerifier::verify(bad);
+            CHECK(!bad_ver.ok);
+            CHECK(find_diag(bad_ver.diagnostics, "OutOfRange") != nullptr);
+        }
+        {
+            TelosModule bad = base;
+            bad.tests.push_back(TestDecl{
+                "test:u8_neg",
+                "fn:pick_u8",
+                {Expr::make_bool(true), Expr::make_i32(-1), Expr::make_i32(0)},
+                Expr::make_i32(0),
+                false,
+            });
+            const TelosVerifyOutcome bad_ver = TelosVerifier::verify(bad);
+            CHECK(!bad_ver.ok);
+            CHECK(find_diag(bad_ver.diagnostics, "OutOfRange") != nullptr);
+        }
+        {
+            TelosModule bad = base;
+            bad.tests.push_back(TestDecl{
+                "test:u8_unary_neg",
+                "fn:pick_u8",
+                {Expr::make_bool(true), Expr::make_unary(UnaryOp::Neg, Expr::make_i32(1)), Expr::make_i32(0)},
+                Expr::make_i32(0),
+                false,
+            });
+            const TelosVerifyOutcome bad_ver = TelosVerifier::verify(bad);
+            CHECK(!bad_ver.ok);
+            CHECK(find_diag(bad_ver.diagnostics, "TypeMismatch") != nullptr);
+        }
+        {
+            TelosModule bad = base;
+            bad.tests.push_back(TestDecl{
+                "test:u8_ret_too_high",
+                "fn:pick_u8",
+                {Expr::make_bool(true), Expr::make_i32(10), Expr::make_i32(20)},
+                Expr::make_i32(256),
+                false,
+            });
+            const TelosVerifyOutcome bad_ver = TelosVerifier::verify(bad);
+            CHECK(!bad_ver.ok);
+            CHECK(find_diag(bad_ver.diagnostics, "OutOfRange") != nullptr);
+        }
+    }
+
+    // 5b. While-followed-by-If exercising post-loop invariant summary & downstream branch synthesis
+    {
+        FuncDecl fn;
+        fn.id = "fn:count_classify";
+        fn.name = "count_classify";
+        fn.export_c = true;
+        fn.params = {ParamDecl{"n", TelosType{TypeKind::I32}}};
+        fn.ret_type = TelosType{TypeKind::I32};
+
+        fn.requires_exprs.push_back(Expr::make_binary(
+            BinaryOp::And,
+            Expr::make_binary(BinaryOp::Lte, Expr::make_i32(0), Expr::make_var("n")),
+            Expr::make_binary(BinaryOp::Lte, Expr::make_var("n"), Expr::make_i32(20))));
+        fn.ensures_exprs.push_back(Expr::make_binary(
+            BinaryOp::And,
+            Expr::make_binary(BinaryOp::Gte, Expr::make_var("result"), Expr::make_i32(1)),
+            Expr::make_binary(BinaryOp::Lte, Expr::make_var("result"), Expr::make_i32(2))));
+
+        fn.body.push_back(Stmt::Let{"i", TelosType{TypeKind::I32}, Expr::make_i32(0)});
+        fn.body.push_back(Stmt::make_while(
+            Expr::make_binary(BinaryOp::Lt, Expr::make_var("i"), Expr::make_var("n")),
+            {Expr::make_binary(
+                BinaryOp::And,
+                Expr::make_binary(BinaryOp::Lte, Expr::make_i32(0), Expr::make_var("i")),
+                Expr::make_binary(BinaryOp::Lte, Expr::make_var("i"), Expr::make_var("n")))},
+            Expr::make_binary(BinaryOp::Sub, Expr::make_var("n"), Expr::make_var("i")),
+            {Stmt::Assign{"i", Expr::make_binary(BinaryOp::Add, Expr::make_var("i"), Expr::make_i32(1))}}));
+
+        Stmt::If post_if;
+        post_if.cond = Expr::make_binary(BinaryOp::Gt, Expr::make_var("i"), Expr::make_i32(5));
+        post_if.then_body.push_back(Stmt::Return{Expr::make_i32(2)});
+        post_if.else_body.push_back(Stmt::Return{Expr::make_i32(1)});
+        fn.body.push_back(std::move(post_if));
+
+        const TelosModule base = make_mod_with_fn(std::move(fn));
+        const TelosVerifyOutcome ver = TelosVerifier::verify(base);
+        CHECK(ver.ok && ver.verified.has_value());
+        if (ver.verified.has_value()) {
+            const TestSynthesisResult synth = TelosLlvmBackend::synthesize_tests_jit(*ver.verified);
+            CHECK(synth.ok);
+            // 3 feasible paths: L0F (n==0), L1T (n>5 -> ret 2), L1F (1<=n<=5 -> ret 1)
+            CHECK(synth.synthesized_tests.size() == 3);
+            CHECK(std::fabs(synth.after_coverage.coverage_pct - 100.0) < 1e-9);
+
+            bool saw_ret_1 = false;
+            bool saw_ret_2 = false;
+            for (const auto& t : synth.synthesized_tests) {
+                if (t.expected_ret == Expr::make_i32(1)) {
+                    saw_ret_1 = true;
+                } else if (t.expected_ret == Expr::make_i32(2)) {
+                    saw_ret_2 = true;
+                }
+            }
+            CHECK(saw_ret_1 && saw_ret_2);
+
+            TelosPatch patch;
+            patch.upsert_tests = synth.synthesized_tests;
+            TelosVerifyOptions strict_opts;
+            strict_opts.require_path_complete_tests = true;
+            const PatchOutcome patched = TelosVerifier::apply_and_verify_patch(base, patch, strict_opts);
+            CHECK(patched.ok && patched.verified.has_value());
+            if (patched.verified.has_value()) {
+                const TestSuiteRunResult run = TelosLlvmBackend::run_tests_jit(*patched.verified);
+                CHECK(run.ok);
+                CHECK(run.passed_tests == 3);
+                CHECK(run.failed_tests == 0);
+            }
+        }
+    }
+
+    // 5c. Internal (export_c = false) function tested directly via run_tests_jit
+    {
+        TelosModule mod;
+        mod.ir_version = 2;
+        mod.module_name = "internal_fn_test_mod";
+
+        FuncDecl helper;
+        helper.id = "fn:internal_double";
+        helper.name = "internal_double";
+        helper.export_c = false;
+        helper.params = {ParamDecl{"x", TelosType{TypeKind::I32}}};
+        helper.ret_type = TelosType{TypeKind::I32};
+        helper.requires_exprs.push_back(Expr::make_binary(
+            BinaryOp::And,
+            Expr::make_binary(BinaryOp::Gte, Expr::make_var("x"), Expr::make_i32(-1000)),
+            Expr::make_binary(BinaryOp::Lte, Expr::make_var("x"), Expr::make_i32(1000))));
+        helper.ensures_exprs.push_back(Expr::make_binary(
+            BinaryOp::Eq,
+            Expr::make_var("result"),
+            Expr::make_binary(BinaryOp::Add, Expr::make_var("x"), Expr::make_var("x"))));
+        helper.body.push_back(Stmt::Return{
+            Expr::make_binary(BinaryOp::Add, Expr::make_var("x"), Expr::make_var("x"))});
+        mod.functions.push_back(std::move(helper));
+
+        FuncDecl wrapper;
+        wrapper.id = "fn:exported_wrap";
+        wrapper.name = "exported_wrap";
+        wrapper.export_c = true;
+        wrapper.params = {ParamDecl{"x", TelosType{TypeKind::I32}}};
+        wrapper.ret_type = TelosType{TypeKind::I32};
+        wrapper.requires_exprs.push_back(Expr::make_binary(
+            BinaryOp::And,
+            Expr::make_binary(BinaryOp::Gte, Expr::make_var("x"), Expr::make_i32(-1000)),
+            Expr::make_binary(BinaryOp::Lte, Expr::make_var("x"), Expr::make_i32(1000))));
+        wrapper.body.push_back(Stmt::Return{
+            Expr::make_call("fn:internal_double", {Expr::make_var("x")})});
+        mod.functions.push_back(std::move(wrapper));
+
+        mod.tests.push_back(TestDecl{
+            "test:internal_21",
+            "fn:internal_double",
+            {Expr::make_i32(21)},
+            Expr::make_i32(42),
+            false,
+        });
+
+        const TelosVerifyOutcome ver = TelosVerifier::verify(mod);
+        CHECK(ver.ok && ver.verified.has_value());
+        if (ver.verified.has_value()) {
+            const TestSuiteRunResult run = TelosLlvmBackend::run_tests_jit(*ver.verified);
+            CHECK(run.ok);
+            CHECK(run.passed_tests == 1);
+            CHECK(run.failed_tests == 0);
+        }
+    }
+
+    // 5d. INT64_MIN unary negation literal + direct check_ensures_for_concrete_io checks
+    {
+        FuncDecl id64;
+        id64.id = "fn:id_i64";
+        id64.name = "id_i64";
+        id64.export_c = true;
+        id64.params = {ParamDecl{"x", TelosType{TypeKind::I64}}};
+        id64.ret_type = TelosType{TypeKind::I64};
+        id64.body.push_back(Stmt::Return{Expr::make_var("x")});
+
+        TelosModule mod = make_mod_with_fn(std::move(id64));
+        const int64_t i64_min = std::numeric_limits<int64_t>::min();
+        mod.tests.push_back(TestDecl{
+            "test:neg_i64_min",
+            "fn:id_i64",
+            {Expr::make_unary(UnaryOp::Neg, Expr::make_i64(i64_min))},
+            Expr::make_i64(i64_min),
+            false,
+        });
+
+        const TelosVerifyOutcome ver = TelosVerifier::verify(mod);
+        CHECK(ver.ok && ver.verified.has_value());
+        if (ver.verified.has_value()) {
+            const TestSuiteRunResult run = TelosLlvmBackend::run_tests_jit(*ver.verified);
+            CHECK(run.ok);
+            CHECK(run.passed_tests == 1);
+            CHECK(run.failed_tests == 0);
+        }
+
+        const TelosModule clamp_mod = make_mod_with_fn(make_clamp_fn());
+        CHECK(TelosTestEngine::check_ensures_for_concrete_io(
+            clamp_mod,
+            "fn:clamp",
+            {Expr::make_i32(5), Expr::make_i32(0), Expr::make_i32(10)},
+            Expr::make_i32(5)));
+        CHECK(!TelosTestEngine::check_ensures_for_concrete_io(
+            clamp_mod,
+            "fn:clamp",
+            {Expr::make_i32(5), Expr::make_i32(0), Expr::make_i32(10)},
+            Expr::make_i32(99)));
+        CHECK(!TelosTestEngine::check_ensures_for_concrete_io(
+            clamp_mod,
+            "fn:clamp",
+            {Expr::make_i32(5), Expr::make_i32(0), Expr::make_i32(10)},
+            std::nullopt));
+        CHECK(!TelosTestEngine::check_ensures_for_concrete_io(
+            clamp_mod,
+            "fn:does_not_exist",
+            {Expr::make_i32(5)},
+            Expr::make_i32(5)));
+    }
+
+    // 5e. >64-path function (7 sequential independent ifs = 128 paths) respects kMaxSynthPathsPerFn
+    {
+        FuncDecl fn;
+        fn.id = "fn:seven_ifs";
+        fn.name = "seven_ifs";
+        fn.export_c = true;
+        fn.ret_type = TelosType{TypeKind::I32};
+        for (int k = 0; k < 7; ++k) {
+            fn.params.push_back(ParamDecl{"b" + std::to_string(k), TelosType{TypeKind::Bool}});
+        }
+        fn.body.push_back(Stmt::Let{"acc", TelosType{TypeKind::I32}, Expr::make_i32(0)});
+        for (int k = 0; k < 7; ++k) {
+            Stmt::If if_k;
+            if_k.cond = Expr::make_var("b" + std::to_string(k));
+            if_k.then_body.push_back(Stmt::Assign{
+                "acc",
+                Expr::make_binary(BinaryOp::Add, Expr::make_var("acc"), Expr::make_i32(1 << k)),
+            });
+            fn.body.push_back(std::move(if_k));
+        }
+        fn.body.push_back(Stmt::Return{Expr::make_var("acc")});
+
+        const TelosModule base = make_mod_with_fn(std::move(fn));
+        const TestAuditResult audit =
+            TelosTestEngine::audit_and_measure_coverage(base, /*require_path_complete=*/false);
+        CHECK(audit.coverage.total_feasible_paths == kMaxSynthPathsPerFn);
+        CHECK(audit.coverage.total_feasible_paths <= 64);
+
+        const TelosVerifyOutcome ver = TelosVerifier::verify(base);
+        CHECK(ver.ok && ver.verified.has_value());
+        if (ver.verified.has_value()) {
+            const TestSynthesisResult synth = TelosLlvmBackend::synthesize_tests_jit(*ver.verified);
+            CHECK(synth.ok);
+            CHECK(synth.synthesized_tests.size() == kMaxSynthPathsPerFn);
+            CHECK(std::fabs(synth.after_coverage.coverage_pct - 100.0) < 1e-9);
+        }
+    }
+
+    // 5f. Guarded & short-circuit Div synthesis never triggers SIGFPE (b != 0 && !(a==INT_MIN && b==-1))
+    {
+        TelosModule mod;
+        mod.ir_version = 2;
+        mod.module_name = "safe_div_synth_mod";
+
+        // Uncontracted guarded-zero div where a == INT32_MIN is forced on the then branch:
+        // Without bvsdiv_no_overflow(a, b) in test_engine, Z3 could pick b == -1 and SIGFPE!
+        FuncDecl min_div;
+        min_div.id = "fn:min_div";
+        min_div.name = "min_div";
+        min_div.export_c = true;
+        min_div.params = {ParamDecl{"b", TelosType{TypeKind::I32}}};
+        min_div.ret_type = TelosType{TypeKind::I32};
+        Stmt::If if_nz;
+        if_nz.cond = Expr::make_binary(BinaryOp::Neq, Expr::make_var("b"), Expr::make_i32(0));
+        if_nz.then_body.push_back(Stmt::Return{Expr::make_binary(
+            BinaryOp::Div,
+            Expr::make_i32(std::numeric_limits<int32_t>::min()),
+            Expr::make_var("b"))});
+        if_nz.else_body.push_back(Stmt::Return{Expr::make_i32(0)});
+        min_div.body.push_back(std::move(if_nz));
+        mod.functions.push_back(std::move(min_div));
+
+        // Short-circuit guarded div: (b != 0) && (100 / b > 5)
+        FuncDecl sc_div;
+        sc_div.id = "fn:short_circuit_div";
+        sc_div.name = "short_circuit_div";
+        sc_div.export_c = true;
+        sc_div.params = {ParamDecl{"b", TelosType{TypeKind::I32}}};
+        sc_div.ret_type = TelosType{TypeKind::I32};
+        Stmt::If if_sc;
+        if_sc.cond = Expr::make_binary(
+            BinaryOp::And,
+            Expr::make_binary(BinaryOp::Neq, Expr::make_var("b"), Expr::make_i32(0)),
+            Expr::make_binary(
+                BinaryOp::Gt,
+                Expr::make_binary(BinaryOp::Div, Expr::make_i32(100), Expr::make_var("b")),
+                Expr::make_i32(5)));
+        if_sc.then_body.push_back(Stmt::Return{Expr::make_i32(1)});
+        if_sc.else_body.push_back(Stmt::Return{Expr::make_i32(0)});
+        sc_div.body.push_back(std::move(if_sc));
+        mod.functions.push_back(std::move(sc_div));
+
+        const TelosVerifyOutcome ver = TelosVerifier::verify(mod);
+        CHECK(ver.ok && ver.verified.has_value());
+        if (ver.verified.has_value()) {
+            const TestSynthesisResult synth = TelosLlvmBackend::synthesize_tests_jit(*ver.verified);
+            CHECK(synth.ok);
+            CHECK(synth.synthesized_tests.size() == 4);
+            CHECK(std::fabs(synth.after_coverage.coverage_pct - 100.0) < 1e-9);
+
+            TelosPatch patch;
+            patch.upsert_tests = synth.synthesized_tests;
+            TelosVerifyOptions strict_opts;
+            strict_opts.require_path_complete_tests = true;
+            const PatchOutcome patched = TelosVerifier::apply_and_verify_patch(mod, patch, strict_opts);
+            CHECK(patched.ok && patched.verified.has_value());
+            if (patched.verified.has_value()) {
+                const TestSuiteRunResult run = TelosLlvmBackend::run_tests_jit(*patched.verified);
+                CHECK(run.ok);
+                CHECK(run.passed_tests == 4);
+                CHECK(run.failed_tests == 0);
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -890,6 +1279,7 @@ int main() {
     test_path_completeness_and_synthesis_clamp();
     test_while_llvm_jit_and_synthesis_sum_to();
     test_while_aot_c_abi_parity_with_clang();
+    test_expanded_edge_cases();
 
     std::cout << "test_telos_tests: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

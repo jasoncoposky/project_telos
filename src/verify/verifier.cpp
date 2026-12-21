@@ -505,8 +505,10 @@ TelosVerifyOutcome TelosVerifier::verify(const TelosModule& mod, TelosVerifyOpti
 
     // Stage 4c: Test-to-Contract Soundness (T |= S) & Path-Completeness Gate
     if (opts.verify_contracts && (!mod.tests.empty() || opts.require_path_complete_tests)) {
+        const auto t0 = std::chrono::steady_clock::now();
         TestAuditResult test_audit = TelosTestEngine::audit_and_measure_coverage(
             mod, opts.require_path_complete_tests, opts.smt_timeout_ms);
+        const uint64_t elapsed = elapsed_ms_since(t0);
         outcome.report.tests_audited = test_audit.tests_audited;
         outcome.report.feasible_paths = test_audit.coverage.total_feasible_paths;
         outcome.report.covered_paths = test_audit.coverage.covered_paths;
@@ -523,7 +525,7 @@ TelosVerifyOutcome TelosVerifier::verify(const TelosModule& mod, TelosVerifyOpti
                 chk.status = ProofCheckStatus::Counterexample;
                 test_saw_cex = true;
             }
-            chk.elapsed_ms = 0;
+            chk.elapsed_ms = elapsed;
             chk.detail = diag.message;
             chk.witness_json = diag.witness_json;
             cert.checks.push_back(std::move(chk));
@@ -534,7 +536,7 @@ TelosVerifyOutcome TelosVerifier::verify(const TelosModule& mod, TelosVerifyOpti
             ProofCheckResult chk;
             chk.name = "test_soundness_and_coverage";
             chk.status = ProofCheckStatus::Proven;
-            chk.elapsed_ms = 0;
+            chk.elapsed_ms = elapsed;
             chk.detail = "Audited " + std::to_string(test_audit.tests_audited) +
                          " test(s); path coverage " +
                          std::to_string(test_audit.coverage.covered_paths) + "/" +

@@ -574,6 +574,46 @@ private:
                     std::to_string(test.args.size())));
             }
 
+            auto check_test_literal_type = [&](const Expr& lit_expr,
+                                               TelosType expected_type,
+                                               const std::string& lit_path,
+                                               const std::string& mismatch_msg) {
+                if (expected_type.kind == TypeKind::U8) {
+                    if (const auto* lit_i32 = std::get_if<Expr::LitI32>(&lit_expr.node)) {
+                        if (lit_i32->value < 0 || lit_i32->value > 255) {
+                            diags_.push_back(make_diag(
+                                ErrorCode::DomainValidationFailed,
+                                "OutOfRange",
+                                lit_path,
+                                mismatch_msg + " (u8 literal must be in range [0, 255])",
+                                "u8 literal in [0, 255]",
+                                std::to_string(lit_i32->value)));
+                        }
+                        return;
+                    }
+                    const auto actual_ty = check_expr(lit_expr, lit_path, 1, EffectBits::Pure);
+                    diags_.push_back(make_diag(
+                        ErrorCode::TypeMismatch,
+                        "TypeMismatch",
+                        lit_path,
+                        mismatch_msg,
+                        "u8",
+                        actual_ty.has_value() ? std::string(type_to_string(*actual_ty))
+                                              : std::string("expression")));
+                    return;
+                }
+                const auto actual_ty = check_expr(lit_expr, lit_path, 1, EffectBits::Pure);
+                if (actual_ty.has_value() && *actual_ty != expected_type) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::TypeMismatch,
+                        "TypeMismatch",
+                        lit_path,
+                        mismatch_msg,
+                        std::string(type_to_string(expected_type)),
+                        std::string(type_to_string(*actual_ty))));
+                }
+            };
+
             for (size_t k = 0; k < test.args.size(); ++k) {
                 const std::string arg_path = t_path + ".args[" + std::to_string(k) + "]";
                 if (!is_test_literal(test.args[k])) {
@@ -586,18 +626,15 @@ private:
                         "literal (bool, i32, i64, str_z, or negated int literal)"));
                     continue;
                 }
-                const auto arg_ty = check_expr(test.args[k], arg_path, 1, EffectBits::Pure);
-                if (k < target.params.size() && arg_ty.has_value() &&
-                    is_valid_value_type(target.params[k].type) &&
-                    *arg_ty != target.params[k].type) {
-                    diags_.push_back(make_diag(
-                        ErrorCode::TypeMismatch,
-                        "TypeMismatch",
+                if (k < target.params.size() && is_valid_value_type(target.params[k].type)) {
+                    check_test_literal_type(
+                        test.args[k],
+                        target.params[k].type,
                         arg_path,
                         "Test argument " + std::to_string(k) + " ('" + target.params[k].name +
-                            "') does not match parameter type",
-                        std::string(type_to_string(target.params[k].type)),
-                        std::string(type_to_string(*arg_ty))));
+                            "') does not match parameter type");
+                } else {
+                    (void)check_expr(test.args[k], arg_path, 1, EffectBits::Pure);
                 }
             }
 
@@ -638,18 +675,12 @@ private:
                         "Test expected_ret in test '" + test.id + "' must be a literal expression",
                         "literal (bool, i32, i64, str_z, or negated int literal)"));
                 } else {
-                    const auto ret_ty =
-                        check_expr(*test.expected_ret, t_path + ".expected_ret", 1, EffectBits::Pure);
-                    if (ret_ty.has_value() && *ret_ty != target.ret_type) {
-                        diags_.push_back(make_diag(
-                            ErrorCode::TypeMismatch,
-                            "TypeMismatch",
-                            t_path + ".expected_ret",
-                            "Test expected_ret type does not match function '" + target.name +
-                                "' return type",
-                            std::string(type_to_string(target.ret_type)),
-                            std::string(type_to_string(*ret_ty))));
-                    }
+                    check_test_literal_type(
+                        *test.expected_ret,
+                        target.ret_type,
+                        t_path + ".expected_ret",
+                        "Test expected_ret type does not match function '" + target.name +
+                            "' return type");
                 }
             }
         }

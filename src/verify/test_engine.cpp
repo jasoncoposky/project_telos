@@ -255,7 +255,10 @@ public:
                 return SymVal{expected_type, ctx_.bv_val(bits, 32)};
             }
             if (expected_type.kind == TypeKind::U8) {
-                const uint32_t bits = static_cast<uint32_t>(lit_i32->value) & 0xFFu;
+                if (lit_i32->value < 0 || lit_i32->value > 255) {
+                    return std::nullopt;
+                }
+                const uint32_t bits = static_cast<uint32_t>(lit_i32->value);
                 return SymVal{expected_type, ctx_.bv_val(bits, 8)};
             }
             return std::nullopt;
@@ -376,12 +379,22 @@ public:
                             return SymVal{lhs.type, a - b};
                         case BinaryOp::Mul:
                             return SymVal{lhs.type, a * b};
-                        case BinaryOp::Div:
+                        case BinaryOp::Div: {
+                            const unsigned width =
+                                (lhs.type.kind == TypeKind::I64)
+                                    ? 64u
+                                    : ((lhs.type.kind == TypeKind::U8) ? 8u : 32u);
+                            const z3::expr zero = ctx_.bv_val(0, width);
+                            extra_pc = extra_pc && (b != zero);
+                            if (!is_unsigned) {
+                                extra_pc = extra_pc && z3::bvsdiv_no_overflow(a, b);
+                            }
                             if (is_unsigned) {
                                 return SymVal{lhs.type,
                                               z3::expr(ctx_, Z3_mk_bvudiv(ctx_, a, b))};
                             }
                             return SymVal{lhs.type, z3::expr(ctx_, Z3_mk_bvsdiv(ctx_, a, b))};
+                        }
                         case BinaryOp::Eq:
                             return SymVal{TelosType{TypeKind::Bool}, a == b};
                         case BinaryOp::Neq:
@@ -527,32 +540,45 @@ void audit_tests_against_contracts(
         if (!target_fn.requires_exprs.empty()) {
             z3::expr extra_pc = z3ctx.ctx().bool_val(true);
             z3::expr req_conj = z3ctx.ctx().bool_val(true);
+            bool req_eval_ok = true;
             for (const auto& req_e : target_fn.requires_exprs) {
                 const SymVal rv = z3ctx.eval_expr(req_e, concrete_env, extra_pc);
-                if (rv.expr.has_value()) {
-                    req_conj = req_conj && *rv.expr;
+                if (!rv.expr.has_value()) {
+                    req_eval_ok = false;
+                    requires_ok = false;
+                    out.diagnostics.push_back(make_test_diag(
+                        "TestContractEvalError",
+                        t_path,
+                        "Failed to evaluate precondition expression while auditing test '" +
+                            test.id + "' for function '" + target_fn.name + "'",
+                        "evaluable boolean precondition expression",
+                        test.id));
+                    break;
                 }
+                req_conj = req_conj && *rv.expr;
             }
 
-            const z3::check_result cr = z3ctx.check_sat(extra_pc && req_conj);
-            if (cr == z3::unsat) {
-                requires_ok = false;
-                out.diagnostics.push_back(make_test_diag(
-                    "TestViolatesPrecondition",
-                    t_path,
-                    "Test '" + test.id + "' arguments violate precondition(s) of function '" +
-                        target_fn.name + "' (" + target_fn.id + ")",
-                    "arguments satisfy all requires preconditions",
-                    test.id));
-            } else if (cr == z3::unknown) {
-                requires_ok = false;
-                out.diagnostics.push_back(make_test_diag(
-                    "ProofTimeout",
-                    t_path,
-                    "Z3 solver returned unknown while checking preconditions for test '" +
-                        test.id + "'",
-                    "decidable test precondition check",
-                    "unknown"));
+            if (req_eval_ok) {
+                const z3::check_result cr = z3ctx.check_sat(extra_pc && req_conj);
+                if (cr == z3::unsat) {
+                    requires_ok = false;
+                    out.diagnostics.push_back(make_test_diag(
+                        "TestViolatesPrecondition",
+                        t_path,
+                        "Test '" + test.id + "' arguments violate precondition(s) of function '" +
+                            target_fn.name + "' (" + target_fn.id + ")",
+                        "arguments satisfy all requires preconditions",
+                        test.id));
+                } else if (cr == z3::unknown) {
+                    requires_ok = false;
+                    out.diagnostics.push_back(make_test_diag(
+                        "ProofTimeout",
+                        t_path,
+                        "Z3 solver returned unknown while checking preconditions for test '" +
+                            test.id + "'",
+                        "decidable test precondition check",
+                        "unknown"));
+                }
             }
         }
 
@@ -575,31 +601,43 @@ void audit_tests_against_contracts(
             if (ret_ok) {
                 z3::expr extra_pc = z3ctx.ctx().bool_val(true);
                 z3::expr ens_conj = z3ctx.ctx().bool_val(true);
+                bool ens_eval_ok = true;
                 for (const auto& ens_e : target_fn.ensures_exprs) {
                     const SymVal ev = z3ctx.eval_expr(ens_e, ens_env, extra_pc);
-                    if (ev.expr.has_value()) {
-                        ens_conj = ens_conj && *ev.expr;
+                    if (!ev.expr.has_value()) {
+                        ens_eval_ok = false;
+                        out.diagnostics.push_back(make_test_diag(
+                            "TestContractEvalError",
+                            t_path,
+                            "Failed to evaluate postcondition expression while auditing test '" +
+                                test.id + "' for function '" + target_fn.name + "'",
+                            "evaluable boolean postcondition expression",
+                            test.id));
+                        break;
                     }
+                    ens_conj = ens_conj && *ev.expr;
                 }
 
-                const z3::check_result cr = z3ctx.check_sat(extra_pc && ens_conj);
-                if (cr == z3::unsat) {
-                    out.diagnostics.push_back(make_test_diag(
-                        "TestContradictsPostcondition",
-                        t_path,
-                        "Test '" + test.id +
-                            "' expected return value contradicts postcondition(s) of function '" +
-                            target_fn.name + "' (" + target_fn.id + ")",
-                        "expected_ret satisfies all ensures postconditions",
-                        test.id));
-                } else if (cr == z3::unknown) {
-                    out.diagnostics.push_back(make_test_diag(
-                        "ProofTimeout",
-                        t_path,
-                        "Z3 solver returned unknown while checking postconditions for test '" +
-                            test.id + "'",
-                        "decidable test postcondition check",
-                        "unknown"));
+                if (ens_eval_ok) {
+                    const z3::check_result cr = z3ctx.check_sat(extra_pc && ens_conj);
+                    if (cr == z3::unsat) {
+                        out.diagnostics.push_back(make_test_diag(
+                            "TestContradictsPostcondition",
+                            t_path,
+                            "Test '" + test.id +
+                                "' expected return value contradicts postcondition(s) of function '" +
+                                target_fn.name + "' (" + target_fn.id + ")",
+                            "expected_ret satisfies all ensures postconditions",
+                            test.id));
+                    } else if (cr == z3::unknown) {
+                        out.diagnostics.push_back(make_test_diag(
+                            "ProofTimeout",
+                            t_path,
+                            "Z3 solver returned unknown while checking postconditions for test '" +
+                                test.id + "'",
+                            "decidable test postcondition check",
+                            "unknown"));
+                    }
                 }
             }
         }
@@ -730,15 +768,21 @@ private:
         rec.witness_args.reserve(fn_.params.size());
 
         nlohmann::ordered_json wj = nlohmann::ordered_json::object();
+        bool witness_ok = true;
         for (size_t k = 0; k < fn_.params.size(); ++k) {
             const auto& param = fn_.params[k];
             const auto& sv = entry_params_[k];
             if (!sv.expr.has_value()) {
-                continue;
+                witness_ok = false;
+                break;
             }
             const z3::expr val = model.eval(*sv.expr, /*model_completion=*/true);
             switch (param.type.kind) {
                 case TypeKind::Bool: {
+                    if (!val.is_true() && !val.is_false()) {
+                        witness_ok = false;
+                        break;
+                    }
                     const bool b = val.is_true();
                     rec.witness_args.push_back(Expr::make_bool(b));
                     wj[param.name] = b;
@@ -746,7 +790,10 @@ private:
                 }
                 case TypeKind::I32: {
                     uint64_t u = 0;
-                    (void)val.is_numeral_u64(u);
+                    if (!val.is_numeral_u64(u)) {
+                        witness_ok = false;
+                        break;
+                    }
                     const int32_t v = static_cast<int32_t>(static_cast<uint32_t>(u));
                     rec.witness_args.push_back(Expr::make_i32(v));
                     wj[param.name] = v;
@@ -754,7 +801,10 @@ private:
                 }
                 case TypeKind::I64: {
                     uint64_t u = 0;
-                    (void)val.is_numeral_u64(u);
+                    if (!val.is_numeral_u64(u)) {
+                        witness_ok = false;
+                        break;
+                    }
                     const int64_t v = static_cast<int64_t>(u);
                     rec.witness_args.push_back(Expr::make_i64(v));
                     wj[param.name] = v;
@@ -762,7 +812,10 @@ private:
                 }
                 case TypeKind::U8: {
                     uint64_t u = 0;
-                    (void)val.is_numeral_u64(u);
+                    if (!val.is_numeral_u64(u)) {
+                        witness_ok = false;
+                        break;
+                    }
                     const uint8_t v = static_cast<uint8_t>(u & 0xFFu);
                     rec.witness_args.push_back(Expr::make_i32(static_cast<int32_t>(v)));
                     wj[param.name] = v;
@@ -770,15 +823,33 @@ private:
                 }
                 case TypeKind::StrZ: {
                     uint64_t u = 0;
-                    (void)val.is_numeral_u64(u);
+                    if (!val.is_numeral_u64(u)) {
+                        witness_ok = false;
+                        break;
+                    }
                     const std::string s = z3ctx_.resolve_str_handle(u);
                     rec.witness_args.push_back(Expr::make_str_z(s));
                     wj[param.name] = s;
                     break;
                 }
                 default:
+                    witness_ok = false;
                     break;
             }
+            if (!witness_ok) {
+                break;
+            }
+        }
+        if (!witness_ok) {
+            if (require_path_complete_) {
+                diagnostics_.push_back(make_test_diag(
+                    "ProofTimeout",
+                    fn_path_,
+                    "Z3 returned non-concrete witness while solving path '" + path_id + "'",
+                    "concrete model value for every parameter",
+                    path_id));
+            }
+            return;
         }
         rec.witness_json = wj.dump();
 
@@ -1179,9 +1250,10 @@ bool TelosTestEngine::check_ensures_for_concrete_io(
     z3::expr ens_conj = z3ctx.ctx().bool_val(true);
     for (const auto& ens_e : target_fn->ensures_exprs) {
         const SymVal ev = z3ctx.eval_expr(ens_e, env, extra_pc);
-        if (ev.expr.has_value()) {
-            ens_conj = ens_conj && *ev.expr;
+        if (!ev.expr.has_value()) {
+            return false;
         }
+        ens_conj = ens_conj && *ev.expr;
     }
 
     return z3ctx.check_sat(extra_pc && ens_conj) == z3::sat;

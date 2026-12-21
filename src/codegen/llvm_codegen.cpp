@@ -162,9 +162,12 @@ std::optional<ConcreteValue> eval_test_literal_concrete(const Expr& expr, TelosT
             return v;
         }
         if (expected_type.kind == TypeKind::U8) {
+            if (lit_i32->value < 0 || lit_i32->value > 255) {
+                return std::nullopt;
+            }
             ConcreteValue v;
             v.kind = TypeKind::U8;
-            v.u8_val = static_cast<uint8_t>(static_cast<uint32_t>(lit_i32->value) & 0xFFu);
+            v.u8_val = static_cast<uint8_t>(lit_i32->value);
             return v;
         }
         return std::nullopt;
