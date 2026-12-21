@@ -40,6 +40,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -127,6 +128,131 @@ TargetSetup create_target_machine(const CodegenOptions& opts,
     return setup;
 }
 
+struct ThunkSpec {
+    std::string thunk_name;
+    std::string target_fn_id;
+    std::vector<Expr> args;
+};
+
+struct ConcreteValue {
+    TypeKind kind = TypeKind::Void;
+    bool bool_val = false;
+    int32_t i32_val = 0;
+    int64_t i64_val = 0;
+    uint8_t u8_val = 0;
+    std::string str_val;
+    bool str_is_null = false;
+};
+
+std::optional<ConcreteValue> eval_test_literal_concrete(const Expr& expr, TelosType expected_type) {
+    if (const auto* lit_b = std::get_if<Expr::LitBool>(&expr.node)) {
+        if (expected_type.kind != TypeKind::Bool) {
+            return std::nullopt;
+        }
+        ConcreteValue v;
+        v.kind = TypeKind::Bool;
+        v.bool_val = lit_b->value;
+        return v;
+    }
+    if (const auto* lit_i32 = std::get_if<Expr::LitI32>(&expr.node)) {
+        if (expected_type.kind == TypeKind::I32) {
+            ConcreteValue v;
+            v.kind = TypeKind::I32;
+            v.i32_val = lit_i32->value;
+            return v;
+        }
+        if (expected_type.kind == TypeKind::U8) {
+            ConcreteValue v;
+            v.kind = TypeKind::U8;
+            v.u8_val = static_cast<uint8_t>(static_cast<uint32_t>(lit_i32->value) & 0xFFu);
+            return v;
+        }
+        return std::nullopt;
+    }
+    if (const auto* lit_i64 = std::get_if<Expr::LitI64>(&expr.node)) {
+        if (expected_type.kind != TypeKind::I64) {
+            return std::nullopt;
+        }
+        ConcreteValue v;
+        v.kind = TypeKind::I64;
+        v.i64_val = lit_i64->value;
+        return v;
+    }
+    if (const auto* lit_s = std::get_if<Expr::LitStrZ>(&expr.node)) {
+        if (expected_type.kind != TypeKind::StrZ) {
+            return std::nullopt;
+        }
+        ConcreteValue v;
+        v.kind = TypeKind::StrZ;
+        v.str_val = lit_s->value;
+        return v;
+    }
+    if (const auto* unary = std::get_if<Expr::Unary>(&expr.node)) {
+        if (unary->op == UnaryOp::Neg && unary->operand != nullptr) {
+            if (const auto* inner_i32 = std::get_if<Expr::LitI32>(&unary->operand->node)) {
+                if (expected_type.kind != TypeKind::I32) {
+                    return std::nullopt;
+                }
+                ConcreteValue v;
+                v.kind = TypeKind::I32;
+                v.i32_val = static_cast<int32_t>(0u - static_cast<uint32_t>(inner_i32->value));
+                return v;
+            }
+            if (const auto* inner_i64 = std::get_if<Expr::LitI64>(&unary->operand->node)) {
+                if (expected_type.kind != TypeKind::I64) {
+                    return std::nullopt;
+                }
+                ConcreteValue v;
+                v.kind = TypeKind::I64;
+                v.i64_val = static_cast<int64_t>(0ULL - static_cast<uint64_t>(inner_i64->value));
+                return v;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+std::string format_concrete_value(const ConcreteValue& v) {
+    switch (v.kind) {
+        case TypeKind::Void:
+            return "void";
+        case TypeKind::Bool:
+            return v.bool_val ? "true" : "false";
+        case TypeKind::I32:
+            return std::to_string(v.i32_val);
+        case TypeKind::I64:
+            return std::to_string(v.i64_val);
+        case TypeKind::U8:
+            return std::to_string(static_cast<unsigned>(v.u8_val));
+        case TypeKind::StrZ:
+            return v.str_is_null ? "<null>" : v.str_val;
+        default:
+            return "<unsupported>";
+    }
+}
+
+bool concrete_values_equal(const ConcreteValue& a, const ConcreteValue& b) noexcept {
+    if (a.kind != b.kind) {
+        return false;
+    }
+    switch (a.kind) {
+        case TypeKind::Void:
+            return true;
+        case TypeKind::Bool:
+            return a.bool_val == b.bool_val;
+        case TypeKind::I32:
+            return a.i32_val == b.i32_val;
+        case TypeKind::I64:
+            return a.i64_val == b.i64_val;
+        case TypeKind::U8:
+            return a.u8_val == b.u8_val;
+        case TypeKind::StrZ:
+            return !a.str_is_null && !b.str_is_null && a.str_val == b.str_val;
+        default:
+            return false;
+    }
+}
+
 class ModuleLowerer {
 public:
     ModuleLowerer(const VerifiedTelosModule& verified,
@@ -135,14 +261,16 @@ public:
                   const std::string& cpu,
                   const llvm::DataLayout& data_layout,
                   bool emit_node_metadata,
-                  std::optional<std::string_view> force_external_fn_id = std::nullopt)
+                  std::optional<std::string_view> force_external_fn_id = std::nullopt,
+                  std::span<const ThunkSpec> thunks = {})
         : verified_(verified),
           mod_ir_(verified.module()),
           ctx_(ctx),
           builder_(ctx),
           cpu_(cpu),
           emit_node_metadata_(emit_node_metadata),
-          force_external_fn_id_(force_external_fn_id) {
+          force_external_fn_id_(force_external_fn_id),
+          thunks_(thunks) {
         llvm_mod_ = std::make_unique<llvm::Module>(mod_ir_.module_name, ctx_);
         llvm_mod_->setTargetTriple(target_triple);
         llvm_mod_->setDataLayout(data_layout);
@@ -168,7 +296,8 @@ public:
 
     LowerResult run() {
         LowerResult res;
-        if (!declare_externs() || !declare_functions() || !lower_function_bodies()) {
+        if (!declare_externs() || !declare_functions() || !lower_function_bodies() ||
+            !emit_test_thunks()) {
             res.error = error_;
             return res;
         }
@@ -664,9 +793,44 @@ private:
                         }
                         return true;
                     } else if constexpr (std::is_same_v<T, Stmt::While>) {
-                        (void)node;
-                        set_error("Stmt::While codegen not implemented yet (Task 4)");
-                        return false;
+                        llvm::BasicBlock* cond_bb =
+                            llvm::BasicBlock::Create(ctx_, "while.cond", cur_fn);
+                        llvm::BasicBlock* body_bb =
+                            llvm::BasicBlock::Create(ctx_, "while.body", cur_fn);
+                        llvm::BasicBlock* end_bb =
+                            llvm::BasicBlock::Create(ctx_, "while.end", cur_fn);
+
+                        tag(builder_.CreateBr(cond_bb));
+
+                        builder_.SetInsertPoint(cond_bb);
+                        {
+                            MdScopeGuard cond_md_guard(
+                                current_md_, md_for_path(stmt_path + ".cond", current_md_));
+                            llvm::Value* cond_val = lower_expr(node.cond, cur_fn, scopes, depth + 1);
+                            if (cond_val == nullptr) {
+                                return false;
+                            }
+                            tag(builder_.CreateCondBr(cond_val, body_bb, end_bb));
+                        }
+
+                        builder_.SetInsertPoint(body_bb);
+                        scopes.emplace_back();
+                        if (!lower_stmt_list(node.body,
+                                             stmt_path + ".body",
+                                             cur_fn,
+                                             fn_md,
+                                             scopes,
+                                             depth + 1)) {
+                            scopes.pop_back();
+                            return false;
+                        }
+                        scopes.pop_back();
+                        if (builder_.GetInsertBlock()->getTerminator() == nullptr) {
+                            tag(builder_.CreateBr(cond_bb));
+                        }
+
+                        builder_.SetInsertPoint(end_bb);
+                        return true;
                     } else if constexpr (std::is_same_v<T, Stmt::Return>) {
                         if (node.value.has_value()) {
                             llvm::Value* rv = lower_expr(*node.value, cur_fn, scopes, depth + 1);
@@ -742,6 +906,137 @@ private:
         return true;
     }
 
+    llvm::Value* lower_test_literal(const Expr& expr, TelosType expected_type) {
+        const auto cv = eval_test_literal_concrete(expr, expected_type);
+        if (!cv.has_value()) {
+            set_error("Unsupported or mismatched literal in JIT test thunk for expected type '" +
+                      std::string(type_to_string(expected_type)) + "'");
+            return nullptr;
+        }
+        switch (cv->kind) {
+            case TypeKind::Bool:
+                return llvm::ConstantInt::getBool(ctx_, cv->bool_val);
+            case TypeKind::I32:
+                return llvm::ConstantInt::get(
+                    llvm::Type::getInt32Ty(ctx_),
+                    static_cast<uint64_t>(static_cast<uint32_t>(cv->i32_val)),
+                    /*isSigned=*/false);
+            case TypeKind::I64:
+                return llvm::ConstantInt::get(
+                    llvm::Type::getInt64Ty(ctx_),
+                    static_cast<uint64_t>(cv->i64_val),
+                    /*isSigned=*/false);
+            case TypeKind::U8:
+                return llvm::ConstantInt::get(
+                    llvm::Type::getInt8Ty(ctx_),
+                    static_cast<uint64_t>(cv->u8_val),
+                    /*isSigned=*/false);
+            case TypeKind::StrZ:
+                return intern_string_literal(cv->str_val);
+            default:
+                set_error("Unsupported parameter type in JIT test thunk: " +
+                          std::string(type_to_string(expected_type)));
+                return nullptr;
+        }
+    }
+
+    bool emit_test_thunks() {
+        if (thunks_.empty()) {
+            return true;
+        }
+
+        std::unordered_map<std::string, const FuncDecl*> fn_by_id;
+        fn_by_id.reserve(mod_ir_.functions.size());
+        for (const auto& fn : mod_ir_.functions) {
+            fn_by_id.emplace(fn.id, &fn);
+        }
+
+        for (const auto& thunk : thunks_) {
+            const auto decl_it = fn_by_id.find(thunk.target_fn_id);
+            const auto llvm_it = callee_map_.find(thunk.target_fn_id);
+            if (decl_it == fn_by_id.end() || llvm_it == callee_map_.end()) {
+                set_error("Unknown target function '" + thunk.target_fn_id +
+                          "' for JIT test thunk '" + thunk.thunk_name + "'");
+                return false;
+            }
+            const FuncDecl& target_decl = *decl_it->second;
+            llvm::Function* target_fn = llvm_it->second;
+            if (thunk.args.size() != target_decl.params.size()) {
+                set_error("Argument count mismatch in JIT test thunk '" + thunk.thunk_name + "'");
+                return false;
+            }
+
+            llvm::Type* thunk_ret_ty = nullptr;
+            switch (target_decl.ret_type.kind) {
+                case TypeKind::Void:
+                case TypeKind::Bool:
+                case TypeKind::I32:
+                case TypeKind::I64:
+                case TypeKind::U8:
+                    thunk_ret_ty = llvm::Type::getInt64Ty(ctx_);
+                    break;
+                case TypeKind::StrZ:
+                    thunk_ret_ty = llvm::PointerType::getUnqual(ctx_);
+                    break;
+                default:
+                    set_error("Unsupported return type '" +
+                              std::string(type_to_string(target_decl.ret_type)) +
+                              "' in JIT test thunk for '" + target_decl.id + "'");
+                    return false;
+            }
+
+            if (llvm_mod_->getNamedValue(thunk.thunk_name) != nullptr) {
+                set_error("JIT test thunk symbol '" + thunk.thunk_name +
+                          "' collides with an existing module symbol");
+                return false;
+            }
+            auto* thunk_fty = llvm::FunctionType::get(thunk_ret_ty, {}, /*isVarArg=*/false);
+            auto* thunk_fn = llvm::Function::Create(
+                thunk_fty, llvm::Function::ExternalLinkage, thunk.thunk_name, llvm_mod_.get());
+            thunk_fn->addFnAttr(llvm::Attribute::NoUnwind);
+            thunk_fn->addFnAttr("target-cpu", cpu_);
+
+            llvm::BasicBlock* entry = llvm::BasicBlock::Create(ctx_, "entry", thunk_fn);
+            builder_.SetInsertPoint(entry);
+            MdScopeGuard thunk_md_guard(current_md_, nullptr);
+
+            std::vector<llvm::Value*> arg_vals;
+            arg_vals.reserve(thunk.args.size());
+            for (size_t j = 0; j < thunk.args.size(); ++j) {
+                llvm::Value* v = lower_test_literal(thunk.args[j], target_decl.params[j].type);
+                if (v == nullptr) {
+                    return false;
+                }
+                arg_vals.push_back(v);
+            }
+
+            if (target_decl.ret_type.kind == TypeKind::Void) {
+                builder_.CreateCall(target_fn, arg_vals);
+                builder_.CreateRet(llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx_), 0));
+            } else {
+                llvm::CallInst* call_val = builder_.CreateCall(target_fn, arg_vals, "res");
+                switch (target_decl.ret_type.kind) {
+                    case TypeKind::Bool:
+                    case TypeKind::U8:
+                        builder_.CreateRet(builder_.CreateZExt(
+                            call_val, llvm::Type::getInt64Ty(ctx_), "res.zext"));
+                        break;
+                    case TypeKind::I32:
+                        builder_.CreateRet(builder_.CreateSExt(
+                            call_val, llvm::Type::getInt64Ty(ctx_), "res.sext"));
+                        break;
+                    case TypeKind::I64:
+                    case TypeKind::StrZ:
+                        builder_.CreateRet(call_val);
+                        break;
+                    default:
+                        return false;
+                }
+            }
+        }
+        return true;
+    }
+
     const VerifiedTelosModule& verified_;
     const TelosModule& mod_ir_;
     llvm::LLVMContext& ctx_;
@@ -749,6 +1044,7 @@ private:
     std::string cpu_;
     bool emit_node_metadata_ = true;
     std::optional<std::string_view> force_external_fn_id_;
+    std::span<const ThunkSpec> thunks_;
 
     unsigned telos_node_md_kind_ = 0;
     llvm::MDNode* current_md_ = nullptr;
@@ -1168,6 +1464,345 @@ std::string TelosLlvmBackend::emit_c_header(const VerifiedTelosModule& verified)
         << "}\n"
         << "#endif\n";
     return oss.str();
+}
+
+namespace {
+
+struct ThunkBatchResult {
+    bool ok = false;
+    std::vector<ConcreteValue> values;
+    std::string error;
+};
+
+ThunkBatchResult execute_thunks_jit(const VerifiedTelosModule& verified,
+                                    const std::vector<ThunkSpec>& thunks,
+                                    const CodegenOptions& opts) {
+    ThunkBatchResult out;
+    if (thunks.empty()) {
+        out.ok = true;
+        return out;
+    }
+
+    init_llvm_targets_once();
+
+    if (!opts.target_triple.empty()) {
+        const llvm::Triple requested(opts.target_triple);
+        const llvm::Triple host(llvm::sys::getDefaultTargetTriple());
+        if (requested.getArch() != host.getArch()) {
+            out.error = "Cannot JIT-execute non-host target architecture '" + opts.target_triple + "'";
+            return out;
+        }
+    }
+
+    std::unordered_map<std::string, const FuncDecl*> fn_by_id;
+    fn_by_id.reserve(verified.module().functions.size());
+    for (const auto& fn : verified.module().functions) {
+        fn_by_id.emplace(fn.id, &fn);
+    }
+
+    auto jit_expected = llvm::orc::LLJITBuilder().create();
+    if (!jit_expected) {
+        out.error =
+            "Failed to initialize ORC LLJIT: " + llvm::toString(jit_expected.takeError());
+        return out;
+    }
+    auto jit = std::move(*jit_expected);
+
+    auto gen_expected = llvm::orc::DynamicLibrarySearchGenerator::GetForCurrentProcess(
+        jit->getDataLayout().getGlobalPrefix());
+    if (!gen_expected) {
+        out.error = "Failed to attach host process symbols to ORC JIT: " +
+                    llvm::toString(gen_expected.takeError());
+        return out;
+    }
+    jit->getMainJITDylib().addGenerator(std::move(*gen_expected));
+
+    const std::string jit_triple = jit->getTargetTriple().str();
+    TargetSetup ts = create_target_machine(opts, jit_triple);
+    if (!ts.ok) {
+        out.error = std::move(ts.error);
+        return out;
+    }
+
+    auto ts_ctx = std::make_unique<llvm::LLVMContext>();
+    ModuleLowerer::LowerResult lowered;
+    {
+        ModuleLowerer lowerer(verified,
+                              *ts_ctx,
+                              jit_triple,
+                              ts.cpu,
+                              jit->getDataLayout(),
+                              opts.emit_node_metadata,
+                              std::nullopt,
+                              std::span<const ThunkSpec>(thunks));
+        lowered = lowerer.run();
+    }
+    if (!lowered.ok) {
+        out.error = std::move(lowered.error);
+        return out;
+    }
+
+    std::string opt_err;
+    if (!run_optimization_pipeline(*lowered.module, *ts.tm, opts.opt_level, opt_err)) {
+        out.error = std::move(opt_err);
+        return out;
+    }
+
+    if (auto add_err = jit->addIRModule(
+            llvm::orc::ThreadSafeModule(std::move(lowered.module), std::move(ts_ctx)))) {
+        out.error =
+            "Failed to add IR module to ORC JIT: " + llvm::toString(std::move(add_err));
+        return out;
+    }
+
+    out.values.reserve(thunks.size());
+    for (const auto& thunk : thunks) {
+        const auto fn_it = fn_by_id.find(thunk.target_fn_id);
+        if (fn_it == fn_by_id.end()) {
+            out.error = "Unknown target function '" + thunk.target_fn_id + "' during JIT thunk lookup";
+            return out;
+        }
+        const FuncDecl& target_fn = *fn_it->second;
+
+        auto sym_expected = jit->lookup(thunk.thunk_name);
+        if (!sym_expected) {
+            out.error = "Failed to look up JIT test thunk '" + thunk.thunk_name + "': " +
+                        llvm::toString(sym_expected.takeError());
+            return out;
+        }
+
+        const llvm::orc::ExecutorAddr addr = *sym_expected;
+        ConcreteValue val;
+        val.kind = target_fn.ret_type.kind;
+        if (target_fn.ret_type.kind == TypeKind::StrZ) {
+            auto fn_ptr = addr.toPtr<const char* (*)()>();
+            const char* raw_ptr = fn_ptr();
+            if (raw_ptr == nullptr) {
+                val.str_is_null = true;
+            } else {
+                val.str_val = std::string(raw_ptr);
+            }
+        } else {
+            auto fn_ptr = addr.toPtr<int64_t (*)()>();
+            const int64_t raw = fn_ptr();
+            switch (target_fn.ret_type.kind) {
+                case TypeKind::Void:
+                    break;
+                case TypeKind::Bool:
+                    val.bool_val = (raw != 0);
+                    break;
+                case TypeKind::U8:
+                    val.u8_val = static_cast<uint8_t>(static_cast<uint64_t>(raw) & 0xFFULL);
+                    break;
+                case TypeKind::I32:
+                    val.i32_val = static_cast<int32_t>(raw);
+                    break;
+                case TypeKind::I64:
+                    val.i64_val = raw;
+                    break;
+                default:
+                    out.error = "Unsupported return type in JIT test thunk execution";
+                    return out;
+            }
+        }
+        out.values.push_back(std::move(val));
+    }
+
+    std::fflush(stdout);
+    out.ok = true;
+    return out;
+}
+
+}  // namespace
+
+TestSuiteRunResult TelosLlvmBackend::run_tests_jit(const VerifiedTelosModule& verified,
+                                                   const CodegenOptions& opts) {
+    TestSuiteRunResult res;
+    const TelosModule& mod = verified.module();
+    res.coverage = TelosTestEngine::audit_and_measure_coverage(mod, /*require_path_complete=*/false).coverage;
+
+    if (mod.tests.empty()) {
+        res.ok = true;
+        return res;
+    }
+
+    std::unordered_map<std::string, const FuncDecl*> fn_by_id;
+    fn_by_id.reserve(mod.functions.size());
+    for (const auto& fn : mod.functions) {
+        fn_by_id.emplace(fn.id, &fn);
+    }
+
+    std::vector<ThunkSpec> thunks;
+    thunks.reserve(mod.tests.size());
+    for (size_t i = 0; i < mod.tests.size(); ++i) {
+        const auto& t = mod.tests[i];
+        thunks.push_back(ThunkSpec{
+            "__telos_test_thunk_" + std::to_string(i),
+            t.target_fn_id,
+            t.args,
+        });
+    }
+
+    const ThunkBatchResult batch = execute_thunks_jit(verified, thunks, opts);
+    if (!batch.ok) {
+        res.ok = false;
+        res.error = batch.error;
+        return res;
+    }
+
+    res.results.reserve(mod.tests.size());
+    for (size_t i = 0; i < mod.tests.size(); ++i) {
+        const TestDecl& test = mod.tests[i];
+        const ConcreteValue& actual = batch.values[i];
+
+        TestCaseResult tc;
+        tc.test_id = test.id;
+        tc.target_fn_id = test.target_fn_id;
+        tc.actual_str = format_concrete_value(actual);
+
+        const auto fn_it = fn_by_id.find(test.target_fn_id);
+        if (fn_it == fn_by_id.end()) {
+            tc.passed = false;
+            tc.error = "Unknown target function '" + test.target_fn_id + "'";
+        } else {
+            const FuncDecl& target_fn = *fn_it->second;
+            if (target_fn.ret_type.kind == TypeKind::Void) {
+                tc.expected_str = "void";
+                tc.passed = !test.expected_ret.has_value();
+                if (!tc.passed) {
+                    tc.error = "Void function test unexpectedly specified expected_ret";
+                }
+            } else if (!test.expected_ret.has_value()) {
+                tc.expected_str = "<missing>";
+                tc.passed = false;
+                tc.error = "Missing expected_ret for non-void function";
+            } else {
+                const auto expected = eval_test_literal_concrete(*test.expected_ret, target_fn.ret_type);
+                if (!expected.has_value()) {
+                    tc.expected_str = "<invalid>";
+                    tc.passed = false;
+                    tc.error = "Invalid expected_ret literal";
+                } else {
+                    tc.expected_str = format_concrete_value(*expected);
+                    tc.passed = concrete_values_equal(actual, *expected);
+                    if (!tc.passed) {
+                        tc.error = "Expected " + tc.expected_str + ", got " + tc.actual_str;
+                    }
+                }
+            }
+        }
+
+        if (tc.passed) {
+            ++res.passed_tests;
+        } else {
+            ++res.failed_tests;
+        }
+        res.results.push_back(std::move(tc));
+    }
+
+    res.ok = (res.failed_tests == 0);
+    return res;
+}
+
+TestSynthesisResult TelosLlvmBackend::synthesize_tests_jit(const VerifiedTelosModule& verified,
+                                                           std::string_view fn_filter,
+                                                           const CodegenOptions& opts) {
+    TestSynthesisResult res;
+    const TelosModule& mod = verified.module();
+    res.before_coverage =
+        TelosTestEngine::audit_and_measure_coverage(mod, /*require_path_complete=*/false).coverage;
+
+    const std::vector<CandidateTestInput> candidates =
+        TelosTestEngine::synthesize_missing_inputs(mod, fn_filter);
+    if (candidates.empty()) {
+        res.after_coverage = res.before_coverage;
+        res.ok = true;
+        return res;
+    }
+
+    std::vector<ThunkSpec> thunks;
+    thunks.reserve(candidates.size());
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        thunks.push_back(ThunkSpec{
+            "__telos_test_thunk_" + std::to_string(i),
+            candidates[i].target_fn_id,
+            candidates[i].args,
+        });
+    }
+
+    const ThunkBatchResult batch = execute_thunks_jit(verified, thunks, opts);
+    if (!batch.ok) {
+        res.ok = false;
+        res.error = batch.error;
+        return res;
+    }
+
+    res.synthesized_tests.reserve(candidates.size());
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        const auto& cand = candidates[i];
+        const ConcreteValue& observed = batch.values[i];
+
+        std::optional<Expr> observed_expr;
+        switch (observed.kind) {
+            case TypeKind::Void:
+                observed_expr = std::nullopt;
+                break;
+            case TypeKind::Bool:
+                observed_expr = Expr::make_bool(observed.bool_val);
+                break;
+            case TypeKind::I32:
+                observed_expr = Expr::make_i32(observed.i32_val);
+                break;
+            case TypeKind::I64:
+                observed_expr = Expr::make_i64(observed.i64_val);
+                break;
+            case TypeKind::U8:
+                observed_expr = Expr::make_i32(static_cast<int32_t>(observed.u8_val));
+                break;
+            case TypeKind::StrZ:
+                if (observed.str_is_null) {
+                    res.ok = false;
+                    res.error = "JIT thunk returned null pointer for StrZ function '" +
+                                cand.target_fn_id + "' while synthesizing test '" +
+                                cand.suggested_id + "'";
+                    return res;
+                }
+                observed_expr = Expr::make_str_z(observed.str_val);
+                break;
+            default:
+                res.ok = false;
+                res.error = "Unsupported return type while synthesizing test '" +
+                            cand.suggested_id + "'";
+                return res;
+        }
+
+        if (!TelosTestEngine::check_ensures_for_concrete_io(
+                mod, cand.target_fn_id, cand.args, observed_expr)) {
+            res.ok = false;
+            res.error = "Synthesized test '" + cand.suggested_id +
+                        "' observed JIT output that disagrees with ensures contract of '" +
+                        cand.target_fn_id + "'";
+            return res;
+        }
+
+        res.synthesized_tests.push_back(TestDecl{
+            cand.suggested_id,
+            cand.target_fn_id,
+            cand.args,
+            std::move(observed_expr),
+            /*synthesized=*/true,
+        });
+    }
+
+    TelosModule augmented = mod;
+    for (const auto& st : res.synthesized_tests) {
+        augmented.tests.push_back(st);
+    }
+    res.after_coverage =
+        TelosTestEngine::audit_and_measure_coverage(augmented, /*require_path_complete=*/false)
+            .coverage;
+    res.ok = true;
+    return res;
 }
 
 }  // namespace telos

@@ -1,6 +1,7 @@
 #include "telos/verifier.hpp"
 
 #include "telos/graph_lower.hpp"
+#include "telos/test_engine.hpp"
 #include "telos/typecheck.hpp"
 #include "telos/vc_prover.hpp"
 
@@ -498,6 +499,54 @@ TelosVerifyOutcome TelosVerifier::verify(const TelosModule& mod, TelosVerifyOpti
         } else if (vc_saw_unknown && cert.z3_status != ProofCheckStatus::Counterexample) {
             cert.z3_status = ProofCheckStatus::Unknown;
         } else if (cert.z3_status == ProofCheckStatus::Skipped && !vc_res.proof_checks.empty()) {
+            cert.z3_status = ProofCheckStatus::Proven;
+        }
+    }
+
+    // Stage 4c: Test-to-Contract Soundness (T |= S) & Path-Completeness Gate
+    if (opts.verify_contracts && (!mod.tests.empty() || opts.require_path_complete_tests)) {
+        TestAuditResult test_audit = TelosTestEngine::audit_and_measure_coverage(
+            mod, opts.require_path_complete_tests, opts.smt_timeout_ms);
+        outcome.report.tests_audited = test_audit.tests_audited;
+        outcome.report.feasible_paths = test_audit.coverage.total_feasible_paths;
+        outcome.report.covered_paths = test_audit.coverage.covered_paths;
+
+        bool test_saw_cex = false;
+        bool test_saw_unknown = false;
+        for (auto& diag : test_audit.diagnostics) {
+            ProofCheckResult chk;
+            chk.name = diag.json_path + ":" + diag.code;
+            if (diag.code == "ProofTimeout") {
+                chk.status = ProofCheckStatus::Unknown;
+                test_saw_unknown = true;
+            } else {
+                chk.status = ProofCheckStatus::Counterexample;
+                test_saw_cex = true;
+            }
+            chk.elapsed_ms = 0;
+            chk.detail = diag.message;
+            chk.witness_json = diag.witness_json;
+            cert.checks.push_back(std::move(chk));
+            outcome.diagnostics.push_back(std::move(diag));
+        }
+
+        if (!test_saw_cex && !test_saw_unknown) {
+            ProofCheckResult chk;
+            chk.name = "test_soundness_and_coverage";
+            chk.status = ProofCheckStatus::Proven;
+            chk.elapsed_ms = 0;
+            chk.detail = "Audited " + std::to_string(test_audit.tests_audited) +
+                         " test(s); path coverage " +
+                         std::to_string(test_audit.coverage.covered_paths) + "/" +
+                         std::to_string(test_audit.coverage.total_feasible_paths);
+            cert.checks.push_back(std::move(chk));
+        }
+
+        if (test_saw_cex) {
+            cert.z3_status = ProofCheckStatus::Counterexample;
+        } else if (test_saw_unknown && cert.z3_status != ProofCheckStatus::Counterexample) {
+            cert.z3_status = ProofCheckStatus::Unknown;
+        } else if (cert.z3_status == ProofCheckStatus::Skipped) {
             cert.z3_status = ProofCheckStatus::Proven;
         }
     }

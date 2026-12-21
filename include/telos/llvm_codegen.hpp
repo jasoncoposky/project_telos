@@ -1,10 +1,13 @@
 #pragma once
 
+#include "telos/test_engine.hpp"
 #include "telos/verifier.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace telos {
 
@@ -34,6 +37,32 @@ struct LinkResult {
     std::string error;
 };
 
+struct TestCaseResult {
+    std::string test_id;
+    std::string target_fn_id;
+    bool passed = false;
+    std::string expected_str;
+    std::string actual_str;
+    std::string error;
+};
+
+struct TestSuiteRunResult {
+    bool ok = false;
+    size_t passed_tests = 0;
+    size_t failed_tests = 0;
+    std::vector<TestCaseResult> results;
+    PathCoverageReport coverage;
+    std::string error;
+};
+
+struct TestSynthesisResult {
+    bool ok = false;
+    std::vector<TestDecl> synthesized_tests;
+    PathCoverageReport before_coverage;
+    PathCoverageReport after_coverage;
+    std::string error;
+};
+
 // Type-enforced barrier: EVERY codegen entrypoint accepts ONLY const VerifiedTelosModule&!
 class TelosLlvmBackend {
 public:
@@ -57,6 +86,15 @@ public:
 
     [[nodiscard]] static std::string emit_c_header(
         const VerifiedTelosModule& verified);
+
+    [[nodiscard]] static TestSuiteRunResult run_tests_jit(
+        const VerifiedTelosModule& verified,
+        const CodegenOptions& opts = {});
+
+    [[nodiscard]] static TestSynthesisResult synthesize_tests_jit(
+        const VerifiedTelosModule& verified,
+        std::string_view fn_filter = {},
+        const CodegenOptions& opts = {});
 };
 
 }  // namespace telos
