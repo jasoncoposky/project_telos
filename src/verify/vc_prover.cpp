@@ -725,6 +725,7 @@ public:
     }
 
     [[nodiscard]] bool overflow_proved() const noexcept { return fn_overflow_proved_; }
+    [[nodiscard]] bool skipped_cyclic_callee() const noexcept { return skipped_cyclic_callee_; }
 
     void verify() {
         const size_t failed_before = summary_.checks_failed;
@@ -1943,6 +1944,7 @@ private:
                     const bool is_known_cyclic = cyclic_symbol_ids_.contains(callee.id);
                     const bool is_active = active_contract_callees_.contains(callee.id);
                     if (is_known_cyclic || is_active) {
+                        skipped_cyclic_callee_ = true;
                         if (!is_known_cyclic) {
                             ++summary_.checks_failed;
                             const std::string msg =
@@ -2681,6 +2683,10 @@ private:
                         return SymVal{};
                     }
                     const CalleeContract& callee = *callee_ptr;
+                    if (cyclic_symbol_ids_.contains(callee.id) ||
+                        active_contract_callees_.contains(callee.id)) {
+                        skipped_cyclic_callee_ = true;
+                    }
                     if (check_safety && !cyclic_symbol_ids_.contains(callee.id) &&
                         !active_contract_callees_.contains(callee.id) &&
                         !callee.requires_exprs->empty()) {
@@ -3686,6 +3692,7 @@ private:
     bool check_fn_overflow_ = false;
     bool fn_overflow_failed_ = false;
     bool fn_overflow_proved_ = false;
+    bool skipped_cyclic_callee_ = false;
     SymEnv entry_env_;
     std::unordered_set<std::string> active_contract_callees_;
     uint64_t fresh_counter_ = 0;
@@ -3934,7 +3941,10 @@ VcProofSummary TelosVcProver::verify_module(const TelosModule& mod,
             all_fns_overflow_proved = false;
         }
 
-        if (cache != nullptr && summary.checks_failed == failed_before) {
+        if (cache != nullptr &&
+            summary.checks_failed == failed_before &&
+            rec.cyclic_symbol_ids.empty() &&
+            !prover.skipped_cyclic_callee()) {
             FnProofCacheEntry entry;
             entry.proved = true;
             entry.vc_checks_passed = summary.checks_passed - passed_before;

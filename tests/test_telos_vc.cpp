@@ -1559,6 +1559,98 @@ void test_vc_cross_module_contracts_and_proof_cache() {
         CHECK(s3.checks_failed == 0);
         CHECK(misses == 2);
         CHECK(hits == 0);
+
+        // (7) Negative cache test: failing function in app_bad is NEVER cached, and re-running
+        //     with the same cache still fails with PreconditionNotMet!
+        {
+            const TelosModule app_bad = make_app_module(/*constrain_caller_x=*/false, true);
+            const std::unordered_map<std::string, const TelosModule*> avail_bad{
+                {"math", &math_mod},
+                {"app", &app_bad},
+            };
+            const ImportBuildResult imp_bad = build_imported_symbol_table(app_bad, avail_bad);
+            CHECK(imp_bad.ok);
+
+            InMemoryVcProofCache neg_cache;
+            size_t bad_hits = 0;
+            size_t bad_misses = 0;
+            const VcProofSummary fail1 = TelosVcProver::verify_module(
+                app_bad, opts, &imp_bad.table, &neg_cache, &bad_hits, &bad_misses);
+            CHECK(fail1.checks_failed > 0);
+            CHECK(find_diag(fail1.diagnostics, "PreconditionNotMet") != nullptr);
+            CHECK(bad_hits == 0);
+            CHECK(bad_misses == 2);
+            // Only the passing helper fn:bump (1 fn) may be cached; failing fn:main_entry must NOT be cached!
+            CHECK(neg_cache.size() == 1);
+
+            const VcProofSummary fail2 = TelosVcProver::verify_module(
+                app_bad, opts, &imp_bad.table, &neg_cache, &bad_hits, &bad_misses);
+            CHECK(fail2.checks_failed > 0);
+            CHECK(find_diag(fail2.diagnostics, "PreconditionNotMet") != nullptr);
+            CHECK(bad_hits == 1);
+            CHECK(bad_misses == 1);
+            CHECK(neg_cache.size() == 1);
+        }
+
+        // (8) Negative cache poisoning test: module with a cyclic sibling g (with requires x > 0)
+        //     called by fn:caller with violating arg 0; once g's body is fixed to be non-recursive
+        //     (same signature & contracts), fn:caller MUST NOT have been poisoned into the cache
+        //     and MUST fail with PreconditionNotMet!
+        {
+            auto make_cyclic_sibling_mod = [](bool g_is_recursive) {
+                TelosModule m;
+                m.ir_version = 5;
+                m.module_name = "cyc_cache_guard";
+
+                FuncDecl g;
+                g.id = "fn:g";
+                g.name = "g";
+                g.visibility = Visibility::Private;
+                g.params = {ParamDecl{"x", TelosType{TypeKind::I32}}};
+                g.ret_type = TelosType{TypeKind::I32};
+                g.requires_exprs.push_back(
+                    Expr::make_binary(BinaryOp::Gt, Expr::make_var("x"), Expr::make_i32(0)));
+                g.ensures_exprs.push_back(
+                    Expr::make_binary(BinaryOp::Gt, Expr::make_var("result"), Expr::make_i32(0)));
+                if (g_is_recursive) {
+                    g.body.push_back(
+                        Stmt::Return{Expr::make_call("fn:g", {Expr::make_var("x")})});
+                } else {
+                    g.body.push_back(Stmt::Return{Expr::make_var("x")});
+                }
+                m.functions.push_back(std::move(g));
+
+                FuncDecl caller;
+                caller.id = "fn:caller";
+                caller.name = "caller";
+                caller.export_c = true;
+                caller.visibility = Visibility::Public;
+                caller.ret_type = TelosType{TypeKind::I32};
+                caller.body.push_back(
+                    Stmt::Return{Expr::make_call("fn:g", {Expr::make_i32(0)})});
+                m.functions.push_back(std::move(caller));
+                return m;
+            };
+
+            InMemoryVcProofCache cyc_cache;
+            size_t cyc_hits = 0;
+            size_t cyc_misses = 0;
+
+            const TelosModule cyclic_mod = make_cyclic_sibling_mod(/*g_is_recursive=*/true);
+            const VcProofSummary cyc_res = TelosVcProver::verify_module(
+                cyclic_mod, opts, nullptr, &cyc_cache, &cyc_hits, &cyc_misses);
+            CHECK(cyc_res.checks_failed > 0);
+            CHECK(find_diag(cyc_res.diagnostics, "RecursionUnsupported") != nullptr);
+            // fn:caller must NOT be stored into cache while cyclic sibling exists!
+            CHECK(cyc_cache.size() == 0);
+
+            const TelosModule fixed_mod = make_cyclic_sibling_mod(/*g_is_recursive=*/false);
+            const VcProofSummary fixed_res = TelosVcProver::verify_module(
+                fixed_mod, opts, nullptr, &cyc_cache, &cyc_hits, &cyc_misses);
+            CHECK(fixed_res.checks_failed > 0);
+            CHECK(find_diag(fixed_res.diagnostics, "PreconditionNotMet") != nullptr);
+            CHECK(cyc_hits == 0);
+        }
     }
 }
 
