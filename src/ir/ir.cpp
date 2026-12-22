@@ -116,6 +116,86 @@ Expr::Variant clone_expr_variant(const Expr::Variant& v) {
                     copy.operand = std::make_unique<Expr>(node.operand->clone());
                 }
                 return copy;
+            } else if constexpr (std::is_same_v<T, Expr::Cast>) {
+                Expr::Cast copy;
+                copy.target_type = node.target_type;
+                if (node.operand) {
+                    copy.operand = std::make_unique<Expr>(node.operand->clone());
+                }
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::BoxNew>) {
+                Expr::BoxNew copy;
+                copy.elem_type = node.elem_type;
+                if (node.value) {
+                    copy.value = std::make_unique<Expr>(node.value->clone());
+                }
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::BufAlloc>) {
+                Expr::BufAlloc copy;
+                copy.elem_type = node.elem_type;
+                if (node.len) {
+                    copy.len = std::make_unique<Expr>(node.len->clone());
+                }
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
+                Expr::BufLen copy;
+                if (node.buf) {
+                    copy.buf = std::make_unique<Expr>(node.buf->clone());
+                }
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::MutexNew>) {
+                Expr::MutexNew copy;
+                copy.elem_type = node.elem_type;
+                if (node.init) {
+                    copy.init = std::make_unique<Expr>(node.init->clone());
+                }
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::AtomicNew>) {
+                Expr::AtomicNew copy;
+                copy.elem_type = node.elem_type;
+                if (node.init) {
+                    copy.init = std::make_unique<Expr>(node.init->clone());
+                }
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::AtomicLoad>) {
+                Expr::AtomicLoad copy;
+                if (node.target) {
+                    copy.target = std::make_unique<Expr>(node.target->clone());
+                }
+                copy.order = node.order;
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::AtomicFetchAdd>) {
+                Expr::AtomicFetchAdd copy;
+                if (node.target) {
+                    copy.target = std::make_unique<Expr>(node.target->clone());
+                }
+                if (node.delta) {
+                    copy.delta = std::make_unique<Expr>(node.delta->clone());
+                }
+                copy.order = node.order;
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::AtomicCas>) {
+                Expr::AtomicCas copy;
+                if (node.target) {
+                    copy.target = std::make_unique<Expr>(node.target->clone());
+                }
+                if (node.expected) {
+                    copy.expected = std::make_unique<Expr>(node.expected->clone());
+                }
+                if (node.desired) {
+                    copy.desired = std::make_unique<Expr>(node.desired->clone());
+                }
+                copy.success_order = node.success_order;
+                copy.failure_order = node.failure_order;
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::Spawn>) {
+                Expr::Spawn copy;
+                copy.callee_id = node.callee_id;
+                copy.args.reserve(node.args.size());
+                for (const auto& arg : node.args) {
+                    copy.args.push_back(arg.clone());
+                }
+                return copy;
             } else {
                 return node;
             }
@@ -176,13 +256,26 @@ Stmt::Variant clone_stmt_variant(const Stmt::Variant& v) {
                 return Stmt::FieldSet{node.var_name, node.field_name, node.value.clone()};
             } else if constexpr (std::is_same_v<T, Stmt::DerefAssign>) {
                 return Stmt::DerefAssign{node.var_name, node.value.clone()};
-            } else {
-                // Stmt::Match
+            } else if constexpr (std::is_same_v<T, Stmt::Match>) {
                 Stmt::Match copy;
                 copy.scrutinee = node.scrutinee.clone();
                 copy.arms.reserve(node.arms.size());
                 for (const auto& arm : node.arms) {
                     copy.arms.push_back(arm);
+                }
+                return copy;
+            } else if constexpr (std::is_same_v<T, Stmt::SliceSet>) {
+                return Stmt::SliceSet{node.var_name, node.index.clone(), node.value.clone()};
+            } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
+                return Stmt::AtomicStore{node.target.clone(), node.value.clone(), node.order};
+            } else {
+                // Stmt::WithLock
+                Stmt::WithLock copy;
+                copy.mutex_expr = node.mutex_expr.clone();
+                copy.guard_name = node.guard_name;
+                copy.body.reserve(node.body.size());
+                for (const auto& s : node.body) {
+                    copy.body.push_back(s.clone());
                 }
                 return copy;
             }
@@ -198,6 +291,10 @@ bool is_v3_type(const TelosType& t) noexcept {
         case TypeKind::I64:
         case TypeKind::U8:
         case TypeKind::StrZ:
+        case TypeKind::U32:
+        case TypeKind::U64:
+        case TypeKind::F32:
+        case TypeKind::F64:
             return false;
         case TypeKind::Struct:
         case TypeKind::Enum:
@@ -208,6 +305,165 @@ bool is_v3_type(const TelosType& t) noexcept {
         case TypeKind::MutRef:
         case TypeKind::Handle:
             return true;
+        case TypeKind::MutSlice:
+        case TypeKind::Box:
+        case TypeKind::Buf:
+        case TypeKind::Mutex:
+        case TypeKind::Atomic:
+        case TypeKind::ThreadHandle:
+            return false;
+    }
+    return false;
+}
+
+bool is_v4_type(const TelosType& t, uint32_t depth = 0) noexcept {
+    if (depth > kMaxTypeDepth) {
+        return false;
+    }
+    switch (t.kind) {
+        case TypeKind::U32:
+        case TypeKind::U64:
+        case TypeKind::F32:
+        case TypeKind::F64:
+        case TypeKind::MutSlice:
+        case TypeKind::Box:
+        case TypeKind::Buf:
+        case TypeKind::Mutex:
+        case TypeKind::Atomic:
+        case TypeKind::ThreadHandle:
+            return true;
+        case TypeKind::Result:
+            return (t.elem && is_v4_type(*t.elem, depth + 1)) ||
+                   (t.err_type && is_v4_type(*t.err_type, depth + 1));
+        case TypeKind::Slice:
+        case TypeKind::Own:
+        case TypeKind::Ref:
+        case TypeKind::MutRef:
+            return t.elem && is_v4_type(*t.elem, depth + 1);
+        case TypeKind::Void:
+        case TypeKind::Bool:
+        case TypeKind::I32:
+        case TypeKind::I64:
+        case TypeKind::U8:
+        case TypeKind::StrZ:
+        case TypeKind::Struct:
+        case TypeKind::Enum:
+        case TypeKind::Handle:
+            return false;
+    }
+    return false;
+}
+
+bool expr_uses_v4(const Expr& expr) noexcept {
+    return std::visit(
+        [](const auto& node) -> bool {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, Expr::LitU32> ||
+                          std::is_same_v<T, Expr::LitU64> ||
+                          std::is_same_v<T, Expr::LitF32> ||
+                          std::is_same_v<T, Expr::LitF64> ||
+                          std::is_same_v<T, Expr::Cast> ||
+                          std::is_same_v<T, Expr::BoxNew> ||
+                          std::is_same_v<T, Expr::BufAlloc> ||
+                          std::is_same_v<T, Expr::BufLen> ||
+                          std::is_same_v<T, Expr::BufAsSlice> ||
+                          std::is_same_v<T, Expr::BufAsMutSlice> ||
+                          std::is_same_v<T, Expr::MutexNew> ||
+                          std::is_same_v<T, Expr::AtomicNew> ||
+                          std::is_same_v<T, Expr::AtomicLoad> ||
+                          std::is_same_v<T, Expr::AtomicFetchAdd> ||
+                          std::is_same_v<T, Expr::AtomicCas> ||
+                          std::is_same_v<T, Expr::Spawn> ||
+                          std::is_same_v<T, Expr::Join>) {
+                return true;
+            } else if constexpr (std::is_same_v<T, Expr::Unary>) {
+                if (node.op == UnaryOp::BitNot) return true;
+                return node.operand && expr_uses_v4(*node.operand);
+            } else if constexpr (std::is_same_v<T, Expr::Binary>) {
+                if (node.op == BinaryOp::Rem || node.op == BinaryOp::BitAnd ||
+                    node.op == BinaryOp::BitOr || node.op == BinaryOp::BitXor ||
+                    node.op == BinaryOp::Shl || node.op == BinaryOp::Shr) {
+                    return true;
+                }
+                return (node.lhs && expr_uses_v4(*node.lhs)) ||
+                       (node.rhs && expr_uses_v4(*node.rhs));
+            } else if constexpr (std::is_same_v<T, Expr::Call>) {
+                for (const auto& a : node.args) {
+                    if (expr_uses_v4(a)) return true;
+                }
+                return false;
+            } else if constexpr (std::is_same_v<T, Expr::StructInit>) {
+                for (const auto& fv : node.field_values) {
+                    if (expr_uses_v4(fv)) return true;
+                }
+                return false;
+            } else if constexpr (std::is_same_v<T, Expr::FieldGet>) {
+                return node.base && expr_uses_v4(*node.base);
+            } else if constexpr (std::is_same_v<T, Expr::EnumInit>) {
+                return node.payload && expr_uses_v4(*node.payload);
+            } else if constexpr (std::is_same_v<T, Expr::OkExpr> ||
+                                 std::is_same_v<T, Expr::ErrExpr>) {
+                return is_v4_type(node.ok_type) || is_v4_type(node.err_type) ||
+                       (node.value && expr_uses_v4(*node.value));
+            } else if constexpr (std::is_same_v<T, Expr::SliceLen>) {
+                return node.slice && expr_uses_v4(*node.slice);
+            } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
+                return (node.slice && expr_uses_v4(*node.slice)) ||
+                       (node.index && expr_uses_v4(*node.index));
+            } else if constexpr (std::is_same_v<T, Expr::Deref>) {
+                return node.operand && expr_uses_v4(*node.operand);
+            } else {
+                return false;
+            }
+        },
+        expr.node);
+}
+
+bool stmts_use_v4(const std::vector<Stmt>& stmts) noexcept {
+    for (const auto& s : stmts) {
+        const bool found = std::visit(
+            [](const auto& node) -> bool {
+                using T = std::decay_t<decltype(node)>;
+                if constexpr (std::is_same_v<T, Stmt::SliceSet> ||
+                              std::is_same_v<T, Stmt::AtomicStore> ||
+                              std::is_same_v<T, Stmt::WithLock>) {
+                    return true;
+                } else if constexpr (std::is_same_v<T, Stmt::Let>) {
+                    return is_v4_type(node.type) || (node.init.has_value() && expr_uses_v4(*node.init));
+                } else if constexpr (std::is_same_v<T, Stmt::Assign>) {
+                    return expr_uses_v4(node.value);
+                } else if constexpr (std::is_same_v<T, Stmt::If>) {
+                    return expr_uses_v4(node.cond) || stmts_use_v4(node.then_body) ||
+                           stmts_use_v4(node.else_body);
+                } else if constexpr (std::is_same_v<T, Stmt::While>) {
+                    if (expr_uses_v4(node.cond)) return true;
+                    for (const auto& inv : node.invariants) {
+                        if (expr_uses_v4(inv)) return true;
+                    }
+                    if (node.decreases.has_value() && expr_uses_v4(*node.decreases)) return true;
+                    return stmts_use_v4(node.body);
+                } else if constexpr (std::is_same_v<T, Stmt::Return>) {
+                    return node.value.has_value() && expr_uses_v4(*node.value);
+                } else if constexpr (std::is_same_v<T, Stmt::ExprStmt>) {
+                    return expr_uses_v4(node.expr);
+                } else if constexpr (std::is_same_v<T, Stmt::FieldSet>) {
+                    return expr_uses_v4(node.value);
+                } else if constexpr (std::is_same_v<T, Stmt::DerefAssign>) {
+                    return expr_uses_v4(node.value);
+                } else if constexpr (std::is_same_v<T, Stmt::Match>) {
+                    if (expr_uses_v4(node.scrutinee)) return true;
+                    for (const auto& arm : node.arms) {
+                        if (stmts_use_v4(arm.body)) return true;
+                    }
+                    return false;
+                } else {
+                    return false;
+                }
+            },
+            s.node);
+        if (found) {
+            return true;
+        }
     }
     return false;
 }
@@ -291,6 +547,11 @@ bool stmts_contain_while(const std::vector<Stmt>& stmts) noexcept {
                 if (stmts_contain_while(arm.body)) {
                     return true;
                 }
+            }
+        }
+        if (const auto* lock_s = std::get_if<Stmt::WithLock>(&s.node)) {
+            if (stmts_contain_while(lock_s->body)) {
+                return true;
             }
         }
     }
@@ -382,6 +643,48 @@ TelosType TelosType::make_handle(std::string tag) {
     return t;
 }
 
+TelosType TelosType::make_mut_slice(TelosType elem_t) {
+    TelosType t;
+    t.kind = TypeKind::MutSlice;
+    t.elem = std::make_unique<TelosType>(std::move(elem_t));
+    return t;
+}
+
+TelosType TelosType::make_box(TelosType elem_t) {
+    TelosType t;
+    t.kind = TypeKind::Box;
+    t.elem = std::make_unique<TelosType>(std::move(elem_t));
+    return t;
+}
+
+TelosType TelosType::make_buf(TelosType elem_t) {
+    TelosType t;
+    t.kind = TypeKind::Buf;
+    t.elem = std::make_unique<TelosType>(std::move(elem_t));
+    return t;
+}
+
+TelosType TelosType::make_mutex(TelosType elem_t) {
+    TelosType t;
+    t.kind = TypeKind::Mutex;
+    t.elem = std::make_unique<TelosType>(std::move(elem_t));
+    return t;
+}
+
+TelosType TelosType::make_atomic(TelosType elem_t) {
+    TelosType t;
+    t.kind = TypeKind::Atomic;
+    t.elem = std::make_unique<TelosType>(std::move(elem_t));
+    return t;
+}
+
+TelosType TelosType::make_thread_handle(TelosType ret_t) {
+    TelosType t;
+    t.kind = TypeKind::ThreadHandle;
+    t.elem = std::make_unique<TelosType>(std::move(ret_t));
+    return t;
+}
+
 // ============================================================================
 // Expr
 // ============================================================================
@@ -433,6 +736,49 @@ bool Expr::Deref::operator==(const Deref& other) const {
     return expr_ptr_equal(operand, other.operand);
 }
 
+bool Expr::Cast::operator==(const Cast& other) const {
+    return target_type == other.target_type && expr_ptr_equal(operand, other.operand);
+}
+
+bool Expr::BoxNew::operator==(const BoxNew& other) const {
+    return elem_type == other.elem_type && expr_ptr_equal(value, other.value);
+}
+
+bool Expr::BufAlloc::operator==(const BufAlloc& other) const {
+    return elem_type == other.elem_type && expr_ptr_equal(len, other.len);
+}
+
+bool Expr::BufLen::operator==(const BufLen& other) const {
+    return expr_ptr_equal(buf, other.buf);
+}
+
+bool Expr::MutexNew::operator==(const MutexNew& other) const {
+    return elem_type == other.elem_type && expr_ptr_equal(init, other.init);
+}
+
+bool Expr::AtomicNew::operator==(const AtomicNew& other) const {
+    return elem_type == other.elem_type && expr_ptr_equal(init, other.init);
+}
+
+bool Expr::AtomicLoad::operator==(const AtomicLoad& other) const {
+    return expr_ptr_equal(target, other.target) && order == other.order;
+}
+
+bool Expr::AtomicFetchAdd::operator==(const AtomicFetchAdd& other) const {
+    return expr_ptr_equal(target, other.target) && expr_ptr_equal(delta, other.delta) &&
+           order == other.order;
+}
+
+bool Expr::AtomicCas::operator==(const AtomicCas& other) const {
+    return expr_ptr_equal(target, other.target) && expr_ptr_equal(expected, other.expected) &&
+           expr_ptr_equal(desired, other.desired) && success_order == other.success_order &&
+           failure_order == other.failure_order;
+}
+
+bool Expr::Spawn::operator==(const Spawn& other) const {
+    return callee_id == other.callee_id && args == other.args;
+}
+
 Expr::Expr() = default;
 Expr::Expr(LitBool v) : node(std::move(v)) {}
 Expr::Expr(LitI32 v) : node(std::move(v)) {}
@@ -452,6 +798,23 @@ Expr::Expr(SliceIndex v) : node(std::move(v)) {}
 Expr::Expr(Borrow v) : node(std::move(v)) {}
 Expr::Expr(BorrowMut v) : node(std::move(v)) {}
 Expr::Expr(Deref v) : node(std::move(v)) {}
+Expr::Expr(LitU32 v) : node(std::move(v)) {}
+Expr::Expr(LitU64 v) : node(std::move(v)) {}
+Expr::Expr(LitF32 v) : node(std::move(v)) {}
+Expr::Expr(LitF64 v) : node(std::move(v)) {}
+Expr::Expr(Cast v) : node(std::move(v)) {}
+Expr::Expr(BoxNew v) : node(std::move(v)) {}
+Expr::Expr(BufAlloc v) : node(std::move(v)) {}
+Expr::Expr(BufLen v) : node(std::move(v)) {}
+Expr::Expr(BufAsSlice v) : node(std::move(v)) {}
+Expr::Expr(BufAsMutSlice v) : node(std::move(v)) {}
+Expr::Expr(MutexNew v) : node(std::move(v)) {}
+Expr::Expr(AtomicNew v) : node(std::move(v)) {}
+Expr::Expr(AtomicLoad v) : node(std::move(v)) {}
+Expr::Expr(AtomicFetchAdd v) : node(std::move(v)) {}
+Expr::Expr(AtomicCas v) : node(std::move(v)) {}
+Expr::Expr(Spawn v) : node(std::move(v)) {}
+Expr::Expr(Join v) : node(std::move(v)) {}
 Expr::Expr(Variant v) : node(std::move(v)) {}
 
 Expr::Expr(const Expr& other) : node(clone_expr_variant(other.node)) {}
@@ -554,6 +917,77 @@ Expr Expr::make_deref(Expr operand) {
     return Expr(Deref{std::make_unique<Expr>(std::move(operand))});
 }
 
+Expr Expr::make_u32(uint32_t value) { return Expr(LitU32{value}); }
+Expr Expr::make_u64(uint64_t value) { return Expr(LitU64{value}); }
+Expr Expr::make_f32(float value) { return Expr(LitF32{value}); }
+Expr Expr::make_f64(double value) { return Expr(LitF64{value}); }
+
+Expr Expr::make_cast(TelosType target_type, Expr operand) {
+    return Expr(Cast{std::move(target_type), std::make_unique<Expr>(std::move(operand))});
+}
+
+Expr Expr::make_box_new(TelosType elem_type, Expr value) {
+    return Expr(BoxNew{std::move(elem_type), std::make_unique<Expr>(std::move(value))});
+}
+
+Expr Expr::make_buf_alloc(TelosType elem_type, Expr len) {
+    return Expr(BufAlloc{std::move(elem_type), std::make_unique<Expr>(std::move(len))});
+}
+
+Expr Expr::make_buf_len(Expr buf) {
+    return Expr(BufLen{std::make_unique<Expr>(std::move(buf))});
+}
+
+Expr Expr::make_buf_as_slice(std::string var_name) {
+    return Expr(BufAsSlice{std::move(var_name)});
+}
+
+Expr Expr::make_buf_as_mut_slice(std::string var_name) {
+    return Expr(BufAsMutSlice{std::move(var_name)});
+}
+
+Expr Expr::make_mutex_new(TelosType elem_type, Expr init) {
+    return Expr(MutexNew{std::move(elem_type), std::make_unique<Expr>(std::move(init))});
+}
+
+Expr Expr::make_atomic_new(TelosType elem_type, Expr init) {
+    return Expr(AtomicNew{std::move(elem_type), std::make_unique<Expr>(std::move(init))});
+}
+
+Expr Expr::make_atomic_load(Expr target, MemoryOrder order) {
+    return Expr(AtomicLoad{std::make_unique<Expr>(std::move(target)), order});
+}
+
+Expr Expr::make_atomic_fetch_add(Expr target, Expr delta, MemoryOrder order) {
+    return Expr(AtomicFetchAdd{
+        std::make_unique<Expr>(std::move(target)),
+        std::make_unique<Expr>(std::move(delta)),
+        order,
+    });
+}
+
+Expr Expr::make_atomic_cas(Expr target,
+                           Expr expected,
+                           Expr desired,
+                           MemoryOrder success_order,
+                           MemoryOrder failure_order) {
+    return Expr(AtomicCas{
+        std::make_unique<Expr>(std::move(target)),
+        std::make_unique<Expr>(std::move(expected)),
+        std::make_unique<Expr>(std::move(desired)),
+        success_order,
+        failure_order,
+    });
+}
+
+Expr Expr::make_spawn(std::string callee_id, std::vector<Expr> args) {
+    return Expr(Spawn{std::move(callee_id), std::move(args)});
+}
+
+Expr Expr::make_join(std::string handle_var) {
+    return Expr(Join{std::move(handle_var)});
+}
+
 // ============================================================================
 // MatchArm & Stmt
 // ============================================================================
@@ -613,6 +1047,18 @@ bool Stmt::Match::operator==(const Match& other) const {
     return scrutinee == other.scrutinee && arms == other.arms;
 }
 
+bool Stmt::SliceSet::operator==(const SliceSet& other) const {
+    return var_name == other.var_name && index == other.index && value == other.value;
+}
+
+bool Stmt::AtomicStore::operator==(const AtomicStore& other) const {
+    return target == other.target && value == other.value && order == other.order;
+}
+
+bool Stmt::WithLock::operator==(const WithLock& other) const {
+    return mutex_expr == other.mutex_expr && guard_name == other.guard_name && body == other.body;
+}
+
 Stmt::Stmt() = default;
 Stmt::Stmt(Let v) : node(std::move(v)) {}
 Stmt::Stmt(Assign v) : node(std::move(v)) {}
@@ -623,6 +1069,9 @@ Stmt::Stmt(ExprStmt v) : node(std::move(v)) {}
 Stmt::Stmt(FieldSet v) : node(std::move(v)) {}
 Stmt::Stmt(DerefAssign v) : node(std::move(v)) {}
 Stmt::Stmt(Match v) : node(std::move(v)) {}
+Stmt::Stmt(SliceSet v) : node(std::move(v)) {}
+Stmt::Stmt(AtomicStore v) : node(std::move(v)) {}
+Stmt::Stmt(WithLock v) : node(std::move(v)) {}
 Stmt::Stmt(Variant v) : node(std::move(v)) {}
 
 Stmt::Stmt(const Stmt& other) : node(clone_stmt_variant(other.node)) {}
@@ -670,26 +1119,48 @@ Stmt Stmt::make_match(Expr scrutinee, std::vector<MatchArm> arms) {
     return Stmt(Match{std::move(scrutinee), std::move(arms)});
 }
 
+Stmt Stmt::make_slice_set(std::string var_name, Expr index, Expr value) {
+    return Stmt(SliceSet{std::move(var_name), std::move(index), std::move(value)});
+}
+
+Stmt Stmt::make_atomic_store(Expr target, Expr value, MemoryOrder order) {
+    return Stmt(AtomicStore{std::move(target), std::move(value), order});
+}
+
+Stmt Stmt::make_with_lock(Expr mutex_expr, std::string guard_name, std::vector<Stmt> body) {
+    return Stmt(WithLock{std::move(mutex_expr), std::move(guard_name), std::move(body)});
+}
+
 // ============================================================================
 // Conversion Helpers
 // ============================================================================
 
 std::string_view primitive_type_to_string(TypeKind k) noexcept {
     switch (k) {
-        case TypeKind::Void:   return "void";
-        case TypeKind::Bool:   return "bool";
-        case TypeKind::I32:    return "i32";
-        case TypeKind::I64:    return "i64";
-        case TypeKind::U8:     return "u8";
-        case TypeKind::StrZ:   return "str_z";
-        case TypeKind::Struct: return "struct";
-        case TypeKind::Enum:   return "enum";
-        case TypeKind::Result: return "result";
-        case TypeKind::Slice:  return "slice";
-        case TypeKind::Own:    return "own";
-        case TypeKind::Ref:    return "ref";
-        case TypeKind::MutRef: return "mut_ref";
-        case TypeKind::Handle: return "handle";
+        case TypeKind::Void:         return "void";
+        case TypeKind::Bool:         return "bool";
+        case TypeKind::I32:          return "i32";
+        case TypeKind::I64:          return "i64";
+        case TypeKind::U8:           return "u8";
+        case TypeKind::StrZ:         return "str_z";
+        case TypeKind::Struct:       return "struct";
+        case TypeKind::Enum:         return "enum";
+        case TypeKind::Result:       return "result";
+        case TypeKind::Slice:        return "slice";
+        case TypeKind::Own:          return "own";
+        case TypeKind::Ref:          return "ref";
+        case TypeKind::MutRef:       return "mut_ref";
+        case TypeKind::Handle:       return "handle";
+        case TypeKind::U32:          return "u32";
+        case TypeKind::U64:          return "u64";
+        case TypeKind::F32:          return "f32";
+        case TypeKind::F64:          return "f64";
+        case TypeKind::MutSlice:     return "mut_slice";
+        case TypeKind::Box:          return "box";
+        case TypeKind::Buf:          return "buf";
+        case TypeKind::Mutex:        return "mutex";
+        case TypeKind::Atomic:       return "atomic";
+        case TypeKind::ThreadHandle: return "thread_handle";
     }
     return "void";
 }
@@ -702,6 +1173,10 @@ std::string type_to_string(const TelosType& t) {
         case TypeKind::I64:    return "i64";
         case TypeKind::U8:     return "u8";
         case TypeKind::StrZ:   return "str_z";
+        case TypeKind::U32:    return "u32";
+        case TypeKind::U64:    return "u64";
+        case TypeKind::F32:    return "f32";
+        case TypeKind::F64:    return "f64";
         case TypeKind::Struct:
             return t.name.empty() ? "struct" : ("struct:" + t.name);
         case TypeKind::Enum:
@@ -721,25 +1196,47 @@ std::string type_to_string(const TelosType& t) {
             return t.elem ? ("mut_ref<" + type_to_string(*t.elem) + ">") : "mut_ref";
         case TypeKind::Handle:
             return t.name.empty() ? "handle" : ("handle<" + t.name + ">");
+        case TypeKind::MutSlice:
+            return t.elem ? ("mut_slice<" + type_to_string(*t.elem) + ">") : "mut_slice";
+        case TypeKind::Box:
+            return t.elem ? ("box<" + type_to_string(*t.elem) + ">") : "box";
+        case TypeKind::Buf:
+            return t.elem ? ("buf<" + type_to_string(*t.elem) + ">") : "buf";
+        case TypeKind::Mutex:
+            return t.elem ? ("mutex<" + type_to_string(*t.elem) + ">") : "mutex";
+        case TypeKind::Atomic:
+            return t.elem ? ("atomic<" + type_to_string(*t.elem) + ">") : "atomic";
+        case TypeKind::ThreadHandle:
+            return t.elem ? ("thread_handle<" + type_to_string(*t.elem) + ">") : "thread_handle";
     }
     return "void";
 }
 
 std::optional<TelosType> string_to_type(std::string_view s) noexcept {
-    if (s == "void")    return TelosType{TypeKind::Void};
-    if (s == "bool")    return TelosType{TypeKind::Bool};
-    if (s == "i32")     return TelosType{TypeKind::I32};
-    if (s == "i64")     return TelosType{TypeKind::I64};
-    if (s == "u8")      return TelosType{TypeKind::U8};
-    if (s == "str_z")   return TelosType{TypeKind::StrZ};
-    if (s == "struct")  return TelosType{TypeKind::Struct};
-    if (s == "enum")    return TelosType{TypeKind::Enum};
-    if (s == "result")  return TelosType{TypeKind::Result};
-    if (s == "slice")   return TelosType{TypeKind::Slice};
-    if (s == "own")     return TelosType{TypeKind::Own};
-    if (s == "ref")     return TelosType{TypeKind::Ref};
-    if (s == "mut_ref") return TelosType{TypeKind::MutRef};
-    if (s == "handle")  return TelosType{TypeKind::Handle};
+    if (s == "void")          return TelosType{TypeKind::Void};
+    if (s == "bool")          return TelosType{TypeKind::Bool};
+    if (s == "i32")           return TelosType{TypeKind::I32};
+    if (s == "i64")           return TelosType{TypeKind::I64};
+    if (s == "u8")            return TelosType{TypeKind::U8};
+    if (s == "str_z")         return TelosType{TypeKind::StrZ};
+    if (s == "u32")           return TelosType{TypeKind::U32};
+    if (s == "u64")           return TelosType{TypeKind::U64};
+    if (s == "f32")           return TelosType{TypeKind::F32};
+    if (s == "f64")           return TelosType{TypeKind::F64};
+    if (s == "struct")        return TelosType{TypeKind::Struct};
+    if (s == "enum")          return TelosType{TypeKind::Enum};
+    if (s == "result")        return TelosType{TypeKind::Result};
+    if (s == "slice")         return TelosType{TypeKind::Slice};
+    if (s == "own")           return TelosType{TypeKind::Own};
+    if (s == "ref")           return TelosType{TypeKind::Ref};
+    if (s == "mut_ref")       return TelosType{TypeKind::MutRef};
+    if (s == "handle")        return TelosType{TypeKind::Handle};
+    if (s == "mut_slice")     return TelosType{TypeKind::MutSlice};
+    if (s == "box")           return TelosType{TypeKind::Box};
+    if (s == "buf")           return TelosType{TypeKind::Buf};
+    if (s == "mutex")         return TelosType{TypeKind::Mutex};
+    if (s == "atomic")        return TelosType{TypeKind::Atomic};
+    if (s == "thread_handle") return TelosType{TypeKind::ThreadHandle};
     return std::nullopt;
 }
 
@@ -779,6 +1276,26 @@ std::optional<TypestateOp> string_to_typestate_op(std::string_view s) noexcept {
     return std::nullopt;
 }
 
+std::string_view memory_order_to_string(MemoryOrder order) noexcept {
+    switch (order) {
+        case MemoryOrder::Relaxed: return "relaxed";
+        case MemoryOrder::Acquire: return "acquire";
+        case MemoryOrder::Release: return "release";
+        case MemoryOrder::AcqRel:  return "acq_rel";
+        case MemoryOrder::SeqCst:  return "seq_cst";
+    }
+    return "seq_cst";
+}
+
+std::optional<MemoryOrder> string_to_memory_order(std::string_view s) noexcept {
+    if (s == "relaxed") return MemoryOrder::Relaxed;
+    if (s == "acquire") return MemoryOrder::Acquire;
+    if (s == "release") return MemoryOrder::Release;
+    if (s == "acq_rel") return MemoryOrder::AcqRel;
+    if (s == "seq_cst") return MemoryOrder::SeqCst;
+    return std::nullopt;
+}
+
 std::vector<std::string> effects_to_names(uint32_t effects) {
     // Canonical alphabetical ordering matches spec ("ffi", "io", ...).
     std::vector<std::string> out;
@@ -787,6 +1304,7 @@ std::vector<std::string> effects_to_names(uint32_t effects) {
     if ((effects & EffectBits::Io) != 0)       out.emplace_back("io");
     if ((effects & EffectBits::Lock) != 0)     out.emplace_back("lock");
     if ((effects & EffectBits::ReadMem) != 0)  out.emplace_back("read_mem");
+    if ((effects & EffectBits::Thread) != 0)   out.emplace_back("thread");
     if ((effects & EffectBits::WriteMem) != 0) out.emplace_back("write_mem");
     return out;
 }
@@ -799,6 +1317,7 @@ std::optional<uint32_t> name_to_effect_bit(std::string_view name) noexcept {
     if (name == "lock")      return EffectBits::Lock;
     if (name == "io")        return EffectBits::Io;
     if (name == "ffi")       return EffectBits::Ffi;
+    if (name == "thread")    return EffectBits::Thread;
     return std::nullopt;
 }
 
@@ -816,49 +1335,63 @@ std::optional<uint32_t> names_to_effects(std::span<const std::string_view> names
 
 std::string_view unary_op_to_string(UnaryOp op) noexcept {
     switch (op) {
-        case UnaryOp::Neg: return "neg";
-        case UnaryOp::Not: return "not";
+        case UnaryOp::Neg:    return "neg";
+        case UnaryOp::Not:    return "not";
+        case UnaryOp::BitNot: return "bit_not";
     }
     return "neg";
 }
 
 std::optional<UnaryOp> string_to_unary_op(std::string_view s) noexcept {
-    if (s == "neg") return UnaryOp::Neg;
-    if (s == "not") return UnaryOp::Not;
+    if (s == "neg")     return UnaryOp::Neg;
+    if (s == "not")     return UnaryOp::Not;
+    if (s == "bit_not") return UnaryOp::BitNot;
     return std::nullopt;
 }
 
 std::string_view binary_op_to_string(BinaryOp op) noexcept {
     switch (op) {
-        case BinaryOp::Add: return "add";
-        case BinaryOp::Sub: return "sub";
-        case BinaryOp::Mul: return "mul";
-        case BinaryOp::Div: return "div";
-        case BinaryOp::Eq:  return "eq";
-        case BinaryOp::Neq: return "neq";
-        case BinaryOp::Lt:  return "lt";
-        case BinaryOp::Lte: return "lte";
-        case BinaryOp::Gt:  return "gt";
-        case BinaryOp::Gte: return "gte";
-        case BinaryOp::And: return "and";
-        case BinaryOp::Or:  return "or";
+        case BinaryOp::Add:    return "add";
+        case BinaryOp::Sub:    return "sub";
+        case BinaryOp::Mul:    return "mul";
+        case BinaryOp::Div:    return "div";
+        case BinaryOp::Rem:    return "rem";
+        case BinaryOp::BitAnd: return "bit_and";
+        case BinaryOp::BitOr:  return "bit_or";
+        case BinaryOp::BitXor: return "bit_xor";
+        case BinaryOp::Shl:    return "shl";
+        case BinaryOp::Shr:    return "shr";
+        case BinaryOp::Eq:     return "eq";
+        case BinaryOp::Neq:    return "neq";
+        case BinaryOp::Lt:     return "lt";
+        case BinaryOp::Lte:    return "lte";
+        case BinaryOp::Gt:     return "gt";
+        case BinaryOp::Gte:    return "gte";
+        case BinaryOp::And:    return "and";
+        case BinaryOp::Or:     return "or";
     }
     return "add";
 }
 
 std::optional<BinaryOp> string_to_binary_op(std::string_view s) noexcept {
-    if (s == "add") return BinaryOp::Add;
-    if (s == "sub") return BinaryOp::Sub;
-    if (s == "mul") return BinaryOp::Mul;
-    if (s == "div") return BinaryOp::Div;
-    if (s == "eq")  return BinaryOp::Eq;
-    if (s == "neq") return BinaryOp::Neq;
-    if (s == "lt")  return BinaryOp::Lt;
-    if (s == "lte") return BinaryOp::Lte;
-    if (s == "gt")  return BinaryOp::Gt;
-    if (s == "gte") return BinaryOp::Gte;
-    if (s == "and") return BinaryOp::And;
-    if (s == "or")  return BinaryOp::Or;
+    if (s == "add")     return BinaryOp::Add;
+    if (s == "sub")     return BinaryOp::Sub;
+    if (s == "mul")     return BinaryOp::Mul;
+    if (s == "div")     return BinaryOp::Div;
+    if (s == "rem")     return BinaryOp::Rem;
+    if (s == "bit_and") return BinaryOp::BitAnd;
+    if (s == "bit_or")  return BinaryOp::BitOr;
+    if (s == "bit_xor") return BinaryOp::BitXor;
+    if (s == "shl")     return BinaryOp::Shl;
+    if (s == "shr")     return BinaryOp::Shr;
+    if (s == "eq")      return BinaryOp::Eq;
+    if (s == "neq")     return BinaryOp::Neq;
+    if (s == "lt")      return BinaryOp::Lt;
+    if (s == "lte")     return BinaryOp::Lte;
+    if (s == "gt")      return BinaryOp::Gt;
+    if (s == "gte")     return BinaryOp::Gte;
+    if (s == "and")     return BinaryOp::And;
+    if (s == "or")      return BinaryOp::Or;
     return std::nullopt;
 }
 
@@ -929,6 +1462,58 @@ bool uses_v3_features(const TelosModule& mod) noexcept {
             if (expr_uses_v3(a)) return true;
         }
         if (t.expected_ret.has_value() && expr_uses_v3(*t.expected_ret)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool uses_v4_features(const TelosModule& mod) noexcept {
+    if (!mod.globals.empty()) {
+        return true;
+    }
+    for (const auto& s : mod.structs) {
+        for (const auto& f : s.fields) {
+            if (is_v4_type(f.type)) return true;
+        }
+    }
+    for (const auto& e : mod.enums) {
+        for (const auto& v : e.variants) {
+            if (v.payload.has_value() && is_v4_type(*v.payload)) return true;
+        }
+    }
+    for (const auto& ext : mod.externs) {
+        if ((ext.effects & EffectBits::Thread) != 0) return true;
+        if (is_v4_type(ext.ret_type)) return true;
+        for (const auto& p : ext.params) {
+            if (is_v4_type(p.type)) return true;
+        }
+        for (const auto& e : ext.requires_exprs) {
+            if (expr_uses_v4(e)) return true;
+        }
+        for (const auto& e : ext.ensures_exprs) {
+            if (expr_uses_v4(e)) return true;
+        }
+    }
+    for (const auto& fn : mod.functions) {
+        if ((fn.effects & EffectBits::Thread) != 0) return true;
+        if (is_v4_type(fn.ret_type)) return true;
+        for (const auto& p : fn.params) {
+            if (is_v4_type(p.type)) return true;
+        }
+        for (const auto& e : fn.requires_exprs) {
+            if (expr_uses_v4(e)) return true;
+        }
+        for (const auto& e : fn.ensures_exprs) {
+            if (expr_uses_v4(e)) return true;
+        }
+        if (stmts_use_v4(fn.body)) return true;
+    }
+    for (const auto& t : mod.tests) {
+        for (const auto& a : t.args) {
+            if (expr_uses_v4(a)) return true;
+        }
+        if (t.expected_ret.has_value() && expr_uses_v4(*t.expected_ret)) {
             return true;
         }
     }

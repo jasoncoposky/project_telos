@@ -1,5 +1,6 @@
 #pragma once
 
+#include <bit>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -28,6 +29,16 @@ enum class TypeKind : uint8_t {
     Ref,
     MutRef,
     Handle,
+    U32,
+    U64,
+    F32,
+    F64,
+    MutSlice,
+    Box,
+    Buf,
+    Mutex,
+    Atomic,
+    ThreadHandle,
 };
 
 struct TelosType {
@@ -55,6 +66,12 @@ struct TelosType {
     static TelosType make_ref(TelosType elem_t);
     static TelosType make_mut_ref(TelosType elem_t);
     static TelosType make_handle(std::string tag);
+    static TelosType make_mut_slice(TelosType elem_t);
+    static TelosType make_box(TelosType elem_t);
+    static TelosType make_buf(TelosType elem_t);
+    static TelosType make_mutex(TelosType elem_t);
+    static TelosType make_atomic(TelosType elem_t);
+    static TelosType make_thread_handle(TelosType ret_t);
 };
 
 enum class TaintRole : uint8_t {
@@ -107,8 +124,17 @@ inline constexpr uint32_t Alloc    = 1u << 2;
 inline constexpr uint32_t Lock     = 1u << 3;
 inline constexpr uint32_t Io       = 1u << 4;
 inline constexpr uint32_t Ffi      = 1u << 5;
-inline constexpr uint32_t AllKnown = ReadMem | WriteMem | Alloc | Lock | Io | Ffi;
+inline constexpr uint32_t Thread   = 1u << 6;
+inline constexpr uint32_t AllKnown = ReadMem | WriteMem | Alloc | Lock | Io | Ffi | Thread;
 }  // namespace EffectBits
+
+enum class MemoryOrder : uint8_t {
+    Relaxed,
+    Acquire,
+    Release,
+    AcqRel,
+    SeqCst,
+};
 
 struct LegacyOrigin {
     std::string repo;
@@ -121,6 +147,7 @@ struct LegacyOrigin {
 enum class UnaryOp : uint8_t {
     Neg,
     Not,
+    BitNot,
 };
 
 enum class BinaryOp : uint8_t {
@@ -128,6 +155,12 @@ enum class BinaryOp : uint8_t {
     Sub,
     Mul,
     Div,
+    Rem,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
     Eq,
     Neq,
     Lt,
@@ -255,6 +288,121 @@ struct Expr {
         bool operator==(const Deref& other) const;
     };
 
+    struct LitU32 {
+        uint32_t value = 0;
+        bool operator==(const LitU32&) const = default;
+    };
+
+    struct LitU64 {
+        uint64_t value = 0;
+        bool operator==(const LitU64&) const = default;
+    };
+
+    struct LitF32 {
+        float value = 0.0f;
+        bool operator==(const LitF32& other) const noexcept {
+            return std::bit_cast<uint32_t>(value) == std::bit_cast<uint32_t>(other.value);
+        }
+    };
+
+    struct LitF64 {
+        double value = 0.0;
+        bool operator==(const LitF64& other) const noexcept {
+            return std::bit_cast<uint64_t>(value) == std::bit_cast<uint64_t>(other.value);
+        }
+    };
+
+    struct Cast {
+        TelosType target_type{};
+        std::unique_ptr<Expr> operand;
+
+        bool operator==(const Cast& other) const;
+    };
+
+    struct BoxNew {
+        TelosType elem_type{};
+        std::unique_ptr<Expr> value;
+
+        bool operator==(const BoxNew& other) const;
+    };
+
+    struct BufAlloc {
+        TelosType elem_type{};
+        std::unique_ptr<Expr> len;
+
+        bool operator==(const BufAlloc& other) const;
+    };
+
+    struct BufLen {
+        std::unique_ptr<Expr> buf;
+
+        bool operator==(const BufLen& other) const;
+    };
+
+    struct BufAsSlice {
+        std::string var_name;
+
+        bool operator==(const BufAsSlice&) const = default;
+    };
+
+    struct BufAsMutSlice {
+        std::string var_name;
+
+        bool operator==(const BufAsMutSlice&) const = default;
+    };
+
+    struct MutexNew {
+        TelosType elem_type{};
+        std::unique_ptr<Expr> init;
+
+        bool operator==(const MutexNew& other) const;
+    };
+
+    struct AtomicNew {
+        TelosType elem_type{};
+        std::unique_ptr<Expr> init;
+
+        bool operator==(const AtomicNew& other) const;
+    };
+
+    struct AtomicLoad {
+        std::unique_ptr<Expr> target;
+        MemoryOrder order = MemoryOrder::SeqCst;
+
+        bool operator==(const AtomicLoad& other) const;
+    };
+
+    struct AtomicFetchAdd {
+        std::unique_ptr<Expr> target;
+        std::unique_ptr<Expr> delta;
+        MemoryOrder order = MemoryOrder::SeqCst;
+
+        bool operator==(const AtomicFetchAdd& other) const;
+    };
+
+    struct AtomicCas {
+        std::unique_ptr<Expr> target;
+        std::unique_ptr<Expr> expected;
+        std::unique_ptr<Expr> desired;
+        MemoryOrder success_order = MemoryOrder::SeqCst;
+        MemoryOrder failure_order = MemoryOrder::Acquire;
+
+        bool operator==(const AtomicCas& other) const;
+    };
+
+    struct Spawn {
+        std::string callee_id;
+        std::vector<Expr> args;
+
+        bool operator==(const Spawn& other) const;
+    };
+
+    struct Join {
+        std::string handle_var;
+
+        bool operator==(const Join&) const = default;
+    };
+
     using Variant = std::variant<
         LitBool,
         LitI32,
@@ -273,7 +421,24 @@ struct Expr {
         SliceIndex,
         Borrow,
         BorrowMut,
-        Deref>;
+        Deref,
+        LitU32,
+        LitU64,
+        LitF32,
+        LitF64,
+        Cast,
+        BoxNew,
+        BufAlloc,
+        BufLen,
+        BufAsSlice,
+        BufAsMutSlice,
+        MutexNew,
+        AtomicNew,
+        AtomicLoad,
+        AtomicFetchAdd,
+        AtomicCas,
+        Spawn,
+        Join>;
 
     Variant node = LitI32{0};
 
@@ -296,6 +461,23 @@ struct Expr {
     Expr(Borrow v);
     Expr(BorrowMut v);
     Expr(Deref v);
+    Expr(LitU32 v);
+    Expr(LitU64 v);
+    Expr(LitF32 v);
+    Expr(LitF64 v);
+    Expr(Cast v);
+    Expr(BoxNew v);
+    Expr(BufAlloc v);
+    Expr(BufLen v);
+    Expr(BufAsSlice v);
+    Expr(BufAsMutSlice v);
+    Expr(MutexNew v);
+    Expr(AtomicNew v);
+    Expr(AtomicLoad v);
+    Expr(AtomicFetchAdd v);
+    Expr(AtomicCas v);
+    Expr(Spawn v);
+    Expr(Join v);
     explicit Expr(Variant v);
 
     Expr(const Expr& other);
@@ -327,6 +509,27 @@ struct Expr {
     static Expr make_borrow(std::string var_name);
     static Expr make_borrow_mut(std::string var_name);
     static Expr make_deref(Expr operand);
+    static Expr make_u32(uint32_t value);
+    static Expr make_u64(uint64_t value);
+    static Expr make_f32(float value);
+    static Expr make_f64(double value);
+    static Expr make_cast(TelosType target_type, Expr operand);
+    static Expr make_box_new(TelosType elem_type, Expr value);
+    static Expr make_buf_alloc(TelosType elem_type, Expr len);
+    static Expr make_buf_len(Expr buf);
+    static Expr make_buf_as_slice(std::string var_name);
+    static Expr make_buf_as_mut_slice(std::string var_name);
+    static Expr make_mutex_new(TelosType elem_type, Expr init);
+    static Expr make_atomic_new(TelosType elem_type, Expr init);
+    static Expr make_atomic_load(Expr target, MemoryOrder order = MemoryOrder::SeqCst);
+    static Expr make_atomic_fetch_add(Expr target, Expr delta, MemoryOrder order = MemoryOrder::SeqCst);
+    static Expr make_atomic_cas(Expr target,
+                                Expr expected,
+                                Expr desired,
+                                MemoryOrder success_order = MemoryOrder::SeqCst,
+                                MemoryOrder failure_order = MemoryOrder::Acquire);
+    static Expr make_spawn(std::string callee_id, std::vector<Expr> args = {});
+    static Expr make_join(std::string handle_var);
 };
 
 struct Stmt;
@@ -416,6 +619,30 @@ struct Stmt {
         bool operator==(const Match& other) const;
     };
 
+    struct SliceSet {
+        std::string var_name;
+        Expr index;
+        Expr value;
+
+        bool operator==(const SliceSet& other) const;
+    };
+
+    struct AtomicStore {
+        Expr target;
+        Expr value;
+        MemoryOrder order = MemoryOrder::SeqCst;
+
+        bool operator==(const AtomicStore& other) const;
+    };
+
+    struct WithLock {
+        Expr mutex_expr;
+        std::string guard_name;
+        std::vector<Stmt> body;
+
+        bool operator==(const WithLock& other) const;
+    };
+
     using Variant = std::variant<
         Let,
         Assign,
@@ -425,7 +652,10 @@ struct Stmt {
         ExprStmt,
         FieldSet,
         DerefAssign,
-        Match>;
+        Match,
+        SliceSet,
+        AtomicStore,
+        WithLock>;
 
     Variant node = Return{std::nullopt};
 
@@ -439,6 +669,9 @@ struct Stmt {
     Stmt(FieldSet v);
     Stmt(DerefAssign v);
     Stmt(Match v);
+    Stmt(SliceSet v);
+    Stmt(AtomicStore v);
+    Stmt(WithLock v);
     explicit Stmt(Variant v);
 
     Stmt(const Stmt& other);
@@ -457,6 +690,20 @@ struct Stmt {
     static Stmt make_field_set(std::string var_name, std::string field_name, Expr value);
     static Stmt make_deref_assign(std::string var_name, Expr value);
     static Stmt make_match(Expr scrutinee, std::vector<MatchArm> arms = {});
+    static Stmt make_slice_set(std::string var_name, Expr index, Expr value);
+    static Stmt make_atomic_store(Expr target, Expr value, MemoryOrder order = MemoryOrder::SeqCst);
+    static Stmt make_with_lock(Expr mutex_expr,
+                               std::string guard_name,
+                               std::vector<Stmt> body = {});
+};
+
+struct GlobalDecl {
+    std::string id;
+    std::string name;
+    TelosType type{};
+    Expr init;
+
+    bool operator==(const GlobalDecl&) const = default;
 };
 
 struct ParamDecl {
@@ -515,6 +762,7 @@ struct TelosModule {
     std::vector<TestDecl> tests{};
     std::vector<StructDecl> structs{};
     std::vector<EnumDecl> enums{};
+    std::vector<GlobalDecl> globals{};
 
     bool operator==(const TelosModule&) const = default;
 };
@@ -537,6 +785,8 @@ struct TelosPatch {
     std::vector<std::string> remove_struct_names{};
     std::vector<EnumDecl> upsert_enums{};
     std::vector<std::string> remove_enum_names{};
+    std::vector<GlobalDecl> upsert_globals{};
+    std::vector<std::string> remove_global_ids{};
 
     bool operator==(const TelosPatch&) const = default;
 };
@@ -552,6 +802,9 @@ struct TelosPatch {
 [[nodiscard]] std::string_view typestate_op_to_string(TypestateOp op) noexcept;
 [[nodiscard]] std::optional<TypestateOp> string_to_typestate_op(std::string_view s) noexcept;
 
+[[nodiscard]] std::string_view memory_order_to_string(MemoryOrder order) noexcept;
+[[nodiscard]] std::optional<MemoryOrder> string_to_memory_order(std::string_view s) noexcept;
+
 [[nodiscard]] std::vector<std::string> effects_to_names(uint32_t effects);
 [[nodiscard]] std::optional<uint32_t> name_to_effect_bit(std::string_view name) noexcept;
 [[nodiscard]] std::optional<uint32_t> names_to_effects(std::span<const std::string_view> names) noexcept;
@@ -564,6 +817,7 @@ struct TelosPatch {
 
 [[nodiscard]] bool uses_v2_features(const TelosModule& mod) noexcept;
 [[nodiscard]] bool uses_v3_features(const TelosModule& mod) noexcept;
+[[nodiscard]] bool uses_v4_features(const TelosModule& mod) noexcept;
 
 [[nodiscard]] TelosModule make_hello_world_module();
 

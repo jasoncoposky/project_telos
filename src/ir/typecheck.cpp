@@ -27,8 +27,89 @@ constexpr bool is_signed_int(TypeKind k) noexcept {
     return k == TypeKind::I32 || k == TypeKind::I64;
 }
 
+constexpr bool is_int_arith(TypeKind k) noexcept {
+    return k == TypeKind::I32 || k == TypeKind::I64 ||
+           k == TypeKind::U32 || k == TypeKind::U64;
+}
+
+constexpr bool is_float_type(TypeKind k) noexcept {
+    return k == TypeKind::F32 || k == TypeKind::F64;
+}
+
+constexpr bool is_numeric_arith(TypeKind k) noexcept {
+    return is_int_arith(k) || is_float_type(k);
+}
+
+constexpr bool is_castable_scalar(TypeKind k) noexcept {
+    return k == TypeKind::Bool || k == TypeKind::U8 || is_numeric_arith(k);
+}
+
 constexpr bool is_eq_scalar(TypeKind k) noexcept {
-    return k == TypeKind::Bool || k == TypeKind::I32 || k == TypeKind::I64 || k == TypeKind::U8;
+    return k == TypeKind::Bool || k == TypeKind::U8 || is_numeric_arith(k);
+}
+
+constexpr bool is_atomic_elem(TypeKind k) noexcept {
+    return k == TypeKind::Bool || k == TypeKind::I32 || k == TypeKind::I64 ||
+           k == TypeKind::U32 || k == TypeKind::U64;
+}
+
+constexpr bool is_borrow_kind(TypeKind k) noexcept {
+    return k == TypeKind::Ref || k == TypeKind::MutRef || k == TypeKind::MutSlice;
+}
+
+constexpr bool is_valid_cas_order(MemoryOrder succ, MemoryOrder fail) noexcept {
+    if (fail == MemoryOrder::Release || fail == MemoryOrder::AcqRel) {
+        return false;
+    }
+    if (fail == MemoryOrder::SeqCst && succ != MemoryOrder::SeqCst) {
+        return false;
+    }
+    if (fail == MemoryOrder::Acquire &&
+        (succ == MemoryOrder::Relaxed || succ == MemoryOrder::Release)) {
+        return false;
+    }
+    return true;
+}
+
+bool is_const_global_init_expr(const Expr& expr, uint32_t depth = 0) noexcept {
+    if (depth > kMaxIrDepth) {
+        return false;
+    }
+    return std::visit(
+        [&](const auto& node) -> bool {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, Expr::LitBool> ||
+                          std::is_same_v<T, Expr::LitI32> ||
+                          std::is_same_v<T, Expr::LitI64> ||
+                          std::is_same_v<T, Expr::LitU32> ||
+                          std::is_same_v<T, Expr::LitU64> ||
+                          std::is_same_v<T, Expr::LitF32> ||
+                          std::is_same_v<T, Expr::LitF64> ||
+                          std::is_same_v<T, Expr::LitStrZ>) {
+                return true;
+            } else if constexpr (std::is_same_v<T, Expr::Unary>) {
+                return node.operand && is_const_global_init_expr(*node.operand, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::Binary>) {
+                return node.lhs && node.rhs &&
+                       is_const_global_init_expr(*node.lhs, depth + 1) &&
+                       is_const_global_init_expr(*node.rhs, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::Cast>) {
+                return node.operand && is_const_global_init_expr(*node.operand, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::StructInit>) {
+                for (const auto& fv : node.field_values) {
+                    if (!is_const_global_init_expr(fv, depth + 1)) return false;
+                }
+                return true;
+            } else if constexpr (std::is_same_v<T, Expr::EnumInit>) {
+                return !node.payload || is_const_global_init_expr(*node.payload, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::OkExpr> ||
+                                 std::is_same_v<T, Expr::ErrExpr>) {
+                return node.value && is_const_global_init_expr(*node.value, depth + 1);
+            } else {
+                return false;
+            }
+        },
+        expr.node);
 }
 
 constexpr bool is_ident_start(char c) noexcept {
@@ -127,6 +208,9 @@ bool stmt_definitely_returns(const Stmt& stmt, uint32_t depth) {
         }
         return true;
     }
+    if (const auto* lock_s = std::get_if<Stmt::WithLock>(&stmt.node)) {
+        return block_definitely_returns(lock_s->body, depth + 1);
+    }
     // Stmt::While may execute 0 times, so it conservatively does not definitely return.
     return false;
 }
@@ -135,13 +219,19 @@ bool is_test_literal(const Expr& expr) noexcept {
     if (std::holds_alternative<Expr::LitBool>(expr.node) ||
         std::holds_alternative<Expr::LitI32>(expr.node) ||
         std::holds_alternative<Expr::LitI64>(expr.node) ||
+        std::holds_alternative<Expr::LitU32>(expr.node) ||
+        std::holds_alternative<Expr::LitU64>(expr.node) ||
+        std::holds_alternative<Expr::LitF32>(expr.node) ||
+        std::holds_alternative<Expr::LitF64>(expr.node) ||
         std::holds_alternative<Expr::LitStrZ>(expr.node)) {
         return true;
     }
     if (const auto* unary = std::get_if<Expr::Unary>(&expr.node)) {
         if (unary->op == UnaryOp::Neg && unary->operand != nullptr) {
             return std::holds_alternative<Expr::LitI32>(unary->operand->node) ||
-                   std::holds_alternative<Expr::LitI64>(unary->operand->node);
+                   std::holds_alternative<Expr::LitI64>(unary->operand->node) ||
+                   std::holds_alternative<Expr::LitF32>(unary->operand->node) ||
+                   std::holds_alternative<Expr::LitF64>(unary->operand->node);
         }
     }
     return false;
@@ -180,7 +270,7 @@ private:
                 "InvalidEffectBits",
                 base_path + ".effects",
                 "Effect bitmask contains unknown bits outside EffectBits::AllKnown",
-                "subset of [alloc, ffi, io, lock, read_mem, write_mem]",
+                "subset of [alloc, ffi, io, lock, read_mem, thread, write_mem]",
                 format_hex(unknown)));
         }
     }
@@ -196,6 +286,10 @@ private:
             case TypeKind::I32:
             case TypeKind::I64:
             case TypeKind::U8:
+            case TypeKind::U32:
+            case TypeKind::U64:
+            case TypeKind::F32:
+            case TypeKind::F64:
             case TypeKind::StrZ:
                 return true;
             case TypeKind::Struct:
@@ -209,10 +303,18 @@ private:
                        is_type_well_formed(*t.elem, false, depth + 1) &&
                        is_type_well_formed(*t.err_type, false, depth + 1);
             case TypeKind::Slice:
+            case TypeKind::MutSlice:
+            case TypeKind::Box:
+            case TypeKind::Buf:
+            case TypeKind::Mutex:
             case TypeKind::Own:
             case TypeKind::Ref:
             case TypeKind::MutRef:
                 return t.elem && is_type_well_formed(*t.elem, false, depth + 1);
+            case TypeKind::Atomic:
+                return t.elem && is_atomic_elem(t.elem->kind);
+            case TypeKind::ThreadHandle:
+                return t.elem && is_type_well_formed(*t.elem, /*allow_void=*/true, depth + 1);
         }
         return false;
     }
@@ -226,7 +328,8 @@ private:
                        bool allow_void,
                        bool forbid_borrow,
                        uint32_t depth = 0,
-                       const char* borrow_err_code = "BorrowInAggregate") {
+                       const char* borrow_err_code = "BorrowInAggregate",
+                       bool forbid_thread_handle = true) {
         if (depth > kMaxTypeDepth) {
             diags_.push_back(make_diag(
                 ErrorCode::DepthLimitExceeded,
@@ -254,6 +357,10 @@ private:
             case TypeKind::I32:
             case TypeKind::I64:
             case TypeKind::U8:
+            case TypeKind::U32:
+            case TypeKind::U64:
+            case TypeKind::F32:
+            case TypeKind::F64:
             case TypeKind::StrZ:
                 return true;
             case TypeKind::Struct:
@@ -302,7 +409,7 @@ private:
                         "Result type missing ok type", "non-void TelosType", "null"));
                     ok = false;
                 } else {
-                    ok = validate_type(*t.elem, path + ".ok", false, true, depth + 1, "BorrowInAggregate") && ok;
+                    ok = validate_type(*t.elem, path + ".ok", false, true, depth + 1, "BorrowInAggregate", true) && ok;
                 }
                 if (!t.err_type) {
                     diags_.push_back(make_diag(
@@ -310,26 +417,59 @@ private:
                         "Result type missing err type", "non-void TelosType", "null"));
                     ok = false;
                 } else {
-                    ok = validate_type(*t.err_type, path + ".err", false, true, depth + 1, "BorrowInAggregate") && ok;
+                    ok = validate_type(*t.err_type, path + ".err", false, true, depth + 1, "BorrowInAggregate", true) && ok;
                 }
                 return ok;
             }
             case TypeKind::Slice:
-                if (!t.elem) {
-                    diags_.push_back(make_diag(
-                        ErrorCode::DomainValidationFailed, "InvalidType", path + ".elem",
-                        "Slice type missing element type", "non-void TelosType", "null"));
-                    return false;
-                }
-                return validate_type(*t.elem, path + ".elem", false, true, depth + 1, "BorrowInAggregate");
+            case TypeKind::Box:
+            case TypeKind::Buf:
+            case TypeKind::Mutex:
             case TypeKind::Own:
                 if (!t.elem) {
                     diags_.push_back(make_diag(
                         ErrorCode::DomainValidationFailed, "InvalidType", path + ".elem",
-                        "Own type missing inner type", "non-void TelosType", "null"));
+                        "Compound type '" + std::string(primitive_type_to_string(t.kind)) +
+                            "' missing inner type",
+                        "non-void TelosType", "null"));
                     return false;
                 }
-                return validate_type(*t.elem, path + ".elem", false, true, depth + 1, "BorrowInAggregate");
+                return validate_type(*t.elem, path + ".elem", false, true, depth + 1, "BorrowInAggregate", true);
+            case TypeKind::Atomic:
+                if (!t.elem) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::DomainValidationFailed, "InvalidType", path + ".elem",
+                        "Atomic type missing inner type", "bool | i32 | i64 | u32 | u64", "null"));
+                    return false;
+                }
+                if (!is_atomic_elem(t.elem->kind)) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::DomainValidationFailed, "InvalidAtomicType", path + ".elem",
+                        "atomic<T> element type '" + type_to_string(*t.elem) +
+                            "' must be bool, i32, i64, u32, or u64",
+                        "bool | i32 | i64 | u32 | u64", type_to_string(*t.elem)));
+                    return false;
+                }
+                return true;
+            case TypeKind::MutSlice:
+                if (forbid_borrow) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::DomainValidationFailed,
+                        borrow_err_code,
+                        path,
+                        "Borrowed mutable slice type '" + type_to_string(t) +
+                            "' is not permitted here (mut_slice is second-class: parameters and call arguments only)",
+                        "non-borrow value type",
+                        type_to_string(t)));
+                    return false;
+                }
+                if (!t.elem) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::DomainValidationFailed, "InvalidType", path + ".elem",
+                        "MutSlice type missing element type", "non-void TelosType", "null"));
+                    return false;
+                }
+                return validate_type(*t.elem, path + ".elem", false, true, depth + 1, "BorrowInAggregate", true);
             case TypeKind::Ref:
             case TypeKind::MutRef:
                 if (forbid_borrow) {
@@ -349,7 +489,26 @@ private:
                         "Borrow type missing target type", "non-void TelosType", "null"));
                     return false;
                 }
-                return validate_type(*t.elem, path + ".elem", false, true, depth + 1, "NestedBorrow");
+                return validate_type(*t.elem, path + ".elem", false, true, depth + 1, "NestedBorrow", true);
+            case TypeKind::ThreadHandle:
+                if (forbid_thread_handle) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::DomainValidationFailed,
+                        "InvalidThreadHandleUsage",
+                        path,
+                        "thread_handle<R> is strictly a local scoped handle and cannot appear in returns, parameters, externs, or aggregates",
+                        "non-thread_handle type",
+                        type_to_string(t)));
+                    return false;
+                }
+                if (!t.elem) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::DomainValidationFailed, "InvalidType", path + ".elem",
+                        "ThreadHandle type missing result type", "TelosType", "null"));
+                    return false;
+                }
+                return validate_type(*t.elem, path + ".elem", /*allow_void=*/true, /*forbid_borrow=*/true,
+                                     depth + 1, "BorrowInAggregate", /*forbid_thread_handle=*/true);
         }
         return false;
     }
@@ -376,9 +535,15 @@ private:
                 if (t.err_type) collect_value_type_deps(*t.err_type, deps, depth + 1);
                 break;
             case TypeKind::Own:
+            case TypeKind::Mutex:
+            case TypeKind::Atomic:
                 if (t.elem) collect_value_type_deps(*t.elem, deps, depth + 1);
                 break;
             case TypeKind::Slice:
+            case TypeKind::MutSlice:
+            case TypeKind::Box:
+            case TypeKind::Buf:
+            case TypeKind::ThreadHandle:
             case TypeKind::Ref:
             case TypeKind::MutRef:
             case TypeKind::Handle:
@@ -387,8 +552,12 @@ private:
             case TypeKind::I32:
             case TypeKind::I64:
             case TypeKind::U8:
+            case TypeKind::U32:
+            case TypeKind::U64:
+            case TypeKind::F32:
+            case TypeKind::F64:
             case TypeKind::StrZ:
-                // Slice/Ref/MutRef/Handle/primitives have fixed value size and do not form value cycles.
+                // Pointer-indirected / fixed-size types do not form value-size cycles.
                 break;
         }
     }
@@ -645,13 +814,14 @@ private:
     }
 
     void validate_module_and_build_symbols() {
-        if (mod_.ir_version != 1 && mod_.ir_version != 2 && mod_.ir_version != 3) {
+        if (mod_.ir_version != 1 && mod_.ir_version != 2 &&
+            mod_.ir_version != 3 && mod_.ir_version != 4) {
             diags_.push_back(make_diag(
                 ErrorCode::EnumConstraintViolation,
                 "InvalidIrVersion",
                 "$.ir_version",
                 "Unsupported Telos IR version " + std::to_string(mod_.ir_version),
-                "1 | 2 | 3",
+                "1 | 2 | 3 | 4",
                 std::to_string(mod_.ir_version)));
         }
         if (mod_.module_name.empty()) {
@@ -666,6 +836,76 @@ private:
 
         validate_type_decls();
 
+        std::unordered_set<std::string> all_decl_ids;
+        for (size_t i = 0; i < mod_.globals.size(); ++i) {
+            const auto& g = mod_.globals[i];
+            const std::string path = "$.globals[" + std::to_string(i) + "]";
+
+            if (g.id.empty()) {
+                diags_.push_back(make_diag(
+                    ErrorCode::MissingRequiredAttr, "EmptySymbolId", path + ".id",
+                    "Global declaration id must not be empty", "non-empty symbol id", ""));
+            } else if (!all_decl_ids.insert(g.id).second) {
+                diags_.push_back(make_diag(
+                    ErrorCode::DuplicateDefinition, "DuplicateSymbolId", path + ".id",
+                    "Duplicate symbol id '" + g.id + "'", "unique symbol id", g.id));
+            }
+
+            bool name_ok = false;
+            if (g.name.empty()) {
+                diags_.push_back(make_diag(
+                    ErrorCode::MissingRequiredAttr, "EmptyGlobalName", path + ".name",
+                    "Global name must not be empty", "non-empty identifier", ""));
+            } else {
+                if (!is_valid_identifier(g.name)) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::DomainValidationFailed, "InvalidIdentifier", path + ".name",
+                        "Global name '" + g.name + "' is not a valid identifier",
+                        "[A-Za-z_][A-Za-z0-9_]*", g.name));
+                } else if (globals_by_name_.contains(g.name)) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::DuplicateDefinition, "DuplicateGlobalName", path + ".name",
+                        "Duplicate global variable name '" + g.name + "'",
+                        "unique global name", g.name));
+                } else {
+                    name_ok = true;
+                }
+            }
+
+            bool type_ok = false;
+            if (g.type.kind != TypeKind::Mutex && g.type.kind != TypeKind::Atomic) {
+                diags_.push_back(make_diag(
+                    ErrorCode::DomainValidationFailed, "InvalidGlobalType", path + ".type",
+                    "Global variable '" + g.name + "' must have type mutex<T> or atomic<T> (bare mutable globals are forbidden)",
+                    "mutex<T> | atomic<T>", type_to_string(g.type)));
+            } else {
+                type_ok = validate_type(g.type, path + ".type", /*allow_void=*/false,
+                                        /*forbid_borrow=*/true, 0, "BorrowInAggregate", true);
+            }
+
+            if (!is_const_global_init_expr(g.init)) {
+                diags_.push_back(make_diag(
+                    ErrorCode::DomainValidationFailed, "NonConstantGlobalInit", path + ".init",
+                    "Global '" + g.name + "' initializer must be a pure constant expression",
+                    "constant expression", "non-constant expression"));
+            } else {
+                scopes_.clear();
+                scopes_.emplace_back();
+                const auto init_ty = check_expr(g.init, path + ".init", 1, EffectBits::Pure);
+                scopes_.clear();
+                if (type_ok && g.type.elem && init_ty.has_value() && *init_ty != *g.type.elem) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::TypeMismatch, "TypeMismatch", path + ".init",
+                        "Global '" + g.name + "' initializer type does not match inner type",
+                        type_to_string(*g.type.elem), type_to_string(*init_ty)));
+                }
+            }
+
+            if (name_ok && type_ok) {
+                globals_by_name_.emplace(g.name, g.type);
+            }
+        }
+
         for (size_t i = 0; i < mod_.externs.size(); ++i) {
             const auto& ext = mod_.externs[i];
             const std::string path = "$.externs[" + std::to_string(i) + "]";
@@ -678,7 +918,7 @@ private:
                     "Extern declaration id must not be empty",
                     "non-empty symbol id",
                     ""));
-            } else if (symbols_.contains(ext.id)) {
+            } else if (symbols_.contains(ext.id) || !all_decl_ids.insert(ext.id).second) {
                 diags_.push_back(make_diag(
                     ErrorCode::DuplicateDefinition,
                     "DuplicateSymbolId",
@@ -731,7 +971,7 @@ private:
             }
 
             validate_params(ext.params, path);
-            if (ext.ret_type.kind == TypeKind::Ref || ext.ret_type.kind == TypeKind::MutRef) {
+            if (is_borrow_kind(ext.ret_type.kind)) {
                 diags_.push_back(make_diag(
                     ErrorCode::DomainValidationFailed,
                     "EscapingBorrow",
@@ -741,7 +981,9 @@ private:
                     "owned or copy return type",
                     type_to_string(ext.ret_type)));
             } else {
-                (void)validate_type(ext.ret_type, path + ".ret_type", /*allow_void=*/true, /*forbid_borrow=*/false);
+                (void)validate_type(ext.ret_type, path + ".ret_type", /*allow_void=*/true,
+                                    /*forbid_borrow=*/false, 0, "EscapingBorrow",
+                                    /*forbid_thread_handle=*/true);
             }
             validate_effects_field(ext.effects, path);
         }
@@ -758,7 +1000,7 @@ private:
                     "Function declaration id must not be empty",
                     "non-empty symbol id",
                     ""));
-            } else if (symbols_.contains(fn.id)) {
+            } else if (symbols_.contains(fn.id) || !all_decl_ids.insert(fn.id).second) {
                 diags_.push_back(make_diag(
                     ErrorCode::DuplicateDefinition,
                     "DuplicateSymbolId",
@@ -815,7 +1057,7 @@ private:
             }
 
             validate_params(fn.params, path);
-            if (fn.ret_type.kind == TypeKind::Ref || fn.ret_type.kind == TypeKind::MutRef) {
+            if (is_borrow_kind(fn.ret_type.kind)) {
                 diags_.push_back(make_diag(
                     ErrorCode::DomainValidationFailed,
                     "EscapingBorrow",
@@ -825,7 +1067,9 @@ private:
                     "owned or copy return type",
                     type_to_string(fn.ret_type)));
             } else {
-                (void)validate_type(fn.ret_type, path + ".ret_type", /*allow_void=*/true, /*forbid_borrow=*/false);
+                (void)validate_type(fn.ret_type, path + ".ret_type", /*allow_void=*/true,
+                                    /*forbid_borrow=*/false, 0, "EscapingBorrow",
+                                    /*forbid_thread_handle=*/true);
             }
             validate_effects_field(fn.effects, path);
         }
@@ -841,6 +1085,40 @@ private:
         for (const auto& id : fn_id_order_) {
             fn_id_vocab_.emplace_back(id);
         }
+    }
+
+    bool is_global_binding(const std::string& name) const {
+        // Scope 0 holds globals (when non-empty). Check if `name` resolves to scope 0 without local shadowing.
+        for (size_t i = scopes_.size(); i > 1; --i) {
+            if (scopes_[i - 1].contains(name)) {
+                return false;
+            }
+        }
+        return !scopes_.empty() && scopes_[0].contains(name) && globals_by_name_.contains(name);
+    }
+
+    bool is_lock_guard_var(const std::string& name) const {
+        for (size_t i = scopes_.size(); i > 0; --i) {
+            if (scopes_[i - 1].contains(name)) {
+                return i - 1 < lock_guard_scopes_.size() && lock_guard_scopes_[i - 1].contains(name);
+            }
+        }
+        return false;
+    }
+
+    void push_scope() {
+        scopes_.emplace_back();
+        lock_guard_scopes_.emplace_back();
+    }
+
+    void pop_scope() {
+        if (!scopes_.empty()) scopes_.pop_back();
+        if (!lock_guard_scopes_.empty()) lock_guard_scopes_.pop_back();
+    }
+
+    void clear_scopes() {
+        scopes_.clear();
+        lock_guard_scopes_.clear();
     }
 
     std::optional<TelosType> lookup_var(const std::string& name) const {
@@ -1100,8 +1378,12 @@ private:
             const auto& fn = mod_.functions[i];
             const std::string fn_path = "$.functions[" + std::to_string(i) + "]";
 
-            scopes_.clear();
-            scopes_.emplace_back();
+            clear_scopes();
+            push_scope();  // Scope 0: module globals
+            for (const auto& [gname, gtype] : globals_by_name_) {
+                scopes_.back().emplace(gname, gtype);
+            }
+            push_scope();  // Scope 1: function parameters & root locals
             for (const auto& p : fn.params) {
                 if (!p.name.empty() && is_valid_value_type(p.type) && !scopes_.back().contains(p.name)) {
                     scopes_.back().emplace(p.name, p.type);
@@ -1127,7 +1409,7 @@ private:
             if (!fn.ensures_exprs.empty()) {
                 bool pushed_result_scope = false;
                 if (is_valid_value_type(fn.ret_type) && !scopes_.back().contains("result")) {
-                    scopes_.emplace_back();
+                    push_scope();
                     scopes_.back().emplace("result", fn.ret_type);
                     pushed_result_scope = true;
                 }
@@ -1145,7 +1427,7 @@ private:
                     }
                 }
                 if (pushed_result_scope) {
-                    scopes_.pop_back();
+                    pop_scope();
                 }
             }
 
@@ -1170,7 +1452,7 @@ private:
                     "missing return on at least one path"));
             }
 
-            scopes_.clear();
+            clear_scopes();
         }
     }
 
@@ -1196,7 +1478,8 @@ private:
                 if constexpr (std::is_same_v<T, Stmt::Let>) {
                     const bool valid_var_type =
                         validate_type(node.type, path + ".type", /*allow_void=*/false,
-                                      /*forbid_borrow=*/true, 0, "EscapingBorrow");
+                                      /*forbid_borrow=*/true, 0, "EscapingBorrow",
+                                      /*forbid_thread_handle=*/false);
 
                     // Type-check init BEFORE binding `name` so `let x = x` cannot self-resolve.
                     if (node.init.has_value()) {
@@ -1256,15 +1539,24 @@ private:
                             "declared variable",
                             node.name,
                             rank_visible_var_candidates(node.name)));
-                    } else if (var_ty->kind == TypeKind::Ref || var_ty->kind == TypeKind::MutRef) {
+                    } else if (is_borrow_kind(var_ty->kind)) {
                         diags_.push_back(make_diag(
                             ErrorCode::DomainValidationFailed,
                             "EscapingBorrow",
                             path + ".name",
                             "Cannot rebind scoped borrow parameter '" + node.name +
-                                "' via assignment; mutate through mut_ref via field_set or deref_assign",
+                                "' via assignment; mutate through mut_ref/mut_slice via field_set, deref_assign, or slice_set",
                             "non-borrow assignable variable",
                             std::string(type_to_string(*var_ty))));
+                    } else if (is_global_binding(node.name)) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed,
+                            "CannotAssignGlobal",
+                            path + ".name",
+                            "Cannot reassign module global '" + node.name +
+                                "' directly; use with_lock or atomic operations",
+                            "local variable",
+                            node.name));
                     } else if (val_ty.has_value() && *val_ty != *var_ty) {
                         diags_.push_back(make_diag(
                             ErrorCode::TypeMismatch,
@@ -1287,7 +1579,7 @@ private:
                             std::string(type_to_string(*cond_ty))));
                     }
 
-                    scopes_.emplace_back();
+                    push_scope();
                     for (size_t i = 0; i < node.then_body.size(); ++i) {
                         check_stmt(node.then_body[i],
                                    path + ".then_body[" + std::to_string(i) + "]",
@@ -1295,9 +1587,9 @@ private:
                                    fn,
                                    allowed_effects);
                     }
-                    scopes_.pop_back();
+                    pop_scope();
 
-                    scopes_.emplace_back();
+                    push_scope();
                     for (size_t i = 0; i < node.else_body.size(); ++i) {
                         check_stmt(node.else_body[i],
                                    path + ".else_body[" + std::to_string(i) + "]",
@@ -1305,7 +1597,7 @@ private:
                                    fn,
                                    allowed_effects);
                     }
-                    scopes_.pop_back();
+                    pop_scope();
                 } else if constexpr (std::is_same_v<T, Stmt::While>) {
                     const auto cond_ty =
                         check_expr(node.cond, path + ".cond", depth + 1, allowed_effects);
@@ -1350,7 +1642,7 @@ private:
                         }
                     }
 
-                    scopes_.emplace_back();
+                    push_scope();
                     for (size_t j = 0; j < node.body.size(); ++j) {
                         check_stmt(node.body[j],
                                    path + ".body[" + std::to_string(j) + "]",
@@ -1358,7 +1650,7 @@ private:
                                    fn,
                                    allowed_effects);
                     }
-                    scopes_.pop_back();
+                    pop_scope();
                 } else if constexpr (std::is_same_v<T, Stmt::Return>) {
                     if (fn.ret_type.kind == TypeKind::Void) {
                         if (node.value.has_value()) {
@@ -1419,7 +1711,8 @@ private:
                             is_mut_borrow = true;
                             struct_ty = struct_ty->elem.get();
                         }
-                        if (struct_ty->kind == TypeKind::Own && struct_ty->elem) {
+                        while ((struct_ty->kind == TypeKind::Own || struct_ty->kind == TypeKind::Box) &&
+                               struct_ty->elem) {
                             struct_ty = struct_ty->elem.get();
                         }
                         if (struct_ty->kind != TypeKind::Struct) {
@@ -1427,10 +1720,14 @@ private:
                                 ErrorCode::TypeMismatch, "TypeMismatch", path + ".var_name",
                                 "Cannot mutate field '" + node.field_name + "' on variable '" +
                                     node.var_name + "' of type '" + type_to_string(*var_ty) + "'",
-                                "struct | own<struct> | mut_ref<struct>",
+                                "struct | own<struct> | box<struct> | mut_ref<struct>",
                                 type_to_string(*var_ty)));
                         } else {
-                            if (is_mut_borrow && (allowed_effects & EffectBits::WriteMem) == 0) {
+                            const bool guard_authorized =
+                                is_lock_guard_var(node.var_name) &&
+                                (allowed_effects & EffectBits::Lock) != 0;
+                            if (is_mut_borrow && !guard_authorized &&
+                                (allowed_effects & EffectBits::WriteMem) == 0) {
                                 diags_.push_back(make_diag(
                                     ErrorCode::DomainValidationFailed, "MissingEffect", path,
                                     "Mutating field '" + node.field_name + "' through mut_ref '" +
@@ -1477,13 +1774,19 @@ private:
                             "Deref assignment on undeclared variable '" + node.var_name + "'",
                             "declared variable", node.var_name,
                             rank_visible_var_candidates(node.var_name)));
-                    } else if (var_ty->kind != TypeKind::MutRef || !var_ty->elem) {
+                    } else if ((var_ty->kind != TypeKind::MutRef && var_ty->kind != TypeKind::Box) ||
+                               !var_ty->elem) {
                         diags_.push_back(make_diag(
                             ErrorCode::TypeMismatch, "TypeMismatch", path + ".var_name",
-                            "Deref assignment requires 'mut_ref<T>' variable",
-                            "mut_ref<T>", type_to_string(*var_ty)));
+                            "Deref assignment requires 'mut_ref<T>' or 'box<T>' variable",
+                            "mut_ref<T> | box<T>", type_to_string(*var_ty)));
                     } else {
-                        if ((allowed_effects & EffectBits::WriteMem) == 0) {
+                        const bool is_mut_ref = (var_ty->kind == TypeKind::MutRef);
+                        const bool guard_authorized =
+                            is_lock_guard_var(node.var_name) &&
+                            (allowed_effects & EffectBits::Lock) != 0;
+                        if (is_mut_ref && !guard_authorized &&
+                            (allowed_effects & EffectBits::WriteMem) == 0) {
                             diags_.push_back(make_diag(
                                 ErrorCode::DomainValidationFailed, "MissingEffect", path,
                                 "Deref assignment through mut_ref '" + node.var_name +
@@ -1567,7 +1870,7 @@ private:
                             }
                         }
 
-                        scopes_.emplace_back();
+                        push_scope();
                         if (arm.bind_name.has_value()) {
                             if (arm.bind_name->empty()) {
                                 diags_.push_back(make_diag(
@@ -1599,7 +1902,7 @@ private:
                                        apath + ".body[" + std::to_string(k) + "]",
                                        depth + 1, fn, allowed_effects);
                         }
-                        scopes_.pop_back();
+                        pop_scope();
                     }
 
                     if (scrutinee_valid) {
@@ -1621,6 +1924,142 @@ private:
                                 missing));
                         }
                     }
+                } else if constexpr (std::is_same_v<T, Stmt::SliceSet>) {
+                    const auto idx_ty =
+                        check_expr(node.index, path + ".index", depth + 1, allowed_effects);
+                    const auto val_ty =
+                        check_expr(node.value, path + ".value", depth + 1, allowed_effects);
+                    const auto var_ty = lookup_var(node.var_name);
+                    if (!var_ty.has_value()) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::UnboundVariable, "UnknownVariable", path + ".var_name",
+                            "slice_set on undeclared variable '" + node.var_name + "'",
+                            "declared mut_slice or buf variable", node.var_name,
+                            rank_visible_var_candidates(node.var_name)));
+                    } else {
+                        const TelosType* elem_ty = nullptr;
+                        bool requires_write_mem = false;
+                        if (var_ty->kind == TypeKind::MutSlice && var_ty->elem) {
+                            elem_ty = var_ty->elem.get();
+                            requires_write_mem = true;
+                        } else if (var_ty->kind == TypeKind::Buf && var_ty->elem) {
+                            elem_ty = var_ty->elem.get();
+                        } else if (var_ty->kind == TypeKind::Own && var_ty->elem &&
+                                   var_ty->elem->kind == TypeKind::Buf && var_ty->elem->elem) {
+                            elem_ty = var_ty->elem->elem.get();
+                        } else if (var_ty->kind == TypeKind::MutRef && var_ty->elem &&
+                                   var_ty->elem->kind == TypeKind::Buf && var_ty->elem->elem) {
+                            elem_ty = var_ty->elem->elem.get();
+                            requires_write_mem = true;
+                        } else {
+                            diags_.push_back(make_diag(
+                                ErrorCode::TypeMismatch, "TypeMismatch", path + ".var_name",
+                                "slice_set requires 'mut_slice<T>' or owned 'buf<T>' variable",
+                                "mut_slice<T> | buf<T>", type_to_string(*var_ty)));
+                        }
+                        if (requires_write_mem && (allowed_effects & EffectBits::WriteMem) == 0) {
+                            diags_.push_back(make_diag(
+                                ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                                "slice_set through mut_slice/mut_ref '" + node.var_name +
+                                    "' requires effect 'write_mem'",
+                                "write_mem", format_effects(allowed_effects)));
+                        }
+                        if (elem_ty != nullptr && val_ty.has_value() && *val_ty != *elem_ty) {
+                            diags_.push_back(make_diag(
+                                ErrorCode::TypeMismatch, "TypeMismatch", path + ".value",
+                                "slice_set value type does not match element type",
+                                type_to_string(*elem_ty), type_to_string(*val_ty)));
+                        }
+                    }
+                    if (idx_ty.has_value() && !is_signed_int(idx_ty->kind)) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::TypeMismatch, "TypeMismatch", path + ".index",
+                            "slice_set index must have type 'i32' or 'i64'",
+                            "i32 | i64", type_to_string(*idx_ty)));
+                    }
+                } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
+                    if ((allowed_effects & EffectBits::Lock) == 0) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "atomic_store requires effect 'lock'",
+                            "lock", format_effects(allowed_effects)));
+                    }
+                    if (node.order == MemoryOrder::Acquire || node.order == MemoryOrder::AcqRel) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "InvalidMemoryOrder", path + ".order",
+                            "atomic_store cannot use acquire or acq_rel memory ordering",
+                            "relaxed | release | seq_cst",
+                            std::string(memory_order_to_string(node.order))));
+                    }
+                    const auto tgt_ty =
+                        check_expr(node.target, path + ".target", depth + 1, allowed_effects);
+                    const auto val_ty =
+                        check_expr(node.value, path + ".value", depth + 1, allowed_effects);
+                    if (tgt_ty.has_value()) {
+                        const TelosType* unwrapped = &(*tgt_ty);
+                        if ((unwrapped->kind == TypeKind::Ref || unwrapped->kind == TypeKind::Own) &&
+                            unwrapped->elem) {
+                            unwrapped = unwrapped->elem.get();
+                        }
+                        if (unwrapped->kind != TypeKind::Atomic || !unwrapped->elem) {
+                            diags_.push_back(make_diag(
+                                ErrorCode::TypeMismatch, "TypeMismatch", path + ".target",
+                                "atomic_store target must be 'atomic<T>' or 'ref<atomic<T>>'",
+                                "atomic<T> | ref<atomic<T>>", type_to_string(*tgt_ty)));
+                        } else if (val_ty.has_value() && *val_ty != *unwrapped->elem) {
+                            diags_.push_back(make_diag(
+                                ErrorCode::TypeMismatch, "TypeMismatch", path + ".value",
+                                "atomic_store value type does not match atomic element type",
+                                type_to_string(*unwrapped->elem), type_to_string(*val_ty)));
+                        }
+                    }
+                } else if constexpr (std::is_same_v<T, Stmt::WithLock>) {
+                    if ((allowed_effects & EffectBits::Lock) == 0) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "with_lock requires effect 'lock'",
+                            "lock", format_effects(allowed_effects)));
+                    }
+                    const auto mtx_ty =
+                        check_expr(node.mutex_expr, path + ".mutex_expr", depth + 1, allowed_effects);
+                    std::optional<TelosType> inner_ty;
+                    if (mtx_ty.has_value()) {
+                        const TelosType* unwrapped = &(*mtx_ty);
+                        if ((unwrapped->kind == TypeKind::Ref || unwrapped->kind == TypeKind::Own) &&
+                            unwrapped->elem) {
+                            unwrapped = unwrapped->elem.get();
+                        }
+                        if (unwrapped->kind != TypeKind::Mutex || !unwrapped->elem) {
+                            diags_.push_back(make_diag(
+                                ErrorCode::TypeMismatch, "TypeMismatch", path + ".mutex_expr",
+                                "with_lock target must have type 'mutex<T>' or 'ref<mutex<T>>'",
+                                "mutex<T> | ref<mutex<T>>", type_to_string(*mtx_ty)));
+                        } else {
+                            inner_ty = *unwrapped->elem;
+                        }
+                    }
+                    if (node.guard_name.empty()) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::MissingRequiredAttr, "EmptyVariableName", path + ".guard_name",
+                            "with_lock guard_name must not be empty", "non-empty identifier", ""));
+                    } else if (!is_valid_identifier(node.guard_name)) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "InvalidIdentifier", path + ".guard_name",
+                            "with_lock guard_name '" + node.guard_name + "' is not a valid identifier",
+                            "[A-Za-z_][A-Za-z0-9_]*", node.guard_name));
+                    }
+                    push_scope();
+                    if (inner_ty.has_value() && !node.guard_name.empty() &&
+                        is_valid_identifier(node.guard_name)) {
+                        scopes_.back().emplace(node.guard_name, TelosType::make_mut_ref(*inner_ty));
+                        lock_guard_scopes_.back().insert(node.guard_name);
+                    }
+                    for (size_t k = 0; k < node.body.size(); ++k) {
+                        check_stmt(node.body[k],
+                                   path + ".body[" + std::to_string(k) + "]",
+                                   depth + 1, fn, allowed_effects);
+                    }
+                    pop_scope();
                 }
             },
             stmt.node);
@@ -1684,13 +2123,13 @@ private:
                     }
                     switch (node.op) {
                         case UnaryOp::Neg:
-                            if (!is_signed_int(op_ty->kind)) {
+                            if (!is_signed_int(op_ty->kind) && !is_float_type(op_ty->kind)) {
                                 diags_.push_back(make_diag(
                                     ErrorCode::TypeMismatch,
                                     "TypeMismatch",
                                     path + ".operand",
-                                    "Unary 'neg' requires 'i32' or 'i64' operand",
-                                    "i32 | i64",
+                                    "Unary 'neg' requires signed integer or float operand (i32, i64, f32, f64)",
+                                    "i32 | i64 | f32 | f64",
                                     std::string(type_to_string(*op_ty))));
                                 return std::nullopt;
                             }
@@ -1707,13 +2146,25 @@ private:
                                 return std::nullopt;
                             }
                             return TelosType{TypeKind::Bool};
+                        case UnaryOp::BitNot:
+                            if (!is_int_arith(op_ty->kind)) {
+                                diags_.push_back(make_diag(
+                                    ErrorCode::TypeMismatch,
+                                    "TypeMismatch",
+                                    path + ".operand",
+                                    "Unary 'bit_not' (~) requires integer operand (i32, i64, u32, u64)",
+                                    "i32 | i64 | u32 | u64",
+                                    std::string(type_to_string(*op_ty))));
+                                return std::nullopt;
+                            }
+                            return *op_ty;
                     }
                     diags_.push_back(make_diag(
                         ErrorCode::UnknownOp,
                         "UnknownUnaryOp",
                         path + ".op",
                         "Invalid unary operator enum value",
-                        "neg | not",
+                        "neg | not | bit_not",
                         std::to_string(static_cast<uint32_t>(node.op))));
                     return std::nullopt;
                 } else if constexpr (std::is_same_v<T, Expr::Binary>) {
@@ -1743,16 +2194,20 @@ private:
                     }
 
                     const auto check_static_div_zero = [&]() {
-                        if (node.op == BinaryOp::Div && node.rhs) {
+                        if ((node.op == BinaryOp::Div || node.op == BinaryOp::Rem) && node.rhs) {
                             const auto* i32_lit = std::get_if<Expr::LitI32>(&node.rhs->node);
                             const auto* i64_lit = std::get_if<Expr::LitI64>(&node.rhs->node);
+                            const auto* u32_lit = std::get_if<Expr::LitU32>(&node.rhs->node);
+                            const auto* u64_lit = std::get_if<Expr::LitU64>(&node.rhs->node);
                             if ((i32_lit != nullptr && i32_lit->value == 0) ||
-                                (i64_lit != nullptr && i64_lit->value == 0)) {
+                                (i64_lit != nullptr && i64_lit->value == 0) ||
+                                (u32_lit != nullptr && u32_lit->value == 0) ||
+                                (u64_lit != nullptr && u64_lit->value == 0)) {
                                 diags_.push_back(make_diag(
                                     ErrorCode::DomainValidationFailed,
                                     "StaticDivByZero",
                                     path,
-                                    "Static division by zero literal",
+                                    "Static division/remainder by zero literal",
                                     "non-zero divisor",
                                     "0"));
                             }
@@ -1770,27 +2225,27 @@ private:
                         case BinaryOp::Mul:
                         case BinaryOp::Div: {
                             bool ok = true;
-                            if (!is_signed_int(lhs_ty->kind)) {
+                            if (!is_numeric_arith(lhs_ty->kind)) {
                                 diags_.push_back(make_diag(
                                     ErrorCode::TypeMismatch,
                                     "TypeMismatch",
                                     path + ".lhs",
                                     "Arithmetic operator '" +
                                         std::string(binary_op_to_string(node.op)) +
-                                        "' requires 'i32' or 'i64' operands",
-                                    "i32 | i64",
+                                        "' requires numeric operands (i32, i64, u32, u64, f32, f64)",
+                                    "i32 | i64 | u32 | u64 | f32 | f64",
                                     std::string(type_to_string(*lhs_ty))));
                                 ok = false;
                             }
-                            if (!is_signed_int(rhs_ty->kind)) {
+                            if (!is_numeric_arith(rhs_ty->kind)) {
                                 diags_.push_back(make_diag(
                                     ErrorCode::TypeMismatch,
                                     "TypeMismatch",
                                     path + ".rhs",
                                     "Arithmetic operator '" +
                                         std::string(binary_op_to_string(node.op)) +
-                                        "' requires 'i32' or 'i64' operands",
-                                    "i32 | i64",
+                                        "' requires numeric operands (i32, i64, u32, u64, f32, f64)",
+                                    "i32 | i64 | u32 | u64 | f32 | f64",
                                     std::string(type_to_string(*rhs_ty))));
                                 ok = false;
                             } else if (ok && *lhs_ty != *rhs_ty) {
@@ -1806,32 +2261,75 @@ private:
                             check_static_div_zero();
                             return ok ? lhs_ty : std::nullopt;
                         }
+                        case BinaryOp::Rem:
+                        case BinaryOp::BitAnd:
+                        case BinaryOp::BitOr:
+                        case BinaryOp::BitXor:
+                        case BinaryOp::Shl:
+                        case BinaryOp::Shr: {
+                            bool ok = true;
+                            if (!is_int_arith(lhs_ty->kind)) {
+                                diags_.push_back(make_diag(
+                                    ErrorCode::TypeMismatch,
+                                    "TypeMismatch",
+                                    path + ".lhs",
+                                    "Integer operator '" +
+                                        std::string(binary_op_to_string(node.op)) +
+                                        "' requires integer operands (i32, i64, u32, u64)",
+                                    "i32 | i64 | u32 | u64",
+                                    std::string(type_to_string(*lhs_ty))));
+                                ok = false;
+                            }
+                            if (!is_int_arith(rhs_ty->kind)) {
+                                diags_.push_back(make_diag(
+                                    ErrorCode::TypeMismatch,
+                                    "TypeMismatch",
+                                    path + ".rhs",
+                                    "Integer operator '" +
+                                        std::string(binary_op_to_string(node.op)) +
+                                        "' requires integer operands (i32, i64, u32, u64)",
+                                    "i32 | i64 | u32 | u64",
+                                    std::string(type_to_string(*rhs_ty))));
+                                ok = false;
+                            } else if (ok && *lhs_ty != *rhs_ty) {
+                                diags_.push_back(make_diag(
+                                    ErrorCode::TypeMismatch,
+                                    "TypeMismatch",
+                                    path + ".rhs",
+                                    "Integer operator operands must have matching types",
+                                    std::string(type_to_string(*lhs_ty)),
+                                    std::string(type_to_string(*rhs_ty))));
+                                ok = false;
+                            }
+                            check_static_div_zero();
+                            return ok ? lhs_ty : std::nullopt;
+                        }
                         case BinaryOp::Lt:
                         case BinaryOp::Lte:
                         case BinaryOp::Gt:
                         case BinaryOp::Gte: {
                             bool ok = true;
-                            if (!is_signed_int(lhs_ty->kind)) {
+                            if (!is_numeric_arith(lhs_ty->kind)) {
                                 diags_.push_back(make_diag(
                                     ErrorCode::TypeMismatch,
                                     "TypeMismatch",
                                     path + ".lhs",
                                     "Relational operator '" +
                                         std::string(binary_op_to_string(node.op)) +
-                                        "' requires 'i32' or 'i64' operands",
-                                    "i32 | i64",
+                                        "' requires numeric operands (i32, i64, u32, u64, f32, f64)",
+                                    "i32 | i64 | u32 | u64 | f32 | f64",
                                     std::string(type_to_string(*lhs_ty))));
                                 ok = false;
                             }
-                            if (!is_signed_int(rhs_ty->kind)) {
+                            if (!is_numeric_arith(rhs_ty->kind)) {
                                 diags_.push_back(make_diag(
                                     ErrorCode::TypeMismatch,
                                     "TypeMismatch",
                                     path + ".rhs",
                                     "Relational operator '" +
                                         std::string(binary_op_to_string(node.op)) +
-                                        "' requires 'i32' or 'i64' operands",
-                                    "i32 | i64",
+                                        "' requires numeric operands (i32, i64, u32, u64, f32, f64)",
+                                    "i32 | i64 | u32 | u64 | f32 | f64",
                                     std::string(type_to_string(*rhs_ty))));
                                 ok = false;
                             } else if (ok && *lhs_ty != *rhs_ty) {
@@ -2051,6 +2549,7 @@ private:
                     }
                     const TelosType* unwrapped = &(*base_ty);
                     while ((unwrapped->kind == TypeKind::Own ||
+                            unwrapped->kind == TypeKind::Box ||
                             unwrapped->kind == TypeKind::Ref ||
                             unwrapped->kind == TypeKind::MutRef) &&
                            unwrapped->elem) {
@@ -2059,8 +2558,8 @@ private:
                     if (unwrapped->kind != TypeKind::Struct) {
                         diags_.push_back(make_diag(
                             ErrorCode::TypeMismatch, "TypeMismatch", path + ".base",
-                            "FieldGet base must be a struct (or own/ref/mut_ref to struct)",
-                            "struct | own<struct> | ref<struct> | mut_ref<struct>",
+                            "FieldGet base must be a struct (or own/box/ref/mut_ref to struct)",
+                            "struct | own<struct> | box<struct> | ref<struct> | mut_ref<struct>",
                             type_to_string(*base_ty)));
                         return std::nullopt;
                     }
@@ -2200,11 +2699,18 @@ private:
                     if (!sty.has_value()) {
                         return std::nullopt;
                     }
-                    if (sty->kind != TypeKind::Slice) {
+                    const TelosType* unwrapped = &(*sty);
+                    if ((unwrapped->kind == TypeKind::Ref || unwrapped->kind == TypeKind::MutRef ||
+                         unwrapped->kind == TypeKind::Own) && unwrapped->elem &&
+                        unwrapped->elem->kind == TypeKind::Buf) {
+                        unwrapped = unwrapped->elem.get();
+                    }
+                    if (unwrapped->kind != TypeKind::Slice && unwrapped->kind != TypeKind::MutSlice &&
+                        unwrapped->kind != TypeKind::Buf) {
                         diags_.push_back(make_diag(
                             ErrorCode::TypeMismatch, "TypeMismatch", path + ".slice",
-                            "slice_len requires a 'slice<T>' operand",
-                            "slice<T>", type_to_string(*sty)));
+                            "slice_len requires 'slice<T>', 'mut_slice<T>', or 'buf<T>' operand",
+                            "slice<T> | mut_slice<T> | buf<T>", type_to_string(*sty)));
                         return std::nullopt;
                     }
                     return TelosType{TypeKind::I64};
@@ -2226,12 +2732,24 @@ private:
                         ity = check_expr(*node.index, path + ".index", depth + 1, allowed_effects);
                     }
                     bool ok = true;
-                    if (sty.has_value() && (sty->kind != TypeKind::Slice || !sty->elem)) {
-                        diags_.push_back(make_diag(
-                            ErrorCode::TypeMismatch, "TypeMismatch", path + ".slice",
-                            "slice_index requires a 'slice<T>' operand",
-                            "slice<T>", type_to_string(*sty)));
-                        ok = false;
+                    const TelosType* elem_ty = nullptr;
+                    if (sty.has_value()) {
+                        const TelosType* unwrapped = &(*sty);
+                        if ((unwrapped->kind == TypeKind::Ref || unwrapped->kind == TypeKind::MutRef ||
+                             unwrapped->kind == TypeKind::Own) && unwrapped->elem &&
+                            unwrapped->elem->kind == TypeKind::Buf) {
+                            unwrapped = unwrapped->elem.get();
+                        }
+                        if ((unwrapped->kind == TypeKind::Slice || unwrapped->kind == TypeKind::MutSlice ||
+                             unwrapped->kind == TypeKind::Buf) && unwrapped->elem) {
+                            elem_ty = unwrapped->elem.get();
+                        } else {
+                            diags_.push_back(make_diag(
+                                ErrorCode::TypeMismatch, "TypeMismatch", path + ".slice",
+                                "slice_index requires 'slice<T>', 'mut_slice<T>', or 'buf<T>' operand",
+                                "slice<T> | mut_slice<T> | buf<T>", type_to_string(*sty)));
+                            ok = false;
+                        }
                     }
                     if (ity.has_value() && !is_signed_int(ity->kind)) {
                         diags_.push_back(make_diag(
@@ -2240,10 +2758,10 @@ private:
                             "i32 | i64", type_to_string(*ity)));
                         ok = false;
                     }
-                    if (!ok || !sty.has_value() || !sty->elem || !ity.has_value()) {
+                    if (!ok || elem_ty == nullptr || !ity.has_value()) {
                         return std::nullopt;
                     }
-                    return *sty->elem;
+                    return *elem_ty;
                 } else if constexpr (std::is_same_v<T, Expr::Borrow>) {
                     const auto var_ty = lookup_var(node.var_name);
                     if (!var_ty.has_value()) {
@@ -2254,12 +2772,20 @@ private:
                             rank_visible_var_candidates(node.var_name)));
                         return std::nullopt;
                     }
-                    if (var_ty->kind == TypeKind::Ref || var_ty->kind == TypeKind::MutRef) {
+                    if (is_borrow_kind(var_ty->kind)) {
                         diags_.push_back(make_diag(
                             ErrorCode::DomainValidationFailed, "NestedBorrow", path + ".var_name",
                             "Cannot borrow variable '" + node.var_name + "' of borrow type '" +
                                 type_to_string(*var_ty) + "' (nested borrows are forbidden)",
                             "owned or copy variable", type_to_string(*var_ty)));
+                        return std::nullopt;
+                    }
+                    if (var_ty->kind == TypeKind::ThreadHandle) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "InvalidThreadHandleUsage",
+                            path + ".var_name",
+                            "Cannot borrow thread_handle variable '" + node.var_name + "'",
+                            "non-thread_handle variable", type_to_string(*var_ty)));
                         return std::nullopt;
                     }
                     return TelosType::make_ref(*var_ty);
@@ -2273,13 +2799,29 @@ private:
                             rank_visible_var_candidates(node.var_name)));
                         return std::nullopt;
                     }
-                    if (var_ty->kind == TypeKind::Ref || var_ty->kind == TypeKind::MutRef) {
+                    if (is_borrow_kind(var_ty->kind)) {
                         diags_.push_back(make_diag(
                             ErrorCode::DomainValidationFailed, "NestedBorrow", path + ".var_name",
                             "Cannot mutably borrow variable '" + node.var_name +
                                 "' of borrow type '" + type_to_string(*var_ty) +
                                 "' (nested borrows are forbidden)",
                             "owned variable", type_to_string(*var_ty)));
+                        return std::nullopt;
+                    }
+                    if (var_ty->kind == TypeKind::ThreadHandle) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "InvalidThreadHandleUsage",
+                            path + ".var_name",
+                            "Cannot mutably borrow thread_handle variable '" + node.var_name + "'",
+                            "non-thread_handle variable", type_to_string(*var_ty)));
+                        return std::nullopt;
+                    }
+                    if (is_global_binding(node.var_name)) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "ImmutableGlobal", path + ".var_name",
+                            "Cannot mutably borrow module global '" + node.var_name +
+                                "'; use shared borrow, with_lock, or atomic operations",
+                            "local variable", node.var_name));
                         return std::nullopt;
                     }
                     return TelosType::make_mut_ref(*var_ty);
@@ -2295,14 +2837,473 @@ private:
                     if (!op_ty.has_value()) {
                         return std::nullopt;
                     }
-                    if ((op_ty->kind != TypeKind::Ref && op_ty->kind != TypeKind::MutRef) || !op_ty->elem) {
+                    if ((op_ty->kind != TypeKind::Ref && op_ty->kind != TypeKind::MutRef &&
+                         op_ty->kind != TypeKind::Box) || !op_ty->elem) {
                         diags_.push_back(make_diag(
                             ErrorCode::TypeMismatch, "TypeMismatch", path + ".operand",
-                            "deref requires 'ref<T>' or 'mut_ref<T>' operand",
-                            "ref<T> | mut_ref<T>", type_to_string(*op_ty)));
+                            "deref requires 'ref<T>', 'mut_ref<T>', or 'box<T>' operand",
+                            "ref<T> | mut_ref<T> | box<T>", type_to_string(*op_ty)));
                         return std::nullopt;
                     }
                     return *op_ty->elem;
+                } else if constexpr (std::is_same_v<T, Expr::LitU32>) {
+                    return TelosType{TypeKind::U32};
+                } else if constexpr (std::is_same_v<T, Expr::LitU64>) {
+                    return TelosType{TypeKind::U64};
+                } else if constexpr (std::is_same_v<T, Expr::LitF32>) {
+                    return TelosType{TypeKind::F32};
+                } else if constexpr (std::is_same_v<T, Expr::LitF64>) {
+                    return TelosType{TypeKind::F64};
+                } else if constexpr (std::is_same_v<T, Expr::Cast>) {
+                    const bool tgt_ok = validate_type(node.target_type, path + ".target_type",
+                                                      /*allow_void=*/false, /*forbid_borrow=*/true);
+                    std::optional<TelosType> op_ty;
+                    if (!node.operand) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "NullOperand", path + ".operand",
+                            "Cast expression has null operand", "non-null Expr", "null"));
+                    } else {
+                        op_ty = check_expr(*node.operand, path + ".operand", depth + 1, allowed_effects);
+                    }
+                    if (tgt_ok && !is_castable_scalar(node.target_type.kind)) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::TypeMismatch, "TypeMismatch", path + ".target_type",
+                            "cast target type must be a numeric/bool scalar",
+                            "bool | u8 | i32 | i64 | u32 | u64 | f32 | f64",
+                            type_to_string(node.target_type)));
+                        return std::nullopt;
+                    }
+                    if (op_ty.has_value() && !is_castable_scalar(op_ty->kind)) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::TypeMismatch, "TypeMismatch", path + ".operand",
+                            "cast operand must be a numeric/bool scalar",
+                            "bool | u8 | i32 | i64 | u32 | u64 | f32 | f64",
+                            type_to_string(*op_ty)));
+                        return std::nullopt;
+                    }
+                    return (tgt_ok && op_ty.has_value()) ? std::optional<TelosType>(node.target_type)
+                                                         : std::nullopt;
+                } else if constexpr (std::is_same_v<T, Expr::BoxNew>) {
+                    if ((allowed_effects & EffectBits::Alloc) == 0) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "box_new requires effect 'alloc'",
+                            "alloc", format_effects(allowed_effects)));
+                    }
+                    const bool elem_ok = validate_type(
+                        node.elem_type, path + ".elem_type", /*allow_void=*/false,
+                        /*forbid_borrow=*/true, /*depth=*/1, "BorrowInAggregate", true);
+                    if (!node.value) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "NullOperand", path + ".value",
+                            "box_new has null value", "non-null Expr", "null"));
+                    } else {
+                        const auto vty = check_expr(*node.value, path + ".value", depth + 1, allowed_effects);
+                        if (elem_ok && vty.has_value() && *vty != node.elem_type) {
+                            diags_.push_back(make_diag(
+                                ErrorCode::TypeMismatch, "TypeMismatch", path + ".value",
+                                "box_new value type does not match elem_type",
+                                type_to_string(node.elem_type), type_to_string(*vty)));
+                        }
+                    }
+                    if (!elem_ok) return std::nullopt;
+                    return TelosType::make_result(TelosType::make_box(node.elem_type),
+                                                  TelosType{TypeKind::I32});
+                } else if constexpr (std::is_same_v<T, Expr::BufAlloc>) {
+                    if ((allowed_effects & EffectBits::Alloc) == 0) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "buf_alloc requires effect 'alloc'",
+                            "alloc", format_effects(allowed_effects)));
+                    }
+                    const bool elem_ok = validate_type(
+                        node.elem_type, path + ".elem_type", /*allow_void=*/false,
+                        /*forbid_borrow=*/true, /*depth=*/1, "BorrowInAggregate", true);
+                    if (!node.len) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "NullOperand", path + ".len",
+                            "buf_alloc has null len", "non-null Expr", "null"));
+                    } else {
+                        const auto lty = check_expr(*node.len, path + ".len", depth + 1, allowed_effects);
+                        if (lty.has_value() && !is_signed_int(lty->kind)) {
+                            diags_.push_back(make_diag(
+                                ErrorCode::TypeMismatch, "TypeMismatch", path + ".len",
+                                "buf_alloc length must have type 'i32' or 'i64'",
+                                "i32 | i64", type_to_string(*lty)));
+                        }
+                    }
+                    if (!elem_ok) return std::nullopt;
+                    return TelosType::make_result(TelosType::make_buf(node.elem_type),
+                                                  TelosType{TypeKind::I32});
+                } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
+                    if (!node.buf) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "NullOperand", path + ".buf",
+                            "buf_len has null buf", "non-null Expr", "null"));
+                        return std::nullopt;
+                    }
+                    const auto bty = check_expr(*node.buf, path + ".buf", depth + 1, allowed_effects);
+                    if (!bty.has_value()) return std::nullopt;
+                    const TelosType* unwrapped = &(*bty);
+                    if ((unwrapped->kind == TypeKind::Ref || unwrapped->kind == TypeKind::MutRef ||
+                         unwrapped->kind == TypeKind::Own) && unwrapped->elem) {
+                        unwrapped = unwrapped->elem.get();
+                    }
+                    if (unwrapped->kind != TypeKind::Buf) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::TypeMismatch, "TypeMismatch", path + ".buf",
+                            "buf_len requires 'buf<T>', 'ref<buf<T>>', or 'mut_ref<buf<T>>'",
+                            "buf<T> | ref<buf<T>> | mut_ref<buf<T>>", type_to_string(*bty)));
+                        return std::nullopt;
+                    }
+                    return TelosType{TypeKind::I64};
+                } else if constexpr (std::is_same_v<T, Expr::BufAsSlice>) {
+                    const auto var_ty = lookup_var(node.var_name);
+                    if (!var_ty.has_value()) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::UnboundVariable, "UnknownVariable", path + ".var_name",
+                            "buf_as_slice on undeclared variable '" + node.var_name + "'",
+                            "declared buf variable", node.var_name,
+                            rank_visible_var_candidates(node.var_name)));
+                        return std::nullopt;
+                    }
+                    const TelosType* unwrapped = &(*var_ty);
+                    if ((unwrapped->kind == TypeKind::Ref || unwrapped->kind == TypeKind::MutRef ||
+                         unwrapped->kind == TypeKind::Own) && unwrapped->elem) {
+                        unwrapped = unwrapped->elem.get();
+                    }
+                    if (unwrapped->kind != TypeKind::Buf || !unwrapped->elem) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::TypeMismatch, "TypeMismatch", path + ".var_name",
+                            "buf_as_slice requires 'buf<T>', 'ref<buf<T>>', or 'mut_ref<buf<T>>'",
+                            "buf<T> | ref<buf<T>> | mut_ref<buf<T>>", type_to_string(*var_ty)));
+                        return std::nullopt;
+                    }
+                    return TelosType::make_slice(*unwrapped->elem);
+                } else if constexpr (std::is_same_v<T, Expr::BufAsMutSlice>) {
+                    const auto var_ty = lookup_var(node.var_name);
+                    if (!var_ty.has_value()) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::UnboundVariable, "UnknownVariable", path + ".var_name",
+                            "buf_as_mut_slice on undeclared variable '" + node.var_name + "'",
+                            "declared buf variable", node.var_name,
+                            rank_visible_var_candidates(node.var_name)));
+                        return std::nullopt;
+                    }
+                    const TelosType* unwrapped = &(*var_ty);
+                    if ((unwrapped->kind == TypeKind::MutRef || unwrapped->kind == TypeKind::Own) &&
+                        unwrapped->elem) {
+                        unwrapped = unwrapped->elem.get();
+                    }
+                    if (unwrapped->kind != TypeKind::Buf || !unwrapped->elem) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::TypeMismatch, "TypeMismatch", path + ".var_name",
+                            "buf_as_mut_slice requires owned 'buf<T>' or 'mut_ref<buf<T>>'",
+                            "buf<T> | mut_ref<buf<T>>", type_to_string(*var_ty)));
+                        return std::nullopt;
+                    }
+                    return TelosType::make_mut_slice(*unwrapped->elem);
+                } else if constexpr (std::is_same_v<T, Expr::MutexNew>) {
+                    const bool elem_ok = validate_type(
+                        node.elem_type, path + ".elem_type", /*allow_void=*/false,
+                        /*forbid_borrow=*/true, /*depth=*/1, "BorrowInAggregate", true);
+                    if (!node.init) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "NullOperand", path + ".init",
+                            "mutex_new has null init", "non-null Expr", "null"));
+                    } else {
+                        const auto ity = check_expr(*node.init, path + ".init", depth + 1, allowed_effects);
+                        if (elem_ok && ity.has_value() && *ity != node.elem_type) {
+                            diags_.push_back(make_diag(
+                                ErrorCode::TypeMismatch, "TypeMismatch", path + ".init",
+                                "mutex_new init type does not match elem_type",
+                                type_to_string(node.elem_type), type_to_string(*ity)));
+                        }
+                    }
+                    if (!elem_ok) return std::nullopt;
+                    return TelosType::make_mutex(node.elem_type);
+                } else if constexpr (std::is_same_v<T, Expr::AtomicNew>) {
+                    bool elem_ok = true;
+                    if (!is_atomic_elem(node.elem_type.kind)) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "InvalidAtomicType", path + ".elem_type",
+                            "atomic_new element type must be bool, i32, i64, u32, or u64",
+                            "bool | i32 | i64 | u32 | u64", type_to_string(node.elem_type)));
+                        elem_ok = false;
+                    }
+                    if (!node.init) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "NullOperand", path + ".init",
+                            "atomic_new has null init", "non-null Expr", "null"));
+                    } else {
+                        const auto ity = check_expr(*node.init, path + ".init", depth + 1, allowed_effects);
+                        if (elem_ok && ity.has_value() && *ity != node.elem_type) {
+                            diags_.push_back(make_diag(
+                                ErrorCode::TypeMismatch, "TypeMismatch", path + ".init",
+                                "atomic_new init type does not match elem_type",
+                                type_to_string(node.elem_type), type_to_string(*ity)));
+                        }
+                    }
+                    if (!elem_ok) return std::nullopt;
+                    return TelosType::make_atomic(node.elem_type);
+                } else if constexpr (std::is_same_v<T, Expr::AtomicLoad>) {
+                    if ((allowed_effects & EffectBits::Lock) == 0) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "atomic_load requires effect 'lock'",
+                            "lock", format_effects(allowed_effects)));
+                    }
+                    if (node.order == MemoryOrder::Release || node.order == MemoryOrder::AcqRel) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "InvalidMemoryOrder", path + ".order",
+                            "atomic_load cannot use release or acq_rel memory ordering",
+                            "relaxed | acquire | seq_cst",
+                            std::string(memory_order_to_string(node.order))));
+                    }
+                    if (!node.target) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "NullOperand", path + ".target",
+                            "atomic_load has null target", "non-null Expr", "null"));
+                        return std::nullopt;
+                    }
+                    const auto tgt_ty = check_expr(*node.target, path + ".target", depth + 1, allowed_effects);
+                    if (!tgt_ty.has_value()) return std::nullopt;
+                    const TelosType* unwrapped = &(*tgt_ty);
+                    if ((unwrapped->kind == TypeKind::Ref || unwrapped->kind == TypeKind::Own) &&
+                        unwrapped->elem) {
+                        unwrapped = unwrapped->elem.get();
+                    }
+                    if (unwrapped->kind != TypeKind::Atomic || !unwrapped->elem) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::TypeMismatch, "TypeMismatch", path + ".target",
+                            "atomic_load target must be 'atomic<T>' or 'ref<atomic<T>>'",
+                            "atomic<T> | ref<atomic<T>>", type_to_string(*tgt_ty)));
+                        return std::nullopt;
+                    }
+                    return *unwrapped->elem;
+                } else if constexpr (std::is_same_v<T, Expr::AtomicFetchAdd>) {
+                    if ((allowed_effects & EffectBits::Lock) == 0) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "atomic_fetch_add requires effect 'lock'",
+                            "lock", format_effects(allowed_effects)));
+                    }
+                    std::optional<TelosType> tgt_ty;
+                    std::optional<TelosType> delta_ty;
+                    if (!node.target) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "NullOperand", path + ".target",
+                            "atomic_fetch_add has null target", "non-null Expr", "null"));
+                    } else {
+                        tgt_ty = check_expr(*node.target, path + ".target", depth + 1, allowed_effects);
+                    }
+                    if (!node.delta) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "NullOperand", path + ".delta",
+                            "atomic_fetch_add has null delta", "non-null Expr", "null"));
+                    } else {
+                        delta_ty = check_expr(*node.delta, path + ".delta", depth + 1, allowed_effects);
+                    }
+                    if (!tgt_ty.has_value()) return std::nullopt;
+                    const TelosType* unwrapped = &(*tgt_ty);
+                    if ((unwrapped->kind == TypeKind::Ref || unwrapped->kind == TypeKind::Own) &&
+                        unwrapped->elem) {
+                        unwrapped = unwrapped->elem.get();
+                    }
+                    if (unwrapped->kind != TypeKind::Atomic || !unwrapped->elem) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::TypeMismatch, "TypeMismatch", path + ".target",
+                            "atomic_fetch_add target must be 'atomic<int>' or 'ref<atomic<int>>'",
+                            "atomic<i32|i64|u32|u64>", type_to_string(*tgt_ty)));
+                        return std::nullopt;
+                    }
+                    if (!is_int_arith(unwrapped->elem->kind)) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::TypeMismatch, "TypeMismatch", path + ".target",
+                            "atomic_fetch_add requires integer atomic (i32, i64, u32, u64), not '" +
+                                type_to_string(*unwrapped->elem) + "'",
+                            "i32 | i64 | u32 | u64", type_to_string(*unwrapped->elem)));
+                        return std::nullopt;
+                    }
+                    if (delta_ty.has_value() && *delta_ty != *unwrapped->elem) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::TypeMismatch, "TypeMismatch", path + ".delta",
+                            "atomic_fetch_add delta type does not match atomic element type",
+                            type_to_string(*unwrapped->elem), type_to_string(*delta_ty)));
+                    }
+                    return *unwrapped->elem;
+                } else if constexpr (std::is_same_v<T, Expr::AtomicCas>) {
+                    if ((allowed_effects & EffectBits::Lock) == 0) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "atomic_cas requires effect 'lock'",
+                            "lock", format_effects(allowed_effects)));
+                    }
+                    if (!is_valid_cas_order(node.success_order, node.failure_order)) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "InvalidMemoryOrder",
+                            path + ".failure_order",
+                            "Invalid atomic_cas memory ordering pair (success=" +
+                                std::string(memory_order_to_string(node.success_order)) +
+                                ", failure=" + std::string(memory_order_to_string(node.failure_order)) + ")",
+                            "failure_order in {relaxed, acquire, seq_cst} and <= success_order",
+                            std::string(memory_order_to_string(node.failure_order))));
+                    }
+                    std::optional<TelosType> tgt_ty;
+                    std::optional<TelosType> exp_ty;
+                    std::optional<TelosType> des_ty;
+                    if (!node.target) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "NullOperand", path + ".target",
+                            "atomic_cas has null target", "non-null Expr", "null"));
+                    } else {
+                        tgt_ty = check_expr(*node.target, path + ".target", depth + 1, allowed_effects);
+                    }
+                    if (!node.expected) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "NullOperand", path + ".expected",
+                            "atomic_cas has null expected", "non-null Expr", "null"));
+                    } else {
+                        exp_ty = check_expr(*node.expected, path + ".expected", depth + 1, allowed_effects);
+                    }
+                    if (!node.desired) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "NullOperand", path + ".desired",
+                            "atomic_cas has null desired", "non-null Expr", "null"));
+                    } else {
+                        des_ty = check_expr(*node.desired, path + ".desired", depth + 1, allowed_effects);
+                    }
+                    if (tgt_ty.has_value()) {
+                        const TelosType* unwrapped = &(*tgt_ty);
+                        if ((unwrapped->kind == TypeKind::Ref || unwrapped->kind == TypeKind::Own) &&
+                            unwrapped->elem) {
+                            unwrapped = unwrapped->elem.get();
+                        }
+                        if (unwrapped->kind != TypeKind::Atomic || !unwrapped->elem) {
+                            diags_.push_back(make_diag(
+                                ErrorCode::TypeMismatch, "TypeMismatch", path + ".target",
+                                "atomic_cas target must be 'atomic<T>' or 'ref<atomic<T>>'",
+                                "atomic<T> | ref<atomic<T>>", type_to_string(*tgt_ty)));
+                        } else {
+                            if (exp_ty.has_value() && *exp_ty != *unwrapped->elem) {
+                                diags_.push_back(make_diag(
+                                    ErrorCode::TypeMismatch, "TypeMismatch", path + ".expected",
+                                    "atomic_cas expected type does not match atomic element type",
+                                    type_to_string(*unwrapped->elem), type_to_string(*exp_ty)));
+                            }
+                            if (des_ty.has_value() && *des_ty != *unwrapped->elem) {
+                                diags_.push_back(make_diag(
+                                    ErrorCode::TypeMismatch, "TypeMismatch", path + ".desired",
+                                    "atomic_cas desired type does not match atomic element type",
+                                    type_to_string(*unwrapped->elem), type_to_string(*des_ty)));
+                            }
+                        }
+                    }
+                    return TelosType{TypeKind::Bool};
+                } else if constexpr (std::is_same_v<T, Expr::Spawn>) {
+                    if ((allowed_effects & EffectBits::Thread) == 0) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "spawn requires effect 'thread'",
+                            "thread", format_effects(allowed_effects)));
+                    }
+                    std::vector<std::optional<TelosType>> arg_types;
+                    arg_types.reserve(node.args.size());
+                    for (size_t i = 0; i < node.args.size(); ++i) {
+                        const std::string apath = path + ".args[" + std::to_string(i) + "]";
+                        auto aty = check_expr(node.args[i], apath, depth + 1, allowed_effects);
+                        if (aty.has_value() &&
+                            (aty->kind == TypeKind::MutRef || aty->kind == TypeKind::MutSlice)) {
+                            diags_.push_back(make_diag(
+                                ErrorCode::DomainValidationFailed, "DataRaceHazard", apath,
+                                "Cannot pass unsynchronized mutable borrow '" + type_to_string(*aty) +
+                                    "' across spawn boundary; share ref<mutex<T>> or ref<atomic<T>> instead",
+                                "Send/Sync argument (value, ref<T>, or slice<T>)",
+                                type_to_string(*aty)));
+                        }
+                        arg_types.push_back(std::move(aty));
+                    }
+
+                    const auto sym_it = symbols_.find(node.callee_id);
+                    if (sym_it == symbols_.end()) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::UnknownOp, "UnknownCallee", path + ".callee_id",
+                            "spawn references undeclared symbol '" + node.callee_id + "'",
+                            "declared internal function symbol id", node.callee_id,
+                            dendron::synth::rank_candidates(node.callee_id, fn_id_vocab_, 5)));
+                        return std::nullopt;
+                    }
+                    const SymbolInfo& callee = sym_it->second;
+                    if (callee.is_extern) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "SpawnExternForbidden",
+                            path + ".callee_id",
+                            "spawn target '" + node.callee_id + "' must be an internal function, not extern",
+                            "internal FuncDecl", node.callee_id));
+                        return std::nullopt;
+                    }
+                    if (node.args.size() != callee.params.size()) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::ArityMismatch, "ArgCountMismatch", path + ".args",
+                            "spawn of '" + node.callee_id + "' expects " +
+                                std::to_string(callee.params.size()) + " argument(s), got " +
+                                std::to_string(node.args.size()),
+                            std::to_string(callee.params.size()),
+                            std::to_string(node.args.size())));
+                    }
+                    const size_t check_count = std::min(node.args.size(), callee.params.size());
+                    for (size_t i = 0; i < check_count; ++i) {
+                        if (arg_types[i].has_value() &&
+                            is_valid_value_type(callee.params[i].type) &&
+                            *arg_types[i] != callee.params[i].type) {
+                            diags_.push_back(make_diag(
+                                ErrorCode::TypeMismatch, "TypeMismatch",
+                                path + ".args[" + std::to_string(i) + "]",
+                                "Argument " + std::to_string(i) + " ('" + callee.params[i].name +
+                                    "') of spawn '" + node.callee_id + "' has wrong type",
+                                type_to_string(callee.params[i].type),
+                                type_to_string(*arg_types[i])));
+                        }
+                    }
+                    const uint32_t missing_effects = callee.effects & ~allowed_effects;
+                    if (missing_effects != 0) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "EffectViolation", path,
+                            "spawn of '" + node.callee_id + "' requires effect(s) [" +
+                                format_effects(missing_effects) +
+                                "] not permitted by caller effects [" +
+                                format_effects(allowed_effects) + "]",
+                            "subset of [" + format_effects(allowed_effects) + "]",
+                            format_effects(missing_effects)));
+                    }
+                    if (!is_type_well_formed(callee.ret_type, /*allow_void=*/true)) {
+                        return std::nullopt;
+                    }
+                    return TelosType::make_thread_handle(callee.ret_type);
+                } else if constexpr (std::is_same_v<T, Expr::Join>) {
+                    if ((allowed_effects & EffectBits::Thread) == 0) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "join requires effect 'thread'",
+                            "thread", format_effects(allowed_effects)));
+                    }
+                    const auto var_ty = lookup_var(node.handle_var);
+                    if (!var_ty.has_value()) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::UnboundVariable, "UnknownVariable", path + ".handle_var",
+                            "join of undeclared handle variable '" + node.handle_var + "'",
+                            "declared thread_handle<R> variable", node.handle_var,
+                            rank_visible_var_candidates(node.handle_var)));
+                        return std::nullopt;
+                    }
+                    if (var_ty->kind != TypeKind::ThreadHandle || !var_ty->elem) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::TypeMismatch, "TypeMismatch", path + ".handle_var",
+                            "join requires a 'thread_handle<R>' variable",
+                            "thread_handle<R>", type_to_string(*var_ty)));
+                        return std::nullopt;
+                    }
+                    return *var_ty->elem;
                 }
             },
             expr.node);
@@ -2316,6 +3317,7 @@ private:
     std::unordered_map<std::string, const EnumDecl*> enums_;
     std::vector<std::string> enum_name_order_;
     std::vector<std::string_view> enum_name_vocab_;
+    std::unordered_map<std::string, TelosType> globals_by_name_;
     std::unordered_map<std::string, SymbolInfo> symbols_;
     std::vector<std::string> symbol_id_order_;
     std::vector<std::string_view> symbol_id_vocab_;
@@ -2324,6 +3326,7 @@ private:
     std::vector<std::string_view> fn_id_vocab_;
     std::unordered_map<std::string, std::string> c_symbols_;
     std::vector<std::unordered_map<std::string, TelosType>> scopes_;
+    std::vector<std::unordered_set<std::string>> lock_guard_scopes_;
 };
 
 }  // namespace

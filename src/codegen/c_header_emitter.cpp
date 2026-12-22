@@ -172,6 +172,14 @@ private:
                 return "int64_t";
             case TypeKind::U8:
                 return "uint8_t";
+            case TypeKind::U32:
+                return "uint32_t";
+            case TypeKind::U64:
+                return "uint64_t";
+            case TypeKind::F32:
+                return "float";
+            case TypeKind::F64:
+                return "double";
             case TypeKind::StrZ:
                 return "const char*";
             case TypeKind::Struct:
@@ -194,6 +202,13 @@ private:
                 const std::string rname = c_result_typedef_name(t);
                 return elaborated_agg ? ("struct " + rname) : rname;
             }
+            case TypeKind::MutSlice:
+            case TypeKind::Box:
+            case TypeKind::Buf:
+            case TypeKind::Mutex:
+            case TypeKind::Atomic:
+            case TypeKind::ThreadHandle:
+                return "void*";
         }
         return "void";
     }
@@ -217,13 +232,23 @@ private:
             case TypeKind::I32:
             case TypeKind::I64:
             case TypeKind::U8:
+            case TypeKind::U32:
+            case TypeKind::U64:
+            case TypeKind::F32:
+            case TypeKind::F64:
             case TypeKind::StrZ:
             case TypeKind::Handle:
+            case TypeKind::ThreadHandle:
                 return false;
             case TypeKind::Own:
             case TypeKind::Ref:
             case TypeKind::MutRef:
             case TypeKind::Slice:
+            case TypeKind::MutSlice:
+            case TypeKind::Box:
+            case TypeKind::Buf:
+            case TypeKind::Mutex:
+            case TypeKind::Atomic:
                 return t.elem && reaches_in_progress(*t.elem, seen, depth + 1);
             case TypeKind::Result:
                 return (t.elem && reaches_in_progress(*t.elem, seen, depth + 1)) ||
@@ -279,7 +304,17 @@ private:
             case TypeKind::I32:
             case TypeKind::I64:
             case TypeKind::U8:
+            case TypeKind::U32:
+            case TypeKind::U64:
+            case TypeKind::F32:
+            case TypeKind::F64:
             case TypeKind::StrZ:
+            case TypeKind::MutSlice:
+            case TypeKind::Box:
+            case TypeKind::Buf:
+            case TypeKind::Mutex:
+            case TypeKind::Atomic:
+            case TypeKind::ThreadHandle:
                 break;
             case TypeKind::Handle: {
                 const std::string hname = c_handle_name(t.name);

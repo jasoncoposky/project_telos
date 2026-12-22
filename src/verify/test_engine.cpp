@@ -260,6 +260,7 @@ public:
                                           is_unsigned ? z3::uge(a, b) : z3::sge(a, b)};
                         case BinaryOp::And:
                         case BinaryOp::Or:
+                        default:
                             break;
                     }
                     return SymVal{TelosType{TypeKind::Void}, std::nullopt};

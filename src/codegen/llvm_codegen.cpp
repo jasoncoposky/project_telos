@@ -448,9 +448,19 @@ bool type_contains_pointer(const TelosType& t,
         case TypeKind::I32:
         case TypeKind::I64:
         case TypeKind::U8:
+        case TypeKind::U32:
+        case TypeKind::U64:
+        case TypeKind::F32:
+        case TypeKind::F64:
             return false;
         case TypeKind::StrZ:
         case TypeKind::Slice:
+        case TypeKind::MutSlice:
+        case TypeKind::Box:
+        case TypeKind::Buf:
+        case TypeKind::Mutex:
+        case TypeKind::Atomic:
+        case TypeKind::ThreadHandle:
         case TypeKind::Ref:
         case TypeKind::MutRef:
         case TypeKind::Handle:
@@ -819,6 +829,17 @@ private:
                     return nullptr;
                 }
                 return lower_slice_type(*t.elem);
+            case TypeKind::U32:
+            case TypeKind::U64:
+            case TypeKind::F32:
+            case TypeKind::F64:
+            case TypeKind::MutSlice:
+            case TypeKind::Box:
+            case TypeKind::Buf:
+            case TypeKind::Mutex:
+            case TypeKind::Atomic:
+            case TypeKind::ThreadHandle:
+                break;
         }
         set_error("Unsupported TelosType in LLVM lowering: " + type_to_string(t));
         return nullptr;
@@ -1342,6 +1363,8 @@ private:
                         case UnaryOp::Not:
                             return {tag(builder_.CreateNot(operand.val, "lnot")),
                                     TelosType{TypeKind::Bool}};
+                        case UnaryOp::BitNot:
+                            break;
                     }
                     set_error("Unknown UnaryOp during LLVM lowering");
                     return {};
@@ -1439,6 +1462,12 @@ private:
                                     TelosType{TypeKind::Bool}};
                         case BinaryOp::And:
                         case BinaryOp::Or:
+                        case BinaryOp::Rem:
+                        case BinaryOp::BitAnd:
+                        case BinaryOp::BitOr:
+                        case BinaryOp::BitXor:
+                        case BinaryOp::Shl:
+                        case BinaryOp::Shr:
                             break;
                     }
                     set_error("Unknown BinaryOp during LLVM lowering");
@@ -1735,6 +1764,9 @@ private:
                     }
                     llvm::Value* raw = tag(builder_.CreateLoad(elem_mem_ty, ov.val, "deref"));
                     return {from_mem_value(raw, *ov.type.elem), *ov.type.elem};
+                } else {
+                    set_error("Unsupported v0.4 expression in LLVM lowering");
+                    return {};
                 }
             },
             expr.node);
@@ -2130,8 +2162,10 @@ private:
                     } else if constexpr (std::is_same_v<T, Stmt::ExprStmt>) {
                         TypedValue v = lower_expr(node.expr, cur_fn, scopes, depth + 1);
                         return v.val != nullptr;
+                    } else {
+                        set_error("Unsupported v0.4 statement in LLVM lowering");
+                        return false;
                     }
-                    return false;
                 },
                 stmt.node);
             if (!ok) {

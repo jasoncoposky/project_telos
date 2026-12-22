@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -55,6 +56,10 @@ bool is_copy_type_impl(const TelosType& t,
         case TypeKind::I32:
         case TypeKind::I64:
         case TypeKind::U8:
+        case TypeKind::U32:
+        case TypeKind::U64:
+        case TypeKind::F32:
+        case TypeKind::F64:
         case TypeKind::StrZ:
         case TypeKind::Slice:
         case TypeKind::Ref:
@@ -62,6 +67,12 @@ bool is_copy_type_impl(const TelosType& t,
         case TypeKind::Own:
         case TypeKind::MutRef:
         case TypeKind::Handle:
+        case TypeKind::MutSlice:
+        case TypeKind::Box:
+        case TypeKind::Buf:
+        case TypeKind::Mutex:
+        case TypeKind::Atomic:
+        case TypeKind::ThreadHandle:
             return false;
         case TypeKind::Result: {
             const bool ok_copy =
@@ -124,10 +135,27 @@ MoveState join_move_state(MoveState a, MoveState b) noexcept {
     return MoveState::MaybeMoved;
 }
 
+using VarKey = std::pair<size_t, std::string>;
+
+bool is_sync_interior_mut_type(const TelosType& t) noexcept {
+    const TelosType* cur = &t;
+    while (cur->kind == TypeKind::Own && cur->elem) {
+        cur = cur->elem.get();
+    }
+    return cur->kind == TypeKind::Mutex || cur->kind == TypeKind::Atomic;
+}
+
+bool is_borrow_kind(TypeKind k) noexcept {
+    return k == TypeKind::Ref || k == TypeKind::MutRef || k == TypeKind::MutSlice;
+}
+
 struct VarSlot {
     TelosType type{};
     bool is_copy = true;
     MoveState state = MoveState::Owned;
+    bool is_global = false;
+    bool is_thread_handle = false;
+    std::set<VarKey> pinned_vars{};
 };
 
 using ScopeMap = std::unordered_map<std::string, VarSlot>;
@@ -144,6 +172,7 @@ struct ExprCheckInfo {
     std::optional<TelosType> type;
     bool rooted_in_borrow = false;
     std::optional<std::string> root_var;
+    std::set<VarKey> spawn_pins{};
 };
 
 class BorrowCheckerImpl {
@@ -174,7 +203,7 @@ public:
     BorrowCheckResult run() {
         for (size_t i = 0; i < mod_.externs.size(); ++i) {
             const auto& ext = mod_.externs[i];
-            if (ext.ret_type.kind == TypeKind::Ref || ext.ret_type.kind == TypeKind::MutRef) {
+            if (is_borrow_kind(ext.ret_type.kind)) {
                 diags_.push_back(make_diag(
                     "EscapingBorrow",
                     "$.externs[" + std::to_string(i) + "].ret_type",
@@ -199,24 +228,161 @@ private:
         return is_copy_type_impl(t, structs_, enums_, visited, 0);
     }
 
-    static VarSlot* lookup_var(ScopeStack& scopes, const std::string& name) {
-        for (auto it = scopes.rbegin(); it != scopes.rend(); ++it) {
-            auto found = it->find(name);
-            if (found != it->end()) {
-                return &found->second;
+    static std::optional<std::pair<size_t, VarSlot*>> lookup_var_scoped(ScopeStack& scopes,
+                                                                        const std::string& name) {
+        for (size_t i = scopes.size(); i > 0; --i) {
+            auto found = scopes[i - 1].find(name);
+            if (found != scopes[i - 1].end()) {
+                return std::make_pair(i - 1, &found->second);
             }
         }
-        return nullptr;
+        return std::nullopt;
+    }
+
+    static std::optional<std::pair<size_t, const VarSlot*>> lookup_var_scoped_const(
+        const ScopeStack& scopes,
+        const std::string& name) {
+        for (size_t i = scopes.size(); i > 0; --i) {
+            auto found = scopes[i - 1].find(name);
+            if (found != scopes[i - 1].end()) {
+                return std::make_pair(i - 1, &found->second);
+            }
+        }
+        return std::nullopt;
+    }
+
+    static VarSlot* lookup_var(ScopeStack& scopes, const std::string& name) {
+        auto found = lookup_var_scoped(scopes, name);
+        return found.has_value() ? found->second : nullptr;
     }
 
     static const VarSlot* lookup_var_const(const ScopeStack& scopes, const std::string& name) {
-        for (auto it = scopes.rbegin(); it != scopes.rend(); ++it) {
-            auto found = it->find(name);
-            if (found != it->end()) {
-                return &found->second;
+        auto found = lookup_var_scoped_const(scopes, name);
+        return found.has_value() ? found->second : nullptr;
+    }
+
+    static std::optional<std::string> find_pinning_handle(const ScopeStack& scopes,
+                                                          const VarKey& key) {
+        std::vector<std::string> handles;
+        for (const auto& scope : scopes) {
+            for (const auto& [hname, hslot] : scope) {
+                if (hslot.is_thread_handle && hslot.state != MoveState::Moved &&
+                    hslot.pinned_vars.contains(key)) {
+                    handles.push_back(hname);
+                }
             }
         }
-        return nullptr;
+        if (handles.empty()) {
+            return std::nullopt;
+        }
+        std::sort(handles.begin(), handles.end());
+        return handles.front();
+    }
+
+    void check_unjoined_in_scope(const ScopeMap& scope, const std::string& path) {
+        std::vector<std::string> unjoined;
+        for (const auto& [name, slot] : scope) {
+            if (slot.is_thread_handle && slot.state != MoveState::Moved) {
+                unjoined.push_back(name);
+            }
+        }
+        std::sort(unjoined.begin(), unjoined.end());
+        for (const auto& name : unjoined) {
+            diags_.push_back(make_diag(
+                "UnjoinedThread",
+                path,
+                "Thread handle '" + name +
+                    "' must be joined via join(" + name + ") on all control-flow paths before leaving scope",
+                "join(" + name + ")",
+                name));
+        }
+    }
+
+    void check_unjoined_all_scopes(const ScopeStack& scopes, const std::string& path) {
+        std::vector<std::string> unjoined;
+        for (const auto& scope : scopes) {
+            for (const auto& [name, slot] : scope) {
+                if (slot.is_thread_handle && slot.state != MoveState::Moved) {
+                    unjoined.push_back(name);
+                }
+            }
+        }
+        std::sort(unjoined.begin(), unjoined.end());
+        for (const auto& name : unjoined) {
+            diags_.push_back(make_diag(
+                "UnjoinedThread",
+                path,
+                "Thread handle '" + name +
+                    "' must be joined via join(" + name + ") before returning",
+                "join(" + name + ")",
+                name));
+        }
+    }
+
+    void check_not_pinned(const ScopeStack& scopes,
+                          size_t scope_idx,
+                          const std::string& var_name,
+                          const VarSlot& slot,
+                          bool allow_sync_interior_mut,
+                          const std::string& path,
+                          std::string_view action_desc) {
+        const VarKey key{scope_idx, var_name};
+        if (const auto handle = find_pinning_handle(scopes, key); handle.has_value()) {
+            if (allow_sync_interior_mut && is_sync_interior_mut_type(slot.type)) {
+                return;
+            }
+            diags_.push_back(make_diag(
+                "SpawnedBorrowConflict",
+                path,
+                "Cannot " + std::string(action_desc) + " variable '" + var_name +
+                    "' while borrowed by unjoined thread handle '" + *handle + "'",
+                "join(" + *handle + ") before mutating or moving '" + var_name + "'",
+                var_name));
+        }
+    }
+
+    void collect_spawn_borrowed_vars(const Expr& expr,
+                                     const ScopeStack& scopes,
+                                     std::set<VarKey>& out_pins,
+                                     uint32_t depth) const {
+        if (depth > kMaxIrDepth) return;
+        std::visit(
+            [&](const auto& node) {
+                using T = std::decay_t<decltype(node)>;
+                if constexpr (std::is_same_v<T, Expr::Borrow> ||
+                              std::is_same_v<T, Expr::BorrowMut> ||
+                              std::is_same_v<T, Expr::BufAsSlice> ||
+                              std::is_same_v<T, Expr::BufAsMutSlice>) {
+                    if (auto found = lookup_var_scoped_const(scopes, node.var_name)) {
+                        if (!found->second->is_global) {
+                            out_pins.emplace(found->first, node.var_name);
+                        }
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::Call>) {
+                    for (const auto& a : node.args) {
+                        collect_spawn_borrowed_vars(a, scopes, out_pins, depth + 1);
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::StructInit>) {
+                    for (const auto& fv : node.field_values) {
+                        collect_spawn_borrowed_vars(fv, scopes, out_pins, depth + 1);
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::Unary>) {
+                    if (node.operand) collect_spawn_borrowed_vars(*node.operand, scopes, out_pins, depth + 1);
+                } else if constexpr (std::is_same_v<T, Expr::Binary>) {
+                    if (node.lhs) collect_spawn_borrowed_vars(*node.lhs, scopes, out_pins, depth + 1);
+                    if (node.rhs) collect_spawn_borrowed_vars(*node.rhs, scopes, out_pins, depth + 1);
+                } else if constexpr (std::is_same_v<T, Expr::Cast>) {
+                    if (node.operand) collect_spawn_borrowed_vars(*node.operand, scopes, out_pins, depth + 1);
+                } else if constexpr (std::is_same_v<T, Expr::FieldGet>) {
+                    if (node.base) collect_spawn_borrowed_vars(*node.base, scopes, out_pins, depth + 1);
+                } else if constexpr (std::is_same_v<T, Expr::EnumInit>) {
+                    if (node.payload) collect_spawn_borrowed_vars(*node.payload, scopes, out_pins, depth + 1);
+                } else if constexpr (std::is_same_v<T, Expr::OkExpr> ||
+                                     std::is_same_v<T, Expr::ErrExpr>) {
+                    if (node.value) collect_spawn_borrowed_vars(*node.value, scopes, out_pins, depth + 1);
+                }
+            },
+            expr.node);
     }
 
     void emit_depth_exceeded(const std::string& path, uint32_t depth) {
@@ -233,6 +399,7 @@ private:
                                                const std::string& field_name) const {
         const TelosType* unwrapped = &base_ty;
         while ((unwrapped->kind == TypeKind::Own ||
+                unwrapped->kind == TypeKind::Box ||
                 unwrapped->kind == TypeKind::Ref ||
                 unwrapped->kind == TypeKind::MutRef) &&
                unwrapped->elem) {
@@ -291,39 +458,123 @@ private:
                 } else if constexpr (std::is_same_v<T, Expr::Deref>) {
                     if (!node.operand) return {};
                     const ExprCheckInfo op = infer_expr_readonly(*node.operand, scopes, depth + 1);
-                    if (op.type.has_value() &&
-                        (op.type->kind == TypeKind::Ref || op.type->kind == TypeKind::MutRef) &&
-                        op.type->elem) {
-                        return {*op.type->elem, true, std::nullopt};
+                    if (op.type.has_value() && op.type->elem) {
+                        if (op.type->kind == TypeKind::Ref || op.type->kind == TypeKind::MutRef) {
+                            return {*op.type->elem, true, std::nullopt, {}};
+                        }
+                        if (op.type->kind == TypeKind::Box) {
+                            return {*op.type->elem, op.rooted_in_borrow, op.root_var, {}};
+                        }
                     }
-                    return {std::nullopt, true, std::nullopt};
+                    return {std::nullopt, true, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
                     if (!node.slice) return {};
                     const ExprCheckInfo st = infer_expr_readonly(*node.slice, scopes, depth + 1);
-                    if (st.type.has_value() && st.type->kind == TypeKind::Slice && st.type->elem) {
-                        return {*st.type->elem, true, std::nullopt};
+                    if (st.type.has_value()) {
+                        const TelosType* unwrapped = &(*st.type);
+                        if ((unwrapped->kind == TypeKind::Ref || unwrapped->kind == TypeKind::MutRef ||
+                             unwrapped->kind == TypeKind::Own) && unwrapped->elem &&
+                            unwrapped->elem->kind == TypeKind::Buf) {
+                            unwrapped = unwrapped->elem.get();
+                        }
+                        if ((unwrapped->kind == TypeKind::Slice || unwrapped->kind == TypeKind::MutSlice ||
+                             unwrapped->kind == TypeKind::Buf) && unwrapped->elem) {
+                            return {*unwrapped->elem, true, std::nullopt, {}};
+                        }
                     }
-                    return {std::nullopt, true, std::nullopt};
+                    return {std::nullopt, true, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::Borrow>) {
                     const VarSlot* slot = lookup_var_const(scopes, node.var_name);
                     if (!slot) return {};
-                    return {TelosType::make_ref(slot->type), true, std::nullopt};
+                    return {TelosType::make_ref(slot->type), true, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::BorrowMut>) {
                     const VarSlot* slot = lookup_var_const(scopes, node.var_name);
                     if (!slot) return {};
-                    return {TelosType::make_mut_ref(slot->type), true, std::nullopt};
+                    return {TelosType::make_mut_ref(slot->type), true, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::StructInit>) {
-                    return {TelosType::make_struct(node.type_name), false, std::nullopt};
+                    return {TelosType::make_struct(node.type_name), false, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::EnumInit>) {
-                    return {TelosType::make_enum(node.enum_name), false, std::nullopt};
+                    return {TelosType::make_enum(node.enum_name), false, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::OkExpr> ||
                                      std::is_same_v<T, Expr::ErrExpr>) {
-                    return {TelosType::make_result(node.ok_type, node.err_type), false, std::nullopt};
-                } else if constexpr (std::is_same_v<T, Expr::SliceLen>) {
-                    return {TelosType{TypeKind::I64}, false, std::nullopt};
+                    return {TelosType::make_result(node.ok_type, node.err_type), false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::SliceLen> ||
+                                     std::is_same_v<T, Expr::BufLen>) {
+                    return {TelosType{TypeKind::I64}, false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::LitU32>) {
+                    return {TelosType{TypeKind::U32}, false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::LitU64>) {
+                    return {TelosType{TypeKind::U64}, false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::LitF32>) {
+                    return {TelosType{TypeKind::F32}, false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::LitF64>) {
+                    return {TelosType{TypeKind::F64}, false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::Cast>) {
+                    return {node.target_type, false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::BoxNew>) {
+                    return {TelosType::make_result(TelosType::make_box(node.elem_type), TelosType{TypeKind::I32}),
+                            false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::BufAlloc>) {
+                    return {TelosType::make_result(TelosType::make_buf(node.elem_type), TelosType{TypeKind::I32}),
+                            false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::BufAsSlice>) {
+                    const VarSlot* slot = lookup_var_const(scopes, node.var_name);
+                    if (!slot) return {};
+                    const TelosType* unwrapped = &slot->type;
+                    if ((unwrapped->kind == TypeKind::Ref || unwrapped->kind == TypeKind::MutRef ||
+                         unwrapped->kind == TypeKind::Own) && unwrapped->elem) {
+                        unwrapped = unwrapped->elem.get();
+                    }
+                    if (unwrapped->kind == TypeKind::Buf && unwrapped->elem) {
+                        return {TelosType::make_slice(*unwrapped->elem), true, std::nullopt, {}};
+                    }
+                    return {};
+                } else if constexpr (std::is_same_v<T, Expr::BufAsMutSlice>) {
+                    const VarSlot* slot = lookup_var_const(scopes, node.var_name);
+                    if (!slot) return {};
+                    const TelosType* unwrapped = &slot->type;
+                    if ((unwrapped->kind == TypeKind::MutRef || unwrapped->kind == TypeKind::Own) &&
+                        unwrapped->elem) {
+                        unwrapped = unwrapped->elem.get();
+                    }
+                    if (unwrapped->kind == TypeKind::Buf && unwrapped->elem) {
+                        return {TelosType::make_mut_slice(*unwrapped->elem), true, std::nullopt, {}};
+                    }
+                    return {};
+                } else if constexpr (std::is_same_v<T, Expr::MutexNew>) {
+                    return {TelosType::make_mutex(node.elem_type), false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::AtomicNew>) {
+                    return {TelosType::make_atomic(node.elem_type), false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::AtomicLoad> ||
+                                     std::is_same_v<T, Expr::AtomicFetchAdd>) {
+                    if (!node.target) return {};
+                    const ExprCheckInfo t = infer_expr_readonly(*node.target, scopes, depth + 1);
+                    if (t.type.has_value()) {
+                        const TelosType* u = &(*t.type);
+                        if ((u->kind == TypeKind::Ref || u->kind == TypeKind::Own) && u->elem) {
+                            u = u->elem.get();
+                        }
+                        if (u->kind == TypeKind::Atomic && u->elem) {
+                            return {*u->elem, false, std::nullopt, {}};
+                        }
+                    }
+                    return {};
+                } else if constexpr (std::is_same_v<T, Expr::AtomicCas>) {
+                    return {TelosType{TypeKind::Bool}, false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::Spawn>) {
+                    if (auto it = callee_ret_types_.find(node.callee_id); it != callee_ret_types_.end()) {
+                        return {TelosType::make_thread_handle(it->second), false, std::nullopt, {}};
+                    }
+                    return {};
+                } else if constexpr (std::is_same_v<T, Expr::Join>) {
+                    const VarSlot* slot = lookup_var_const(scopes, node.handle_var);
+                    if (slot && slot->type.kind == TypeKind::ThreadHandle && slot->type.elem) {
+                        return {*slot->type.elem, false, std::nullopt, {}};
+                    }
+                    return {};
                 } else if constexpr (std::is_same_v<T, Expr::Call>) {
                     if (auto it = callee_ret_types_.find(node.callee_id); it != callee_ret_types_.end()) {
-                        return {it->second, false, std::nullopt};
+                        return {it->second, false, std::nullopt, {}};
                     }
                     return {};
                 } else {
@@ -345,9 +596,11 @@ private:
         std::visit(
             [&](const auto& node) {
                 using T = std::decay_t<decltype(node)>;
-                if constexpr (std::is_same_v<T, Expr::BorrowMut>) {
+                if constexpr (std::is_same_v<T, Expr::BorrowMut> ||
+                              std::is_same_v<T, Expr::BufAsMutSlice>) {
                     counts[node.var_name].mut_borrows++;
-                } else if constexpr (std::is_same_v<T, Expr::Borrow>) {
+                } else if constexpr (std::is_same_v<T, Expr::Borrow> ||
+                                     std::is_same_v<T, Expr::BufAsSlice>) {
                     counts[node.var_name].shared_borrows++;
                 } else if constexpr (std::is_same_v<T, Expr::Var>) {
                     counts[node.name].direct_uses++;
@@ -403,13 +656,62 @@ private:
                     if (node.operand) {
                         collect_call_arg_uses(*node.operand, scopes, /*allow_move=*/false, counts, depth + 1);
                     }
+                } else if constexpr (std::is_same_v<T, Expr::Cast>) {
+                    if (node.operand) {
+                        collect_call_arg_uses(*node.operand, scopes, allow_move, counts, depth + 1);
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::BoxNew>) {
+                    if (node.value) {
+                        collect_call_arg_uses(*node.value, scopes, /*allow_move=*/true, counts, depth + 1);
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::BufAlloc>) {
+                    if (node.len) {
+                        collect_call_arg_uses(*node.len, scopes, /*allow_move=*/true, counts, depth + 1);
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
+                    if (node.buf) {
+                        collect_call_arg_uses(*node.buf, scopes, /*allow_move=*/false, counts, depth + 1);
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::MutexNew> ||
+                                     std::is_same_v<T, Expr::AtomicNew>) {
+                    if (node.init) {
+                        collect_call_arg_uses(*node.init, scopes, /*allow_move=*/true, counts, depth + 1);
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::AtomicLoad>) {
+                    if (node.target) {
+                        collect_call_arg_uses(*node.target, scopes, /*allow_move=*/false, counts, depth + 1);
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::AtomicFetchAdd>) {
+                    if (node.target) {
+                        collect_call_arg_uses(*node.target, scopes, /*allow_move=*/false, counts, depth + 1);
+                    }
+                    if (node.delta) {
+                        collect_call_arg_uses(*node.delta, scopes, /*allow_move=*/true, counts, depth + 1);
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::AtomicCas>) {
+                    if (node.target) {
+                        collect_call_arg_uses(*node.target, scopes, /*allow_move=*/false, counts, depth + 1);
+                    }
+                    if (node.expected) {
+                        collect_call_arg_uses(*node.expected, scopes, /*allow_move=*/true, counts, depth + 1);
+                    }
+                    if (node.desired) {
+                        collect_call_arg_uses(*node.desired, scopes, /*allow_move=*/true, counts, depth + 1);
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::Spawn>) {
+                    for (const auto& a : node.args) {
+                        collect_call_arg_uses(a, scopes, /*allow_move=*/true, counts, depth + 1);
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::Join>) {
+                    counts[node.handle_var].direct_uses++;
+                    counts[node.handle_var].moving_uses++;
                 }
             },
             expr.node);
     }
 
     void check_function(const FuncDecl& fn, const std::string& fn_path) {
-        if (fn.ret_type.kind == TypeKind::Ref || fn.ret_type.kind == TypeKind::MutRef) {
+        if (is_borrow_kind(fn.ret_type.kind)) {
             diags_.push_back(make_diag(
                 "EscapingBorrow",
                 fn_path + ".ret_type",
@@ -420,14 +722,35 @@ private:
         }
 
         ScopeStack scopes;
-        scopes.emplace_back();
+        scopes.emplace_back();  // Scope 0: module globals
+        for (const auto& g : mod_.globals) {
+            if (!g.name.empty() && !scopes.back().contains(g.name)) {
+                VarSlot gs;
+                gs.type = g.type;
+                gs.is_copy = false;
+                gs.state = MoveState::Owned;
+                gs.is_global = true;
+                scopes.back().emplace(g.name, std::move(gs));
+            }
+        }
+        scopes.emplace_back();  // Scope 1: function params & root locals
         for (const auto& p : fn.params) {
             if (!p.name.empty() && !scopes.back().contains(p.name)) {
-                scopes.back().emplace(p.name, VarSlot{p.type, is_copy(p.type), MoveState::Owned});
+                VarSlot ps;
+                ps.type = p.type;
+                ps.is_copy = is_copy(p.type);
+                ps.state = MoveState::Owned;
+                ps.is_thread_handle = (p.type.kind == TypeKind::ThreadHandle);
+                scopes.back().emplace(p.name, std::move(ps));
             }
         }
 
-        (void)check_block(fn.body, fn_path + ".body", scopes, 1);
+        active_locked_vars_.clear();
+        const bool always_returns = check_block(fn.body, fn_path + ".body", scopes, 1);
+        if (!always_returns) {
+            check_unjoined_in_scope(scopes.back(), fn_path + ".body");
+        }
+        active_locked_vars_.clear();
     }
 
     bool check_block(const std::vector<Stmt>& stmts,
@@ -458,7 +781,7 @@ private:
             [&](const auto& node) -> bool {
                 using T = std::decay_t<decltype(node)>;
                 if constexpr (std::is_same_v<T, Stmt::Let>) {
-                    if (node.type.kind == TypeKind::Ref || node.type.kind == TypeKind::MutRef) {
+                    if (is_borrow_kind(node.type.kind)) {
                         diags_.push_back(make_diag(
                             "EscapingBorrow",
                             path + ".type",
@@ -468,34 +791,82 @@ private:
                             "owned or copy local variable type",
                             type_to_string(node.type)));
                     }
+                    ExprCheckInfo init_info;
                     if (node.init.has_value()) {
-                        (void)check_expr(*node.init, path + ".init", scopes, /*allow_move=*/true, depth + 1);
+                        init_info =
+                            check_expr(*node.init, path + ".init", scopes, /*allow_move=*/true, depth + 1);
                     }
                     if (!node.name.empty()) {
-                        scopes.back().insert_or_assign(
-                            node.name, VarSlot{node.type, is_copy(node.type), MoveState::Owned});
+                        VarSlot slot;
+                        slot.type = node.type;
+                        slot.is_copy = is_copy(node.type);
+                        slot.is_thread_handle = (node.type.kind == TypeKind::ThreadHandle);
+                        if (slot.is_thread_handle) {
+                            slot.state = node.init.has_value() ? MoveState::Owned : MoveState::Moved;
+                            slot.pinned_vars = std::move(init_info.spawn_pins);
+                        } else {
+                            slot.state = MoveState::Owned;
+                        }
+                        scopes.back().insert_or_assign(node.name, std::move(slot));
                     }
                     return false;
                 } else if constexpr (std::is_same_v<T, Stmt::Assign>) {
-                    (void)check_expr(node.value, path + ".value", scopes, /*allow_move=*/true, depth + 1);
-                    if (VarSlot* slot = lookup_var(scopes, node.name)) {
-                        if (slot->type.kind == TypeKind::Ref || slot->type.kind == TypeKind::MutRef) {
+                    const ExprCheckInfo val_info =
+                        check_expr(node.value, path + ".value", scopes, /*allow_move=*/true, depth + 1);
+                    if (auto found = lookup_var_scoped(scopes, node.name)) {
+                        const size_t sidx = found->first;
+                        VarSlot* slot = found->second;
+                        if (is_borrow_kind(slot->type.kind)) {
                             diags_.push_back(make_diag(
                                 "EscapingBorrow",
                                 path + ".name",
                                 "Cannot rebind scoped borrow parameter '" + node.name +
-                                    "' via assignment; mutate through mut_ref via field_set or deref_assign",
+                                    "' via assignment; mutate through mut_ref/mut_slice via field_set, deref_assign, or slice_set",
                                 "non-borrow assignable variable",
                                 type_to_string(slot->type)));
+                        } else if (slot->is_global) {
+                            diags_.push_back(make_diag(
+                                "CannotAssignGlobal",
+                                path + ".name",
+                                "Cannot reassign module global '" + node.name + "'",
+                                "local variable",
+                                node.name));
                         } else {
-                            slot->state = MoveState::Owned;
+                            if (active_locked_vars_.contains(VarKey{sidx, node.name})) {
+                                diags_.push_back(make_diag(
+                                    "BorrowConflict",
+                                    path + ".name",
+                                    "Cannot reassign mutex '" + node.name + "' while locked in with_lock",
+                                    "unlock mutex before reassignment",
+                                    node.name));
+                            }
+                            check_not_pinned(scopes, sidx, node.name, *slot,
+                                             /*allow_sync_interior_mut=*/false, path + ".name",
+                                             "reassign");
+                            if (slot->is_thread_handle) {
+                                if (slot->state != MoveState::Moved) {
+                                    diags_.push_back(make_diag(
+                                        "UnjoinedThread",
+                                        path + ".name",
+                                        "Cannot overwrite unjoined thread handle '" + node.name +
+                                            "'; call join(" + node.name + ") first",
+                                        "join(" + node.name + ")",
+                                        node.name));
+                                }
+                                slot->state = MoveState::Owned;
+                                slot->pinned_vars = val_info.spawn_pins;
+                            } else {
+                                slot->state = MoveState::Owned;
+                            }
                         }
                     }
                     return false;
                 } else if constexpr (std::is_same_v<T, Stmt::FieldSet>) {
                     // Evaluate RHS first so moving the receiver inside RHS is caught as UseAfterMove!
                     (void)check_expr(node.value, path + ".value", scopes, /*allow_move=*/true, depth + 1);
-                    if (VarSlot* slot = lookup_var(scopes, node.var_name)) {
+                    if (auto found = lookup_var_scoped(scopes, node.var_name)) {
+                        const size_t sidx = found->first;
+                        VarSlot* slot = found->second;
                         if (!slot->is_copy && slot->state != MoveState::Owned) {
                             diags_.push_back(make_diag(
                                 "UseAfterMove",
@@ -504,30 +875,115 @@ private:
                                     node.var_name + "'",
                                 "owned variable",
                                 node.var_name));
+                        } else {
+                            check_not_pinned(scopes, sidx, node.var_name, *slot,
+                                             /*allow_sync_interior_mut=*/false, path + ".var_name",
+                                             "mutate field on");
                         }
                     }
                     return false;
                 } else if constexpr (std::is_same_v<T, Stmt::DerefAssign>) {
-                    // Evaluate RHS first so moving the mut_ref receiver inside RHS is caught!
+                    // Evaluate RHS first so moving the mut_ref/box receiver inside RHS is caught!
                     (void)check_expr(node.value, path + ".value", scopes, /*allow_move=*/true, depth + 1);
-                    if (VarSlot* slot = lookup_var(scopes, node.var_name)) {
+                    if (auto found = lookup_var_scoped(scopes, node.var_name)) {
+                        const size_t sidx = found->first;
+                        VarSlot* slot = found->second;
                         if (!slot->is_copy && slot->state != MoveState::Owned) {
                             diags_.push_back(make_diag(
                                 "UseAfterMove",
                                 path + ".var_name",
                                 "Cannot deref-assign through moved variable '" + node.var_name + "'",
-                                "owned mut_ref variable",
+                                "owned mut_ref/box variable",
                                 node.var_name));
+                        } else {
+                            check_not_pinned(scopes, sidx, node.var_name, *slot,
+                                             /*allow_sync_interior_mut=*/false, path + ".var_name",
+                                             "deref-assign");
                         }
                     }
                     return false;
+                } else if constexpr (std::is_same_v<T, Stmt::SliceSet>) {
+                    (void)check_expr(node.index, path + ".index", scopes, /*allow_move=*/true, depth + 1);
+                    (void)check_expr(node.value, path + ".value", scopes, /*allow_move=*/true, depth + 1);
+                    if (auto found = lookup_var_scoped(scopes, node.var_name)) {
+                        const size_t sidx = found->first;
+                        VarSlot* slot = found->second;
+                        if (!slot->is_copy && slot->state != MoveState::Owned) {
+                            diags_.push_back(make_diag(
+                                "UseAfterMove",
+                                path + ".var_name",
+                                "Cannot slice_set on moved variable '" + node.var_name + "'",
+                                "owned mut_slice/buf variable",
+                                node.var_name));
+                        } else {
+                            check_not_pinned(scopes, sidx, node.var_name, *slot,
+                                             /*allow_sync_interior_mut=*/false, path + ".var_name",
+                                             "mutate element of");
+                        }
+                    }
+                    return false;
+                } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
+                    (void)check_expr(node.target, path + ".target", scopes, /*allow_move=*/false, depth + 1);
+                    (void)check_expr(node.value, path + ".value", scopes, /*allow_move=*/true, depth + 1);
+                    return false;
+                } else if constexpr (std::is_same_v<T, Stmt::WithLock>) {
+                    const ExprCheckInfo mtx_info =
+                        check_expr(node.mutex_expr, path + ".mutex_expr", scopes,
+                                   /*allow_move=*/false, depth + 1);
+                    std::optional<VarKey> locked_key;
+                    if (const auto* var_e = std::get_if<Expr::Var>(&node.mutex_expr.node)) {
+                        if (auto found = lookup_var_scoped(scopes, var_e->name)) {
+                            if (!found->second->is_global) {
+                                locked_key = VarKey{found->first, var_e->name};
+                            }
+                        }
+                    }
+                    std::optional<TelosType> inner_ty;
+                    if (mtx_info.type.has_value()) {
+                        const TelosType* u = &(*mtx_info.type);
+                        if ((u->kind == TypeKind::Ref || u->kind == TypeKind::Own) && u->elem) {
+                            u = u->elem.get();
+                        }
+                        if (u->kind == TypeKind::Mutex && u->elem) {
+                            inner_ty = *u->elem;
+                        }
+                    }
+                    const bool inserted_lock =
+                        locked_key.has_value() && active_locked_vars_.insert(*locked_key).second;
+                    scopes.emplace_back();
+                    if (inner_ty.has_value() && !node.guard_name.empty()) {
+                        VarSlot gs;
+                        gs.type = TelosType::make_mut_ref(*inner_ty);
+                        gs.is_copy = false;
+                        gs.state = MoveState::Owned;
+                        scopes.back().emplace(node.guard_name, std::move(gs));
+                    }
+                    const bool body_ret = check_block(node.body, path + ".body", scopes, depth + 1);
+                    if (!body_ret) {
+                        check_unjoined_in_scope(scopes.back(), path + ".body");
+                    }
+                    scopes.pop_back();
+                    if (inserted_lock) {
+                        active_locked_vars_.erase(*locked_key);
+                    }
+                    return body_ret;
                 } else if constexpr (std::is_same_v<T, Stmt::ExprStmt>) {
-                    (void)check_expr(node.expr, path + ".expr", scopes, /*allow_move=*/true, depth + 1);
+                    const ExprCheckInfo info =
+                        check_expr(node.expr, path + ".expr", scopes, /*allow_move=*/true, depth + 1);
+                    if (info.type.has_value() && info.type->kind == TypeKind::ThreadHandle) {
+                        diags_.push_back(make_diag(
+                            "UnjoinedThread",
+                            path + ".expr",
+                            "Discarded thread_handle from spawn expression without binding and calling join",
+                            "let t = spawn(...); join(t)",
+                            type_to_string(*info.type)));
+                    }
                     return false;
                 } else if constexpr (std::is_same_v<T, Stmt::Return>) {
                     if (node.value.has_value()) {
                         (void)check_expr(*node.value, path + ".value", scopes, /*allow_move=*/true, depth + 1);
                     }
+                    check_unjoined_all_scopes(scopes, path);
                     return true;
                 } else if constexpr (std::is_same_v<T, Stmt::If>) {
                     (void)check_expr(node.cond, path + ".cond", scopes, /*allow_move=*/true, depth + 1);
@@ -537,12 +993,18 @@ private:
                     then_scopes.emplace_back();
                     const bool then_ret =
                         check_block(node.then_body, path + ".then_body", then_scopes, depth + 1);
+                    if (!then_ret) {
+                        check_unjoined_in_scope(then_scopes.back(), path + ".then_body");
+                    }
                     then_scopes.pop_back();
 
                     ScopeStack else_scopes = scopes;
                     else_scopes.emplace_back();
                     const bool else_ret =
                         check_block(node.else_body, path + ".else_body", else_scopes, depth + 1);
+                    if (!else_ret) {
+                        check_unjoined_in_scope(else_scopes.back(), path + ".else_body");
+                    }
                     else_scopes.pop_back();
 
                     if (then_ret && else_ret) {
@@ -558,8 +1020,17 @@ private:
                     }
                     for (size_t s = 0; s < base_scopes; ++s) {
                         for (auto& [name, slot] : scopes[s]) {
-                            slot.state = join_move_state(
-                                then_scopes[s].at(name).state, else_scopes[s].at(name).state);
+                            const auto& ts = then_scopes[s].at(name);
+                            const auto& es = else_scopes[s].at(name);
+                            slot.state = join_move_state(ts.state, es.state);
+                            if (slot.is_thread_handle) {
+                                if (slot.state == MoveState::Moved) {
+                                    slot.pinned_vars.clear();
+                                } else {
+                                    slot.pinned_vars = ts.pinned_vars;
+                                    slot.pinned_vars.insert(es.pinned_vars.begin(), es.pinned_vars.end());
+                                }
+                            }
                         }
                     }
                     return false;
@@ -595,14 +1066,20 @@ private:
                                 }
                             }
                             if (payload_ty.has_value()) {
-                                arm_scopes.back().emplace(
-                                    *arm.bind_name,
-                                    VarSlot{*payload_ty, is_copy(*payload_ty), MoveState::Owned});
+                                VarSlot bs;
+                                bs.type = *payload_ty;
+                                bs.is_copy = is_copy(*payload_ty);
+                                bs.state = MoveState::Owned;
+                                bs.is_thread_handle = (payload_ty->kind == TypeKind::ThreadHandle);
+                                arm_scopes.back().emplace(*arm.bind_name, std::move(bs));
                             }
                         }
 
                         const bool arm_ret =
                             check_block(arm.body, apath + ".body", arm_scopes, depth + 1);
+                        if (!arm_ret) {
+                            check_unjoined_in_scope(arm_scopes.back(), apath + ".body");
+                        }
                         arm_scopes.pop_back();
                         if (!arm_ret) {
                             fallthrough_arms.push_back(std::move(arm_scopes));
@@ -616,10 +1093,21 @@ private:
                         for (size_t s = 0; s < base_scopes; ++s) {
                             for (auto& [name, slot] : scopes[s]) {
                                 MoveState joined = fallthrough_arms[0][s].at(name).state;
+                                std::set<VarKey> merged_pins = fallthrough_arms[0][s].at(name).pinned_vars;
                                 for (size_t k = 1; k < fallthrough_arms.size(); ++k) {
-                                    joined = join_move_state(joined, fallthrough_arms[k][s].at(name).state);
+                                    const auto& arm_slot = fallthrough_arms[k][s].at(name);
+                                    joined = join_move_state(joined, arm_slot.state);
+                                    merged_pins.insert(arm_slot.pinned_vars.begin(),
+                                                       arm_slot.pinned_vars.end());
                                 }
                                 slot.state = joined;
+                                if (slot.is_thread_handle) {
+                                    if (slot.state == MoveState::Moved) {
+                                        slot.pinned_vars.clear();
+                                    } else {
+                                        slot.pinned_vars = std::move(merged_pins);
+                                    }
+                                }
                             }
                         }
                     }
@@ -634,19 +1122,37 @@ private:
                     body_scopes.emplace_back();
                     const bool body_always_returns =
                         check_block(node.body, path + ".body", body_scopes, depth + 1);
+                    if (!body_always_returns) {
+                        check_unjoined_in_scope(body_scopes.back(), path + ".body");
+                    }
                     body_scopes.pop_back();
 
                     if (!body_always_returns) {
                         std::vector<std::string> loop_moved;
+                        std::vector<std::string> loop_unjoined;
                         for (size_t s = 0; s < base_scopes; ++s) {
                             for (const auto& [name, pre_slot] : pre_loop_scopes[s]) {
+                                const auto& post_slot = body_scopes[s].at(name);
+                                if (pre_slot.is_thread_handle && pre_slot.state == MoveState::Moved &&
+                                    post_slot.state != MoveState::Moved) {
+                                    loop_unjoined.push_back(name);
+                                }
                                 if (!pre_slot.is_copy && pre_slot.state == MoveState::Owned) {
-                                    const MoveState post_state = body_scopes[s].at(name).state;
-                                    if (post_state != MoveState::Owned) {
+                                    if (post_slot.state != MoveState::Owned) {
                                         loop_moved.push_back(name);
                                     }
                                 }
                             }
+                        }
+                        std::sort(loop_unjoined.begin(), loop_unjoined.end());
+                        for (const auto& name : loop_unjoined) {
+                            diags_.push_back(make_diag(
+                                "UnjoinedThread",
+                                path,
+                                "Thread handle '" + name +
+                                    "' is spawned inside loop without joining before loop back-edge",
+                                "join(" + name + ") inside loop body",
+                                name));
                         }
                         std::sort(loop_moved.begin(), loop_moved.end());
                         for (const auto& name : loop_moved) {
@@ -660,7 +1166,12 @@ private:
                         }
                         for (size_t s = 0; s < base_scopes; ++s) {
                             for (auto& [name, slot] : scopes[s]) {
-                                slot.state = join_move_state(slot.state, body_scopes[s].at(name).state);
+                                const auto& post_slot = body_scopes[s].at(name);
+                                slot.state = join_move_state(slot.state, post_slot.state);
+                                if (slot.is_thread_handle && slot.state != MoveState::Moved) {
+                                    slot.pinned_vars.insert(post_slot.pinned_vars.begin(),
+                                                            post_slot.pinned_vars.end());
+                                }
                             }
                         }
                     }
@@ -691,12 +1202,34 @@ private:
                 } else if constexpr (std::is_same_v<T, Expr::LitStrZ>) {
                     return {TelosType{TypeKind::StrZ}, false, std::nullopt};
                 } else if constexpr (std::is_same_v<T, Expr::Var>) {
-                    VarSlot* slot = lookup_var(scopes, node.name);
-                    if (slot == nullptr) {
+                    auto found = lookup_var_scoped(scopes, node.name);
+                    if (!found.has_value()) {
                         return {};
                     }
+                    const size_t sidx = found->first;
+                    VarSlot* slot = found->second;
+                    if (slot->is_thread_handle) {
+                        diags_.push_back(make_diag(
+                            "InvalidThreadHandleUsage",
+                            path,
+                            "Cannot move or read thread_handle '" + node.name +
+                                "' directly; consume it exclusively via join(" + node.name + ")",
+                            "join(" + node.name + ")",
+                            node.name));
+                        return {slot->type, false, node.name, {}};
+                    }
                     if (!slot->is_copy) {
-                        if (slot->state != MoveState::Owned) {
+                        if (slot->is_global) {
+                            if (allow_move) {
+                                diags_.push_back(make_diag(
+                                    "CannotMoveGlobal",
+                                    path,
+                                    "Cannot move module global '" + node.name +
+                                        "' by value; use borrow(" + node.name + "), with_lock, or atomic operations",
+                                    "borrow or synchronized access",
+                                    node.name));
+                            }
+                        } else if (slot->state != MoveState::Owned) {
                             diags_.push_back(make_diag(
                                 "UseAfterMove",
                                 path,
@@ -704,12 +1237,22 @@ private:
                                 "owned (unmoved) variable",
                                 node.name));
                         } else if (allow_move) {
+                            if (active_locked_vars_.contains(VarKey{sidx, node.name})) {
+                                diags_.push_back(make_diag(
+                                    "BorrowConflict",
+                                    path,
+                                    "Cannot move mutex '" + node.name + "' while locked in with_lock",
+                                    "unlock mutex before moving",
+                                    node.name));
+                            }
+                            check_not_pinned(scopes, sidx, node.name, *slot,
+                                             /*allow_sync_interior_mut=*/false, path, "move");
                             slot->state = MoveState::Moved;
                         }
                     }
                     const bool is_ref =
                         (slot->type.kind == TypeKind::Ref || slot->type.kind == TypeKind::MutRef);
-                    return {slot->type, is_ref, node.name};
+                    return {slot->type, is_ref, node.name, {}};
                 } else if constexpr (std::is_same_v<T, Expr::Unary>) {
                     if (!node.operand) return {};
                     const ExprCheckInfo op =
@@ -812,9 +1355,11 @@ private:
                                 "Copy field type",
                                 type_to_string(*field_ty)));
                         } else if (base.root_var.has_value()) {
-                            if (VarSlot* slot = lookup_var(scopes, *base.root_var)) {
-                                if (!slot->is_copy) {
-                                    slot->state = MoveState::Moved;
+                            if (auto found = lookup_var_scoped(scopes, *base.root_var)) {
+                                check_not_pinned(scopes, found->first, *base.root_var, *found->second,
+                                                 /*allow_sync_interior_mut=*/false, path, "move field out of");
+                                if (!found->second->is_copy) {
+                                    found->second->state = MoveState::Moved;
                                 }
                             }
                         }
@@ -849,24 +1394,34 @@ private:
                         (void)check_expr(
                             *node.index, path + ".index", scopes, /*allow_move=*/true, depth + 1);
                     }
-                    if (sty.type.has_value() && sty.type->kind == TypeKind::Slice && sty.type->elem) {
-                        if (allow_move && !is_copy(*sty.type->elem)) {
-                            diags_.push_back(make_diag(
-                                "MoveOutOfBorrow",
-                                path,
-                                "Cannot move non-Copy element out of slice",
-                                "Copy slice element type",
-                                type_to_string(*sty.type->elem)));
+                    if (sty.type.has_value()) {
+                        const TelosType* u = &(*sty.type);
+                        if ((u->kind == TypeKind::Ref || u->kind == TypeKind::MutRef ||
+                             u->kind == TypeKind::Own) && u->elem &&
+                            u->elem->kind == TypeKind::Buf) {
+                            u = u->elem.get();
                         }
-                        return {*sty.type->elem, true, std::nullopt};
+                        if ((u->kind == TypeKind::Slice || u->kind == TypeKind::MutSlice ||
+                             u->kind == TypeKind::Buf) && u->elem) {
+                            if (allow_move && !is_copy(*u->elem)) {
+                                diags_.push_back(make_diag(
+                                    "MoveOutOfBorrow",
+                                    path,
+                                    "Cannot move non-Copy element out of slice/buf",
+                                    "Copy element type",
+                                    type_to_string(*u->elem)));
+                            }
+                            return {*u->elem, true, std::nullopt, {}};
+                        }
                     }
-                    return {std::nullopt, true, std::nullopt};
+                    return {std::nullopt, true, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::Borrow>) {
-                    VarSlot* slot = lookup_var(scopes, node.var_name);
-                    if (slot == nullptr) {
+                    auto found = lookup_var_scoped(scopes, node.var_name);
+                    if (!found.has_value()) {
                         return {};
                     }
-                    if (slot->type.kind == TypeKind::Ref || slot->type.kind == TypeKind::MutRef) {
+                    VarSlot* slot = found->second;
+                    if (is_borrow_kind(slot->type.kind)) {
                         diags_.push_back(make_diag(
                             "NestedBorrow",
                             path,
@@ -874,7 +1429,7 @@ private:
                                 "' which is already a borrow",
                             "owned or copy variable",
                             type_to_string(slot->type)));
-                    } else if (!slot->is_copy && slot->state != MoveState::Owned) {
+                    } else if (!slot->is_copy && !slot->is_global && slot->state != MoveState::Owned) {
                         diags_.push_back(make_diag(
                             "UseAfterMove",
                             path,
@@ -882,13 +1437,15 @@ private:
                             "owned variable",
                             node.var_name));
                     }
-                    return {TelosType::make_ref(slot->type), true, std::nullopt};
+                    return {TelosType::make_ref(slot->type), true, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::BorrowMut>) {
-                    VarSlot* slot = lookup_var(scopes, node.var_name);
-                    if (slot == nullptr) {
+                    auto found = lookup_var_scoped(scopes, node.var_name);
+                    if (!found.has_value()) {
                         return {};
                     }
-                    if (slot->type.kind == TypeKind::Ref || slot->type.kind == TypeKind::MutRef) {
+                    const size_t sidx = found->first;
+                    VarSlot* slot = found->second;
+                    if (is_borrow_kind(slot->type.kind)) {
                         diags_.push_back(make_diag(
                             "NestedBorrow",
                             path,
@@ -896,6 +1453,13 @@ private:
                                 "' which is already a borrow",
                             "owned variable",
                             type_to_string(slot->type)));
+                    } else if (slot->is_global) {
+                        diags_.push_back(make_diag(
+                            "ImmutableGlobal",
+                            path,
+                            "Cannot mutably borrow module global '" + node.var_name + "'",
+                            "local variable",
+                            node.var_name));
                     } else if (!slot->is_copy && slot->state != MoveState::Owned) {
                         diags_.push_back(make_diag(
                             "UseAfterMove",
@@ -903,27 +1467,258 @@ private:
                             "Cannot mutably borrow moved affine variable '" + node.var_name + "'",
                             "owned variable",
                             node.var_name));
+                    } else {
+                        if (active_locked_vars_.contains(VarKey{sidx, node.var_name})) {
+                            diags_.push_back(make_diag(
+                                "BorrowConflict",
+                                path,
+                                "Cannot mutably borrow mutex '" + node.var_name +
+                                    "' while locked in with_lock",
+                                "unlock mutex before mutable borrow",
+                                node.var_name));
+                        }
+                        check_not_pinned(scopes, sidx, node.var_name, *slot,
+                                         /*allow_sync_interior_mut=*/false, path,
+                                         "mutably borrow");
                     }
-                    return {TelosType::make_mut_ref(slot->type), true, std::nullopt};
+                    return {TelosType::make_mut_ref(slot->type), true, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::Deref>) {
                     if (!node.operand) return {};
                     const ExprCheckInfo op = check_expr(
                         *node.operand, path + ".operand", scopes, /*allow_move=*/false, depth + 1);
-                    if (!op.type.has_value() ||
-                        (op.type->kind != TypeKind::Ref && op.type->kind != TypeKind::MutRef) ||
-                        !op.type->elem) {
-                        return {std::nullopt, true, std::nullopt};
+                    if (!op.type.has_value() || !op.type->elem) {
+                        return {std::nullopt, true, std::nullopt, {}};
                     }
-                    if (allow_move && !is_copy(*op.type->elem)) {
+                    if (op.type->kind == TypeKind::Ref || op.type->kind == TypeKind::MutRef) {
+                        if (allow_move && !is_copy(*op.type->elem)) {
+                            diags_.push_back(make_diag(
+                                "MoveOutOfBorrow",
+                                path,
+                                "Cannot dereference non-Copy type '" + type_to_string(*op.type->elem) +
+                                    "' out of borrow",
+                                "Copy target type",
+                                type_to_string(*op.type->elem)));
+                        }
+                        return {*op.type->elem, true, std::nullopt, {}};
+                    }
+                    if (op.type->kind == TypeKind::Box) {
+                        if (allow_move && !is_copy(*op.type->elem)) {
+                            if (op.rooted_in_borrow) {
+                                diags_.push_back(make_diag(
+                                    "MoveOutOfBorrow",
+                                    path,
+                                    "Cannot move non-Copy value out of borrowed box",
+                                    "Copy target type",
+                                    type_to_string(*op.type->elem)));
+                            } else if (op.root_var.has_value()) {
+                                if (auto found = lookup_var_scoped(scopes, *op.root_var)) {
+                                    check_not_pinned(scopes, found->first, *op.root_var, *found->second,
+                                                     /*allow_sync_interior_mut=*/false, path, "move out of");
+                                    if (!found->second->is_copy) {
+                                        found->second->state = MoveState::Moved;
+                                    }
+                                }
+                            }
+                        }
+                        return {*op.type->elem, op.rooted_in_borrow, op.root_var, {}};
+                    }
+                    return {std::nullopt, true, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::LitU32>) {
+                    return {TelosType{TypeKind::U32}, false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::LitU64>) {
+                    return {TelosType{TypeKind::U64}, false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::LitF32>) {
+                    return {TelosType{TypeKind::F32}, false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::LitF64>) {
+                    return {TelosType{TypeKind::F64}, false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::Cast>) {
+                    if (node.operand) {
+                        (void)check_expr(*node.operand, path + ".operand", scopes, allow_move, depth + 1);
+                    }
+                    return {node.target_type, false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::BoxNew>) {
+                    if (node.value) {
+                        (void)check_expr(*node.value, path + ".value", scopes, /*allow_move=*/true, depth + 1);
+                    }
+                    return {TelosType::make_result(TelosType::make_box(node.elem_type),
+                                                   TelosType{TypeKind::I32}),
+                            false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::BufAlloc>) {
+                    if (node.len) {
+                        (void)check_expr(*node.len, path + ".len", scopes, /*allow_move=*/true, depth + 1);
+                    }
+                    return {TelosType::make_result(TelosType::make_buf(node.elem_type),
+                                                   TelosType{TypeKind::I32}),
+                            false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
+                    if (node.buf) {
+                        (void)check_expr(*node.buf, path + ".buf", scopes, /*allow_move=*/false, depth + 1);
+                    }
+                    return {TelosType{TypeKind::I64}, false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::BufAsSlice>) {
+                    auto found = lookup_var_scoped(scopes, node.var_name);
+                    if (!found.has_value()) return {};
+                    VarSlot* slot = found->second;
+                    if (!slot->is_copy && !slot->is_global && slot->state != MoveState::Owned) {
                         diags_.push_back(make_diag(
-                            "MoveOutOfBorrow",
+                            "UseAfterMove",
                             path,
-                            "Cannot dereference non-Copy type '" + type_to_string(*op.type->elem) +
-                                "' out of borrow",
-                            "Copy target type",
-                            type_to_string(*op.type->elem)));
+                            "Cannot borrow slice from moved buf variable '" + node.var_name + "'",
+                            "owned buf variable",
+                            node.var_name));
                     }
-                    return {*op.type->elem, true, std::nullopt};
+                    const TelosType* u = &slot->type;
+                    if ((u->kind == TypeKind::Ref || u->kind == TypeKind::MutRef ||
+                         u->kind == TypeKind::Own) && u->elem) {
+                        u = u->elem.get();
+                    }
+                    if (u->kind == TypeKind::Buf && u->elem) {
+                        return {TelosType::make_slice(*u->elem), true, std::nullopt, {}};
+                    }
+                    return {};
+                } else if constexpr (std::is_same_v<T, Expr::BufAsMutSlice>) {
+                    auto found = lookup_var_scoped(scopes, node.var_name);
+                    if (!found.has_value()) return {};
+                    const size_t sidx = found->first;
+                    VarSlot* slot = found->second;
+                    if (!slot->is_copy && !slot->is_global && slot->state != MoveState::Owned) {
+                        diags_.push_back(make_diag(
+                            "UseAfterMove",
+                            path,
+                            "Cannot mutably borrow slice from moved buf variable '" + node.var_name + "'",
+                            "owned buf variable",
+                            node.var_name));
+                    } else {
+                        check_not_pinned(scopes, sidx, node.var_name, *slot,
+                                         /*allow_sync_interior_mut=*/false, path,
+                                         "mutably borrow slice of");
+                    }
+                    const TelosType* u = &slot->type;
+                    if ((u->kind == TypeKind::MutRef || u->kind == TypeKind::Own) && u->elem) {
+                        u = u->elem.get();
+                    }
+                    if (u->kind == TypeKind::Buf && u->elem) {
+                        return {TelosType::make_mut_slice(*u->elem), true, std::nullopt, {}};
+                    }
+                    return {};
+                } else if constexpr (std::is_same_v<T, Expr::MutexNew>) {
+                    if (node.init) {
+                        (void)check_expr(*node.init, path + ".init", scopes, /*allow_move=*/true, depth + 1);
+                    }
+                    return {TelosType::make_mutex(node.elem_type), false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::AtomicNew>) {
+                    if (node.init) {
+                        (void)check_expr(*node.init, path + ".init", scopes, /*allow_move=*/true, depth + 1);
+                    }
+                    return {TelosType::make_atomic(node.elem_type), false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::AtomicLoad>) {
+                    ExprCheckInfo tgt;
+                    if (node.target) {
+                        tgt = check_expr(*node.target, path + ".target", scopes,
+                                         /*allow_move=*/false, depth + 1);
+                    }
+                    if (tgt.type.has_value()) {
+                        const TelosType* u = &(*tgt.type);
+                        if ((u->kind == TypeKind::Ref || u->kind == TypeKind::Own) && u->elem) {
+                            u = u->elem.get();
+                        }
+                        if (u->kind == TypeKind::Atomic && u->elem) {
+                            return {*u->elem, false, std::nullopt, {}};
+                        }
+                    }
+                    return {};
+                } else if constexpr (std::is_same_v<T, Expr::AtomicFetchAdd>) {
+                    ExprCheckInfo tgt;
+                    if (node.target) {
+                        tgt = check_expr(*node.target, path + ".target", scopes,
+                                         /*allow_move=*/false, depth + 1);
+                    }
+                    if (node.delta) {
+                        (void)check_expr(*node.delta, path + ".delta", scopes,
+                                         /*allow_move=*/true, depth + 1);
+                    }
+                    if (tgt.type.has_value()) {
+                        const TelosType* u = &(*tgt.type);
+                        if ((u->kind == TypeKind::Ref || u->kind == TypeKind::Own) && u->elem) {
+                            u = u->elem.get();
+                        }
+                        if (u->kind == TypeKind::Atomic && u->elem) {
+                            return {*u->elem, false, std::nullopt, {}};
+                        }
+                    }
+                    return {};
+                } else if constexpr (std::is_same_v<T, Expr::AtomicCas>) {
+                    if (node.target) {
+                        (void)check_expr(*node.target, path + ".target", scopes,
+                                         /*allow_move=*/false, depth + 1);
+                    }
+                    if (node.expected) {
+                        (void)check_expr(*node.expected, path + ".expected", scopes,
+                                         /*allow_move=*/true, depth + 1);
+                    }
+                    if (node.desired) {
+                        (void)check_expr(*node.desired, path + ".desired", scopes,
+                                         /*allow_move=*/true, depth + 1);
+                    }
+                    return {TelosType{TypeKind::Bool}, false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::Spawn>) {
+                    // Aliasing exclusivity across spawn args
+                    std::map<std::string, CallArgUseCounts> use_counts;
+                    for (const auto& arg : node.args) {
+                        collect_call_arg_uses(arg, scopes, /*allow_move=*/true, use_counts, depth + 1);
+                    }
+                    for (const auto& [vname, c] : use_counts) {
+                        const VarSlot* slot = lookup_var_const(scopes, vname);
+                        const bool is_affine = (slot != nullptr && !slot->is_copy);
+                        const bool mut_conflict =
+                            c.mut_borrows > 1 ||
+                            (c.mut_borrows >= 1 && (c.shared_borrows >= 1 || c.direct_uses >= 1));
+                        const bool shared_move_conflict =
+                            is_affine && c.shared_borrows >= 1 && c.moving_uses >= 1;
+                        if (mut_conflict || shared_move_conflict) {
+                            diags_.push_back(make_diag(
+                                "BorrowConflict",
+                                path,
+                                "Aliasing conflict on variable '" + vname + "' in spawn of '" +
+                                    node.callee_id + "'",
+                                "non-conflicting borrows/moves",
+                                vname));
+                        }
+                    }
+
+                    std::set<VarKey> pins;
+                    for (size_t i = 0; i < node.args.size(); ++i) {
+                        collect_spawn_borrowed_vars(node.args[i], scopes, pins, depth + 1);
+                        (void)check_expr(node.args[i], path + ".args[" + std::to_string(i) + "]",
+                                         scopes, /*allow_move=*/true, depth + 1);
+                    }
+
+                    const auto it = callee_ret_types_.find(node.callee_id);
+                    if (it != callee_ret_types_.end()) {
+                        return {TelosType::make_thread_handle(it->second), false, std::nullopt,
+                                std::move(pins)};
+                    }
+                    return {std::nullopt, false, std::nullopt, std::move(pins)};
+                } else if constexpr (std::is_same_v<T, Expr::Join>) {
+                    VarSlot* slot = lookup_var(scopes, node.handle_var);
+                    if (slot == nullptr) {
+                        return {};
+                    }
+                    if (slot->state != MoveState::Owned) {
+                        diags_.push_back(make_diag(
+                            "UseAfterMove",
+                            path,
+                            "Thread handle '" + node.handle_var + "' has already been joined",
+                            "live unjoined thread_handle",
+                            node.handle_var));
+                    } else {
+                        slot->state = MoveState::Moved;
+                        slot->pinned_vars.clear();
+                    }
+                    if (slot->type.kind == TypeKind::ThreadHandle && slot->type.elem) {
+                        return {*slot->type.elem, false, std::nullopt, {}};
+                    }
+                    return {};
                 }
             },
             expr.node);
@@ -933,6 +1728,7 @@ private:
     std::unordered_map<std::string, const StructDecl*> structs_;
     std::unordered_map<std::string, const EnumDecl*> enums_;
     std::unordered_map<std::string, TelosType> callee_ret_types_;
+    std::set<VarKey> active_locked_vars_;
     std::vector<RepairDiagnostic> diags_;
 };
 

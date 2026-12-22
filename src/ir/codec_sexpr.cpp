@@ -1,8 +1,11 @@
 #include "telos/codec.hpp"
 
 #include <array>
+#include <bit>
 #include <charconv>
+#include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <optional>
 #include <span>
@@ -19,9 +22,10 @@ using dendron::ErrorCode;
 using dendron::synth::RepairDiagnostic;
 using dendron::synth::SynthStage;
 
-inline constexpr std::array<std::string_view, 14> kTypeVocab = {{
-    "void", "bool", "i32", "i64", "u8", "str_z",
+inline constexpr std::array<std::string_view, 24> kTypeVocab = {{
+    "void", "bool", "i32", "i64", "u8", "str_z", "u32", "u64", "f32", "f64",
     "struct", "enum", "result", "slice", "own", "ref", "mut_ref", "handle",
+    "mut_slice", "box", "buf", "mutex", "atomic", "thread_handle",
 }};
 
 inline constexpr std::array<std::string_view, 3> kTaintRoleVocab = {{
@@ -32,20 +36,30 @@ inline constexpr std::array<std::string_view, 3> kTypestateOpVocab = {{
     "open", "use", "close",
 }};
 
-inline constexpr std::array<std::string_view, 7> kEffectVocab = {{
-    "alloc", "ffi", "io", "lock", "pure", "read_mem", "write_mem",
+inline constexpr std::array<std::string_view, 5> kMemoryOrderVocab = {{
+    "relaxed", "acquire", "release", "acq_rel", "seq_cst",
 }};
 
-inline constexpr std::array<std::string_view, 30> kExprHeadVocab = {{
-    "bool", "i32", "i64", "str_z", "var", "neg", "not",
-    "add", "sub", "mul", "div", "eq", "neq", "lt", "lte", "gt", "gte", "and", "or",
+inline constexpr std::array<std::string_view, 8> kEffectVocab = {{
+    "alloc", "ffi", "io", "lock", "pure", "read_mem", "thread", "write_mem",
+}};
+
+inline constexpr std::array<std::string_view, 54> kExprHeadVocab = {{
+    "bool", "i32", "i64", "u32", "u64", "f32", "f64", "str_z", "var",
+    "neg", "not", "~",
+    "add", "sub", "mul", "div", "%", "&", "|", "^", "<<", ">>",
+    "eq", "neq", "lt", "lte", "gt", "gte", "and", "or",
     "call", "struct_init", "field", "enum_init", "ok", "err",
     "slice_len", "slice_index", "borrow", "borrow_mut", "deref",
+    "cast", "box_new", "buf_alloc", "buf_len", "buf_as_slice", "buf_as_mut_slice",
+    "mutex_new", "atomic_new", "atomic_load", "atomic_fetch_add", "atomic_cas",
+    "spawn", "join",
 }};
 
-inline constexpr std::array<std::string_view, 9> kStmtHeadVocab = {{
+inline constexpr std::array<std::string_view, 12> kStmtHeadVocab = {{
     "let", "set", "if", "while", "ret", "expr",
     "field_set", "deref_set", "match",
+    "slice_set", "atomic_store", "with_lock",
 }};
 
 inline constexpr std::array<std::string_view, 8> kExternClauseVocab = {{
@@ -65,8 +79,8 @@ inline constexpr std::array<std::string_view, 4> kTestClauseVocab = {{
     "target", "synthesized", "args", "expect",
 }};
 
-inline constexpr std::array<std::string_view, 6> kTopLevelDeclVocab = {{
-    "ir_version", "struct", "enum", "extern", "fn", "test",
+inline constexpr std::array<std::string_view, 7> kTopLevelDeclVocab = {{
+    "ir_version", "struct", "enum", "global", "extern", "fn", "test",
 }};
 
 bool is_primitive_kind(TypeKind k) noexcept {
@@ -77,10 +91,102 @@ bool is_primitive_kind(TypeKind k) noexcept {
         case TypeKind::I64:
         case TypeKind::U8:
         case TypeKind::StrZ:
+        case TypeKind::U32:
+        case TypeKind::U64:
+        case TypeKind::F32:
+        case TypeKind::F64:
             return true;
         default:
             return false;
     }
+}
+
+std::string_view sexpr_unary_op_to_string(UnaryOp op) noexcept {
+    if (op == UnaryOp::BitNot) return "~";
+    return unary_op_to_string(op);
+}
+
+std::optional<UnaryOp> sexpr_string_to_unary_op(std::string_view s) noexcept {
+    if (s == "~") return UnaryOp::BitNot;
+    return string_to_unary_op(s);
+}
+
+std::string_view sexpr_binary_op_to_string(BinaryOp op) noexcept {
+    switch (op) {
+        case BinaryOp::Rem:    return "%";
+        case BinaryOp::BitAnd: return "&";
+        case BinaryOp::BitOr:  return "|";
+        case BinaryOp::BitXor: return "^";
+        case BinaryOp::Shl:    return "<<";
+        case BinaryOp::Shr:    return ">>";
+        default:               return binary_op_to_string(op);
+    }
+}
+
+std::optional<BinaryOp> sexpr_string_to_binary_op(std::string_view s) noexcept {
+    if (s == "%")  return BinaryOp::Rem;
+    if (s == "&")  return BinaryOp::BitAnd;
+    if (s == "|")  return BinaryOp::BitOr;
+    if (s == "^")  return BinaryOp::BitXor;
+    if (s == "<<") return BinaryOp::Shl;
+    if (s == ">>") return BinaryOp::Shr;
+    return string_to_binary_op(s);
+}
+
+std::string format_f32_sexpr(float v) {
+    if (std::isinf(v)) {
+        return std::signbit(v) ? "-Inf" : "Inf";
+    }
+    if (std::isnan(v)) {
+        const uint32_t bits = std::bit_cast<uint32_t>(v);
+        const uint32_t canon = std::bit_cast<uint32_t>(std::numeric_limits<float>::quiet_NaN());
+        if (bits == canon) return "NaN";
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "nan:0x%08x", bits);
+        return std::string(buf);
+    }
+    if (v == 0.0f) {
+        return std::signbit(v) ? "-0.0" : "0.0";
+    }
+    char buf[64];
+    const auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
+    if (ec != std::errc{}) {
+        return "0.0";
+    }
+    std::string s(buf, ptr);
+    if (s.find('.') == std::string::npos && s.find('e') == std::string::npos &&
+        s.find('E') == std::string::npos) {
+        s.append(".0");
+    }
+    return s;
+}
+
+std::string format_f64_sexpr(double v) {
+    if (std::isinf(v)) {
+        return std::signbit(v) ? "-Inf" : "Inf";
+    }
+    if (std::isnan(v)) {
+        const uint64_t bits = std::bit_cast<uint64_t>(v);
+        const uint64_t canon = std::bit_cast<uint64_t>(std::numeric_limits<double>::quiet_NaN());
+        if (bits == canon) return "NaN";
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "nan:0x%016llx", static_cast<unsigned long long>(bits));
+        return std::string(buf);
+    }
+    if (v == 0.0) {
+        return std::signbit(v) ? "-0.0" : "0.0";
+    }
+    char buf[64];
+    const auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
+    if (ec != std::errc{}) {
+        return "0.0";
+    }
+    std::string s(buf, ptr);
+    if (s.find('.') == std::string::npos && s.find('e') == std::string::npos &&
+        s.find('E') == std::string::npos) {
+        s.append(".0");
+    }
+    return s;
 }
 
 RepairDiagnostic make_diag(ErrorCode err_code,
@@ -172,6 +278,12 @@ void encode_type_sexpr(const TelosType& t, std::string& out) {
         case TypeKind::Own:
         case TypeKind::Ref:
         case TypeKind::MutRef:
+        case TypeKind::MutSlice:
+        case TypeKind::Box:
+        case TypeKind::Buf:
+        case TypeKind::Mutex:
+        case TypeKind::Atomic:
+        case TypeKind::ThreadHandle:
             out.push_back('(');
             out.append(primitive_type_to_string(t.kind));
             out.push_back(' ');
@@ -212,7 +324,7 @@ void encode_expr_sexpr(const Expr& expr, std::string& out) {
                 out.push_back(')');
             } else if constexpr (std::is_same_v<T, Expr::Unary>) {
                 out.push_back('(');
-                out.append(unary_op_to_string(node.op));
+                out.append(sexpr_unary_op_to_string(node.op));
                 out.push_back(' ');
                 if (node.operand) {
                     encode_expr_sexpr(*node.operand, out);
@@ -222,7 +334,7 @@ void encode_expr_sexpr(const Expr& expr, std::string& out) {
                 out.push_back(')');
             } else if constexpr (std::is_same_v<T, Expr::Binary>) {
                 out.push_back('(');
-                out.append(binary_op_to_string(node.op));
+                out.append(sexpr_binary_op_to_string(node.op));
                 out.push_back(' ');
                 if (node.lhs) {
                     encode_expr_sexpr(*node.lhs, out);
@@ -333,6 +445,150 @@ void encode_expr_sexpr(const Expr& expr, std::string& out) {
                 } else {
                     out.append("(i32 0)");
                 }
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::LitU32>) {
+                out.append("(u32 ");
+                out.append(std::to_string(node.value));
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::LitU64>) {
+                out.append("(u64 ");
+                out.append(std::to_string(node.value));
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::LitF32>) {
+                out.append("(f32 ");
+                out.append(format_f32_sexpr(node.value));
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::LitF64>) {
+                out.append("(f64 ");
+                out.append(format_f64_sexpr(node.value));
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::Cast>) {
+                out.append("(cast ");
+                encode_type_sexpr(node.target_type, out);
+                out.push_back(' ');
+                if (node.operand) {
+                    encode_expr_sexpr(*node.operand, out);
+                } else {
+                    out.append("(i32 0)");
+                }
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::BoxNew>) {
+                out.append("(box_new ");
+                encode_type_sexpr(node.elem_type, out);
+                out.push_back(' ');
+                if (node.value) {
+                    encode_expr_sexpr(*node.value, out);
+                } else {
+                    out.append("(i32 0)");
+                }
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::BufAlloc>) {
+                out.append("(buf_alloc ");
+                encode_type_sexpr(node.elem_type, out);
+                out.push_back(' ');
+                if (node.len) {
+                    encode_expr_sexpr(*node.len, out);
+                } else {
+                    out.append("(i64 0)");
+                }
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
+                out.append("(buf_len ");
+                if (node.buf) {
+                    encode_expr_sexpr(*node.buf, out);
+                } else {
+                    out.append("(i32 0)");
+                }
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::BufAsSlice>) {
+                out.append("(buf_as_slice ");
+                out.append(node.var_name);
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::BufAsMutSlice>) {
+                out.append("(buf_as_mut_slice ");
+                out.append(node.var_name);
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::MutexNew>) {
+                out.append("(mutex_new ");
+                encode_type_sexpr(node.elem_type, out);
+                out.push_back(' ');
+                if (node.init) {
+                    encode_expr_sexpr(*node.init, out);
+                } else {
+                    out.append("(i32 0)");
+                }
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::AtomicNew>) {
+                out.append("(atomic_new ");
+                encode_type_sexpr(node.elem_type, out);
+                out.push_back(' ');
+                if (node.init) {
+                    encode_expr_sexpr(*node.init, out);
+                } else {
+                    out.append("(i32 0)");
+                }
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::AtomicLoad>) {
+                out.append("(atomic_load ");
+                out.append(memory_order_to_string(node.order));
+                out.push_back(' ');
+                if (node.target) {
+                    encode_expr_sexpr(*node.target, out);
+                } else {
+                    out.append("(i32 0)");
+                }
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::AtomicFetchAdd>) {
+                out.append("(atomic_fetch_add ");
+                out.append(memory_order_to_string(node.order));
+                out.push_back(' ');
+                if (node.target) {
+                    encode_expr_sexpr(*node.target, out);
+                } else {
+                    out.append("(i32 0)");
+                }
+                out.push_back(' ');
+                if (node.delta) {
+                    encode_expr_sexpr(*node.delta, out);
+                } else {
+                    out.append("(i32 0)");
+                }
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::AtomicCas>) {
+                out.append("(atomic_cas ");
+                out.append(memory_order_to_string(node.success_order));
+                out.push_back(' ');
+                out.append(memory_order_to_string(node.failure_order));
+                out.push_back(' ');
+                if (node.target) {
+                    encode_expr_sexpr(*node.target, out);
+                } else {
+                    out.append("(i32 0)");
+                }
+                out.push_back(' ');
+                if (node.expected) {
+                    encode_expr_sexpr(*node.expected, out);
+                } else {
+                    out.append("(i32 0)");
+                }
+                out.push_back(' ');
+                if (node.desired) {
+                    encode_expr_sexpr(*node.desired, out);
+                } else {
+                    out.append("(i32 0)");
+                }
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::Spawn>) {
+                out.append("(spawn ");
+                append_escaped_string(out, node.callee_id);
+                for (const auto& arg : node.args) {
+                    out.push_back(' ');
+                    encode_expr_sexpr(arg, out);
+                }
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::Join>) {
+                out.append("(join ");
+                out.append(node.handle_var);
                 out.push_back(')');
             }
         },
@@ -452,6 +708,32 @@ void encode_stmt_sexpr(const Stmt& stmt, size_t indent, std::string& out) {
                         encode_stmt_sexpr(s, indent + 4, out);
                     }
                     out.push_back(')');
+                }
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Stmt::SliceSet>) {
+                out.append("(slice_set ");
+                out.append(node.var_name);
+                out.push_back(' ');
+                encode_expr_sexpr(node.index, out);
+                out.push_back(' ');
+                encode_expr_sexpr(node.value, out);
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
+                out.append("(atomic_store ");
+                out.append(memory_order_to_string(node.order));
+                out.push_back(' ');
+                encode_expr_sexpr(node.target, out);
+                out.push_back(' ');
+                encode_expr_sexpr(node.value, out);
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Stmt::WithLock>) {
+                out.append("(with_lock ");
+                encode_expr_sexpr(node.mutex_expr, out);
+                out.push_back(' ');
+                out.append(node.guard_name);
+                for (const auto& s : node.body) {
+                    out.push_back('\n');
+                    encode_stmt_sexpr(s, indent + 2, out);
                 }
                 out.push_back(')');
             }
@@ -803,7 +1085,9 @@ bool decode_type_sexpr(const SExpr& node,
         }
         return true;
     }
-    if (head == "slice" || head == "own" || head == "ref" || head == "mut_ref") {
+    if (head == "slice" || head == "own" || head == "ref" || head == "mut_ref" ||
+        head == "mut_slice" || head == "box" || head == "buf" || head == "mutex" ||
+        head == "atomic" || head == "thread_handle") {
         if (node.items.size() != 2) {
             diags.push_back(make_diag(
                 ErrorCode::ArityMismatch, "ArityMismatch", path,
@@ -821,8 +1105,20 @@ bool decode_type_sexpr(const SExpr& node,
             out = TelosType::make_own(std::move(elem));
         } else if (head == "ref") {
             out = TelosType::make_ref(std::move(elem));
-        } else {
+        } else if (head == "mut_ref") {
             out = TelosType::make_mut_ref(std::move(elem));
+        } else if (head == "mut_slice") {
+            out = TelosType::make_mut_slice(std::move(elem));
+        } else if (head == "box") {
+            out = TelosType::make_box(std::move(elem));
+        } else if (head == "buf") {
+            out = TelosType::make_buf(std::move(elem));
+        } else if (head == "mutex") {
+            out = TelosType::make_mutex(std::move(elem));
+        } else if (head == "atomic") {
+            out = TelosType::make_atomic(std::move(elem));
+        } else {
+            out = TelosType::make_thread_handle(std::move(elem));
         }
         return true;
     }
@@ -847,10 +1143,32 @@ bool decode_type_sexpr(const SExpr& node,
         "UnknownType",
         path,
         "Unknown compound TelosType '" + head + "' at line " + std::to_string(node.line),
-        "struct | enum | result | slice | own | ref | mut_ref | handle",
+        "struct | enum | result | slice | own | ref | mut_ref | handle | mut_slice | box | buf | mutex | atomic | thread_handle",
         head,
         kTypeVocab));
     return false;
+}
+
+bool expect_memory_order(const SExpr& node,
+                         const std::string& path,
+                         MemoryOrder& out,
+                         std::vector<RepairDiagnostic>& diags) {
+    std::string atom;
+    if (!expect_atom(node, path, atom, diags)) return false;
+    const auto parsed = string_to_memory_order(atom);
+    if (!parsed.has_value()) {
+        diags.push_back(make_diag(
+            ErrorCode::EnumConstraintViolation,
+            "InvalidMemoryOrder",
+            path,
+            "Unknown memory order '" + atom + "' at line " + std::to_string(node.line),
+            "relaxed | acquire | release | acq_rel | seq_cst",
+            atom,
+            kMemoryOrderVocab));
+        return false;
+    }
+    out = *parsed;
+    return true;
 }
 
 bool decode_struct_sexpr(const SExpr& node,
@@ -953,6 +1271,122 @@ bool parse_signed_int_atom(const SExpr& node,
                 std::to_string(node.line),
             type_label,
             atom));
+        return false;
+    }
+    out = val;
+    return true;
+}
+
+template <typename UIntT>
+bool parse_unsigned_int_atom(const SExpr& node,
+                             const std::string& path,
+                             const char* type_label,
+                             UIntT& out,
+                             std::vector<RepairDiagnostic>& diags) {
+    std::string atom;
+    if (!expect_atom(node, path, atom, diags)) {
+        return false;
+    }
+    if (atom.empty() || atom[0] == '-') {
+        diags.push_back(make_diag(
+            ErrorCode::AttrTypeMismatch, "InvalidInteger", path,
+            std::string("Invalid ") + type_label + " literal '" + atom + "' at line " +
+                std::to_string(node.line),
+            type_label, atom));
+        return false;
+    }
+    UIntT val = 0;
+    const auto [ptr, ec] = std::from_chars(atom.data(), atom.data() + atom.size(), val);
+    if (ec != std::errc{} || ptr != atom.data() + atom.size()) {
+        diags.push_back(make_diag(
+            ErrorCode::AttrTypeMismatch, "InvalidInteger", path,
+            std::string("Invalid ") + type_label + " literal '" + atom + "' at line " +
+                std::to_string(node.line),
+            type_label, atom));
+        return false;
+    }
+    out = val;
+    return true;
+}
+
+bool parse_f32_atom(const SExpr& node,
+                    const std::string& path,
+                    float& out,
+                    std::vector<RepairDiagnostic>& diags) {
+    std::string atom;
+    if (!expect_atom(node, path, atom, diags)) return false;
+    if (atom == "Inf" || atom == "+Inf") {
+        out = std::numeric_limits<float>::infinity();
+        return true;
+    }
+    if (atom == "-Inf") {
+        out = -std::numeric_limits<float>::infinity();
+        return true;
+    }
+    if (atom == "NaN") {
+        out = std::numeric_limits<float>::quiet_NaN();
+        return true;
+    }
+    if (atom.starts_with("nan:0x") && atom.size() > 6) {
+        uint32_t bits = 0;
+        const auto [ptr, ec] = std::from_chars(atom.data() + 6, atom.data() + atom.size(), bits, 16);
+        if (ec == std::errc{} && ptr == atom.data() + atom.size()) {
+            const float f = std::bit_cast<float>(bits);
+            if (std::isnan(f)) {
+                out = f;
+                return true;
+            }
+        }
+    }
+    float val = 0.0f;
+    const auto [ptr, ec] = std::from_chars(atom.data(), atom.data() + atom.size(), val);
+    if (ec != std::errc{} || ptr != atom.data() + atom.size() || !std::isfinite(val)) {
+        diags.push_back(make_diag(
+            ErrorCode::AttrTypeMismatch, "InvalidFloat", path,
+            "Invalid f32 literal '" + atom + "' at line " + std::to_string(node.line),
+            "f32", atom));
+        return false;
+    }
+    out = val;
+    return true;
+}
+
+bool parse_f64_atom(const SExpr& node,
+                    const std::string& path,
+                    double& out,
+                    std::vector<RepairDiagnostic>& diags) {
+    std::string atom;
+    if (!expect_atom(node, path, atom, diags)) return false;
+    if (atom == "Inf" || atom == "+Inf") {
+        out = std::numeric_limits<double>::infinity();
+        return true;
+    }
+    if (atom == "-Inf") {
+        out = -std::numeric_limits<double>::infinity();
+        return true;
+    }
+    if (atom == "NaN") {
+        out = std::numeric_limits<double>::quiet_NaN();
+        return true;
+    }
+    if (atom.starts_with("nan:0x") && atom.size() > 6) {
+        uint64_t bits = 0;
+        const auto [ptr, ec] = std::from_chars(atom.data() + 6, atom.data() + atom.size(), bits, 16);
+        if (ec == std::errc{} && ptr == atom.data() + atom.size()) {
+            const double d = std::bit_cast<double>(bits);
+            if (std::isnan(d)) {
+                out = d;
+                return true;
+            }
+        }
+    }
+    double val = 0.0;
+    const auto [ptr, ec] = std::from_chars(atom.data(), atom.data() + atom.size(), val);
+    if (ec != std::errc{} || ptr != atom.data() + atom.size() || !std::isfinite(val)) {
+        diags.push_back(make_diag(
+            ErrorCode::AttrTypeMismatch, "InvalidFloat", path,
+            "Invalid f64 literal '" + atom + "' at line " + std::to_string(node.line),
+            "f64", atom));
         return false;
     }
     out = val;
@@ -1076,7 +1510,7 @@ bool decode_expr_sexpr(const SExpr& node,
         return true;
     }
 
-    if (const auto uop = string_to_unary_op(head); uop.has_value()) {
+    if (const auto uop = sexpr_string_to_unary_op(head); uop.has_value()) {
         if (node.items.size() != 2) {
             diags.push_back(make_diag(
                 ErrorCode::ArityMismatch, "ArityMismatch", path,
@@ -1092,7 +1526,7 @@ bool decode_expr_sexpr(const SExpr& node,
         return true;
     }
 
-    if (const auto bop = string_to_binary_op(head); bop.has_value()) {
+    if (const auto bop = sexpr_string_to_binary_op(head); bop.has_value()) {
         if (node.items.size() != 3) {
             diags.push_back(make_diag(
                 ErrorCode::ArityMismatch, "ArityMismatch", path,
@@ -1299,6 +1733,256 @@ bool decode_expr_sexpr(const SExpr& node,
             return false;
         }
         out = Expr::make_deref(std::move(op));
+        return true;
+    }
+
+    if (head == "u32") {
+        if (node.items.size() != 2) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(u32 ...) expects exactly 1 argument", "1", std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        uint32_t v = 0;
+        if (!parse_unsigned_int_atom(node.items[1], path + ".value", "u32", v, diags)) return false;
+        out = Expr::make_u32(v);
+        return true;
+    }
+
+    if (head == "u64") {
+        if (node.items.size() != 2) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(u64 ...) expects exactly 1 argument", "1", std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        uint64_t v = 0;
+        if (!parse_unsigned_int_atom(node.items[1], path + ".value", "u64", v, diags)) return false;
+        out = Expr::make_u64(v);
+        return true;
+    }
+
+    if (head == "f32") {
+        if (node.items.size() != 2) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(f32 ...) expects exactly 1 argument", "1", std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        float v = 0.0f;
+        if (!parse_f32_atom(node.items[1], path + ".value", v, diags)) return false;
+        out = Expr::make_f32(v);
+        return true;
+    }
+
+    if (head == "f64") {
+        if (node.items.size() != 2) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(f64 ...) expects exactly 1 argument", "1", std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        double v = 0.0;
+        if (!parse_f64_atom(node.items[1], path + ".value", v, diags)) return false;
+        out = Expr::make_f64(v);
+        return true;
+    }
+
+    if (head == "cast") {
+        if (node.items.size() != 3) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(cast <type> <expr>) expects 2 arguments", "2",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        TelosType target_t;
+        Expr op;
+        bool ok = decode_type_sexpr(node.items[1], path + ".target_type", target_t, diags);
+        ok = decode_expr_sexpr(node.items[2], path + ".operand", depth + 1, op, diags) && ok;
+        if (!ok) return false;
+        out = Expr::make_cast(std::move(target_t), std::move(op));
+        return true;
+    }
+
+    if (head == "box_new") {
+        if (node.items.size() != 3) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(box_new <type> <expr>) expects 2 arguments", "2",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        TelosType elem_t;
+        Expr val;
+        bool ok = decode_type_sexpr(node.items[1], path + ".elem_type", elem_t, diags, /*type_depth=*/1);
+        ok = decode_expr_sexpr(node.items[2], path + ".value", depth + 1, val, diags) && ok;
+        if (!ok) return false;
+        out = Expr::make_box_new(std::move(elem_t), std::move(val));
+        return true;
+    }
+
+    if (head == "buf_alloc") {
+        if (node.items.size() != 3) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(buf_alloc <type> <len>) expects 2 arguments", "2",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        TelosType elem_t;
+        Expr len;
+        bool ok = decode_type_sexpr(node.items[1], path + ".elem_type", elem_t, diags, /*type_depth=*/1);
+        ok = decode_expr_sexpr(node.items[2], path + ".len", depth + 1, len, diags) && ok;
+        if (!ok) return false;
+        out = Expr::make_buf_alloc(std::move(elem_t), std::move(len));
+        return true;
+    }
+
+    if (head == "buf_len") {
+        if (node.items.size() != 2) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(buf_len <expr>) expects 1 argument", "1",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        Expr b;
+        if (!decode_expr_sexpr(node.items[1], path + ".buf", depth + 1, b, diags)) return false;
+        out = Expr::make_buf_len(std::move(b));
+        return true;
+    }
+
+    if (head == "buf_as_slice" || head == "buf_as_mut_slice") {
+        if (node.items.size() != 2) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(" + head + " <var>) expects 1 variable name", "1",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        std::string vname;
+        if (!expect_atom(node.items[1], path + ".var_name", vname, diags)) return false;
+        out = (head == "buf_as_slice") ? Expr::make_buf_as_slice(std::move(vname))
+                                       : Expr::make_buf_as_mut_slice(std::move(vname));
+        return true;
+    }
+
+    if (head == "mutex_new" || head == "atomic_new") {
+        if (node.items.size() != 3) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(" + head + " <type> <init>) expects 2 arguments", "2",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        TelosType elem_t;
+        Expr init_e;
+        bool ok = decode_type_sexpr(node.items[1], path + ".elem_type", elem_t, diags, /*type_depth=*/1);
+        ok = decode_expr_sexpr(node.items[2], path + ".init", depth + 1, init_e, diags) && ok;
+        if (!ok) return false;
+        out = (head == "mutex_new") ? Expr::make_mutex_new(std::move(elem_t), std::move(init_e))
+                                    : Expr::make_atomic_new(std::move(elem_t), std::move(init_e));
+        return true;
+    }
+
+    if (head == "atomic_load") {
+        if (node.items.size() != 3) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(atomic_load <order> <target>) expects 2 arguments", "2",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        MemoryOrder ord = MemoryOrder::SeqCst;
+        Expr tgt;
+        bool ok = expect_memory_order(node.items[1], path + ".order", ord, diags);
+        ok = decode_expr_sexpr(node.items[2], path + ".target", depth + 1, tgt, diags) && ok;
+        if (!ok) return false;
+        out = Expr::make_atomic_load(std::move(tgt), ord);
+        return true;
+    }
+
+    if (head == "atomic_fetch_add") {
+        if (node.items.size() != 4) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(atomic_fetch_add <order> <target> <delta>) expects 3 arguments", "3",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        MemoryOrder ord = MemoryOrder::SeqCst;
+        Expr tgt;
+        Expr delta;
+        bool ok = expect_memory_order(node.items[1], path + ".order", ord, diags);
+        ok = decode_expr_sexpr(node.items[2], path + ".target", depth + 1, tgt, diags) && ok;
+        ok = decode_expr_sexpr(node.items[3], path + ".delta", depth + 1, delta, diags) && ok;
+        if (!ok) return false;
+        out = Expr::make_atomic_fetch_add(std::move(tgt), std::move(delta), ord);
+        return true;
+    }
+
+    if (head == "atomic_cas") {
+        if (node.items.size() != 6) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(atomic_cas <succ_ord> <fail_ord> <target> <expected> <desired>) expects 5 arguments",
+                "5", std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        MemoryOrder succ = MemoryOrder::SeqCst;
+        MemoryOrder fail = MemoryOrder::Acquire;
+        Expr tgt;
+        Expr exp_e;
+        Expr des_e;
+        bool ok = expect_memory_order(node.items[1], path + ".success_order", succ, diags);
+        ok = expect_memory_order(node.items[2], path + ".failure_order", fail, diags) && ok;
+        ok = decode_expr_sexpr(node.items[3], path + ".target", depth + 1, tgt, diags) && ok;
+        ok = decode_expr_sexpr(node.items[4], path + ".expected", depth + 1, exp_e, diags) && ok;
+        ok = decode_expr_sexpr(node.items[5], path + ".desired", depth + 1, des_e, diags) && ok;
+        if (!ok) return false;
+        out = Expr::make_atomic_cas(std::move(tgt), std::move(exp_e), std::move(des_e), succ, fail);
+        return true;
+    }
+
+    if (head == "spawn") {
+        if (node.items.size() < 2) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(spawn \"<callee_id>\" <args>...) requires callee_id string", ">= 1", "0"));
+            return false;
+        }
+        std::string callee_id;
+        if (!expect_string(node.items[1], path + ".callee_id", callee_id, diags)) return false;
+        std::vector<Expr> args;
+        args.reserve(node.items.size() - 2);
+        bool ok = true;
+        for (size_t i = 2; i < node.items.size(); ++i) {
+            Expr arg;
+            if (decode_expr_sexpr(node.items[i],
+                                  path + ".args[" + std::to_string(i - 2) + "]",
+                                  depth + 1, arg, diags)) {
+                args.push_back(std::move(arg));
+            } else {
+                ok = false;
+            }
+        }
+        if (!ok) return false;
+        out = Expr::make_spawn(std::move(callee_id), std::move(args));
+        return true;
+    }
+
+    if (head == "join") {
+        if (node.items.size() != 2) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(join <handle_var>) expects 1 variable name", "1",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        std::string handle_var;
+        if (!expect_atom(node.items[1], path + ".handle_var", handle_var, diags)) return false;
+        out = Expr::make_join(std::move(handle_var));
         return true;
     }
 
@@ -1692,15 +2376,100 @@ bool decode_stmt_sexpr(const SExpr& node,
         return true;
     }
 
+    if (head == "slice_set") {
+        if (node.items.size() != 4) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(slice_set <var> <index> <value>) expects 3 arguments", "3",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        std::string vname;
+        Expr idx;
+        Expr val;
+        bool ok = expect_atom(node.items[1], path + ".var_name", vname, diags);
+        ok = decode_expr_sexpr(node.items[2], path + ".index", depth + 1, idx, diags) && ok;
+        ok = decode_expr_sexpr(node.items[3], path + ".value", depth + 1, val, diags) && ok;
+        if (!ok) return false;
+        out = Stmt::make_slice_set(std::move(vname), std::move(idx), std::move(val));
+        return true;
+    }
+
+    if (head == "atomic_store") {
+        if (node.items.size() != 4) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(atomic_store <order> <target> <value>) expects 3 arguments", "3",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        MemoryOrder ord = MemoryOrder::SeqCst;
+        Expr tgt;
+        Expr val;
+        bool ok = expect_memory_order(node.items[1], path + ".order", ord, diags);
+        ok = decode_expr_sexpr(node.items[2], path + ".target", depth + 1, tgt, diags) && ok;
+        ok = decode_expr_sexpr(node.items[3], path + ".value", depth + 1, val, diags) && ok;
+        if (!ok) return false;
+        out = Stmt::make_atomic_store(std::move(tgt), std::move(val), ord);
+        return true;
+    }
+
+    if (head == "with_lock") {
+        if (node.items.size() < 3) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(with_lock <mutex_expr> <guard_name> <stmts>...) requires mutex_expr and guard_name",
+                ">= 2", std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        Expr mtx_expr;
+        std::string guard_name;
+        bool ok = decode_expr_sexpr(node.items[1], path + ".mutex_expr", depth + 1, mtx_expr, diags);
+        ok = expect_atom(node.items[2], path + ".guard_name", guard_name, diags) && ok;
+        std::vector<Stmt> body;
+        body.reserve(node.items.size() - 3);
+        for (size_t i = 3; i < node.items.size(); ++i) {
+            Stmt s;
+            if (decode_stmt_sexpr(node.items[i],
+                                  path + ".body[" + std::to_string(i - 3) + "]",
+                                  depth + 1, s, diags)) {
+                body.push_back(std::move(s));
+            } else {
+                ok = false;
+            }
+        }
+        if (!ok) return false;
+        out = Stmt::make_with_lock(std::move(mtx_expr), std::move(guard_name), std::move(body));
+        return true;
+    }
+
     diags.push_back(make_diag(
         ErrorCode::UnknownOp,
         "UnknownStmtOp",
         path,
         "Unknown S-expr statement head '" + head + "' at line " + std::to_string(node.line),
-        "let | set | if | while | ret | expr | field_set | deref_set | match",
+        "let | set | if | while | ret | expr | field_set | deref_set | match | slice_set | atomic_store | with_lock",
         head,
         kStmtHeadVocab));
     return false;
+}
+
+bool decode_global_sexpr(const SExpr& node,
+                         const std::string& path,
+                         GlobalDecl& out,
+                         std::vector<RepairDiagnostic>& diags) {
+    if (node.items.size() != 5) {
+        diags.push_back(make_diag(
+            ErrorCode::ArityMismatch, "ArityMismatch", path,
+            "(global \"<id>\" \"<name>\" <type> <init>) expects exactly 4 arguments",
+            "4", std::to_string(node.items.size() - 1)));
+        return false;
+    }
+    bool ok = expect_string(node.items[1], path + ".id", out.id, diags);
+    ok = expect_string(node.items[2], path + ".name", out.name, diags) && ok;
+    ok = decode_type_sexpr(node.items[3], path + ".type", out.type, diags) && ok;
+    ok = decode_expr_sexpr(node.items[4], path + ".init", 1, out.init, diags) && ok;
+    return ok;
 }
 
 bool decode_params_clause(const SExpr& clause,
@@ -2353,9 +3122,10 @@ std::string encode_sexpr(const TelosModule& mod) {
     out.append("(module ");
     append_escaped_string(out, mod.module_name);
 
+    const bool has_v4 = uses_v4_features(mod);
     const bool has_v3 = uses_v3_features(mod);
     const bool has_v2 = uses_v2_features(mod);
-    const uint32_t inferred_ver = has_v3 ? 3U : (has_v2 ? 2U : 1U);
+    const uint32_t inferred_ver = has_v4 ? 4U : (has_v3 ? 3U : (has_v2 ? 2U : 1U));
     if (mod.ir_version != inferred_ver) {
         out.append("\n  (ir_version ");
         out.append(std::to_string(mod.ir_version));
@@ -2387,6 +3157,18 @@ std::string encode_sexpr(const TelosModule& mod) {
             }
             out.push_back(')');
         }
+        out.push_back(')');
+    }
+
+    for (const auto& g : mod.globals) {
+        out.append("\n  (global ");
+        append_escaped_string(out, g.id);
+        out.push_back(' ');
+        append_escaped_string(out, g.name);
+        out.push_back(' ');
+        encode_type_sexpr(g.type, out);
+        out.push_back(' ');
+        encode_expr_sexpr(g.init, out);
         out.push_back(')');
     }
 
@@ -2582,7 +3364,7 @@ CodecResult<TelosModule> decode_sexpr(std::string_view sexpr) {
                     ErrorCode::ArityMismatch,
                     "ArityMismatch",
                     "$.ir_version",
-                    "(ir_version <1|2|3>) expects exactly 1 integer argument",
+                    "(ir_version <1|2|3|4>) expects exactly 1 integer argument",
                     "1",
                     std::to_string(decl.items.size() - 1)));
                 continue;
@@ -2591,13 +3373,13 @@ CodecResult<TelosModule> decode_sexpr(std::string_view sexpr) {
             if (!parse_signed_int_atom(decl.items[1], "$.ir_version", "ir_version", v, res.diagnostics)) {
                 continue;
             }
-            if (v != 1 && v != 2 && v != 3) {
+            if (v != 1 && v != 2 && v != 3 && v != 4) {
                 res.diagnostics.push_back(make_diag(
                     ErrorCode::EnumConstraintViolation,
                     "UnsupportedIrVersion",
                     "$.ir_version",
-                    "Unsupported TelosIR version; expected 1, 2, or 3",
-                    "1 | 2 | 3",
+                    "Unsupported TelosIR version; expected 1, 2, 3, or 4",
+                    "1 | 2 | 3 | 4",
                     std::to_string(v)));
                 continue;
             }
@@ -2615,6 +3397,13 @@ CodecResult<TelosModule> decode_sexpr(std::string_view sexpr) {
                 "$.enums[" + std::to_string(res.value.enums.size()) + "]";
             if (decode_enum_sexpr(decl, epath, ed, res.diagnostics)) {
                 res.value.enums.push_back(std::move(ed));
+            }
+        } else if (head == "global") {
+            GlobalDecl gd;
+            const std::string gpath =
+                "$.globals[" + std::to_string(res.value.globals.size()) + "]";
+            if (decode_global_sexpr(decl, gpath, gd, res.diagnostics)) {
+                res.value.globals.push_back(std::move(gd));
             }
         } else if (head == "extern") {
             ExternFuncDecl ext;
@@ -2643,7 +3432,7 @@ CodecResult<TelosModule> decode_sexpr(std::string_view sexpr) {
                 "UnknownTopLevelDecl",
                 "$",
                 "Unknown top-level declaration '" + head + "'",
-                "ir_version | struct | enum | extern | fn | test",
+                "ir_version | struct | enum | global | extern | fn | test",
                 head,
                 kTopLevelDeclVocab));
         }
@@ -2653,7 +3442,9 @@ CodecResult<TelosModule> decode_sexpr(std::string_view sexpr) {
         res.value.ir_version = *explicit_ir_version;
     } else {
         res.value.ir_version =
-            uses_v3_features(res.value) ? 3U : (uses_v2_features(res.value) ? 2U : 1U);
+            uses_v4_features(res.value)
+                ? 4U
+                : (uses_v3_features(res.value) ? 3U : (uses_v2_features(res.value) ? 2U : 1U));
     }
 
     res.ok = res.diagnostics.empty();
@@ -2708,15 +3499,16 @@ CodecResult<TelosModule> decode_telos_auto(std::string_view text) {
 }
 
 std::string sexpr_grammar_spec() {
-    return R"spec(TelosIR v0.3 Canonical S-Expression Grammar
+    return R"spec(TelosIR v0.4 Canonical S-Expression Grammar
 ===========================================
 
 module   := "(module" STRING ir_ver? decl* ")"
-ir_ver   := "(ir_version" ("1" | "2" | "3") ")"
-decl     := struct | enum | extern | fn | test
+ir_ver   := "(ir_version" ("1" | "2" | "3" | "4") ")"
+decl     := struct | enum | global | extern | fn | test
 
 struct   := "(struct" STRING ("(field" IDENT type ")")* ")"
 enum     := "(enum" STRING ("(variant" IDENT type? ")")* ")"
+global   := "(global" STRING STRING type expr ")"
 
 extern   := "(extern" STRING
               "(c_name" STRING ")"
@@ -2761,6 +3553,9 @@ stmt     := "(let" IDENT type expr? ")"
           | "(set" IDENT expr ")"
           | "(field_set" IDENT IDENT expr ")"
           | "(deref_set" IDENT expr ")"
+          | "(slice_set" IDENT expr expr ")"
+          | "(atomic_store" mem_order expr expr ")"
+          | "(with_lock" expr IDENT stmt* ")"
           | "(if" expr "(then" stmt* ")" ("(else" stmt* ")")? ")"
           | "(while" expr ("(invariant" expr* ")")? ("(decreases" expr ")")? "(body" stmt* ")" ")"
           | "(match" expr ("(arm" STRING IDENT? stmt* ")")* ")"
@@ -2770,10 +3565,15 @@ stmt     := "(let" IDENT type expr? ")"
 expr     := "(bool" ("true" | "false") ")"
           | "(i32" INT32 ")"
           | "(i64" INT64 ")"
+          | "(u32" UINT32 ")"
+          | "(u64" UINT64 ")"
+          | "(f32" FLOAT32 ")"
+          | "(f64" FLOAT64 ")"
           | "(str_z" STRING ")"
           | "(var" IDENT ")"
-          | "(" ("neg" | "not") expr ")"
+          | "(" ("neg" | "not" | "~") expr ")"
           | "(" binop expr expr ")"
+          | "(cast" type expr ")"
           | "(call" STRING expr* ")"
           | "(struct_init" STRING expr* ")"
           | "(field" expr IDENT ")"
@@ -2785,22 +3585,41 @@ expr     := "(bool" ("true" | "false") ")"
           | "(borrow" IDENT ")"
           | "(borrow_mut" IDENT ")"
           | "(deref" expr ")"
+          | "(box_new" type expr ")"
+          | "(buf_alloc" type expr ")"
+          | "(buf_len" expr ")"
+          | "(buf_as_slice" IDENT ")"
+          | "(buf_as_mut_slice" IDENT ")"
+          | "(mutex_new" type expr ")"
+          | "(atomic_new" type expr ")"
+          | "(atomic_load" mem_order expr ")"
+          | "(atomic_fetch_add" mem_order expr expr ")"
+          | "(atomic_cas" mem_order mem_order expr expr expr ")"
+          | "(spawn" STRING expr* ")"
+          | "(join" IDENT ")"
 
-type     := "void" | "bool" | "i32" | "i64" | "u8" | "str_z"
+type     := "void" | "bool" | "i32" | "i64" | "u8" | "u32" | "u64" | "f32" | "f64" | "str_z"
           | "(struct" STRING ")"
           | "(enum" STRING ")"
           | "(result" type type ")"
           | "(slice" type ")"
+          | "(mut_slice" type ")"
+          | "(box" type ")"
+          | "(buf" type ")"
+          | "(mutex" type ")"
+          | "(atomic" type ")"
+          | "(thread_handle" type ")"
           | "(own" type ")"
           | "(ref" type ")"
           | "(mut_ref" type ")"
           | "(handle" STRING ")"
-effect   := "pure" | "read_mem" | "write_mem" | "alloc" | "lock" | "io" | "ffi"
-binop    := "add" | "sub" | "mul" | "div"
-          | "eq" | "neq" | "lt" | "lte" | "gt" | "gte" | "and" | "or"
-comments := ";" to end of line
-escapes  := \" \\ \n \t \r \0
-limits   := max IR depth kMaxIrDepth = 128, max type depth kMaxTypeDepth = 16
+effect    := "pure" | "read_mem" | "write_mem" | "alloc" | "lock" | "io" | "ffi" | "thread"
+mem_order := "relaxed" | "acquire" | "release" | "acq_rel" | "seq_cst"
+binop     := "add" | "sub" | "mul" | "div" | "%" | "&" | "|" | "^" | "<<" | ">>"
+           | "eq" | "neq" | "lt" | "lte" | "gt" | "gte" | "and" | "or"
+comments  := ";" to end of line
+escapes   := \" \\ \n \t \r \0
+limits    := max IR depth kMaxIrDepth = 128, max type depth kMaxTypeDepth = 16
 
 Canonical Example (Hello, World!):
 (module "hello"

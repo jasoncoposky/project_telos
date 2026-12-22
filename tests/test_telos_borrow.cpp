@@ -1223,6 +1223,309 @@ void test_rhs_move_branch_joins_while_reinit_slice_and_shadowing() {
     }
 }
 
+void test_v4_must_join_pinned_borrows_mut_slice_and_globals() {
+    // 13a. Copy classification for v4 types
+    {
+        TelosModule mod;
+        mod.ir_version = 4;
+        mod.module_name = "v4_copy_kinds";
+        CHECK(is_copy_type(TelosType{TypeKind::U32}, mod));
+        CHECK(is_copy_type(TelosType{TypeKind::U64}, mod));
+        CHECK(is_copy_type(TelosType{TypeKind::F32}, mod));
+        CHECK(is_copy_type(TelosType{TypeKind::F64}, mod));
+        CHECK(!is_copy_type(TelosType::make_mut_slice(TelosType{TypeKind::I32}), mod));
+        CHECK(!is_copy_type(TelosType::make_box(TelosType{TypeKind::I32}), mod));
+        CHECK(!is_copy_type(TelosType::make_buf(TelosType{TypeKind::I32}), mod));
+        CHECK(!is_copy_type(TelosType::make_mutex(TelosType{TypeKind::I64}), mod));
+        CHECK(!is_copy_type(TelosType::make_atomic(TelosType{TypeKind::I64}), mod));
+        CHECK(!is_copy_type(TelosType::make_thread_handle(TelosType{TypeKind::I32}), mod));
+    }
+
+    auto make_noop_worker = []() {
+        FuncDecl w;
+        w.id = "fn:worker";
+        w.name = "worker";
+        w.ret_type = TelosType{TypeKind::I32};
+        w.body.push_back(Stmt::Return{Expr::make_i32(1)});
+        return w;
+    };
+
+    // 13b. UnjoinedThread: return without join
+    {
+        TelosModule mod;
+        mod.ir_version = 4;
+        mod.module_name = "unjoined_ret";
+        mod.functions.push_back(make_noop_worker());
+
+        FuncDecl fn;
+        fn.id = "fn:bad";
+        fn.name = "bad";
+        fn.ret_type = TelosType{TypeKind::I32};
+        fn.effects = EffectBits::Thread;
+        fn.body.push_back(Stmt::Let{
+            "t", TelosType::make_thread_handle(TelosType{TypeKind::I32}),
+            Expr::make_spawn("fn:worker", {}),
+        });
+        fn.body.push_back(Stmt::Return{Expr::make_i32(0)});
+        mod.functions.push_back(std::move(fn));
+
+        CHECK(TelosTypeChecker{}.check(mod).ok);
+        const auto bc = TelosBorrowChecker{}.check(mod);
+        CHECK(!bc.ok);
+        CHECK(has_diag_code(bc.diagnostics, "UnjoinedThread"));
+    }
+
+    // 13c. UnjoinedThread: joined only in then branch of If (MaybeJoined)
+    {
+        TelosModule mod;
+        mod.ir_version = 4;
+        mod.module_name = "unjoined_branch";
+        mod.functions.push_back(make_noop_worker());
+
+        FuncDecl fn;
+        fn.id = "fn:bad";
+        fn.name = "bad";
+        fn.params = {ParamDecl{"flag", TelosType{TypeKind::Bool}}};
+        fn.ret_type = TelosType{TypeKind::Void};
+        fn.effects = EffectBits::Thread;
+        fn.body.push_back(Stmt::Let{
+            "t", TelosType::make_thread_handle(TelosType{TypeKind::I32}),
+            Expr::make_spawn("fn:worker", {}),
+        });
+        fn.body.push_back(Stmt::If{
+            Expr::make_var("flag"),
+            {Stmt::ExprStmt{Expr::make_join("t")}},
+            {},
+        });
+        fn.body.push_back(Stmt::Return{std::nullopt});
+        mod.functions.push_back(std::move(fn));
+
+        CHECK(TelosTypeChecker{}.check(mod).ok);
+        const auto bc = TelosBorrowChecker{}.check(mod);
+        CHECK(!bc.ok);
+        CHECK(has_diag_code(bc.diagnostics, "UnjoinedThread"));
+    }
+
+    // 13d. UnjoinedThread: overwrite handle before joining AND spawn in While without joining
+    {
+        TelosModule mod;
+        mod.ir_version = 4;
+        mod.module_name = "unjoined_overwrite";
+        mod.functions.push_back(make_noop_worker());
+
+        FuncDecl fn;
+        fn.id = "fn:bad_overwrite";
+        fn.name = "bad_overwrite";
+        fn.ret_type = TelosType{TypeKind::I32};
+        fn.effects = EffectBits::Thread;
+        fn.body.push_back(Stmt::Let{
+            "t", TelosType::make_thread_handle(TelosType{TypeKind::I32}),
+            Expr::make_spawn("fn:worker", {}),
+        });
+        fn.body.push_back(Stmt::Assign{"t", Expr::make_spawn("fn:worker", {})});
+        fn.body.push_back(Stmt::Return{Expr::make_join("t")});
+        mod.functions.push_back(std::move(fn));
+
+        CHECK(TelosTypeChecker{}.check(mod).ok);
+        const auto bc = TelosBorrowChecker{}.check(mod);
+        CHECK(!bc.ok);
+        CHECK(has_diag_code(bc.diagnostics, "UnjoinedThread"));
+    }
+    {
+        TelosModule mod;
+        mod.ir_version = 4;
+        mod.module_name = "unjoined_while";
+        mod.functions.push_back(make_noop_worker());
+
+        FuncDecl fn;
+        fn.id = "fn:bad_while";
+        fn.name = "bad_while";
+        fn.params = {ParamDecl{"cond", TelosType{TypeKind::Bool}}};
+        fn.ret_type = TelosType{TypeKind::Void};
+        fn.effects = EffectBits::Thread;
+        fn.body.push_back(Stmt::make_while(
+            Expr::make_var("cond"), {}, std::nullopt,
+            {
+                Stmt::Let{
+                    "t", TelosType::make_thread_handle(TelosType{TypeKind::I32}),
+                    Expr::make_spawn("fn:worker", {}),
+                },
+            }));
+        fn.body.push_back(Stmt::Return{std::nullopt});
+        mod.functions.push_back(std::move(fn));
+
+        CHECK(TelosTypeChecker{}.check(mod).ok);
+        const auto bc = TelosBorrowChecker{}.check(mod);
+        CHECK(!bc.ok);
+        CHECK(has_diag_code(bc.diagnostics, "UnjoinedThread"));
+    }
+
+    // 13e. SpawnedBorrowConflict before join, and valid mutation AFTER join
+    {
+        TelosModule mod;
+        mod.ir_version = 4;
+        mod.module_name = "pinned_borrow_conflict";
+
+        FuncDecl reader;
+        reader.id = "fn:reader";
+        reader.name = "reader";
+        reader.params = {
+            ParamDecl{"rx", TelosType::make_ref(TelosType{TypeKind::I32})},
+            ParamDecl{"rs", TelosType::make_slice(TelosType{TypeKind::I32})},
+        };
+        reader.ret_type = TelosType{TypeKind::I32};
+        reader.body.push_back(Stmt::Return{Expr::make_deref(Expr::make_var("rx"))});
+        mod.functions.push_back(std::move(reader));
+
+        FuncDecl bad_fn;
+        bad_fn.id = "fn:bad";
+        bad_fn.name = "bad";
+        bad_fn.params = {ParamDecl{"b", TelosType::make_buf(TelosType{TypeKind::I32})}};
+        bad_fn.ret_type = TelosType{TypeKind::I32};
+        bad_fn.effects = EffectBits::Thread;
+        bad_fn.body.push_back(Stmt::Let{"x", TelosType{TypeKind::I32}, Expr::make_i32(10)});
+        bad_fn.body.push_back(Stmt::Let{
+            "t", TelosType::make_thread_handle(TelosType{TypeKind::I32}),
+            Expr::make_spawn("fn:reader", {Expr::make_borrow("x"), Expr::make_buf_as_slice("b")}),
+        });
+        bad_fn.body.push_back(Stmt::Assign{"x", Expr::make_i32(20)});
+        bad_fn.body.push_back(Stmt::make_slice_set("b", Expr::make_i64(0), Expr::make_i32(5)));
+        bad_fn.body.push_back(Stmt::Return{Expr::make_join("t")});
+        mod.functions.push_back(std::move(bad_fn));
+
+        CHECK(TelosTypeChecker{}.check(mod).ok);
+        const auto bc = TelosBorrowChecker{}.check(mod);
+        CHECK(!bc.ok);
+        size_t pin_conflicts = 0;
+        for (const auto& d : bc.diagnostics) {
+            if (d.code == "SpawnedBorrowConflict") ++pin_conflicts;
+        }
+        CHECK(pin_conflicts == 2);
+
+        // Now move mutations AFTER join(t) -> must PASS cleanly!
+        auto& body = mod.functions[1].body;
+        body.clear();
+        body.push_back(Stmt::Let{"x", TelosType{TypeKind::I32}, Expr::make_i32(10)});
+        body.push_back(Stmt::Let{
+            "t", TelosType::make_thread_handle(TelosType{TypeKind::I32}),
+            Expr::make_spawn("fn:reader", {Expr::make_borrow("x"), Expr::make_buf_as_slice("b")}),
+        });
+        body.push_back(Stmt::Let{"r", TelosType{TypeKind::I32}, Expr::make_join("t")});
+        body.push_back(Stmt::Assign{"x", Expr::make_i32(20)});
+        body.push_back(Stmt::make_slice_set("b", Expr::make_i64(0), Expr::make_i32(5)));
+        body.push_back(Stmt::Return{Expr::make_binary(BinaryOp::Add, Expr::make_var("r"), Expr::make_var("x"))});
+
+        CHECK(TelosTypeChecker{}.check(mod).ok);
+        const auto bc_ok = TelosBorrowChecker{}.check(mod);
+        CHECK(bc_ok.ok);
+        CHECK(bc_ok.diagnostics.empty());
+    }
+
+    // 13f. Pinned Mutex/Atomic allows WithLock & Atomic* while pinned, still forbids moving!
+    {
+        TelosModule mod;
+        mod.ir_version = 4;
+        mod.module_name = "pinned_sync_ok";
+
+        FuncDecl sync_worker;
+        sync_worker.id = "fn:sync_worker";
+        sync_worker.name = "sync_worker";
+        sync_worker.params = {
+            ParamDecl{"m", TelosType::make_ref(TelosType::make_mutex(TelosType{TypeKind::I64}))},
+            ParamDecl{"a", TelosType::make_ref(TelosType::make_atomic(TelosType{TypeKind::I64}))},
+        };
+        sync_worker.ret_type = TelosType{TypeKind::Void};
+        sync_worker.effects = EffectBits::Lock;
+        sync_worker.body.push_back(Stmt::make_with_lock(
+            Expr::make_var("m"), "g", {Stmt::make_deref_assign("g", Expr::make_i64(1))}));
+        sync_worker.body.push_back(Stmt::ExprStmt{
+            Expr::make_atomic_fetch_add(Expr::make_var("a"), Expr::make_i64(1), MemoryOrder::SeqCst)});
+        sync_worker.body.push_back(Stmt::Return{std::nullopt});
+        mod.functions.push_back(std::move(sync_worker));
+
+        FuncDecl ok_fn;
+        ok_fn.id = "fn:ok_sync";
+        ok_fn.name = "ok_sync";
+        ok_fn.ret_type = TelosType{TypeKind::I64};
+        ok_fn.effects = EffectBits::Lock | EffectBits::Thread;
+        ok_fn.body.push_back(Stmt::Let{
+            "m", TelosType::make_mutex(TelosType{TypeKind::I64}),
+            Expr::make_mutex_new(TelosType{TypeKind::I64}, Expr::make_i64(0)),
+        });
+        ok_fn.body.push_back(Stmt::Let{
+            "a", TelosType::make_atomic(TelosType{TypeKind::I64}),
+            Expr::make_atomic_new(TelosType{TypeKind::I64}, Expr::make_i64(0)),
+        });
+        ok_fn.body.push_back(Stmt::Let{
+            "t", TelosType::make_thread_handle(TelosType{TypeKind::Void}),
+            Expr::make_spawn("fn:sync_worker", {Expr::make_borrow("m"), Expr::make_borrow("a")}),
+        });
+        ok_fn.body.push_back(Stmt::make_with_lock(
+            Expr::make_var("m"), "g", {Stmt::make_deref_assign("g", Expr::make_i64(2))}));
+        ok_fn.body.push_back(Stmt::Let{
+            "v", TelosType{TypeKind::I64},
+            Expr::make_atomic_fetch_add(Expr::make_var("a"), Expr::make_i64(1), MemoryOrder::SeqCst),
+        });
+        ok_fn.body.push_back(Stmt::ExprStmt{Expr::make_join("t")});
+        ok_fn.body.push_back(Stmt::Return{Expr::make_var("v")});
+        mod.functions.push_back(std::move(ok_fn));
+
+        CHECK(TelosTypeChecker{}.check(mod).ok);
+        const auto bc = TelosBorrowChecker{}.check(mod);
+        CHECK(bc.ok);
+        CHECK(bc.diagnostics.empty());
+    }
+
+    // 13g. MutSlice BorrowConflict & CannotMoveGlobal
+    {
+        TelosModule mod;
+        mod.ir_version = 4;
+        mod.module_name = "mut_slice_and_global_move";
+        mod.globals.push_back(GlobalDecl{
+            "global:g", "g_m", TelosType::make_mutex(TelosType{TypeKind::I64}), Expr::make_i64(0)});
+
+        FuncDecl take_two;
+        take_two.id = "fn:take_two";
+        take_two.name = "take_two";
+        take_two.params = {
+            ParamDecl{"ms", TelosType::make_mut_slice(TelosType{TypeKind::I32})},
+            ParamDecl{"s", TelosType::make_slice(TelosType{TypeKind::I32})},
+        };
+        take_two.ret_type = TelosType{TypeKind::Void};
+        take_two.body.push_back(Stmt::Return{std::nullopt});
+        mod.functions.push_back(std::move(take_two));
+
+        FuncDecl take_mtx;
+        take_mtx.id = "fn:take_mtx";
+        take_mtx.name = "take_mtx";
+        take_mtx.params = {ParamDecl{"m", TelosType::make_mutex(TelosType{TypeKind::I64})}};
+        take_mtx.ret_type = TelosType{TypeKind::Void};
+        take_mtx.body.push_back(Stmt::Return{std::nullopt});
+        mod.functions.push_back(std::move(take_mtx));
+
+        FuncDecl caller;
+        caller.id = "fn:caller";
+        caller.name = "caller";
+        caller.params = {ParamDecl{"b", TelosType::make_buf(TelosType{TypeKind::I32})}};
+        caller.ret_type = TelosType{TypeKind::Void};
+        caller.body.push_back(Stmt::ExprStmt{
+            Expr::make_call("fn:take_two",
+                            {Expr::make_buf_as_mut_slice("b"), Expr::make_buf_as_slice("b")}),
+        });
+        caller.body.push_back(Stmt::ExprStmt{
+            Expr::make_call("fn:take_mtx", {Expr::make_var("g_m")}),
+        });
+        caller.body.push_back(Stmt::Return{std::nullopt});
+        mod.functions.push_back(std::move(caller));
+
+        CHECK(TelosTypeChecker{}.check(mod).ok);
+        const auto bc = TelosBorrowChecker{}.check(mod);
+        CHECK(!bc.ok);
+        CHECK(has_diag_code(bc.diagnostics, "BorrowConflict"));
+        CHECK(has_diag_code(bc.diagnostics, "CannotMoveGlobal"));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1238,6 +1541,7 @@ int main() {
     test_shared_borrow_plus_affine_move_conflict();
     test_nested_field_get_moves_and_copy_leaf_through_borrow();
     test_rhs_move_branch_joins_while_reinit_slice_and_shadowing();
+    test_v4_must_join_pinned_borrows_mut_slice_and_globals();
 
     std::cout << "test_telos_borrow: " << g_pass << " passed, " << g_fail << " failed\n";
     return g_fail == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

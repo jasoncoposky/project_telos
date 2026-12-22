@@ -42,6 +42,14 @@ inline std::string mangle_type_injective(const TelosType& t, uint32_t depth = 0)
             return "i64";
         case TypeKind::U8:
             return "u8";
+        case TypeKind::U32:
+            return "u32";
+        case TypeKind::U64:
+            return "u64";
+        case TypeKind::F32:
+            return "f32";
+        case TypeKind::F64:
+            return "f64";
         case TypeKind::StrZ:
             return "str_z";
         case TypeKind::Struct:
@@ -52,6 +60,18 @@ inline std::string mangle_type_injective(const TelosType& t, uint32_t depth = 0)
             return "H" + std::to_string(t.name.size()) + "_" + t.name;
         case TypeKind::Slice:
             return "L_" + (t.elem ? mangle_type_injective(*t.elem, depth + 1) : std::string("void"));
+        case TypeKind::MutSlice:
+            return "ML_" + (t.elem ? mangle_type_injective(*t.elem, depth + 1) : std::string("void"));
+        case TypeKind::Box:
+            return "BX_" + (t.elem ? mangle_type_injective(*t.elem, depth + 1) : std::string("void"));
+        case TypeKind::Buf:
+            return "BF_" + (t.elem ? mangle_type_injective(*t.elem, depth + 1) : std::string("void"));
+        case TypeKind::Mutex:
+            return "MX_" + (t.elem ? mangle_type_injective(*t.elem, depth + 1) : std::string("void"));
+        case TypeKind::Atomic:
+            return "AT_" + (t.elem ? mangle_type_injective(*t.elem, depth + 1) : std::string("void"));
+        case TypeKind::ThreadHandle:
+            return "TH_" + (t.elem ? mangle_type_injective(*t.elem, depth + 1) : std::string("void"));
         case TypeKind::Result:
             return "R_" +
                    (t.elem ? mangle_type_injective(*t.elem, depth + 1) : std::string("void")) + "_" +

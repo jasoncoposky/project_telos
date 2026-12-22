@@ -90,6 +90,8 @@ std::string format_smt_expr_impl(const Expr& expr,
                         return "(- " + sub + ")";
                     case UnaryOp::Not:
                         return "(! " + sub + ")";
+                    default:
+                        break;
                 }
                 return "__unary_" + std::to_string(opaque_counter++);
             } else if constexpr (std::is_same_v<T, Expr::Binary>) {
@@ -114,6 +116,7 @@ std::string format_smt_expr_impl(const Expr& expr,
                     case BinaryOp::Gte: op_str = ">="; break;
                     case BinaryOp::And: op_str = "&&"; break;
                     case BinaryOp::Or:  op_str = "||"; break;
+                    default: break;
                 }
                 if (op_str.empty()) {
                     return "__bin_" + std::to_string(opaque_counter++);
@@ -869,6 +872,9 @@ private:
                         is_sanitizer,
                         using_direct_lhs,
                     };
+                } else {
+                    (void)node;
+                    return LoweredExpr{pred_bb, 0, {}, false, false, false};
                 }
             },
             expr.node);

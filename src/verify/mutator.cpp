@@ -60,6 +60,10 @@ void format_type_snippet(const TelosType& t, std::string& out, uint32_t depth = 
         case TypeKind::I32:
         case TypeKind::I64:
         case TypeKind::U8:
+        case TypeKind::U32:
+        case TypeKind::U64:
+        case TypeKind::F32:
+        case TypeKind::F64:
         case TypeKind::StrZ:
             out.append(primitive_type_to_string(t.kind));
             return;
@@ -97,6 +101,12 @@ void format_type_snippet(const TelosType& t, std::string& out, uint32_t depth = 
         case TypeKind::Own:
         case TypeKind::Ref:
         case TypeKind::MutRef:
+        case TypeKind::MutSlice:
+        case TypeKind::Box:
+        case TypeKind::Buf:
+        case TypeKind::Mutex:
+        case TypeKind::Atomic:
+        case TypeKind::ThreadHandle:
             out.push_back('(');
             out.append(primitive_type_to_string(t.kind));
             out.push_back(' ');
@@ -515,6 +525,7 @@ public:
                                                 is_unsigned ? z3::uge(a, b) : z3::sge(a, b)};
                         case BinaryOp::And:
                         case BinaryOp::Or:
+                        default:
                             break;
                     }
                     return {};

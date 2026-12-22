@@ -892,7 +892,7 @@ void test_dendron_synth_profile_sealed_bundle() {
         CHECK(parsed.contains("properties"));
         CHECK(parsed["properties"].contains("ir_version"));
         CHECK(parsed["properties"]["ir_version"].contains("enum"));
-        CHECK(parsed["properties"]["ir_version"]["enum"] == nlohmann::json::array({1, 2, 3}));
+        CHECK(parsed["properties"]["ir_version"]["enum"] == nlohmann::json::array({1, 2, 3, 4}));
         CHECK(parsed["properties"].contains("module_name"));
         CHECK(parsed["properties"].contains("structs"));
         CHECK(parsed["properties"].contains("enums"));
@@ -1546,6 +1546,58 @@ void test_paths_truncated_reporting() {
     }
 }
 
+void test_v4_patch_globals_and_schema() {
+    using namespace telos;
+
+    const std::string schema = build_telos_json_schema();
+    CHECK(schema.find("\"globals\"") != std::string::npos);
+    CHECK(schema.find("\"GlobalDecl\"") != std::string::npos);
+    CHECK(schema.find("\"mut_slice\"") != std::string::npos);
+    CHECK(schema.find("\"with_lock\"") != std::string::npos);
+
+    FuncDecl fn;
+    fn.id = "fn:main";
+    fn.name = "main";
+    fn.export_c = true;
+    fn.ret_type = TelosType{TypeKind::I32};
+    fn.body.push_back(Stmt::Return{Expr::make_i32(0)});
+
+    TelosModule base = make_single_fn_module(std::move(fn));
+    base.ir_version = 4;
+
+    TelosPatch add_g;
+    add_g.upsert_globals.push_back(GlobalDecl{
+        "global:c",
+        "g_c",
+        TelosType::make_atomic(TelosType{TypeKind::I64}),
+        Expr::make_i64(0),
+    });
+    const PatchOutcome out1 = TelosVerifier::apply_and_verify_patch(base, add_g);
+    CHECK(out1.ok);
+    CHECK(out1.verified.has_value());
+    CHECK(base.globals.empty());  // base untouched!
+    if (out1.verified.has_value()) {
+        const TelosModule with_g = out1.verified->module();
+        CHECK(with_g.globals.size() == 1);
+        CHECK(with_g.globals[0].id == "global:c");
+
+        TelosPatch rm_g;
+        rm_g.remove_global_ids = {"global:c"};
+        const PatchOutcome out2 = TelosVerifier::apply_and_verify_patch(with_g, rm_g);
+        CHECK(out2.ok);
+        CHECK(out2.verified.has_value());
+        if (out2.verified.has_value()) {
+            CHECK(out2.verified->module().globals.empty());
+        }
+
+        TelosPatch bad_rm;
+        bad_rm.remove_global_ids = {"global:missing"};
+        const PatchOutcome out3 = TelosVerifier::apply_and_verify_patch(with_g, bad_rm);
+        CHECK(!out3.ok);
+        CHECK(has_diag_code(out3.diagnostics, "UnknownGlobalId"));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1557,6 +1609,7 @@ int main() {
     test_dendron_synth_profile_sealed_bundle();
     test_graph_lower_while_and_ifds_uninit_across_loop();
     test_paths_truncated_reporting();
+    test_v4_patch_globals_and_schema();
 
     std::cout << "test_telos_verify: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

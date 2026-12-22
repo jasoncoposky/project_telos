@@ -2024,17 +2024,21 @@ void test_v2_while_extern_contracts_and_tests_bijection() {
         check_bijection(deep_while);
     }
 
-    // 5. Invalid ir_version (0, 4) & duplicate (ir_version ...) rejected
+    // 5. Invalid ir_version (0, 5) & duplicate (ir_version ...) rejected
     {
-        const auto rj = decode_json(R"({"ir_version":4,"module_name":"bad","externs":[],"functions":[]})");
+        const auto rj = decode_json(R"({"ir_version":5,"module_name":"bad","externs":[],"functions":[]})");
         CHECK(!rj.ok);
         CHECK(!rj.diagnostics.empty());
-        CHECK(rj.diagnostics[0].code == "UnsupportedIrVersion");
+        if (!rj.diagnostics.empty()) {
+            CHECK(rj.diagnostics[0].code == "UnsupportedIrVersion");
+        }
 
-        const auto rs4 = decode_sexpr(R"lisp((module "bad" (ir_version 4)))lisp");
-        CHECK(!rs4.ok);
-        CHECK(!rs4.diagnostics.empty());
-        CHECK(rs4.diagnostics[0].code == "UnsupportedIrVersion");
+        const auto rs5 = decode_sexpr(R"lisp((module "bad" (ir_version 5)))lisp");
+        CHECK(!rs5.ok);
+        CHECK(!rs5.diagnostics.empty());
+        if (!rs5.diagnostics.empty()) {
+            CHECK(rs5.diagnostics[0].code == "UnsupportedIrVersion");
+        }
 
         const auto rs_dup = decode_sexpr(R"lisp((module "bad" (ir_version 2) (ir_version 2)))lisp");
         CHECK(!rs_dup.ok);
@@ -2917,6 +2921,457 @@ void test_typecheck_deep_struct_chain_and_cycle() {
     }
 }
 
+void test_v4_tri_format_bijection_and_patch_globals() {
+    using namespace telos;
+
+    TelosModule mod;
+    mod.ir_version = 4;
+    mod.module_name = "v4_full_bijection";
+
+    // Recursive struct through Box<Self> (valid pointer indirection!)
+    mod.structs.push_back(StructDecl{
+        "Node",
+        {
+            FieldDecl{"val", TelosType{TypeKind::I32}},
+            FieldDecl{
+                "next",
+                TelosType::make_result(TelosType::make_box(TelosType::make_struct("Node")),
+                                       TelosType{TypeKind::I32}),
+            },
+        },
+    });
+
+    // GlobalDecl: Mutex<I64> and Atomic<U64>
+    mod.globals.push_back(GlobalDecl{
+        "global:cnt",
+        "g_cnt",
+        TelosType::make_mutex(TelosType{TypeKind::I64}),
+        Expr::make_i64(0),
+    });
+    mod.globals.push_back(GlobalDecl{
+        "global:flags",
+        "g_flags",
+        TelosType::make_atomic(TelosType{TypeKind::U64}),
+        Expr::make_u64(std::numeric_limits<uint64_t>::max()),
+    });
+
+    // Helper taking mut_slice<i32>
+    FuncDecl fill_fn;
+    fill_fn.id = "fn:fill";
+    fill_fn.name = "fill";
+    fill_fn.params = {ParamDecl{"s", TelosType::make_mut_slice(TelosType{TypeKind::I32})}};
+    fill_fn.ret_type = TelosType{TypeKind::I64};
+    fill_fn.effects = EffectBits::WriteMem;
+    fill_fn.body.push_back(Stmt::make_slice_set("s", Expr::make_i64(0), Expr::make_i32(7)));
+    fill_fn.body.push_back(Stmt::Return{Expr::make_slice_len(Expr::make_var("s"))});
+    mod.functions.push_back(std::move(fill_fn));
+
+    // Worker spawned on a thread
+    FuncDecl worker;
+    worker.id = "fn:worker";
+    worker.name = "worker";
+    worker.params = {
+        ParamDecl{"m", TelosType::make_ref(TelosType::make_mutex(TelosType{TypeKind::I64}))},
+        ParamDecl{"a", TelosType::make_ref(TelosType::make_atomic(TelosType{TypeKind::U64}))},
+        ParamDecl{"s", TelosType::make_slice(TelosType{TypeKind::I32})},
+    };
+    worker.ret_type = TelosType{TypeKind::I64};
+    worker.effects = EffectBits::Lock;
+    worker.body.push_back(Stmt::make_with_lock(
+        Expr::make_var("m"),
+        "g",
+        {
+            Stmt::make_deref_assign(
+                "g",
+                Expr::make_binary(BinaryOp::Add,
+                                  Expr::make_deref(Expr::make_var("g")),
+                                  Expr::make_slice_len(Expr::make_var("s")))),
+        }));
+    worker.body.push_back(Stmt::make_atomic_store(
+        Expr::make_var("a"), Expr::make_u64(1ULL), MemoryOrder::Release));
+    worker.body.push_back(Stmt::Let{
+        "prev",
+        TelosType{TypeKind::U64},
+        Expr::make_atomic_fetch_add(Expr::make_var("a"), Expr::make_u64(2ULL), MemoryOrder::AcqRel),
+    });
+    worker.body.push_back(Stmt::Let{
+        "swapped",
+        TelosType{TypeKind::Bool},
+        Expr::make_atomic_cas(Expr::make_var("a"),
+                              Expr::make_u64(3ULL),
+                              Expr::make_u64(4ULL),
+                              MemoryOrder::SeqCst,
+                              MemoryOrder::Acquire),
+    });
+    worker.body.push_back(Stmt::Let{
+        "loaded",
+        TelosType{TypeKind::U64},
+        Expr::make_atomic_load(Expr::make_var("a"), MemoryOrder::Relaxed),
+    });
+    worker.body.push_back(Stmt::Return{Expr::make_cast(
+        TelosType{TypeKind::I64},
+        Expr::make_binary(BinaryOp::Add, Expr::make_var("prev"), Expr::make_var("loaded")))});
+    mod.functions.push_back(std::move(worker));
+
+    // Main exercising all v4 numeric literals (including -0.0, NaN, +/-Inf), bitwise ops, box/buf, concurrency
+    FuncDecl main_fn;
+    main_fn.id = "fn:main";
+    main_fn.name = "main";
+    main_fn.export_c = true;
+    main_fn.ret_type = TelosType{TypeKind::I32};
+    main_fn.effects = EffectBits::Alloc | EffectBits::Lock | EffectBits::Thread | EffectBits::WriteMem;
+
+    main_fn.body.push_back(Stmt::Let{"u32_v", TelosType{TypeKind::U32}, Expr::make_u32(std::numeric_limits<uint32_t>::max())});
+    main_fn.body.push_back(Stmt::Let{"u32_not", TelosType{TypeKind::U32}, Expr::make_unary(UnaryOp::BitNot, Expr::make_var("u32_v"))});
+    main_fn.body.push_back(Stmt::Let{
+        "u32_ops",
+        TelosType{TypeKind::U32},
+        Expr::make_binary(
+            BinaryOp::Shr,
+            Expr::make_binary(
+                BinaryOp::Shl,
+                Expr::make_binary(
+                    BinaryOp::BitXor,
+                    Expr::make_binary(
+                        BinaryOp::BitOr,
+                        Expr::make_binary(BinaryOp::BitAnd, Expr::make_var("u32_not"), Expr::make_u32(255U)),
+                        Expr::make_u32(15U)),
+                    Expr::make_u32(3U)),
+                Expr::make_u32(1U)),
+            Expr::make_binary(BinaryOp::Rem, Expr::make_u32(5U), Expr::make_u32(3U))),
+    });
+    main_fn.body.push_back(Stmt::Let{"f32_neg0", TelosType{TypeKind::F32}, Expr::make_f32(-0.0f)});
+    main_fn.body.push_back(Stmt::Let{"f32_frac", TelosType{TypeKind::F32}, Expr::make_f32(0.1f)});
+    main_fn.body.push_back(Stmt::Let{"f32_nan", TelosType{TypeKind::F32}, Expr::make_f32(std::numeric_limits<float>::quiet_NaN())});
+    main_fn.body.push_back(Stmt::Let{"f32_inf", TelosType{TypeKind::F32}, Expr::make_f32(std::numeric_limits<float>::infinity())});
+    main_fn.body.push_back(Stmt::Let{"f64_neg0", TelosType{TypeKind::F64}, Expr::make_f64(-0.0)});
+    main_fn.body.push_back(Stmt::Let{"f64_pi", TelosType{TypeKind::F64}, Expr::make_f64(3.141592653589793)});
+    main_fn.body.push_back(Stmt::Let{"f64_ninf", TelosType{TypeKind::F64}, Expr::make_f64(-std::numeric_limits<double>::infinity())});
+    main_fn.body.push_back(Stmt::Let{"f64_nan", TelosType{TypeKind::F64}, Expr::make_f64(std::numeric_limits<double>::quiet_NaN())});
+
+    main_fn.body.push_back(Stmt::Let{
+        "b_res",
+        TelosType::make_result(TelosType::make_box(TelosType{TypeKind::I32}), TelosType{TypeKind::I32}),
+        Expr::make_box_new(TelosType{TypeKind::I32}, Expr::make_i32(99)),
+    });
+    main_fn.body.push_back(Stmt::Let{
+        "buf_res",
+        TelosType::make_result(TelosType::make_buf(TelosType{TypeKind::I32}), TelosType{TypeKind::I32}),
+        Expr::make_buf_alloc(TelosType{TypeKind::I32}, Expr::make_i64(4)),
+    });
+    main_fn.body.push_back(Stmt::Let{
+        "loc_m",
+        TelosType::make_mutex(TelosType{TypeKind::I64}),
+        Expr::make_mutex_new(TelosType{TypeKind::I64}, Expr::make_i64(0)),
+    });
+    main_fn.body.push_back(Stmt::Let{
+        "loc_a",
+        TelosType::make_atomic(TelosType{TypeKind::U64}),
+        Expr::make_atomic_new(TelosType{TypeKind::U64}, Expr::make_u64(0ULL)),
+    });
+    main_fn.body.push_back(Stmt::make_match(
+        Expr::make_var("buf_res"),
+        {
+            MatchArm{
+                "Ok",
+                "buf_val",
+                {
+                    Stmt::Let{"n", TelosType{TypeKind::I64}, Expr::make_buf_len(Expr::make_var("buf_val"))},
+                    Stmt::ExprStmt{Expr::make_call("fn:fill", {Expr::make_buf_as_mut_slice("buf_val")})},
+                    Stmt::Let{
+                        "th",
+                        TelosType::make_thread_handle(TelosType{TypeKind::I64}),
+                        Expr::make_spawn(
+                            "fn:worker",
+                            {Expr::make_borrow("loc_m"),
+                             Expr::make_borrow("loc_a"),
+                             Expr::make_buf_as_slice("buf_val")}),
+                    },
+                    Stmt::Let{"joined", TelosType{TypeKind::I64}, Expr::make_join("th")},
+                    Stmt::Return{Expr::make_cast(
+                        TelosType{TypeKind::I32},
+                        Expr::make_binary(BinaryOp::Add, Expr::make_var("n"), Expr::make_var("joined")))},
+                },
+            },
+            MatchArm{
+                "Err",
+                "e",
+                {Stmt::Return{Expr::make_var("e")}},
+            },
+        }));
+    mod.functions.push_back(std::move(main_fn));
+
+    CHECK(uses_v4_features(mod));
+    CHECK(!uses_v4_features(make_hello_world_module()));
+
+    // Type-check valid v4 module
+    const auto tc = TelosTypeChecker{}.check(mod);
+    CHECK(tc.ok);
+    if (!tc.ok) {
+        for (const auto& d : tc.diagnostics) {
+            std::cerr << "  v4 tc diag: [" << d.code << "] " << d.json_path << ": " << d.message << "\n";
+        }
+    }
+
+    // 1. JSON round-trip
+    const std::string json_str = encode_json(mod);
+    const auto from_json = decode_json(json_str);
+    CHECK(from_json.ok);
+    CHECK(from_json.value == mod);
+
+    // 2. Direct Lite3 round-trip
+    const auto l3_enc = encode_lite3(mod);
+    CHECK(l3_enc.ok);
+    const auto from_l3 = decode_lite3(l3_enc.value);
+    CHECK(from_l3.ok);
+    CHECK(from_l3.value == mod);
+
+    // 3. Canonical S-expr round-trip
+    const std::string sexpr_str = encode_sexpr(mod);
+    CHECK(sexpr_str.find("(global \"global:cnt\" \"g_cnt\" (mutex i64) (i64 0))") != std::string::npos);
+    CHECK(sexpr_str.find("(f32 -0.0)") != std::string::npos);
+    CHECK(sexpr_str.find("(f64 -0.0)") != std::string::npos);
+    CHECK(sexpr_str.find("(~ ") != std::string::npos);
+    CHECK(sexpr_str.find("(% ") != std::string::npos);
+    CHECK(sexpr_str.find("(& ") != std::string::npos);
+    CHECK(sexpr_str.find("(| ") != std::string::npos);
+    CHECK(sexpr_str.find("(^ ") != std::string::npos);
+    CHECK(sexpr_str.find("(<< ") != std::string::npos);
+    CHECK(sexpr_str.find("(>> ") != std::string::npos);
+    CHECK(sexpr_str.find("(box_new ") != std::string::npos);
+    CHECK(sexpr_str.find("(buf_alloc ") != std::string::npos);
+    CHECK(sexpr_str.find("(buf_len ") != std::string::npos);
+    CHECK(sexpr_str.find("(buf_as_slice ") != std::string::npos);
+    CHECK(sexpr_str.find("(buf_as_mut_slice ") != std::string::npos);
+    CHECK(sexpr_str.find("(slice_set ") != std::string::npos);
+    CHECK(sexpr_str.find("(mutex_new ") != std::string::npos);
+    CHECK(sexpr_str.find("(atomic_new ") != std::string::npos);
+    CHECK(sexpr_str.find("(atomic_load ") != std::string::npos);
+    CHECK(sexpr_str.find("(atomic_store ") != std::string::npos);
+    CHECK(sexpr_str.find("(atomic_fetch_add ") != std::string::npos);
+    CHECK(sexpr_str.find("(atomic_cas ") != std::string::npos);
+    CHECK(sexpr_str.find("(with_lock ") != std::string::npos);
+    CHECK(sexpr_str.find("(spawn ") != std::string::npos);
+    CHECK(sexpr_str.find("(join ") != std::string::npos);
+    CHECK(sexpr_str.find("(mut_slice ") != std::string::npos);
+    CHECK(sexpr_str.find("(thread_handle ") != std::string::npos);
+
+    const auto from_sexpr = decode_sexpr(sexpr_str);
+    CHECK(from_sexpr.ok);
+    CHECK(from_sexpr.value == mod);
+
+    // Full tri-format ring: S-expr -> JSON -> Lite3 -> S-expr
+    CHECK(encode_sexpr(from_l3.value) == sexpr_str);
+    CHECK(encode_json(from_sexpr.value) == json_str);
+
+    // TelosPatch globals JSON round-trip
+    TelosPatch patch;
+    patch.upsert_globals.push_back(GlobalDecl{
+        "global:new_mtx",
+        "g_new",
+        TelosType::make_mutex(TelosType{TypeKind::I32}),
+        Expr::make_i32(42),
+    });
+    patch.remove_global_ids = {"global:cnt"};
+    const std::string pjson = encode_patch_json(patch);
+    const auto pdec = decode_patch_json(pjson);
+    CHECK(pdec.ok);
+    CHECK(pdec.value == patch);
+
+    // S-expr grammar spec mentions v4 constructs
+    const std::string grammar = sexpr_grammar_spec();
+    CHECK(grammar.find("global") != std::string::npos);
+    CHECK(grammar.find("mut_slice") != std::string::npos);
+    CHECK(grammar.find("with_lock") != std::string::npos);
+    CHECK(grammar.find("spawn") != std::string::npos);
+}
+
+void test_typecheck_v4_rules() {
+    using namespace telos;
+
+    auto has_code = [](const TypeCheckResult& r, std::string_view code) {
+        for (const auto& d : r.diagnostics) {
+            if (d.code == code) return true;
+        }
+        return false;
+    };
+
+    // 1. Bare non-mutex/non-atomic GlobalDecl rejected
+    {
+        TelosModule mod;
+        mod.ir_version = 4;
+        mod.module_name = "bad_global";
+        mod.globals.push_back(GlobalDecl{"global:x", "g_x", TelosType{TypeKind::I64}, Expr::make_i64(0)});
+        const auto tc = TelosTypeChecker{}.check(mod);
+        CHECK(!tc.ok);
+        CHECK(has_code(tc, "InvalidGlobalType"));
+    }
+
+    // 2. Non-constant GlobalDecl init rejected
+    {
+        TelosModule mod;
+        mod.ir_version = 4;
+        mod.module_name = "bad_global_init";
+        mod.globals.push_back(GlobalDecl{
+            "global:m", "g_m", TelosType::make_mutex(TelosType{TypeKind::I64}), Expr::make_var("x")});
+        const auto tc = TelosTypeChecker{}.check(mod);
+        CHECK(!tc.ok);
+        CHECK(has_code(tc, "NonConstantGlobalInit"));
+    }
+
+    // 3. MutSlice in Let / Return / Struct rejected
+    {
+        TelosModule mod;
+        mod.ir_version = 4;
+        mod.module_name = "bad_mut_slice";
+        mod.structs.push_back(StructDecl{
+            "Bad", {FieldDecl{"ms", TelosType::make_mut_slice(TelosType{TypeKind::I32})}}});
+        FuncDecl fn;
+        fn.id = "fn:bad";
+        fn.name = "bad";
+        fn.ret_type = TelosType::make_mut_slice(TelosType{TypeKind::I32});
+        fn.body.push_back(Stmt::Let{"local_ms", TelosType::make_mut_slice(TelosType{TypeKind::I32}), std::nullopt});
+        fn.body.push_back(Stmt::Return{Expr::make_var("local_ms")});
+        mod.functions.push_back(std::move(fn));
+        const auto tc = TelosTypeChecker{}.check(mod);
+        CHECK(!tc.ok);
+        CHECK(has_code(tc, "BorrowInAggregate"));
+        CHECK(has_code(tc, "EscapingBorrow"));
+    }
+
+    // 4. Spawn passing MutRef or MutSlice rejected with DataRaceHazard
+    {
+        TelosModule mod;
+        mod.ir_version = 4;
+        mod.module_name = "spawn_race";
+
+        FuncDecl w1;
+        w1.id = "fn:w_mutref";
+        w1.name = "w_mutref";
+        w1.params = {ParamDecl{"p", TelosType::make_mut_ref(TelosType{TypeKind::I32})}};
+        w1.ret_type = TelosType{TypeKind::Void};
+        w1.body.push_back(Stmt::Return{std::nullopt});
+        mod.functions.push_back(std::move(w1));
+
+        FuncDecl w2;
+        w2.id = "fn:w_mutslice";
+        w2.name = "w_mutslice";
+        w2.params = {ParamDecl{"s", TelosType::make_mut_slice(TelosType{TypeKind::I32})}};
+        w2.ret_type = TelosType{TypeKind::Void};
+        w2.body.push_back(Stmt::Return{std::nullopt});
+        mod.functions.push_back(std::move(w2));
+
+        FuncDecl spawner;
+        spawner.id = "fn:spawner";
+        spawner.name = "spawner";
+        spawner.params = {ParamDecl{"b", TelosType::make_buf(TelosType{TypeKind::I32})}};
+        spawner.ret_type = TelosType{TypeKind::Void};
+        spawner.effects = EffectBits::Thread;
+        spawner.body.push_back(Stmt::Let{"x", TelosType{TypeKind::I32}, Expr::make_i32(1)});
+        spawner.body.push_back(Stmt::Let{
+            "t1",
+            TelosType::make_thread_handle(TelosType{TypeKind::Void}),
+            Expr::make_spawn("fn:w_mutref", {Expr::make_borrow_mut("x")}),
+        });
+        spawner.body.push_back(Stmt::Let{
+            "t2",
+            TelosType::make_thread_handle(TelosType{TypeKind::Void}),
+            Expr::make_spawn("fn:w_mutslice", {Expr::make_buf_as_mut_slice("b")}),
+        });
+        spawner.body.push_back(Stmt::ExprStmt{Expr::make_join("t1")});
+        spawner.body.push_back(Stmt::ExprStmt{Expr::make_join("t2")});
+        spawner.body.push_back(Stmt::Return{std::nullopt});
+        mod.functions.push_back(std::move(spawner));
+
+        const auto tc = TelosTypeChecker{}.check(mod);
+        CHECK(!tc.ok);
+        size_t race_count = 0;
+        for (const auto& d : tc.diagnostics) {
+            if (d.code == "DataRaceHazard") ++race_count;
+        }
+        CHECK(race_count == 2);
+    }
+
+    // 5. Invalid AtomicCas / AtomicLoad / AtomicStore memory orderings rejected with InvalidMemoryOrder
+    {
+        TelosModule mod;
+        mod.ir_version = 4;
+        mod.module_name = "bad_atomic_order";
+        mod.globals.push_back(GlobalDecl{
+            "global:a", "g_a", TelosType::make_atomic(TelosType{TypeKind::I64}), Expr::make_i64(0)});
+
+        FuncDecl fn;
+        fn.id = "fn:bad_ord";
+        fn.name = "bad_ord";
+        fn.ret_type = TelosType{TypeKind::I64};
+        fn.effects = EffectBits::Lock;
+        fn.body.push_back(Stmt::Let{
+            "v1", TelosType{TypeKind::I64},
+            Expr::make_atomic_load(Expr::make_var("g_a"), MemoryOrder::Release),
+        });
+        fn.body.push_back(Stmt::make_atomic_store(
+            Expr::make_var("g_a"), Expr::make_i64(1), MemoryOrder::Acquire));
+        fn.body.push_back(Stmt::Let{
+            "c1", TelosType{TypeKind::Bool},
+            Expr::make_atomic_cas(Expr::make_var("g_a"), Expr::make_i64(0), Expr::make_i64(1),
+                                  MemoryOrder::SeqCst, MemoryOrder::Release),
+        });
+        fn.body.push_back(Stmt::Let{
+            "c2", TelosType{TypeKind::Bool},
+            Expr::make_atomic_cas(Expr::make_var("g_a"), Expr::make_i64(0), Expr::make_i64(1),
+                                  MemoryOrder::Relaxed, MemoryOrder::Acquire),
+        });
+        fn.body.push_back(Stmt::Return{Expr::make_var("v1")});
+        mod.functions.push_back(std::move(fn));
+
+        const auto tc = TelosTypeChecker{}.check(mod);
+        CHECK(!tc.ok);
+        size_t ord_count = 0;
+        for (const auto& d : tc.diagnostics) {
+            if (d.code == "InvalidMemoryOrder") ++ord_count;
+        }
+        CHECK(ord_count == 4);
+    }
+
+    // 6. ThreadHandle forbidden in Return, params, Struct
+    {
+        TelosModule mod;
+        mod.ir_version = 4;
+        mod.module_name = "bad_thread_handle";
+        mod.structs.push_back(StructDecl{
+            "Holder", {FieldDecl{"th", TelosType::make_thread_handle(TelosType{TypeKind::I32})}}});
+        FuncDecl fn;
+        fn.id = "fn:bad_th";
+        fn.name = "bad_th";
+        fn.params = {ParamDecl{"p", TelosType::make_thread_handle(TelosType{TypeKind::I32})}};
+        fn.ret_type = TelosType::make_thread_handle(TelosType{TypeKind::I32});
+        fn.body.push_back(Stmt::Return{Expr::make_var("p")});
+        mod.functions.push_back(std::move(fn));
+        const auto tc = TelosTypeChecker{}.check(mod);
+        CHECK(!tc.ok);
+        CHECK(has_code(tc, "InvalidThreadHandleUsage"));
+    }
+
+    // 7. Unary Neg on U32 and bitwise/rem on F64 rejected
+    {
+        TelosModule mod;
+        mod.ir_version = 4;
+        mod.module_name = "bad_numeric_ops";
+        FuncDecl fn;
+        fn.id = "fn:bad_ops";
+        fn.name = "bad_ops";
+        fn.ret_type = TelosType{TypeKind::Void};
+        fn.body.push_back(Stmt::ExprStmt{Expr::make_unary(UnaryOp::Neg, Expr::make_u32(5))});
+        fn.body.push_back(Stmt::ExprStmt{Expr::make_binary(BinaryOp::Rem, Expr::make_f64(5.0), Expr::make_f64(2.0))});
+        fn.body.push_back(Stmt::ExprStmt{Expr::make_binary(BinaryOp::BitAnd, Expr::make_f32(1.0f), Expr::make_f32(2.0f))});
+        fn.body.push_back(Stmt::Return{std::nullopt});
+        mod.functions.push_back(std::move(fn));
+        const auto tc = TelosTypeChecker{}.check(mod);
+        CHECK(!tc.ok);
+        CHECK(tc.diagnostics.size() >= 3);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2946,6 +3401,8 @@ int main() {
     test_typecheck_while_and_tests();
     test_v3_tri_format_bijection_and_type_depth_limit();
     test_typecheck_deep_struct_chain_and_cycle();
+    test_v4_tri_format_bijection_and_patch_globals();
+    test_typecheck_v4_rules();
 
     std::cout << "test_telos_ir: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

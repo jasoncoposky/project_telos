@@ -899,6 +899,17 @@ private:
                 sv.expr = ctx_.bv_const(sym_name.c_str(), 64);
                 return sv;
             }
+            case TypeKind::U32:
+            case TypeKind::U64:
+            case TypeKind::F32:
+            case TypeKind::F64:
+            case TypeKind::MutSlice:
+            case TypeKind::Box:
+            case TypeKind::Buf:
+            case TypeKind::Mutex:
+            case TypeKind::Atomic:
+            case TypeKind::ThreadHandle:
+                return SymVal{};
             case TypeKind::Own:
             case TypeKind::Ref:
             case TypeKind::MutRef: {
@@ -1448,6 +1459,7 @@ private:
                                           is_unsigned ? z3::uge(a, b) : z3::sge(a, b)};
                         case BinaryOp::And:
                         case BinaryOp::Or:
+                        default:
                             break;
                     }
                     return SymVal{TelosType{TypeKind::Void}, std::nullopt};
@@ -1827,6 +1839,9 @@ private:
                         out.type = *out.type.elem;
                     }
                     return out;
+                } else {
+                    (void)node;
+                    return SymVal{};
                 }
             },
             expr.node);
@@ -2139,6 +2154,9 @@ private:
                     return false;
                 } else if constexpr (std::is_same_v<T, Stmt::While>) {
                     return exec_while(node, stmt_path, env, pc, extra_pc);
+                } else {
+                    (void)node;
+                    return false;
                 }
             },
             stmt.node);

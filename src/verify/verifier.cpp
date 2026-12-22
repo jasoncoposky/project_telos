@@ -1157,6 +1157,67 @@ PatchOutcome TelosVerifier::apply_and_verify_patch(const TelosModule& base,
         }
     }
 
+    // 0e. Validate and apply remove_global_ids
+    {
+        std::unordered_set<std::string> seen_global_removals;
+        for (size_t i = 0; i < patch.remove_global_ids.size(); ++i) {
+            const std::string& id = patch.remove_global_ids[i];
+            const std::string path = "$.remove_global_ids[" + std::to_string(i) + "]";
+            if (id.empty()) {
+                out.diagnostics.push_back(make_diag(
+                    SynthStage::Validate, ErrorCode::MissingRequiredAttr, "EmptyGlobalId",
+                    path, "remove_global_ids entry must not be empty", "non-empty global id", ""));
+                continue;
+            }
+            if (!seen_global_removals.insert(id).second) {
+                out.diagnostics.push_back(make_diag(
+                    SynthStage::Validate, ErrorCode::DuplicateDefinition, "DuplicateRemoveGlobal",
+                    path, "Duplicate global id '" + id + "' in remove_global_ids",
+                    "unique global id", id));
+                continue;
+            }
+            auto it = std::find_if(staged.globals.begin(), staged.globals.end(),
+                                   [&](const GlobalDecl& g) { return g.id == id; });
+            if (it != staged.globals.end()) {
+                staged.globals.erase(it);
+            } else {
+                out.diagnostics.push_back(make_diag(
+                    SynthStage::Validate, ErrorCode::DomainValidationFailed, "UnknownGlobalId",
+                    path, "Cannot remove unknown global id '" + id + "'",
+                    "existing global id", id));
+            }
+        }
+    }
+
+    // 0f. Validate and apply upsert_globals
+    {
+        std::unordered_set<std::string> seen_global_upserts;
+        for (size_t i = 0; i < patch.upsert_globals.size(); ++i) {
+            const auto& g = patch.upsert_globals[i];
+            const std::string path = "$.upsert_globals[" + std::to_string(i) + "]";
+            if (g.id.empty()) {
+                out.diagnostics.push_back(make_diag(
+                    SynthStage::Validate, ErrorCode::MissingRequiredAttr, "EmptyGlobalId",
+                    path + ".id", "Upserted global id must not be empty", "non-empty global id", ""));
+                continue;
+            }
+            if (!seen_global_upserts.insert(g.id).second) {
+                out.diagnostics.push_back(make_diag(
+                    SynthStage::Validate, ErrorCode::DuplicateDefinition, "DuplicateUpsertGlobal",
+                    path + ".id", "Duplicate global id '" + g.id + "' in upsert_globals",
+                    "unique global id", g.id));
+                continue;
+            }
+            auto it = std::find_if(staged.globals.begin(), staged.globals.end(),
+                                   [&](const GlobalDecl& existing) { return existing.id == g.id; });
+            if (it != staged.globals.end()) {
+                *it = g;
+            } else {
+                staged.globals.push_back(g);
+            }
+        }
+    }
+
     // 1. Validate and apply remove_symbol_ids
     {
         std::unordered_set<std::string> seen_removals;
