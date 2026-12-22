@@ -97,6 +97,19 @@ target_link_libraries(test_telos_concurrency PRIVATE telos_verify)
 target_compile_options(test_telos_concurrency PRIVATE -Wall -Wextra)
 add_test(NAME test_telos_concurrency COMMAND test_telos_concurrency)
 
+add_library(telos_refactor STATIC
+    src/refactor/refactor_symbols.cpp
+    src/refactor/refactor_functions.cpp
+    src/refactor/refactor_graph.cpp
+)
+target_link_libraries(telos_refactor PUBLIC telos_verify)
+target_compile_options(telos_refactor PRIVATE -Wall -Wextra)
+
+add_executable(test_telos_refactor tests/test_telos_refactor.cpp)
+target_link_libraries(test_telos_refactor PRIVATE telos_refactor)
+target_compile_options(test_telos_refactor PRIVATE -Wall -Wextra)
+add_test(NAME test_telos_refactor COMMAND test_telos_refactor)
+
 separate_arguments(TELOS_LLVM_DEFINITIONS NATIVE_COMMAND "${LLVM_DEFINITIONS}")
 if(TARGET LLVM)
     set(TELOS_LLVM_LIBS LLVM)
