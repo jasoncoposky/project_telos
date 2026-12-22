@@ -123,7 +123,7 @@ add_library(telos_llvm STATIC
 )
 target_include_directories(telos_llvm SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
 target_compile_definitions(telos_llvm PRIVATE ${TELOS_LLVM_DEFINITIONS})
-target_link_libraries(telos_llvm PUBLIC telos_verify PRIVATE ${TELOS_LLVM_LIBS})
+target_link_libraries(telos_llvm PUBLIC telos_verify Threads::Threads PRIVATE ${TELOS_LLVM_LIBS})
 target_compile_options(telos_llvm PRIVATE -Wall -Wextra)
 
 add_executable(test_telos_llvm tests/test_telos_llvm.cpp)

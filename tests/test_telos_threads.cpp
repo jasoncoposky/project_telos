@@ -790,7 +790,13 @@ void test_zero_malloc_fork_join_slice_sum() {
         CHECK(psum_ir.find("malloc") == std::string::npos);
         CHECK(psum_ir.find("@pthread_create") != std::string::npos);
         CHECK(psum_ir.find("@pthread_join") != std::string::npos);
-        CHECK(ir_o0.llvm_ir.find("__telos_spawn_trampoline_") != std::string::npos);
+        CHECK(psum_ir.find("@llvm.trap") != std::string::npos);
+        const std::string tramp0_ir = extract_llvm_fn_ir(ir_o0.llvm_ir, "@__telos_spawn_trampoline_0(");
+        const std::string tramp1_ir = extract_llvm_fn_ir(ir_o0.llvm_ir, "@__telos_spawn_trampoline_1(");
+        CHECK(!tramp0_ir.empty());
+        CHECK(!tramp1_ir.empty());
+        CHECK(tramp0_ir.find("malloc") == std::string::npos);
+        CHECK(tramp1_ir.find("malloc") == std::string::npos);
     }
 
     // ORC LLJIT check
@@ -1461,6 +1467,714 @@ void test_advanced_concurrency_edge_cases() {
     CHECK(jit.exit_value == 108);
 }
 
+// ============================================================================
+// Test 8: Stage-2 Review Regressions (No Racy Place Loads, Trap, Pure Attrs,
+//         Temp Drops, SRet/Box Spawn/Join, While Spawn/Join, Const Init & C ABI)
+// ============================================================================
+
+void test_review_regressions() {
+    using namespace telos;
+
+    // 8a. slice_index on buf<atomic<i64>> and buf<mutex<i64>>:
+    //     ZERO non-atomic load of atomic<i64> or pthread_mutex_t in -O0 IR, + 2-thread execution!
+    {
+        TelosModule mod;
+        mod.ir_version = 4;
+        mod.module_name = "slice_index_sync_places";
+
+        // fn bump_atomic_elem(s: slice<atomic<i64>>) -> void
+        {
+            FuncDecl fn;
+            fn.id = "fn:bump_atomic_elem";
+            fn.name = "bump_atomic_elem";
+            fn.effects = EffectBits::Lock;
+            fn.params = {ParamDecl{"s", TelosType::make_slice(TelosType::make_atomic(TelosType{TypeKind::I64}))}};
+            fn.ret_type = TelosType{TypeKind::Void};
+            fn.requires_exprs.push_back(Expr::make_binary(
+                BinaryOp::Gte, Expr::make_slice_len(Expr::make_var("s")), Expr::make_i64(2)));
+            fn.body.push_back(Stmt::Let{"i", TelosType{TypeKind::I64}, Expr::make_i64(0)});
+            std::vector<Expr> invs{Expr::make_binary(
+                BinaryOp::And,
+                Expr::make_binary(BinaryOp::Lte, Expr::make_i64(0), Expr::make_var("i")),
+                Expr::make_binary(BinaryOp::Lte, Expr::make_var("i"), Expr::make_i64(5000)))};
+            std::vector<Stmt> body{
+                Stmt::ExprStmt{Expr::make_atomic_fetch_add(
+                    Expr::make_slice_index(Expr::make_var("s"), Expr::make_i64(0)),
+                    Expr::make_i64(1),
+                    MemoryOrder::AcqRel)},
+                Stmt::Assign{"i", Expr::make_binary(BinaryOp::Add, Expr::make_var("i"), Expr::make_i64(1))},
+            };
+            fn.body.push_back(Stmt::make_while(
+                Expr::make_binary(BinaryOp::Lt, Expr::make_var("i"), Expr::make_i64(5000)),
+                std::move(invs),
+                Expr::make_binary(BinaryOp::Sub, Expr::make_i64(5000), Expr::make_var("i")),
+                std::move(body)));
+            mod.functions.push_back(std::move(fn));
+        }
+
+        // fn bump_mutex_elem(s: slice<mutex<i64>>) -> void
+        {
+            FuncDecl fn;
+            fn.id = "fn:bump_mutex_elem";
+            fn.name = "bump_mutex_elem";
+            fn.effects = EffectBits::Lock;
+            fn.params = {ParamDecl{"s", TelosType::make_slice(TelosType::make_mutex(TelosType{TypeKind::I64}))}};
+            fn.ret_type = TelosType{TypeKind::Void};
+            fn.requires_exprs.push_back(Expr::make_binary(
+                BinaryOp::Gte, Expr::make_slice_len(Expr::make_var("s")), Expr::make_i64(2)));
+            fn.body.push_back(Stmt::Let{"i", TelosType{TypeKind::I64}, Expr::make_i64(0)});
+            std::vector<Expr> invs{Expr::make_binary(
+                BinaryOp::And,
+                Expr::make_binary(BinaryOp::Lte, Expr::make_i64(0), Expr::make_var("i")),
+                Expr::make_binary(BinaryOp::Lte, Expr::make_var("i"), Expr::make_i64(5000)))};
+            Stmt::If inc_if;
+            inc_if.cond = Expr::make_binary(
+                BinaryOp::Lt, Expr::make_deref(Expr::make_var("g")), Expr::make_i64(1000000));
+            inc_if.then_body.push_back(Stmt::make_deref_assign(
+                "g", Expr::make_binary(BinaryOp::Add, Expr::make_deref(Expr::make_var("g")), Expr::make_i64(1))));
+            std::vector<Stmt> body{
+                Stmt::make_with_lock(
+                    Expr::make_slice_index(Expr::make_var("s"), Expr::make_i64(1)),
+                    "g",
+                    {std::move(inc_if)}),
+                Stmt::Assign{"i", Expr::make_binary(BinaryOp::Add, Expr::make_var("i"), Expr::make_i64(1))},
+            };
+            fn.body.push_back(Stmt::make_while(
+                Expr::make_binary(BinaryOp::Lt, Expr::make_var("i"), Expr::make_i64(5000)),
+                std::move(invs),
+                Expr::make_binary(BinaryOp::Sub, Expr::make_i64(5000), Expr::make_var("i")),
+                std::move(body)));
+            mod.functions.push_back(std::move(fn));
+        }
+
+        // fn run_slice_sync() -> i64  (returns 10000 + 10000 = 20000)
+        {
+            FuncDecl fn;
+            fn.id = "fn:run_slice_sync";
+            fn.name = "run_slice_sync";
+            fn.export_c = true;
+            fn.effects = EffectBits::Alloc | EffectBits::Lock | EffectBits::Thread;
+            fn.ret_type = TelosType{TypeKind::I64};
+
+            std::vector<Stmt> inner_ok;
+            inner_ok.push_back(Stmt::make_slice_set(
+                "bm", Expr::make_i64(0), Expr::make_mutex_new(TelosType{TypeKind::I64}, Expr::make_i64(0))));
+            inner_ok.push_back(Stmt::make_slice_set(
+                "bm", Expr::make_i64(1), Expr::make_mutex_new(TelosType{TypeKind::I64}, Expr::make_i64(0))));
+            inner_ok.push_back(Stmt::make_slice_set(
+                "ba", Expr::make_i64(0), Expr::make_atomic_new(TelosType{TypeKind::I64}, Expr::make_i64(0))));
+            inner_ok.push_back(Stmt::make_slice_set(
+                "ba", Expr::make_i64(1), Expr::make_atomic_new(TelosType{TypeKind::I64}, Expr::make_i64(0))));
+
+            inner_ok.push_back(Stmt::Let{
+                "ta1", TelosType::make_thread_handle(TelosType{TypeKind::Void}),
+                Expr::make_spawn("fn:bump_atomic_elem", {Expr::make_buf_as_slice("ba")})});
+            inner_ok.push_back(Stmt::Let{
+                "ta2", TelosType::make_thread_handle(TelosType{TypeKind::Void}),
+                Expr::make_spawn("fn:bump_atomic_elem", {Expr::make_buf_as_slice("ba")})});
+            inner_ok.push_back(Stmt::Let{
+                "tm1", TelosType::make_thread_handle(TelosType{TypeKind::Void}),
+                Expr::make_spawn("fn:bump_mutex_elem", {Expr::make_buf_as_slice("bm")})});
+            inner_ok.push_back(Stmt::Let{
+                "tm2", TelosType::make_thread_handle(TelosType{TypeKind::Void}),
+                Expr::make_spawn("fn:bump_mutex_elem", {Expr::make_buf_as_slice("bm")})});
+            inner_ok.push_back(Stmt::ExprStmt{Expr::make_join("ta1")});
+            inner_ok.push_back(Stmt::ExprStmt{Expr::make_join("ta2")});
+            inner_ok.push_back(Stmt::ExprStmt{Expr::make_join("tm1")});
+            inner_ok.push_back(Stmt::ExprStmt{Expr::make_join("tm2")});
+
+            inner_ok.push_back(Stmt::Let{
+                "va", TelosType{TypeKind::I64},
+                Expr::make_atomic_load(
+                    Expr::make_slice_index(Expr::make_var("ba"), Expr::make_i64(0)),
+                    MemoryOrder::SeqCst)});
+            inner_ok.push_back(Stmt::Let{"vm", TelosType{TypeKind::I64}, Expr::make_i64(0)});
+            inner_ok.push_back(Stmt::make_with_lock(
+                Expr::make_slice_index(Expr::make_var("bm"), Expr::make_i64(1)),
+                "g",
+                {Stmt::Assign{"vm", Expr::make_deref(Expr::make_var("g"))}}));
+            Stmt::If ok_if;
+            ok_if.cond = Expr::make_binary(
+                BinaryOp::And,
+                Expr::make_binary(BinaryOp::Eq, Expr::make_var("va"), Expr::make_i64(10000)),
+                Expr::make_binary(BinaryOp::Eq, Expr::make_var("vm"), Expr::make_i64(10000)));
+            ok_if.then_body.push_back(Stmt::Return{
+                Expr::make_binary(BinaryOp::Add, Expr::make_var("va"), Expr::make_var("vm"))});
+            inner_ok.push_back(std::move(ok_if));
+            inner_ok.push_back(Stmt::Return{Expr::make_i64(-1)});
+
+            std::vector<Stmt> outer_ok;
+            outer_ok.push_back(Stmt::make_match(
+                Expr::make_buf_alloc(TelosType::make_mutex(TelosType{TypeKind::I64}), Expr::make_i64(2)),
+                {MatchArm{"Ok", "bm", std::move(inner_ok)},
+                 MatchArm{"Err", "e2", {Stmt::Return{Expr::make_i64(-2)}}}}));
+
+            fn.body.push_back(Stmt::make_match(
+                Expr::make_buf_alloc(TelosType::make_atomic(TelosType{TypeKind::I64}), Expr::make_i64(2)),
+                {MatchArm{"Ok", "ba", std::move(outer_ok)},
+                 MatchArm{"Err", "e1", {Stmt::Return{Expr::make_i64(-3)}}}}));
+            mod.functions.push_back(std::move(fn));
+        }
+
+        const TelosVerifyOutcome ver = TelosVerifier::verify(mod);
+        dump_verify_diagnostics(ver, "test_review_regressions 8a");
+        CHECK(ver.ok);
+        if (ver.verified.has_value()) {
+            const CodegenResult ir_o0 = TelosLlvmBackend::emit_ir(
+                *ver.verified, CodegenOptions{.opt_level = OptLevel::O0});
+            CHECK(ir_o0.ok);
+            const std::string a_ir =
+                extract_llvm_fn_ir(ir_o0.llvm_ir, "@\"__telos_internal_fn:bump_atomic_elem\"(");
+            const std::string m_ir =
+                extract_llvm_fn_ir(ir_o0.llvm_ir, "@\"__telos_internal_fn:bump_mutex_elem\"(");
+            CHECK(!a_ir.empty());
+            CHECK(!m_ir.empty());
+            // Must NOT emit non-atomic load of the slice element!
+            CHECK(a_ir.find("slice.elem = load") == std::string::npos);
+            CHECK(m_ir.find("load %telos.mutex.i64") == std::string::npos);
+            CHECK(a_ir.find("atomicrmw add") != std::string::npos);
+
+            const JitRunResult jit = TelosLlvmBackend::run_jit(
+                *ver.verified, "run_slice_sync", CodegenOptions{.opt_level = OptLevel::O2});
+            CHECK(jit.ok);
+            CHECK(jit.exit_value == 20000);
+        }
+    }
+
+    // 8b. Concurrent sibling FieldGet (`s.id`) on struct Shared { m: mutex<i64>; id: i64; }
+    //     while a child thread locks `s.m`: ZERO whole-struct `load %struct.Shared` in -O0 IR!
+    {
+        TelosModule mod;
+        mod.ir_version = 4;
+        mod.module_name = "sibling_field_get_no_whole_load";
+        mod.structs.push_back(StructDecl{
+            "Shared",
+            {FieldDecl{"m", TelosType::make_mutex(TelosType{TypeKind::I64})},
+             FieldDecl{"id", TelosType{TypeKind::I64}}},
+        });
+
+        const TelosType ref_shared = TelosType::make_ref(TelosType::make_struct("Shared"));
+
+        FuncDecl locker;
+        locker.id = "fn:locker";
+        locker.name = "locker";
+        locker.effects = EffectBits::Lock;
+        locker.params = {ParamDecl{"s", ref_shared}};
+        locker.ret_type = TelosType{TypeKind::Void};
+        locker.body.push_back(Stmt::Let{"i", TelosType{TypeKind::I64}, Expr::make_i64(0)});
+        std::vector<Expr> invs{Expr::make_binary(
+            BinaryOp::And,
+            Expr::make_binary(BinaryOp::Lte, Expr::make_i64(0), Expr::make_var("i")),
+            Expr::make_binary(BinaryOp::Lte, Expr::make_var("i"), Expr::make_i64(5000)))};
+        Stmt::If inc_if;
+        inc_if.cond = Expr::make_binary(
+            BinaryOp::Lt, Expr::make_deref(Expr::make_var("g")), Expr::make_i64(1000000));
+        inc_if.then_body.push_back(Stmt::make_deref_assign(
+            "g", Expr::make_binary(BinaryOp::Add, Expr::make_deref(Expr::make_var("g")), Expr::make_i64(1))));
+        locker.body.push_back(Stmt::make_while(
+            Expr::make_binary(BinaryOp::Lt, Expr::make_var("i"), Expr::make_i64(5000)),
+            std::move(invs),
+            Expr::make_binary(BinaryOp::Sub, Expr::make_i64(5000), Expr::make_var("i")),
+            {Stmt::make_with_lock(
+                 Expr::make_field_get(Expr::make_var("s"), "m"), "g", {std::move(inc_if)}),
+             Stmt::Assign{"i", Expr::make_binary(BinaryOp::Add, Expr::make_var("i"), Expr::make_i64(1))}}));
+        mod.functions.push_back(std::move(locker));
+
+        FuncDecl reader;
+        reader.id = "fn:read_id";
+        reader.name = "read_id";
+        reader.params = {ParamDecl{"s", ref_shared}};
+        reader.ret_type = TelosType{TypeKind::I64};
+        reader.body.push_back(Stmt::Return{Expr::make_field_get(Expr::make_var("s"), "id")});
+        mod.functions.push_back(std::move(reader));
+
+        FuncDecl run_fn;
+        run_fn.id = "fn:run_sibling";
+        run_fn.name = "run_sibling";
+        run_fn.export_c = true;
+        run_fn.effects = EffectBits::Lock | EffectBits::Thread;
+        run_fn.ret_type = TelosType{TypeKind::I64};
+        run_fn.body.push_back(Stmt::Let{
+            "sh", TelosType::make_struct("Shared"),
+            Expr::make_struct_init(
+                "Shared",
+                {Expr::make_mutex_new(TelosType{TypeKind::I64}, Expr::make_i64(0)),
+                 Expr::make_i64(777)})});
+        run_fn.body.push_back(Stmt::Let{
+            "t", TelosType::make_thread_handle(TelosType{TypeKind::Void}),
+            Expr::make_spawn("fn:locker", {Expr::make_borrow("sh")})});
+        // Read sibling field `sh.id` directly AND via `read_id(borrow(sh))` while child locks `sh.m`!
+        run_fn.body.push_back(Stmt::Let{
+            "id1", TelosType{TypeKind::I64}, Expr::make_field_get(Expr::make_var("sh"), "id")});
+        run_fn.body.push_back(Stmt::Let{
+            "id2", TelosType{TypeKind::I64},
+            Expr::make_call("fn:read_id", {Expr::make_borrow("sh")})});
+        run_fn.body.push_back(Stmt::ExprStmt{Expr::make_join("t")});
+        run_fn.body.push_back(Stmt::Let{"cnt", TelosType{TypeKind::I64}, Expr::make_i64(0)});
+        run_fn.body.push_back(Stmt::make_with_lock(
+            Expr::make_field_get(Expr::make_var("sh"), "m"),
+            "g",
+            {Stmt::Assign{"cnt", Expr::make_deref(Expr::make_var("g"))}}));
+        Stmt::If ok_if;
+        ok_if.cond = Expr::make_binary(
+            BinaryOp::And,
+            Expr::make_binary(
+                BinaryOp::And,
+                Expr::make_binary(BinaryOp::Eq, Expr::make_var("id1"), Expr::make_i64(777)),
+                Expr::make_binary(BinaryOp::Eq, Expr::make_var("id2"), Expr::make_i64(777))),
+            Expr::make_binary(BinaryOp::Eq, Expr::make_var("cnt"), Expr::make_i64(5000)));
+        ok_if.then_body.push_back(Stmt::Return{Expr::make_i64(5777)});
+        run_fn.body.push_back(std::move(ok_if));
+        run_fn.body.push_back(Stmt::Return{Expr::make_i64(-1)});
+        mod.functions.push_back(std::move(run_fn));
+
+        const TelosVerifyOutcome ver = TelosVerifier::verify(mod);
+        dump_verify_diagnostics(ver, "test_review_regressions 8b");
+        CHECK(ver.ok);
+        if (ver.verified.has_value()) {
+            const CodegenResult ir_o0 = TelosLlvmBackend::emit_ir(
+                *ver.verified, CodegenOptions{.opt_level = OptLevel::O0});
+            CHECK(ir_o0.ok);
+            const std::string read_ir =
+                extract_llvm_fn_ir(ir_o0.llvm_ir, "@\"__telos_internal_fn:read_id\"(");
+            const std::string run_ir = extract_llvm_fn_ir(ir_o0.llvm_ir, "@run_sibling(");
+            CHECK(!read_ir.empty());
+            CHECK(!run_ir.empty());
+            CHECK(read_ir.find("load %struct.Shared") == std::string::npos);
+            // `run_sibling` has only the single StructInit load into `sh`, NEVER a FieldGet load of %struct.Shared!
+            const size_t first_load = run_ir.find("load %struct.Shared");
+            const size_t second_load =
+                (first_load == std::string::npos)
+                    ? std::string::npos
+                    : run_ir.find("load %struct.Shared", first_load + 1);
+            CHECK(second_load == std::string::npos);
+
+            const JitRunResult jit = TelosLlvmBackend::run_jit(
+                *ver.verified, "run_sibling", CodegenOptions{.opt_level = OptLevel::O2});
+            CHECK(jit.ok);
+            CHECK(jit.exit_value == 5777);
+        }
+    }
+
+    // 8c. Spawn/Join moving Box<i64> in, returning Box<i64>, returning >16B SRet struct,
+    //     discarding droppable join(t) in ExprStmt, AND 8d. Spawn+Join inside a While loop (8 iters)
+    {
+        TelosModule mod;
+        mod.ir_version = 4;
+        mod.module_name = "spawn_box_sret_and_while";
+        mod.structs.push_back(StructDecl{
+            "Big4",
+            {FieldDecl{"a", TelosType{TypeKind::I64}},
+             FieldDecl{"b", TelosType{TypeKind::I64}},
+             FieldDecl{"c", TelosType{TypeKind::I64}},
+             FieldDecl{"d", TelosType{TypeKind::I64}}},
+        });
+
+        // fn double_box(bx: box<i64>) -> box<i64>
+        {
+            FuncDecl fn;
+            fn.id = "fn:double_box";
+            fn.name = "double_box";
+            fn.params = {ParamDecl{"bx", TelosType::make_box(TelosType{TypeKind::I64})}};
+            fn.ret_type = TelosType::make_box(TelosType{TypeKind::I64});
+            Stmt::If bound;
+            bound.cond = Expr::make_binary(
+                BinaryOp::And,
+                Expr::make_binary(BinaryOp::Gte, Expr::make_deref(Expr::make_var("bx")), Expr::make_i64(0)),
+                Expr::make_binary(BinaryOp::Lte, Expr::make_deref(Expr::make_var("bx")), Expr::make_i64(1000)));
+            bound.then_body.push_back(Stmt::make_deref_assign(
+                "bx", Expr::make_binary(BinaryOp::Mul, Expr::make_deref(Expr::make_var("bx")), Expr::make_i64(2))));
+            fn.body.push_back(std::move(bound));
+            fn.body.push_back(Stmt::Return{Expr::make_var("bx")});
+            mod.functions.push_back(std::move(fn));
+        }
+
+        // fn make_big4(x: i64) -> Big4  (32 bytes -> SRet!)
+        {
+            FuncDecl fn;
+            fn.id = "fn:make_big4";
+            fn.name = "make_big4";
+            fn.params = {ParamDecl{"x", TelosType{TypeKind::I64}}};
+            fn.ret_type = TelosType::make_struct("Big4");
+            fn.requires_exprs.push_back(Expr::make_binary(
+                BinaryOp::And,
+                Expr::make_binary(BinaryOp::Gte, Expr::make_var("x"), Expr::make_i64(0)),
+                Expr::make_binary(BinaryOp::Lte, Expr::make_var("x"), Expr::make_i64(100))));
+            fn.body.push_back(Stmt::Return{Expr::make_struct_init(
+                "Big4",
+                {Expr::make_var("x"),
+                 Expr::make_binary(BinaryOp::Add, Expr::make_var("x"), Expr::make_i64(1)),
+                 Expr::make_binary(BinaryOp::Add, Expr::make_var("x"), Expr::make_i64(2)),
+                 Expr::make_binary(BinaryOp::Add, Expr::make_var("x"), Expr::make_i64(3))})});
+            mod.functions.push_back(std::move(fn));
+        }
+
+        // fn id_worker(x: i64) -> i64
+        {
+            FuncDecl fn;
+            fn.id = "fn:id_worker";
+            fn.name = "id_worker";
+            fn.params = {ParamDecl{"x", TelosType{TypeKind::I64}}};
+            fn.ret_type = TelosType{TypeKind::I64};
+            fn.body.push_back(Stmt::Return{Expr::make_var("x")});
+            mod.functions.push_back(std::move(fn));
+        }
+
+        // fn run_box_sret_while() -> i64
+        // box: 21*2=42, big4(10): 10+11+12+13=46, while(0..8): 0+..+7=28 -> total = 116!
+        {
+            FuncDecl fn;
+            fn.id = "fn:run_box_sret_while";
+            fn.name = "run_box_sret_while";
+            fn.export_c = true;
+            fn.effects = EffectBits::Alloc | EffectBits::Thread;
+            fn.ret_type = TelosType{TypeKind::I64};
+
+            std::vector<Stmt> ok2_body;
+            // Move b1 into child thread and receive returned box b_out
+            ok2_body.push_back(Stmt::Let{
+                "tb1", TelosType::make_thread_handle(TelosType::make_box(TelosType{TypeKind::I64})),
+                Expr::make_spawn("fn:double_box", {Expr::make_var("b1")})});
+            // Move b2 into child thread and DISCARD returned box via ExprStmt (must free cleanly!)
+            ok2_body.push_back(Stmt::Let{
+                "tb2", TelosType::make_thread_handle(TelosType::make_box(TelosType{TypeKind::I64})),
+                Expr::make_spawn("fn:double_box", {Expr::make_var("b2")})});
+            // Spawn SRet 32-byte Big4 worker
+            ok2_body.push_back(Stmt::Let{
+                "tsret", TelosType::make_thread_handle(TelosType::make_struct("Big4")),
+                Expr::make_spawn("fn:make_big4", {Expr::make_i64(10)})});
+            ok2_body.push_back(Stmt::Let{
+                "b_out", TelosType::make_box(TelosType{TypeKind::I64}), Expr::make_join("tb1")});
+            ok2_body.push_back(Stmt::ExprStmt{Expr::make_join("tb2")});
+            ok2_body.push_back(Stmt::Let{
+                "big", TelosType::make_struct("Big4"), Expr::make_join("tsret")});
+
+            // 8d. While loop with spawn + join reusing stack packet across 8 iterations
+            ok2_body.push_back(Stmt::Let{"loop_sum", TelosType{TypeKind::I64}, Expr::make_i64(0)});
+            ok2_body.push_back(Stmt::Let{"k", TelosType{TypeKind::I64}, Expr::make_i64(0)});
+            std::vector<Expr> w_invs{Expr::make_binary(
+                BinaryOp::And,
+                Expr::make_binary(
+                    BinaryOp::And,
+                    Expr::make_binary(BinaryOp::Lte, Expr::make_i64(0), Expr::make_var("k")),
+                    Expr::make_binary(BinaryOp::Lte, Expr::make_var("k"), Expr::make_i64(8))),
+                Expr::make_binary(
+                    BinaryOp::And,
+                    Expr::make_binary(BinaryOp::Gte, Expr::make_var("loop_sum"), Expr::make_i64(0)),
+                    Expr::make_binary(BinaryOp::Lte, Expr::make_var("loop_sum"), Expr::make_i64(1000))))};
+            Stmt::If add_w;
+            add_w.cond = Expr::make_binary(
+                BinaryOp::And,
+                Expr::make_binary(
+                    BinaryOp::And,
+                    Expr::make_binary(BinaryOp::Gte, Expr::make_var("rv"), Expr::make_i64(0)),
+                    Expr::make_binary(BinaryOp::Lte, Expr::make_var("rv"), Expr::make_i64(100))),
+                Expr::make_binary(BinaryOp::Lte, Expr::make_var("loop_sum"), Expr::make_i64(900)));
+            add_w.then_body.push_back(Stmt::Assign{
+                "loop_sum",
+                Expr::make_binary(BinaryOp::Add, Expr::make_var("loop_sum"), Expr::make_var("rv"))});
+            ok2_body.push_back(Stmt::make_while(
+                Expr::make_binary(BinaryOp::Lt, Expr::make_var("k"), Expr::make_i64(8)),
+                std::move(w_invs),
+                Expr::make_binary(BinaryOp::Sub, Expr::make_i64(8), Expr::make_var("k")),
+                {Stmt::Let{
+                     "tw", TelosType::make_thread_handle(TelosType{TypeKind::I64}),
+                     Expr::make_spawn("fn:id_worker", {Expr::make_var("k")})},
+                 Stmt::Let{"rv", TelosType{TypeKind::I64}, Expr::make_join("tw")},
+                 std::move(add_w),
+                 Stmt::Assign{"k", Expr::make_binary(BinaryOp::Add, Expr::make_var("k"), Expr::make_i64(1))}}));
+
+            ok2_body.push_back(Stmt::Let{
+                "vb", TelosType{TypeKind::I64}, Expr::make_deref(Expr::make_var("b_out"))});
+            Stmt::If ok_all;
+            ok_all.cond = Expr::make_binary(
+                BinaryOp::And,
+                Expr::make_binary(
+                    BinaryOp::And,
+                    Expr::make_binary(BinaryOp::Eq, Expr::make_var("vb"), Expr::make_i64(42)),
+                    Expr::make_binary(BinaryOp::Eq, Expr::make_var("loop_sum"), Expr::make_i64(28))),
+                Expr::make_binary(
+                    BinaryOp::And,
+                    Expr::make_binary(
+                        BinaryOp::And,
+                        Expr::make_binary(BinaryOp::Eq, Expr::make_field_get(Expr::make_var("big"), "a"), Expr::make_i64(10)),
+                        Expr::make_binary(BinaryOp::Eq, Expr::make_field_get(Expr::make_var("big"), "b"), Expr::make_i64(11))),
+                    Expr::make_binary(
+                        BinaryOp::And,
+                        Expr::make_binary(BinaryOp::Eq, Expr::make_field_get(Expr::make_var("big"), "c"), Expr::make_i64(12)),
+                        Expr::make_binary(BinaryOp::Eq, Expr::make_field_get(Expr::make_var("big"), "d"), Expr::make_i64(13)))));
+            ok_all.then_body.push_back(Stmt::Return{Expr::make_i64(116)});
+            ok2_body.push_back(std::move(ok_all));
+            ok2_body.push_back(Stmt::Return{Expr::make_i64(-1)});
+
+            std::vector<Stmt> ok1_body;
+            ok1_body.push_back(Stmt::make_match(
+                Expr::make_box_new(TelosType{TypeKind::I64}, Expr::make_i64(99)),
+                {MatchArm{"Ok", "b2", std::move(ok2_body)},
+                 MatchArm{"Err", "e2", {Stmt::Return{Expr::make_i64(-2)}}}}));
+
+            fn.body.push_back(Stmt::make_match(
+                Expr::make_box_new(TelosType{TypeKind::I64}, Expr::make_i64(21)),
+                {MatchArm{"Ok", "b1", std::move(ok1_body)},
+                 MatchArm{"Err", "e1", {Stmt::Return{Expr::make_i64(-3)}}}}));
+            mod.functions.push_back(std::move(fn));
+        }
+
+        const TelosVerifyOutcome ver = TelosVerifier::verify(mod);
+        dump_verify_diagnostics(ver, "test_review_regressions 8c/8d");
+        CHECK(ver.ok);
+        if (ver.verified.has_value()) {
+            const JitRunResult jit = TelosLlvmBackend::run_jit(
+                *ver.verified, "run_box_sret_while", CodegenOptions{.opt_level = OptLevel::O2});
+            CHECK(jit.ok);
+            CHECK(jit.exit_value == 116);
+        }
+    }
+
+    // 8e. Early Return inside with_lock(mutex_new(42), g):
+    //     unlock MUST precede destroy in IR, and executes returning 42!
+    {
+        TelosModule mod;
+        mod.ir_version = 4;
+        mod.module_name = "temp_mutex_early_return";
+
+        FuncDecl fn;
+        fn.id = "fn:temp_mtx_ret";
+        fn.name = "temp_mtx_ret";
+        fn.export_c = true;
+        fn.effects = EffectBits::Lock;
+        fn.ret_type = TelosType{TypeKind::I64};
+        fn.body.push_back(Stmt::make_with_lock(
+            Expr::make_mutex_new(TelosType{TypeKind::I64}, Expr::make_i64(42)),
+            "g",
+            {Stmt::Return{Expr::make_deref(Expr::make_var("g"))}}));
+        mod.functions.push_back(std::move(fn));
+
+        const TelosVerifyOutcome ver = TelosVerifier::verify(mod);
+        dump_verify_diagnostics(ver, "test_review_regressions 8e");
+        CHECK(ver.ok);
+        if (ver.verified.has_value()) {
+            const CodegenResult ir_o0 = TelosLlvmBackend::emit_ir(
+                *ver.verified, CodegenOptions{.opt_level = OptLevel::O0});
+            CHECK(ir_o0.ok);
+            const std::string fn_ir = extract_llvm_fn_ir(ir_o0.llvm_ir, "@temp_mtx_ret(");
+            CHECK(!fn_ir.empty());
+            const size_t unlock_pos = fn_ir.find("@pthread_mutex_unlock");
+            const size_t destroy_pos = fn_ir.find("@pthread_mutex_destroy");
+            CHECK(unlock_pos != std::string::npos);
+            CHECK(destroy_pos != std::string::npos);
+            CHECK(unlock_pos < destroy_pos);
+
+            const JitRunResult jit = TelosLlvmBackend::run_jit(
+                *ver.verified, "temp_mtx_ret", CodegenOptions{.opt_level = OptLevel::O2});
+            CHECK(jit.ok);
+            CHECK(jit.exit_value == 42);
+        }
+    }
+
+    // 8f. Pure function creating & dropping local mutex<i64> MUST NOT get memory(none)/memory(read)!
+    {
+        TelosModule mod;
+        mod.ir_version = 4;
+        mod.module_name = "pure_local_mutex_no_readonly_attr";
+
+        FuncDecl helper;
+        helper.id = "fn:pure_mk_mtx";
+        helper.name = "pure_mk_mtx";
+        helper.export_c = true;
+        helper.effects = EffectBits::Pure;
+        helper.ret_type = TelosType{TypeKind::I64};
+        helper.body.push_back(Stmt::Let{
+            "m", TelosType::make_mutex(TelosType{TypeKind::I64}),
+            Expr::make_mutex_new(TelosType{TypeKind::I64}, Expr::make_i64(1))});
+        helper.body.push_back(Stmt::Return{Expr::make_i64(7)});
+        mod.functions.push_back(std::move(helper));
+
+        const TelosVerifyOutcome ver = TelosVerifier::verify(mod);
+        dump_verify_diagnostics(ver, "test_review_regressions 8f");
+        CHECK(ver.ok);
+        if (ver.verified.has_value()) {
+            const CodegenResult ir_o0 = TelosLlvmBackend::emit_ir(
+                *ver.verified, CodegenOptions{.opt_level = OptLevel::O0});
+            CHECK(ir_o0.ok);
+            CHECK(ir_o0.llvm_ir.find("memory(none)") == std::string::npos);
+            CHECK(ir_o0.llvm_ir.find("memory(read)") == std::string::npos);
+            const JitRunResult jit = TelosLlvmBackend::run_jit(
+                *ver.verified, "pure_mk_mtx", CodegenOptions{.opt_level = OptLevel::O2});
+            CHECK(jit.ok);
+            CHECK(jit.exit_value == 7);
+        }
+    }
+
+    // 8g. GlobalDecl const init: Cast/float/OkExpr succeeds; INT32_MAX+1 & INT32_MIN/-1 fail closed!
+    {
+        // Valid: Cast + float + OkExpr
+        TelosModule ok_mod;
+        ok_mod.ir_version = 4;
+        ok_mod.module_name = "const_init_valid";
+        ok_mod.globals.push_back(GlobalDecl{
+            "g:res",
+            "g_res",
+            TelosType::make_mutex(TelosType::make_result(TelosType{TypeKind::I64}, TelosType{TypeKind::I32})),
+            Expr::make_ok(
+                TelosType{TypeKind::I64},
+                TelosType{TypeKind::I32},
+                Expr::make_cast(
+                    TelosType{TypeKind::I64},
+                    Expr::make_binary(BinaryOp::Add, Expr::make_f64(40.5), Expr::make_f64(1.5))))});
+        FuncDecl fn;
+        fn.id = "fn:read_res";
+        fn.name = "read_res";
+        fn.export_c = true;
+        fn.effects = EffectBits::Lock;
+        fn.ret_type = TelosType{TypeKind::I64};
+        fn.body.push_back(Stmt::make_with_lock(
+            Expr::make_var("g_res"),
+            "g",
+            {Stmt::make_match(
+                Expr::make_deref(Expr::make_var("g")),
+                {MatchArm{"Ok", "v", {Stmt::Return{Expr::make_var("v")}}},
+                 MatchArm{"Err", "e", {Stmt::Return{Expr::make_i64(-1)}}}})}));
+        ok_mod.functions.push_back(std::move(fn));
+
+        const TelosVerifyOutcome ok_ver = TelosVerifier::verify(ok_mod);
+        dump_verify_diagnostics(ok_ver, "test_review_regressions 8g valid");
+        CHECK(ok_ver.ok);
+        if (ok_ver.verified.has_value()) {
+            const JitRunResult jit = TelosLlvmBackend::run_jit(
+                *ok_ver.verified, "read_res", CodegenOptions{.opt_level = OptLevel::O2});
+            CHECK(jit.ok);
+            CHECK(jit.exit_value == 42);
+        }
+
+        // Invalid: INT32_MAX + 1 signed overflow -> emit_ir fails closed!
+        {
+            TelosModule ovf_mod;
+            ovf_mod.ir_version = 4;
+            ovf_mod.module_name = "const_init_signed_ovf";
+            ovf_mod.globals.push_back(GlobalDecl{
+                "g:bad_add",
+                "g_bad_add",
+                TelosType::make_atomic(TelosType{TypeKind::I32}),
+                Expr::make_binary(BinaryOp::Add, Expr::make_i32(2147483647), Expr::make_i32(1))});
+            FuncDecl f;
+            f.id = "fn:dummy";
+            f.name = "dummy";
+            f.export_c = true;
+            f.ret_type = TelosType{TypeKind::I32};
+            f.body.push_back(Stmt::Return{Expr::make_i32(0)});
+            ovf_mod.functions.push_back(std::move(f));
+
+            const TelosVerifyOutcome v = TelosVerifier::verify(ovf_mod);
+            CHECK(v.ok);
+            if (v.verified.has_value()) {
+                const CodegenResult r = TelosLlvmBackend::emit_ir(*v.verified);
+                CHECK(!r.ok);
+                CHECK(!r.error.empty());
+            }
+        }
+
+        // Invalid: INT32_MIN / -1 signed division overflow -> emit_ir fails closed!
+        {
+            TelosModule div_mod;
+            div_mod.ir_version = 4;
+            div_mod.module_name = "const_init_div_ovf";
+            div_mod.globals.push_back(GlobalDecl{
+                "g:bad_div",
+                "g_bad_div",
+                TelosType::make_atomic(TelosType{TypeKind::I32}),
+                Expr::make_binary(
+                    BinaryOp::Div,
+                    Expr::make_i32(static_cast<int32_t>(-2147483647 - 1)),
+                    Expr::make_i32(-1))});
+            FuncDecl f;
+            f.id = "fn:dummy";
+            f.name = "dummy";
+            f.export_c = true;
+            f.ret_type = TelosType{TypeKind::I32};
+            f.body.push_back(Stmt::Return{Expr::make_i32(0)});
+            div_mod.functions.push_back(std::move(f));
+
+            const TelosVerifyOutcome v = TelosVerifier::verify(div_mod);
+            CHECK(v.ok);
+            if (v.verified.has_value()) {
+                const CodegenResult r = TelosLlvmBackend::emit_ir(*v.verified);
+                CHECK(!r.ok);
+                CHECK(!r.error.empty());
+            }
+        }
+    }
+
+    // 8h. Local mutex<box<i64>> drops inner box (@free) + destroys mutex (@pthread_mutex_destroy),
+    //     AND export_c by-value Mutex/Atomic fails closed cleanly!
+    {
+        TelosModule mod;
+        mod.ir_version = 4;
+        mod.module_name = "mutex_box_drop";
+        FuncDecl fn;
+        fn.id = "fn:drop_mtx_box";
+        fn.name = "drop_mtx_box";
+        fn.export_c = true;
+        fn.effects = EffectBits::Alloc | EffectBits::Lock;
+        fn.ret_type = TelosType{TypeKind::I64};
+        fn.body.push_back(Stmt::make_match(
+            Expr::make_box_new(TelosType{TypeKind::I64}, Expr::make_i64(55)),
+            {MatchArm{
+                 "Ok",
+                 "bx",
+                 {Stmt::Let{
+                      "mb",
+                      TelosType::make_mutex(TelosType::make_box(TelosType{TypeKind::I64})),
+                      Expr::make_mutex_new(
+                          TelosType::make_box(TelosType{TypeKind::I64}), Expr::make_var("bx"))},
+                  Stmt::Let{"val", TelosType{TypeKind::I64}, Expr::make_i64(0)},
+                  Stmt::make_with_lock(
+                      Expr::make_var("mb"),
+                      "g",
+                      {Stmt::Assign{"val", Expr::make_deref(Expr::make_deref(Expr::make_var("g")))}}),
+                  Stmt::Return{Expr::make_var("val")}}},
+             MatchArm{"Err", "e", {Stmt::Return{Expr::make_i64(-1)}}}}));
+        mod.functions.push_back(std::move(fn));
+
+        const TelosVerifyOutcome ver = TelosVerifier::verify(mod);
+        dump_verify_diagnostics(ver, "test_review_regressions 8h mutex<box>");
+        CHECK(ver.ok);
+        if (ver.verified.has_value()) {
+            const CodegenResult ir_o0 = TelosLlvmBackend::emit_ir(
+                *ver.verified, CodegenOptions{.opt_level = OptLevel::O0});
+            CHECK(ir_o0.ok);
+            const std::string fn_ir = extract_llvm_fn_ir(ir_o0.llvm_ir, "@drop_mtx_box(");
+            CHECK(fn_ir.find("@free") != std::string::npos);
+            CHECK(fn_ir.find("@pthread_mutex_destroy") != std::string::npos);
+            const JitRunResult jit = TelosLlvmBackend::run_jit(
+                *ver.verified, "drop_mtx_box", CodegenOptions{.opt_level = OptLevel::O2});
+            CHECK(jit.ok);
+            CHECK(jit.exit_value == 55);
+        }
+
+        // export_c returning Mutex<i64> by value fails closed!
+        TelosModule bad_abi;
+        bad_abi.ir_version = 4;
+        bad_abi.module_name = "export_c_byval_mutex";
+        FuncDecl bf;
+        bf.id = "fn:mk_mtx";
+        bf.name = "mk_mtx";
+        bf.export_c = true;
+        bf.ret_type = TelosType::make_mutex(TelosType{TypeKind::I64});
+        bf.body.push_back(Stmt::Return{
+            Expr::make_mutex_new(TelosType{TypeKind::I64}, Expr::make_i64(0))});
+        bad_abi.functions.push_back(std::move(bf));
+
+        const TelosVerifyOutcome bad_v = TelosVerifier::verify(bad_abi);
+        CHECK(bad_v.ok);
+        if (bad_v.verified.has_value()) {
+            const CodegenResult r = TelosLlvmBackend::emit_ir(*bad_v.verified);
+            CHECK(!r.ok);
+            CHECK(!r.error.empty());
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1471,6 +2185,7 @@ int main() {
     test_early_return_nested_with_lock();
     test_fail_closed_non_linux_target_triple();
     test_advanced_concurrency_edge_cases();
+    test_review_regressions();
 
     std::cout << "test_telos_threads: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

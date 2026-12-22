@@ -19,7 +19,8 @@ inline bool is_aggregate_telos_type(const TelosType& t) noexcept {
     const TypeKind k = unwrap_own(t).kind;
     return k == TypeKind::Struct || k == TypeKind::Enum ||
            k == TypeKind::Result || k == TypeKind::Slice ||
-           k == TypeKind::MutSlice || k == TypeKind::Buf;
+           k == TypeKind::MutSlice || k == TypeKind::Buf ||
+           k == TypeKind::Mutex;
 }
 
 // Strictly injective, prefix-free type mangling yielding valid C/C++ identifiers.
