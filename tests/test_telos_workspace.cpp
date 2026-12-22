@@ -194,6 +194,8 @@ void test_patch_commit_and_reopen_persistence() {
     TempDir tmp("persist");
     size_t persisted_nodes = 0;
     size_t persisted_edges = 0;
+    size_t persisted_symbol_count = 0;
+    std::vector<telos::StoredSymbolRecord> persisted_symbols;
     {
         auto init_res = telos::TelosWorkspace::init(tmp.path, "persist_ws", "sexpr");
         CHECK(init_res.ok && init_res.workspace != nullptr);
@@ -230,10 +232,14 @@ void test_patch_commit_and_reopen_persistence() {
         CHECK(st.topological_order[0] == "core");
         CHECK(st.topological_order[1] == "app");
         CHECK(st.proof_cache_entries >= 2);
+        CHECK(st.symbol_count >= 2);
         CHECK(st.graph_nodes > 0);
         CHECK(st.graph_edges > 0);
         persisted_nodes = st.graph_nodes;
         persisted_edges = st.graph_edges;
+        persisted_symbol_count = st.symbol_count;
+        persisted_symbols = ws.stored_symbols();
+        CHECK(persisted_symbols.size() == persisted_symbol_count);
     }
 
     // Close & reopen the exact same workspace directory -> 100% Z3 proof cache hits!
@@ -246,6 +252,8 @@ void test_patch_commit_and_reopen_persistence() {
         CHECK(st_before.epoch == 1);
         CHECK(st_before.store_backend == "l3kvg");
         CHECK(st_before.proof_cache_entries >= 2);
+        CHECK(st_before.symbol_count == persisted_symbol_count);
+        CHECK(ws.stored_symbols() == persisted_symbols);
         CHECK(st_before.graph_nodes == persisted_nodes);
         CHECK(st_before.graph_edges == persisted_edges);
 
@@ -273,6 +281,9 @@ void test_cold_start_git_rebuild() {
     TempDir tmp("cold_rebuild");
     std::string core_iface_before;
     std::string app_iface_before;
+    size_t nodes_before = 0;
+    size_t edges_before = 0;
+    std::vector<telos::StoredSymbolRecord> syms_before;
 
     {
         auto init_res = telos::TelosWorkspace::init(tmp.path, "rebuild_ws", "sexpr");
@@ -284,8 +295,14 @@ void test_cold_start_git_rebuild() {
         auto st = init_res.workspace->status();
         core_iface_before = st.module_interface_hashes.at("core");
         app_iface_before = st.module_interface_hashes.at("app");
+        nodes_before = st.graph_nodes;
+        edges_before = st.graph_edges;
+        syms_before = init_res.workspace->stored_symbols();
         CHECK(!core_iface_before.empty());
         CHECK(!app_iface_before.empty());
+        CHECK(nodes_before > 0);
+        CHECK(edges_before > 0);
+        CHECK(syms_before.size() >= 2);
     }
 
     // Completely wipe .telos_ws/ (simulating fresh git clone!)
@@ -296,17 +313,35 @@ void test_cold_start_git_rebuild() {
     CHECK(open_res.ok && open_res.workspace != nullptr);
     auto& ws = *open_res.workspace;
 
-    auto sync_res = ws.sync(/*force_rebuild=*/false);
-    CHECK(sync_res.ok);
-    CHECK(std::filesystem::is_directory(tmp.path / ".telos_ws" / "l3kvg"));
+    // BEFORE calling verify(), open()+sync() must already have hydrated graph nodes, edges & sym:*!
+    {
+        auto st = ws.status();
+        CHECK(std::filesystem::is_directory(tmp.path / ".telos_ws" / "l3kvg"));
+        CHECK(st.store_backend == "l3kvg");
+        CHECK(st.module_interface_hashes.at("core") == core_iface_before);
+        CHECK(st.module_interface_hashes.at("app") == app_iface_before);
+        CHECK(st.topological_order.size() == 2);
+        CHECK(st.topological_order[0] == "core");
+        CHECK(st.topological_order[1] == "app");
+        CHECK(st.graph_nodes == nodes_before);
+        CHECK(st.graph_edges == edges_before);
+        CHECK(st.symbol_count == syms_before.size());
+        CHECK(ws.stored_symbols() == syms_before);
+    }
 
-    auto st = ws.status();
-    CHECK(st.store_backend == "l3kvg");
-    CHECK(st.module_interface_hashes.at("core") == core_iface_before);
-    CHECK(st.module_interface_hashes.at("app") == app_iface_before);
-    CHECK(st.topological_order.size() == 2);
-    CHECK(st.topological_order[0] == "core");
-    CHECK(st.topological_order[1] == "app");
+    // Explicit force_rebuild re-parses all modules and re-hydrates identical graph/symbols before verify()
+    {
+        auto force_res = ws.sync(/*force_rebuild=*/true);
+        CHECK(force_res.ok);
+        CHECK(force_res.rebuilt_store);
+        CHECK(contains_str(force_res.synced_modules, "core"));
+        CHECK(contains_str(force_res.synced_modules, "app"));
+        auto st = ws.status();
+        CHECK(st.graph_nodes == nodes_before);
+        CHECK(st.graph_edges == edges_before);
+        CHECK(st.symbol_count == syms_before.size());
+        CHECK(ws.stored_symbols() == syms_before);
+    }
 
     auto vres = ws.verify(strict_vc_opts());
     if (!vres.ok) dump_diags(vres.diagnostics, "cold_rebuild_verify");
@@ -872,6 +907,75 @@ void test_obj_cache_and_path_traversal() {
     }
 }
 
+// ============================================================================
+// Scenario 8: Fail-closed partial sync() + apply_and_verify_patch() auto-sync
+// ============================================================================
+void test_sync_fail_closed_and_patch_autosync() {
+    TempDir tmp("sync_atomic");
+    auto init_res = telos::TelosWorkspace::init(tmp.path, "sync_ws", "sexpr");
+    CHECK(init_res.ok && init_res.workspace != nullptr);
+    auto& ws = *init_res.workspace;
+
+    {
+        telos::WorkspacePatch seed;
+        seed.add_modules = {make_core_module(1, 0), make_app_module()};
+        auto pres = ws.apply_and_verify_patch(seed, strict_vc_opts());
+        CHECK(pres.ok && pres.committed);
+    }
+
+    const std::string orig_core_src = read_file_text(tmp.path / "modules" / "core.telos");
+    const std::string orig_app_src = read_file_text(tmp.path / "modules" / "app.telos");
+    const auto st_before = ws.status();
+    const auto syms_before = ws.stored_symbols();
+
+    // Edit core.telos validly on disk AND corrupt app.telos on disk:
+    // sync() MUST fail closed and NEVER write the partial core update into l3kvg!
+    const std::string ext_core_src = telos::encode_sexpr(make_core_module(7, 0)) + "\n";
+    CHECK(telos::write_file_atomic(tmp.path / "modules" / "core.telos", ext_core_src).ok);
+    CHECK(telos::write_file_atomic(tmp.path / "modules" / "app.telos", "(module broken ???").ok);
+
+    auto bad_sync = ws.sync(/*force_rebuild=*/false);
+    CHECK(!bad_sync.ok);
+    CHECK(!bad_sync.diagnostics.empty());
+    CHECK(ws.status().epoch == st_before.epoch);
+    CHECK(ws.status().module_source_hashes.at("core") == st_before.module_source_hashes.at("core"));
+    CHECK(ws.status().graph_nodes == st_before.graph_nodes);
+    CHECK(ws.stored_symbols() == syms_before);
+
+    // Also verify l3kvg itself was not partially mutated: restoring original files keeps cache 100% warm
+    // without re-syncing core!
+    CHECK(telos::write_file_atomic(tmp.path / "modules" / "core.telos", orig_core_src).ok);
+    CHECK(telos::write_file_atomic(tmp.path / "modules" / "app.telos", orig_app_src).ok);
+    auto clean_sync = ws.sync(/*force_rebuild=*/false);
+    CHECK(clean_sync.ok);
+    CHECK(clean_sync.synced_modules.empty());
+
+    // Now write a valid external Git edit to core.telos (add_const = 7) and call apply_and_verify_patch
+    // directly on app WITHOUT calling sync() first -> must auto-sync core first and preserve core's edit!
+    CHECK(telos::write_file_atomic(tmp.path / "modules" / "core.telos", ext_core_src).ok);
+    telos::TelosModule app_v2 = make_app_module();
+    app_v2.functions[0].body[0] = telos::Stmt{telos::Stmt::Let{
+        "pos",
+        telos::TelosType::make_primitive(telos::TypeKind::I32),
+        telos::Expr::make_binary(telos::BinaryOp::Add, telos::Expr::make_var("n"),
+                                 telos::Expr::make_i32(2))}};
+    telos::WorkspacePatch app_patch;
+    app_patch.module_patches["app"].upsert_functions.push_back(app_v2.functions[0]);
+
+    auto pres = ws.apply_and_verify_patch(app_patch, strict_vc_opts(), /*dry_run=*/false);
+    if (!pres.ok) dump_diags(pres.diagnostics, "patch_autosync");
+    CHECK(pres.ok && pres.committed);
+    // On-disk core.telos MUST still reflect the external edit (add_const = 7) and in-memory core matches!
+    CHECK(read_file_text(tmp.path / "modules" / "core.telos") == ext_core_src);
+    bool found_core_v7 = false;
+    for (const auto& m : ws.modules()) {
+        if (m.module_name == "core" && m == make_core_module(7, 0)) {
+            found_core_v7 = true;
+        }
+    }
+    CHECK(found_core_v7);
+}
+
 }  // namespace
 
 int main() {
@@ -882,6 +986,7 @@ int main() {
     test_transactional_rollback();
     test_transactional_run_refactor_all_6_ops();
     test_obj_cache_and_path_traversal();
+    test_sync_fail_closed_and_patch_autosync();
 
     std::cout << "test_telos_workspace: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

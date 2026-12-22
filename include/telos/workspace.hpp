@@ -104,6 +104,7 @@ struct WorkspaceStatus {
     std::vector<std::string> dirty_modules;
     size_t proof_cache_entries = 0;
     size_t obj_cache_entries = 0;
+    size_t symbol_count = 0;
     size_t graph_nodes = 0;
     size_t graph_edges = 0;
     std::string store_backend;
@@ -228,6 +229,8 @@ struct StoredSymbolRecord {
     Visibility visibility = Visibility::Private;
     uint64_t node_id = 0;
     std::string body_sha256;
+
+    bool operator==(const StoredSymbolRecord&) const = default;
 };
 
 struct StoredObjCacheRecord {
@@ -329,6 +332,7 @@ public:
     [[nodiscard]] WorkspaceSyncResult sync(bool force_rebuild = false);
 
     [[nodiscard]] WorkspaceStatus status() const;
+    [[nodiscard]] std::vector<StoredSymbolRecord> stored_symbols() const;
     [[nodiscard]] const WorkspaceManifest& manifest() const noexcept { return manifest_; }
     [[nodiscard]] const std::filesystem::path& root_dir() const noexcept { return root_dir_; }
     [[nodiscard]] const std::vector<TelosModule>& modules() const noexcept { return modules_; }
@@ -368,6 +372,12 @@ private:
                    WorkspaceManifest manifest,
                    std::unique_ptr<IWorkspaceStore> store);
 
+    void persist_graph_and_symbols(
+        const std::vector<TelosModule>& ordered_mods,
+        const insight::InsightGraph& graph,
+        const std::unordered_map<std::string, insight::NodeId>& sym_to_node,
+        const std::unordered_map<insight::NodeId, WorkspaceSymbolInfo>& node_to_sym,
+        const std::unordered_map<insight::NodeId, std::string>& node_to_jp);
     void persist_verified_graph_and_symbols(const VerifiedWorkspace& verified);
 
     std::filesystem::path root_dir_;

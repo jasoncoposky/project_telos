@@ -303,7 +303,12 @@ void accumulate_workspace_slice(
     collect(bwd_union);
 }
 
-std::optional<LoweredWorkspaceGraph> try_lower_workspace_for_slicing(
+struct OrderedLoweredWorkspace {
+    std::vector<TelosModule> ordered_mods;
+    LoweredWorkspaceGraph lowered;
+};
+
+std::optional<OrderedLoweredWorkspace> try_lower_workspace_for_slicing(
     const std::vector<TelosModule>& mods) {
     if (mods.empty()) {
         return std::nullopt;
@@ -327,7 +332,8 @@ std::optional<LoweredWorkspaceGraph> try_lower_workspace_for_slicing(
         auto imp = build_imported_symbol_table(m, mod_ptrs);
         import_tables.emplace(m.module_name, std::move(imp.table));
     }
-    return lower_workspace_to_insight_graph(ordered, import_tables);
+    LoweredWorkspaceGraph lowered = lower_workspace_to_insight_graph(ordered, import_tables);
+    return OrderedLoweredWorkspace{std::move(ordered), std::move(lowered)};
 }
 
 std::string hash_fn_body(const FuncDecl& fn) {
@@ -529,6 +535,8 @@ WorkspaceSyncResult TelosWorkspace::sync(bool force_rebuild) {
 
     std::vector<TelosModule> loaded_mods;
     loaded_mods.reserve(next_manifest.modules.size());
+    std::vector<StoredModuleRecord> staged_module_records;
+    staged_module_records.reserve(next_manifest.modules.size());
 
     std::unordered_map<std::string, std::string> next_src_hashes;
     std::unordered_map<std::string, std::string> next_iface_hashes;
@@ -612,7 +620,7 @@ WorkspaceSyncResult TelosWorkspace::sync(bool force_rebuild) {
             rec.source_sha256 = src_sha;
             rec.interface_sha256 = iface_sha;
             rec.lite3_blob.assign(enc.value.data(), enc.value.data() + enc.value.size());
-            store_->save_module(rec);
+            staged_module_records.push_back(std::move(rec));
 
             res.synced_modules.push_back(entry.name);
             direct_dirty.insert(entry.name);
@@ -626,9 +634,14 @@ WorkspaceSyncResult TelosWorkspace::sync(bool force_rebuild) {
         }
     }
 
+    // Fail-closed: NEVER mutate l3kvg if any module failed validation/parsing!
     if (!res.diagnostics.empty()) {
         res.ok = false;
         return res;
+    }
+
+    for (const auto& rec : staged_module_records) {
+        store_->save_module(rec);
     }
 
     // Prune modules removed from manifest out of l3kvg store
@@ -660,10 +673,30 @@ WorkspaceSyncResult TelosWorkspace::sync(bool force_rebuild) {
     }
 
     const std::string cur_manifest_sha = compute_manifest_file_sha256(root_dir_);
-    const bool store_mutated =
+    bool store_mutated =
         cold_or_rebuild || !res.synced_modules.empty() || !res.removed_modules.empty() ||
         !existing_meta.has_value() || existing_meta->manifest_sha256 != cur_manifest_sha ||
         existing_meta->topological_order != topo_order;
+
+    const bool needs_graph_hydration =
+        store_mutated ||
+        (!loaded_mods.empty() &&
+         (store_->graph_node_count() == 0 || store_->list_symbols().empty()));
+
+    if (needs_graph_hydration) {
+        if (loaded_mods.empty()) {
+            store_->replace_graph({}, {});
+            store_mutated = true;
+        } else if (auto lw = try_lower_workspace_for_slicing(loaded_mods); lw.has_value()) {
+            persist_graph_and_symbols(
+                lw->ordered_mods,
+                lw->lowered.graph,
+                lw->lowered.symbol_id_to_node_id,
+                lw->lowered.node_id_to_symbol_info,
+                lw->lowered.node_id_to_json_path);
+            store_mutated = true;
+        }
+    }
 
     if (store_mutated) {
         StoredWorkspaceMeta next_meta;
@@ -716,17 +749,29 @@ WorkspaceStatus TelosWorkspace::status() const {
     st.dirty_modules = dirty_modules_;
     st.proof_cache_entries = store_->count_proof_entries();
     st.obj_cache_entries = store_->count_obj_entries();
+    st.symbol_count = store_->list_symbols().size();
     st.graph_nodes = store_->graph_node_count();
     st.graph_edges = store_->graph_edge_count();
     st.store_backend = store_->backend_name();
     return st;
 }
 
-void TelosWorkspace::persist_verified_graph_and_symbols(const VerifiedWorkspace& verified) {
-    const auto& ws_sym_to_node = verified.symbol_id_to_node_id();
+std::vector<StoredSymbolRecord> TelosWorkspace::stored_symbols() const {
+    auto syms = store_->list_symbols();
+    std::sort(syms.begin(), syms.end(), [](const StoredSymbolRecord& a, const StoredSymbolRecord& b) {
+        if (a.module_name != b.module_name) return a.module_name < b.module_name;
+        return a.symbol_id < b.symbol_id;
+    });
+    return syms;
+}
 
-    for (const auto& vm : verified.ordered_modules()) {
-        const TelosModule& mod = vm.module();
+void TelosWorkspace::persist_graph_and_symbols(
+    const std::vector<TelosModule>& ordered_mods,
+    const insight::InsightGraph& graph,
+    const std::unordered_map<std::string, insight::NodeId>& ws_sym_to_node,
+    const std::unordered_map<insight::NodeId, WorkspaceSymbolInfo>& nid_to_sym,
+    const std::unordered_map<insight::NodeId, std::string>& nid_to_jp) {
+    for (const auto& mod : ordered_mods) {
         std::vector<StoredSymbolRecord> syms;
         syms.reserve(mod.functions.size() + mod.structs.size() + mod.enums.size() +
                      mod.globals.size() + mod.externs.size());
@@ -796,10 +841,6 @@ void TelosWorkspace::persist_verified_graph_and_symbols(const VerifiedWorkspace&
     }
 
     // Persist whole-workspace InsightGraph nodes & edges
-    const auto& graph = verified.graph();
-    const auto& nid_to_sym = verified.node_id_to_symbol_info();
-    const auto& nid_to_jp = verified.node_id_to_json_path();
-
     std::vector<StoredGraphNode> g_nodes;
     g_nodes.reserve(graph.node_count());
     for (const auto& [nid, node] : graph.nodes()) {
@@ -833,6 +874,20 @@ void TelosWorkspace::persist_verified_graph_and_symbols(const VerifiedWorkspace&
     }
 
     store_->replace_graph(g_nodes, g_edges);
+}
+
+void TelosWorkspace::persist_verified_graph_and_symbols(const VerifiedWorkspace& verified) {
+    std::vector<TelosModule> ordered_mods;
+    ordered_mods.reserve(verified.ordered_modules().size());
+    for (const auto& vm : verified.ordered_modules()) {
+        ordered_mods.push_back(vm.module());
+    }
+    persist_graph_and_symbols(
+        ordered_mods,
+        verified.graph(),
+        verified.symbol_id_to_node_id(),
+        verified.node_id_to_symbol_info(),
+        verified.node_id_to_json_path());
 }
 
 WorkspaceVerifyOutcome TelosWorkspace::verify(TelosVerifyOptions opts) {
@@ -873,6 +928,15 @@ WorkspacePatchOutcome TelosWorkspace::apply_and_verify_patch(const WorkspacePatc
                                                              bool dry_run) {
     WorkspacePatchOutcome out;
     out.dry_run = dry_run;
+
+    // 0. Sync any out-of-band on-disk edits before validating/applying patch
+    auto sync_res = sync(/*force_rebuild=*/false);
+    if (!sync_res.ok) {
+        out.ok = false;
+        out.committed = false;
+        out.diagnostics = std::move(sync_res.diagnostics);
+        return out;
+    }
 
     // 1. Validate patch module targets & safe relative paths before applying
     std::unordered_map<std::string, const TelosModule*> base_by_name;
@@ -1055,9 +1119,9 @@ WorkspacePatchOutcome TelosWorkspace::apply_and_verify_patch(const WorkspacePatc
     if (!removed_qual_syms.empty()) {
         if (auto base_graph = try_lower_workspace_for_slicing(modules_); base_graph.has_value()) {
             accumulate_workspace_slice(
-                base_graph->graph,
-                base_graph->symbol_id_to_node_id,
-                base_graph->node_id_to_symbol_info,
+                base_graph->lowered.graph,
+                base_graph->lowered.symbol_id_to_node_id,
+                base_graph->lowered.node_id_to_symbol_info,
                 removed_qual_syms,
                 out.blast_radius.forward_slice_nodes,
                 out.blast_radius.backward_slice_nodes,
@@ -1077,9 +1141,9 @@ WorkspacePatchOutcome TelosWorkspace::apply_and_verify_patch(const WorkspacePatc
         } else if (auto staged_graph = try_lower_workspace_for_slicing(staged);
                    staged_graph.has_value()) {
             accumulate_workspace_slice(
-                staged_graph->graph,
-                staged_graph->symbol_id_to_node_id,
-                staged_graph->node_id_to_symbol_info,
+                staged_graph->lowered.graph,
+                staged_graph->lowered.symbol_id_to_node_id,
+                staged_graph->lowered.node_id_to_symbol_info,
                 changed_qual_syms,
                 out.blast_radius.forward_slice_nodes,
                 out.blast_radius.backward_slice_nodes,
