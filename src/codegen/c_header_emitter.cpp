@@ -143,6 +143,16 @@ private:
                (t.elem ? mangle_type_injective(*t.elem) : std::string("void"));
     }
 
+    std::string c_mut_slice_typedef_name(const TelosType& t) const {
+        return "telos_mut_slice_" +
+               (t.elem ? mangle_type_injective(*t.elem) : std::string("void"));
+    }
+
+    std::string c_buf_typedef_name(const TelosType& t) const {
+        return "telos_buf_" +
+               (t.elem ? mangle_type_injective(*t.elem) : std::string("void"));
+    }
+
     std::string c_result_typedef_name(const TelosType& t) const {
         return "telos_result_" +
                (t.elem ? mangle_type_injective(*t.elem) : std::string("void")) + "_" +
@@ -155,6 +165,11 @@ private:
             return "const char* const*";
         }
         return "const " + c_type_name(inner, elaborated_agg) + "*";
+    }
+
+    std::string c_mut_ptr_to(const TelosType& elem, bool elaborated_agg) const {
+        const TelosType& inner = unwrap_own(elem);
+        return c_type_name(inner, elaborated_agg) + "*";
     }
 
     // When `elaborated_agg` is true (inside struct/union member declarations), prefix aggregate
@@ -192,19 +207,25 @@ private:
             case TypeKind::Ref:
                 return t.elem ? c_const_ptr_to(*t.elem, elaborated_agg) : std::string("const void*");
             case TypeKind::MutRef:
-                return t.elem ? (c_type_name(unwrap_own(*t.elem), elaborated_agg) + "*")
-                              : std::string("void*");
+                return t.elem ? c_mut_ptr_to(*t.elem, elaborated_agg) : std::string("void*");
+            case TypeKind::Box:
+                return t.elem ? c_mut_ptr_to(*t.elem, elaborated_agg) : std::string("void*");
             case TypeKind::Slice: {
                 const std::string sname = c_slice_typedef_name(t);
                 return elaborated_agg ? ("struct " + sname) : sname;
+            }
+            case TypeKind::MutSlice: {
+                const std::string sname = c_mut_slice_typedef_name(t);
+                return elaborated_agg ? ("struct " + sname) : sname;
+            }
+            case TypeKind::Buf: {
+                const std::string bname = c_buf_typedef_name(t);
+                return elaborated_agg ? ("struct " + bname) : bname;
             }
             case TypeKind::Result: {
                 const std::string rname = c_result_typedef_name(t);
                 return elaborated_agg ? ("struct " + rname) : rname;
             }
-            case TypeKind::MutSlice:
-            case TypeKind::Box:
-            case TypeKind::Buf:
             case TypeKind::Mutex:
             case TypeKind::Atomic:
             case TypeKind::ThreadHandle:
@@ -294,6 +315,57 @@ private:
         return false;
     }
 
+    void emit_pointer_pointee_deps(const TelosType& elem, uint32_t depth) {
+        const TelosType& unwrapped = unwrap_own(elem);
+        std::unordered_set<std::string> seen;
+        const bool cyclic = reaches_in_progress(unwrapped, seen);
+        if (cyclic && unwrapped.kind == TypeKind::Struct &&
+            !emitted_.contains("struct:" + unwrapped.name)) {
+            if (forward_declared_structs_.insert(unwrapped.name).second) {
+                defs_ << "typedef struct " << unwrapped.name << " " << unwrapped.name << ";\n";
+            }
+        } else if (cyclic && unwrapped.kind == TypeKind::Enum &&
+                   !emitted_.contains("enum:" + unwrapped.name)) {
+            if (forward_declared_enums_.insert(unwrapped.name).second) {
+                defs_ << "typedef struct " << unwrapped.name << " " << unwrapped.name << ";\n";
+            }
+        } else if (cyclic && unwrapped.kind == TypeKind::Result) {
+            const std::string rname = c_result_typedef_name(unwrapped);
+            if (!emitted_.contains("result:" + rname)) {
+                if (forward_declared_results_.insert(rname).second) {
+                    defs_ << "typedef struct " << rname << " " << rname << ";\n";
+                    deferred_types_.push_back(unwrapped);
+                }
+            }
+        } else if (cyclic && unwrapped.kind == TypeKind::Slice) {
+            const std::string inner_sname = c_slice_typedef_name(unwrapped);
+            if (!emitted_.contains("slice:" + inner_sname)) {
+                if (forward_declared_slices_.insert(inner_sname).second) {
+                    defs_ << "typedef struct " << inner_sname << " " << inner_sname << ";\n";
+                    deferred_types_.push_back(unwrapped);
+                }
+            }
+        } else if (cyclic && unwrapped.kind == TypeKind::MutSlice) {
+            const std::string inner_msname = c_mut_slice_typedef_name(unwrapped);
+            if (!emitted_.contains("mut_slice:" + inner_msname)) {
+                if (forward_declared_mut_slices_.insert(inner_msname).second) {
+                    defs_ << "typedef struct " << inner_msname << " " << inner_msname << ";\n";
+                    deferred_types_.push_back(unwrapped);
+                }
+            }
+        } else if (cyclic && unwrapped.kind == TypeKind::Buf) {
+            const std::string inner_bname = c_buf_typedef_name(unwrapped);
+            if (!emitted_.contains("buf:" + inner_bname)) {
+                if (forward_declared_bufs_.insert(inner_bname).second) {
+                    defs_ << "typedef struct " << inner_bname << " " << inner_bname << ";\n";
+                    deferred_types_.push_back(unwrapped);
+                }
+            }
+        } else {
+            emit_type_deps(elem, depth + 1);
+        }
+    }
+
     void emit_type_deps(const TelosType& t, uint32_t depth = 0) {
         if (depth > kMaxTypeDepth) {
             return;
@@ -309,9 +381,6 @@ private:
             case TypeKind::F32:
             case TypeKind::F64:
             case TypeKind::StrZ:
-            case TypeKind::MutSlice:
-            case TypeKind::Box:
-            case TypeKind::Buf:
             case TypeKind::Mutex:
             case TypeKind::Atomic:
             case TypeKind::ThreadHandle:
@@ -334,47 +403,16 @@ private:
             case TypeKind::MutRef:
                 if (t.elem) emit_type_deps(*t.elem, depth + 1);
                 break;
+            case TypeKind::Box:
+                if (t.elem) emit_pointer_pointee_deps(*t.elem, depth);
+                break;
             case TypeKind::Slice:
                 if (t.elem) {
                     const std::string sname = c_slice_typedef_name(t);
                     if (emitted_.contains("slice:" + sname)) {
                         break;
                     }
-                    const TelosType& unwrapped = unwrap_own(*t.elem);
-                    std::unordered_set<std::string> seen;
-                    const bool cyclic = reaches_in_progress(unwrapped, seen);
-                    if (cyclic && unwrapped.kind == TypeKind::Struct &&
-                        !emitted_.contains("struct:" + unwrapped.name)) {
-                        if (forward_declared_structs_.insert(unwrapped.name).second) {
-                            defs_ << "typedef struct " << unwrapped.name << " " << unwrapped.name
-                                  << ";\n";
-                        }
-                    } else if (cyclic && unwrapped.kind == TypeKind::Enum &&
-                               !emitted_.contains("enum:" + unwrapped.name)) {
-                        if (forward_declared_enums_.insert(unwrapped.name).second) {
-                            defs_ << "typedef struct " << unwrapped.name << " " << unwrapped.name
-                                  << ";\n";
-                        }
-                    } else if (cyclic && unwrapped.kind == TypeKind::Result) {
-                        const std::string rname = c_result_typedef_name(unwrapped);
-                        if (!emitted_.contains("result:" + rname)) {
-                            if (forward_declared_results_.insert(rname).second) {
-                                defs_ << "typedef struct " << rname << " " << rname << ";\n";
-                                deferred_types_.push_back(unwrapped);
-                            }
-                        }
-                    } else if (cyclic && unwrapped.kind == TypeKind::Slice) {
-                        const std::string inner_sname = c_slice_typedef_name(unwrapped);
-                        if (!emitted_.contains("slice:" + inner_sname)) {
-                            if (forward_declared_slices_.insert(inner_sname).second) {
-                                defs_ << "typedef struct " << inner_sname << " " << inner_sname
-                                      << ";\n";
-                                deferred_types_.push_back(unwrapped);
-                            }
-                        }
-                    } else {
-                        emit_type_deps(*t.elem, depth + 1);
-                    }
+                    emit_pointer_pointee_deps(*t.elem, depth);
                     if (emitted_.insert("slice:" + sname).second) {
                         const std::string ptr_ty = c_const_ptr_to(*t.elem, /*elaborated_agg=*/true);
                         if (forward_declared_slices_.contains(sname)) {
@@ -383,6 +421,44 @@ private:
                         } else {
                             defs_ << "typedef struct " << sname << " { " << ptr_ty
                                   << " data; int64_t len; } " << sname << ";\n";
+                        }
+                    }
+                }
+                break;
+            case TypeKind::MutSlice:
+                if (t.elem) {
+                    const std::string sname = c_mut_slice_typedef_name(t);
+                    if (emitted_.contains("mut_slice:" + sname)) {
+                        break;
+                    }
+                    emit_pointer_pointee_deps(*t.elem, depth);
+                    if (emitted_.insert("mut_slice:" + sname).second) {
+                        const std::string ptr_ty = c_mut_ptr_to(*t.elem, /*elaborated_agg=*/true);
+                        if (forward_declared_mut_slices_.contains(sname)) {
+                            defs_ << "struct " << sname << " { " << ptr_ty
+                                  << " data; int64_t len; };\n";
+                        } else {
+                            defs_ << "typedef struct " << sname << " { " << ptr_ty
+                                  << " data; int64_t len; } " << sname << ";\n";
+                        }
+                    }
+                }
+                break;
+            case TypeKind::Buf:
+                if (t.elem) {
+                    const std::string bname = c_buf_typedef_name(t);
+                    if (emitted_.contains("buf:" + bname)) {
+                        break;
+                    }
+                    emit_pointer_pointee_deps(*t.elem, depth);
+                    if (emitted_.insert("buf:" + bname).second) {
+                        const std::string ptr_ty = c_mut_ptr_to(*t.elem, /*elaborated_agg=*/true);
+                        if (forward_declared_bufs_.contains(bname)) {
+                            defs_ << "struct " << bname << " { " << ptr_ty
+                                  << " data; int64_t len; };\n";
+                        } else {
+                            defs_ << "typedef struct " << bname << " { " << ptr_ty
+                                  << " data; int64_t len; } " << bname << ";\n";
                         }
                     }
                 }
@@ -537,6 +613,8 @@ private:
     std::unordered_set<std::string> forward_declared_enums_;
     std::unordered_set<std::string> forward_declared_results_;
     std::unordered_set<std::string> forward_declared_slices_;
+    std::unordered_set<std::string> forward_declared_mut_slices_;
+    std::unordered_set<std::string> forward_declared_bufs_;
     std::vector<TelosType> deferred_types_;
     std::ostringstream defs_;
 };

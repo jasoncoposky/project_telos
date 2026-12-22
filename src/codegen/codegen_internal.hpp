@@ -18,13 +18,15 @@ inline const TelosType& unwrap_own(const TelosType& t) noexcept {
 inline bool is_aggregate_telos_type(const TelosType& t) noexcept {
     const TypeKind k = unwrap_own(t).kind;
     return k == TypeKind::Struct || k == TypeKind::Enum ||
-           k == TypeKind::Result || k == TypeKind::Slice;
+           k == TypeKind::Result || k == TypeKind::Slice ||
+           k == TypeKind::MutSlice || k == TypeKind::Buf;
 }
 
 // Strictly injective, prefix-free type mangling yielding valid C/C++ identifiers.
-// - Primitives: lowercase tokens (`void`, `bool`, `i32`, `i64`, `u8`, `str_z`)
+// - Primitives: lowercase tokens (`void`, `bool`, `i32`, `i64`, `u8`, `u32`, `u64`, `f32`, `f64`, `str_z`)
 // - User types: uppercase tag + decimal length + `_` + exact name (`S<n>_<name>`, `E<n>_<name>`, `H<n>_<name>`)
-// - Compound constructors: uppercase prefix tag + `_` + mangled children (`L_`, `R_`, `O_`, `K_`, `M_`)
+// - Compound constructors: uppercase prefix tag + `_` + mangled children
+//   (`L_`, `MS_`, `B_`, `F_`, `X_`, `A_`, `T_`, `R_`, `O_`, `K_`, `M_`)
 // Because every production has a distinct prefix and self-delimits its exact span,
 // no two distinct TelosType trees can ever collide.
 inline std::string mangle_type_injective(const TelosType& t, uint32_t depth = 0) {
@@ -61,17 +63,17 @@ inline std::string mangle_type_injective(const TelosType& t, uint32_t depth = 0)
         case TypeKind::Slice:
             return "L_" + (t.elem ? mangle_type_injective(*t.elem, depth + 1) : std::string("void"));
         case TypeKind::MutSlice:
-            return "ML_" + (t.elem ? mangle_type_injective(*t.elem, depth + 1) : std::string("void"));
+            return "MS_" + (t.elem ? mangle_type_injective(*t.elem, depth + 1) : std::string("void"));
         case TypeKind::Box:
-            return "BX_" + (t.elem ? mangle_type_injective(*t.elem, depth + 1) : std::string("void"));
+            return "B_" + (t.elem ? mangle_type_injective(*t.elem, depth + 1) : std::string("void"));
         case TypeKind::Buf:
-            return "BF_" + (t.elem ? mangle_type_injective(*t.elem, depth + 1) : std::string("void"));
+            return "F_" + (t.elem ? mangle_type_injective(*t.elem, depth + 1) : std::string("void"));
         case TypeKind::Mutex:
-            return "MX_" + (t.elem ? mangle_type_injective(*t.elem, depth + 1) : std::string("void"));
+            return "X_" + (t.elem ? mangle_type_injective(*t.elem, depth + 1) : std::string("void"));
         case TypeKind::Atomic:
-            return "AT_" + (t.elem ? mangle_type_injective(*t.elem, depth + 1) : std::string("void"));
+            return "A_" + (t.elem ? mangle_type_injective(*t.elem, depth + 1) : std::string("void"));
         case TypeKind::ThreadHandle:
-            return "TH_" + (t.elem ? mangle_type_injective(*t.elem, depth + 1) : std::string("void"));
+            return "T_" + (t.elem ? mangle_type_injective(*t.elem, depth + 1) : std::string("void"));
         case TypeKind::Result:
             return "R_" +
                    (t.elem ? mangle_type_injective(*t.elem, depth + 1) : std::string("void")) + "_" +
