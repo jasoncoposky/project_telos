@@ -63,6 +63,7 @@ add_library(telos_verify STATIC
     src/verify/test_engine.cpp
     src/verify/verifier.cpp
     src/verify/synth_profile.cpp
+    src/verify/mutator.cpp
 )
 target_include_directories(telos_verify SYSTEM PUBLIC
     "${INSIGHT_DIR}/include"
@@ -129,6 +130,11 @@ add_executable(test_telos_tests tests/test_telos_tests.cpp)
 target_link_libraries(test_telos_tests PRIVATE telos_llvm)
 target_compile_options(test_telos_tests PRIVATE -Wall -Wextra)
 add_test(NAME test_telos_tests COMMAND test_telos_tests)
+
+add_executable(test_telos_mutation tests/test_telos_mutation.cpp)
+target_link_libraries(test_telos_mutation PRIVATE telos_llvm)
+target_compile_options(test_telos_mutation PRIVATE -Wall -Wextra)
+add_test(NAME test_telos_mutation COMMAND test_telos_mutation)
 
 add_executable(telos
     src/cli/main.cpp

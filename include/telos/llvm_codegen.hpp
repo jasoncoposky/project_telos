@@ -1,5 +1,6 @@
 #pragma once
 
+#include "telos/mutator.hpp"
 #include "telos/test_engine.hpp"
 #include "telos/verifier.hpp"
 
@@ -95,6 +96,11 @@ public:
         const VerifiedTelosModule& verified,
         std::string_view fn_filter = {},
         const CodegenOptions& opts = {});
+
+    [[nodiscard]] static MutationAuditReport audit_mutations_jit(
+        const VerifiedTelosModule& verified,
+        const MutationAuditOptions& opts = {},
+        const CodegenOptions& cg_opts = {});
 };
 
 }  // namespace telos

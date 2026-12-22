@@ -3106,4 +3106,145 @@ TestSynthesisResult TelosLlvmBackend::synthesize_tests_jit(const VerifiedTelosMo
     return res;
 }
 
+MutationAuditReport TelosLlvmBackend::audit_mutations_jit(const VerifiedTelosModule& verified,
+                                                          const MutationAuditOptions& opts,
+                                                          const CodegenOptions& cg_opts) {
+    StaticMutationStageResult stage_a = TelosMutator::analyze_static(verified.module(), opts);
+    MutationAuditReport report = std::move(stage_a.partial_report);
+
+    std::vector<ThunkSpec> orig_thunks;
+    std::vector<size_t> orig_thunk_rec_indices;
+    bool jit_infra_error = false;
+
+    for (const auto& candidate : stage_a.contract_survivors) {
+        if (!candidate.verified_mutant.has_value()) {
+            continue;
+        }
+        const VerifiedTelosModule& mutant_verified = *candidate.verified_mutant;
+
+        bool has_target_tests = false;
+        for (const auto& t : mutant_verified.module().tests) {
+            if (t.target_fn_id == candidate.function_id) {
+                has_target_tests = true;
+                break;
+            }
+        }
+
+        if (has_target_tests) {
+            const TestSuiteRunResult run = run_tests_jit(mutant_verified, cg_opts);
+            if (!run.ok && run.results.empty() && !run.error.empty()) {
+                jit_infra_error = true;
+                dendron::synth::RepairDiagnostic diag;
+                diag.stage = dendron::synth::SynthStage::FormalProof;
+                diag.error_code = dendron::ErrorCode::DomainValidationFailed;
+                diag.code = "JitExecutionError";
+                diag.json_path = candidate.json_path;
+                diag.message = "Failed to execute JIT tests on mutant '" + candidate.mutant_id +
+                               "': " + run.error;
+                diag.expected = "successful JIT mutant test execution";
+                diag.actual = run.error;
+                report.diagnostics.push_back(std::move(diag));
+            } else {
+                std::string killing_test_id;
+                for (const auto& tc : run.results) {
+                    if (tc.target_fn_id == candidate.function_id && !tc.passed) {
+                        killing_test_id = tc.test_id;
+                        break;
+                    }
+                }
+                if (!killing_test_id.empty()) {
+                    ++report.killed_by_test;
+                    ContractWeaknessRecord cw;
+                    cw.mutant_id = candidate.mutant_id;
+                    cw.function_id = candidate.function_id;
+                    cw.json_path = candidate.json_path;
+                    cw.operator_name = candidate.operator_name;
+                    cw.original_sexpr = candidate.original_sexpr;
+                    cw.mutated_sexpr = candidate.mutated_sexpr;
+                    cw.killed_by_test_id = std::move(killing_test_id);
+                    report.contract_weaknesses.push_back(std::move(cw));
+                    continue;
+                }
+            }
+        }
+
+        // Survived both Z3 contracts and test suite -> SpecAmbiguity!
+        ++report.survived_ambiguities;
+        SpecAmbiguityRecord rec;
+        rec.mutant_id = candidate.mutant_id;
+        rec.function_id = candidate.function_id;
+        rec.json_path = candidate.json_path;
+        rec.operator_name = candidate.operator_name;
+        rec.original_sexpr = candidate.original_sexpr;
+        rec.mutated_sexpr = candidate.mutated_sexpr;
+        rec.distinguishing_args_json = candidate.distinguishing_args_json;
+
+        const size_t rec_idx = report.spec_ambiguities.size();
+        if (!candidate.distinguishing_args.empty()) {
+            std::vector<ThunkSpec> mut_thunk;
+            mut_thunk.push_back(ThunkSpec{
+                "__telos_mut_witness_0",
+                candidate.function_id,
+                candidate.distinguishing_args,
+            });
+            const ThunkBatchResult mut_batch =
+                execute_thunks_jit(mutant_verified, mut_thunk, cg_opts);
+            if (mut_batch.ok && !mut_batch.values.empty()) {
+                rec.mutant_output = format_concrete_value(mut_batch.values[0]);
+            }
+
+            orig_thunks.push_back(ThunkSpec{
+                "__telos_mut_orig_witness_" + std::to_string(orig_thunks.size()),
+                candidate.function_id,
+                candidate.distinguishing_args,
+            });
+            orig_thunk_rec_indices.push_back(rec_idx);
+        }
+
+        report.spec_ambiguities.push_back(std::move(rec));
+    }
+
+    if (!orig_thunks.empty()) {
+        const ThunkBatchResult orig_batch = execute_thunks_jit(verified, orig_thunks, cg_opts);
+        if (orig_batch.ok && orig_batch.values.size() == orig_thunk_rec_indices.size()) {
+            for (size_t i = 0; i < orig_thunk_rec_indices.size(); ++i) {
+                report.spec_ambiguities[orig_thunk_rec_indices[i]].orig_output =
+                    format_concrete_value(orig_batch.values[i]);
+            }
+        }
+    }
+
+    for (const auto& rec : report.spec_ambiguities) {
+        dendron::synth::RepairDiagnostic diag;
+        diag.stage = dendron::synth::SynthStage::FormalProof;
+        diag.error_code = dendron::ErrorCode::DomainValidationFailed;
+        diag.code = "SpecAmbiguity";
+        diag.json_path = rec.json_path;
+        diag.message = "Mutant '" + rec.mutant_id + "' (" + rec.operator_name + ": " +
+                       rec.original_sexpr + " -> " + rec.mutated_sexpr +
+                       ") survived both Z3 contracts and test suite for function '" +
+                       rec.function_id + "'";
+        if (!rec.distinguishing_args_json.empty()) {
+            diag.message += " on input " + rec.distinguishing_args_json;
+            if (!rec.orig_output.empty() || !rec.mutant_output.empty()) {
+                diag.message +=
+                    " (orig=" + rec.orig_output + ", mutant=" + rec.mutant_output + ")";
+            }
+        }
+        diag.expected = "contract or test kills mutant";
+        diag.actual = rec.mutated_sexpr;
+        diag.witness_json = rec.distinguishing_args_json;
+        report.diagnostics.push_back(std::move(diag));
+    }
+
+    const size_t non_equiv = report.total_mutants - report.equivalent_mutants;
+    report.mutation_score_pct =
+        (non_equiv == 0)
+            ? 100.0
+            : (100.0 * static_cast<double>(report.killed_by_contract + report.killed_by_test) /
+               static_cast<double>(non_equiv));
+    report.ok = !jit_infra_error && !(opts.fail_on_ambiguity && report.survived_ambiguities > 0);
+    return report;
+}
+
 }  // namespace telos
