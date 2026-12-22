@@ -10,8 +10,10 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <map>
 #include <optional>
 #include <queue>
+#include <set>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -26,6 +28,100 @@ namespace telos {
 namespace {
 
 using VarNameResolver = std::function<std::string(std::string_view)>;
+using VarTypeResolver = std::function<std::optional<TelosType>(std::string_view)>;
+using StructLookupMap = std::unordered_map<std::string, const StructDecl*>;
+
+constexpr bool is_unsigned_scalar(TypeKind k) noexcept {
+    return k == TypeKind::U8 || k == TypeKind::U32 || k == TypeKind::U64;
+}
+
+constexpr bool is_float_scalar(TypeKind k) noexcept {
+    return k == TypeKind::F32 || k == TypeKind::F64;
+}
+
+std::optional<TelosType> infer_smt_expr_type(const Expr& expr,
+                                             const VarTypeResolver& type_resolver,
+                                             const StructLookupMap* structs,
+                                             uint32_t depth = 0) {
+    if (depth > kMaxIrDepth) {
+        return std::nullopt;
+    }
+    return std::visit(
+        [&](const auto& node) -> std::optional<TelosType> {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, Expr::LitBool>) {
+                return TelosType{TypeKind::Bool};
+            } else if constexpr (std::is_same_v<T, Expr::LitI32>) {
+                return TelosType{TypeKind::I32};
+            } else if constexpr (std::is_same_v<T, Expr::LitI64>) {
+                return TelosType{TypeKind::I64};
+            } else if constexpr (std::is_same_v<T, Expr::LitU32>) {
+                return TelosType{TypeKind::U32};
+            } else if constexpr (std::is_same_v<T, Expr::LitU64>) {
+                return TelosType{TypeKind::U64};
+            } else if constexpr (std::is_same_v<T, Expr::LitF32>) {
+                return TelosType{TypeKind::F32};
+            } else if constexpr (std::is_same_v<T, Expr::LitF64>) {
+                return TelosType{TypeKind::F64};
+            } else if constexpr (std::is_same_v<T, Expr::LitStrZ>) {
+                return TelosType{TypeKind::StrZ};
+            } else if constexpr (std::is_same_v<T, Expr::Var>) {
+                return type_resolver ? type_resolver(node.name) : std::nullopt;
+            } else if constexpr (std::is_same_v<T, Expr::Unary>) {
+                if (!node.operand) return std::nullopt;
+                if (node.op == UnaryOp::Not) return TelosType{TypeKind::Bool};
+                return infer_smt_expr_type(*node.operand, type_resolver, structs, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::Binary>) {
+                if (node.op == BinaryOp::Eq || node.op == BinaryOp::Neq ||
+                    node.op == BinaryOp::Lt || node.op == BinaryOp::Lte ||
+                    node.op == BinaryOp::Gt || node.op == BinaryOp::Gte ||
+                    node.op == BinaryOp::And || node.op == BinaryOp::Or) {
+                    return TelosType{TypeKind::Bool};
+                }
+                if (node.lhs) {
+                    return infer_smt_expr_type(*node.lhs, type_resolver, structs, depth + 1);
+                }
+                return std::nullopt;
+            } else if constexpr (std::is_same_v<T, Expr::Cast>) {
+                return node.target_type;
+            } else if constexpr (std::is_same_v<T, Expr::SliceLen> ||
+                                 std::is_same_v<T, Expr::BufLen>) {
+                return TelosType{TypeKind::I64};
+            } else if constexpr (std::is_same_v<T, Expr::Deref>) {
+                if (!node.operand) return std::nullopt;
+                auto inner = infer_smt_expr_type(*node.operand, type_resolver, structs, depth + 1);
+                if (inner.has_value() && inner->elem != nullptr &&
+                    (inner->kind == TypeKind::Ref || inner->kind == TypeKind::MutRef ||
+                     inner->kind == TypeKind::Box)) {
+                    return *inner->elem;
+                }
+                return std::nullopt;
+            } else if constexpr (std::is_same_v<T, Expr::FieldGet>) {
+                if (!node.base || structs == nullptr) return std::nullopt;
+                auto bty = infer_smt_expr_type(*node.base, type_resolver, structs, depth + 1);
+                if (!bty.has_value()) return std::nullopt;
+                const TelosType* u = &(*bty);
+                while ((u->kind == TypeKind::Own || u->kind == TypeKind::Box ||
+                        u->kind == TypeKind::Ref || u->kind == TypeKind::MutRef) &&
+                       u->elem != nullptr) {
+                    u = u->elem.get();
+                }
+                if (u->kind == TypeKind::Struct) {
+                    if (auto sit = structs->find(u->name); sit != structs->end()) {
+                        for (const auto& f : sit->second->fields) {
+                            if (f.name == node.field_name) {
+                                return f.type;
+                            }
+                        }
+                    }
+                }
+                return std::nullopt;
+            } else {
+                return std::nullopt;
+            }
+        },
+        expr.node);
+}
 
 std::string sanitize_smt_ident(std::string_view name) {
     if (name.empty() || name == "true" || name == "false" || name == "nullptr" || name == "NULL") {
@@ -51,7 +147,9 @@ std::string sanitize_smt_ident(std::string_view name) {
 std::string format_smt_expr_impl(const Expr& expr,
                                  size_t& opaque_counter,
                                  uint32_t depth,
-                                 const VarNameResolver& var_resolver) {
+                                 const VarNameResolver& var_resolver,
+                                 const VarTypeResolver& type_resolver = {},
+                                 const StructLookupMap* structs = nullptr) {
     if (depth > kMaxIrDepth) {
         return "__depth_" + std::to_string(opaque_counter++);
     }
@@ -79,7 +177,13 @@ std::string format_smt_expr_impl(const Expr& expr,
             } else if constexpr (std::is_same_v<T, Expr::LitU32>) {
                 return std::to_string(node.value);
             } else if constexpr (std::is_same_v<T, Expr::LitU64>) {
+                if (node.value > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                    return "__u64_" + std::to_string(opaque_counter++);
+                }
                 return std::to_string(node.value);
+            } else if constexpr (std::is_same_v<T, Expr::LitF32> ||
+                                 std::is_same_v<T, Expr::LitF64>) {
+                return "__fp_" + std::to_string(opaque_counter++);
             } else if constexpr (std::is_same_v<T, Expr::LitStrZ>) {
                 return "__str_" + std::to_string(opaque_counter++);
             } else if constexpr (std::is_same_v<T, Expr::Var>) {
@@ -88,8 +192,15 @@ std::string format_smt_expr_impl(const Expr& expr,
                 if (!node.operand) {
                     return "0";
                 }
-                const std::string sub =
-                    format_smt_expr_impl(*node.operand, opaque_counter, depth + 1, var_resolver);
+                if (node.op == UnaryOp::Neg) {
+                    const auto op_ty =
+                        infer_smt_expr_type(*node.operand, type_resolver, structs, depth + 1);
+                    if (op_ty.has_value() && is_float_scalar(op_ty->kind)) {
+                        return "__fp_neg_" + std::to_string(opaque_counter++);
+                    }
+                }
+                const std::string sub = format_smt_expr_impl(
+                    *node.operand, opaque_counter, depth + 1, var_resolver, type_resolver, structs);
                 switch (node.op) {
                     case UnaryOp::Neg:
                         return "(- " + sub + ")";
@@ -103,10 +214,26 @@ std::string format_smt_expr_impl(const Expr& expr,
                 if (!node.lhs || !node.rhs) {
                     return "0";
                 }
-                const std::string lhs =
-                    format_smt_expr_impl(*node.lhs, opaque_counter, depth + 1, var_resolver);
-                const std::string rhs =
-                    format_smt_expr_impl(*node.rhs, opaque_counter, depth + 1, var_resolver);
+                // Guard Z3 unbounded-Int SMTPathVerifier against IEEE-754 float semantics (NaN != NaN)
+                // and unsigned modular wrapping arithmetic/comparisons (e.g. u + 1u == 0u, u == UINT64_MAX).
+                if (node.op != BinaryOp::And && node.op != BinaryOp::Or) {
+                    const auto lhs_ty =
+                        infer_smt_expr_type(*node.lhs, type_resolver, structs, depth + 1);
+                    const auto rhs_ty =
+                        infer_smt_expr_type(*node.rhs, type_resolver, structs, depth + 1);
+                    if ((lhs_ty.has_value() && is_float_scalar(lhs_ty->kind)) ||
+                        (rhs_ty.has_value() && is_float_scalar(rhs_ty->kind))) {
+                        return "__fp_bin_" + std::to_string(opaque_counter++);
+                    }
+                    if ((lhs_ty.has_value() && is_unsigned_scalar(lhs_ty->kind)) ||
+                        (rhs_ty.has_value() && is_unsigned_scalar(rhs_ty->kind))) {
+                        return "__uint_bin_" + std::to_string(opaque_counter++);
+                    }
+                }
+                const std::string lhs = format_smt_expr_impl(
+                    *node.lhs, opaque_counter, depth + 1, var_resolver, type_resolver, structs);
+                const std::string rhs = format_smt_expr_impl(
+                    *node.rhs, opaque_counter, depth + 1, var_resolver, type_resolver, structs);
                 std::string_view op_str;
                 switch (node.op) {
                     case BinaryOp::Add: op_str = "+"; break;
@@ -175,8 +302,10 @@ std::string format_smt_expr_impl(const Expr& expr,
 
 std::string format_smt_condition_scoped(const Expr& expr,
                                         const VarNameResolver& var_resolver,
-                                        size_t& opaque_counter) {
-    return format_smt_expr_impl(expr, opaque_counter, 0, var_resolver);
+                                        size_t& opaque_counter,
+                                        const VarTypeResolver& type_resolver = {},
+                                        const StructLookupMap* structs = nullptr) {
+    return format_smt_expr_impl(expr, opaque_counter, 0, var_resolver, type_resolver, structs);
 }
 
 std::string format_effects_attr(uint32_t effects) {
@@ -196,16 +325,129 @@ std::string format_effects_attr(uint32_t effects) {
 
 class GraphLowerer {
 public:
-    explicit GraphLowerer(const TelosModule& mod) : mod_(mod) {}
+    explicit GraphLowerer(const TelosModule& mod) : mod_(mod) {
+        structs_.reserve(mod_.structs.size());
+        for (const auto& s : mod_.structs) {
+            structs_.emplace(s.name, &s);
+        }
+    }
 
     LoweredGraph run() {
         pass1_create_symbols();
         pass2_lower_bodies();
-        pass3_close_lock_aliases();
         return std::move(out_);
     }
 
 private:
+    static constexpr size_t kMaxSpecializationsPerFn = 64;
+
+    struct SpecResult {
+        insight::NodeId sym = 0;
+        insight::NodeId entry = 0;
+        insight::NodeId exit = 0;
+    };
+
+    static bool is_mutex_value_type(const TelosType& t) {
+        const TelosType* u = &t;
+        uint32_t hops = 0;
+        while ((u->kind == TypeKind::Own || u->kind == TypeKind::Box) &&
+               u->elem != nullptr && hops < kMaxTypeDepth) {
+            u = u->elem.get();
+            ++hops;
+        }
+        return u->kind == TypeKind::Mutex;
+    }
+
+    static bool is_ref_mutex_type(const TelosType& t) {
+        return t.kind == TypeKind::Ref && t.elem != nullptr && is_mutex_value_type(*t.elem);
+    }
+
+    bool struct_contains_mutex(const std::string& struct_name, uint32_t depth = 0) const {
+        if (depth > kMaxTypeDepth) {
+            return false;
+        }
+        auto it = structs_.find(struct_name);
+        if (it == structs_.end()) {
+            return false;
+        }
+        for (const auto& f : it->second->fields) {
+            if (is_mutex_value_type(f.type)) {
+                return true;
+            }
+            const TelosType* u = &f.type;
+            uint32_t hops = 0;
+            while ((u->kind == TypeKind::Own || u->kind == TypeKind::Box) &&
+                   u->elem != nullptr && hops < kMaxTypeDepth) {
+                u = u->elem.get();
+                ++hops;
+            }
+            if (u->kind == TypeKind::Struct && struct_contains_mutex(u->name, depth + 1)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool is_lock_carrying_ref_param(const TelosType& t) const {
+        if (is_ref_mutex_type(t)) {
+            return true;
+        }
+        if (t.kind == TypeKind::Ref && t.elem != nullptr) {
+            const TelosType* u = t.elem.get();
+            uint32_t hops = 0;
+            while ((u->kind == TypeKind::Own || u->kind == TypeKind::Box) &&
+                   u->elem != nullptr && hops < kMaxTypeDepth) {
+                u = u->elem.get();
+                ++hops;
+            }
+            if (u->kind == TypeKind::Struct && struct_contains_mutex(u->name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    insight::NodeId resolve_canonical_lock_root(insight::NodeId nid) const {
+        insight::NodeId curr = nid;
+        for (uint32_t hops = 0; hops < kMaxTypeDepth; ++hops) {
+            auto it = canonical_lock_target_.find(curr);
+            if (it == canonical_lock_target_.end() || it->second == 0 || it->second == curr) {
+                break;
+            }
+            curr = it->second;
+        }
+        return curr;
+    }
+
+    insight::NodeId get_or_create_struct_field_node(insight::NodeId base_node,
+                                                     const std::string& field_name,
+                                                     const TelosType& field_type,
+                                                     const std::string& stmt_path) {
+        const insight::NodeId root = resolve_canonical_lock_root(base_node);
+        const std::pair<insight::NodeId, std::string> key{root, field_name};
+        if (auto it = struct_field_nodes_.find(key); it != struct_field_nodes_.end()) {
+            return it->second;
+        }
+        const insight::Node* root_node = out_.graph.get_node(root);
+        const std::string base_label =
+            (root_node != nullptr && !root_node->name.empty())
+                ? root_node->name
+                : ("struct_" + std::to_string(root));
+        const std::string full_name = base_label + "." + field_name;
+        const insight::NodeId fid = out_.graph.add_data(insight::DataKind::Variable, full_name);
+        out_.graph.set_node_property(fid, "var_name", full_name);
+        out_.graph.set_node_property(fid, "has_init", "true");
+        if (is_mutex_value_type(field_type)) {
+            out_.graph.set_node_property(fid, "type", "pthread_mutex_t");
+            concrete_mutex_nodes_.insert(fid);
+        } else {
+            out_.graph.set_node_property(fid, "type", std::string(type_to_string(field_type)));
+        }
+        var_node_types_[fid] = field_type;
+        struct_field_nodes_.emplace(key, fid);
+        out_.node_id_to_json_path[fid] = stmt_path;
+        return fid;
+    }
     using ScopeMap = std::unordered_map<std::string, insight::NodeId>;
     using ScopeStack = std::vector<ScopeMap>;
 
@@ -505,7 +747,7 @@ private:
             out_.graph.set_node_property(gid, "var_name", g.name);
             out_.graph.set_node_property(gid, "has_init", "true");
             out_.graph.set_node_property(gid, "telos.global_id", g.id);
-            if (g.type.kind == TypeKind::Mutex) {
+            if (is_mutex_value_type(g.type)) {
                 out_.graph.set_node_property(gid, "type", "pthread_mutex_t");
                 concrete_mutex_nodes_.insert(gid);
             } else if (g.type.kind == TypeKind::Atomic) {
@@ -514,6 +756,7 @@ private:
                 out_.graph.set_node_property(gid, "type", std::string(type_to_string(g.type)));
             }
             global_var_nodes_[g.name] = gid;
+            var_node_types_[gid] = g.type;
             out_.symbol_id_to_node_id[g.id] = gid;
             out_.node_id_to_json_path[gid] = g_path;
             var_ssa_version_[gid] = 0;
@@ -573,6 +816,7 @@ private:
             callee_taint_role_[fn.id] = fn.taint_role;
             callee_typestate_op_[fn.id] = fn.typestate_op;
             callee_name_[fn.id] = fn.name;
+            fn_idx_by_id_[fn.id] = i;
 
             out_.symbol_id_to_node_id[fn.id] = sym;
             out_.node_id_to_json_path[sym] = fn_path;
@@ -601,22 +845,18 @@ private:
                 out_.graph.set_node_property(param_node, "var_name", p.name);
                 out_.graph.set_node_property(param_node, "is_parameter", "true");
                 out_.graph.set_node_property(param_node, "param_index", std::to_string(p_idx));
-                if (p.type.kind == TypeKind::Mutex) {
+                if (is_mutex_value_type(p.type) || is_ref_mutex_type(p.type)) {
+                    // Register mutex params AND root ref<mutex<T>> params as concrete mutex nodes so
+                    // standalone/exported root functions like `export fn foo(m: ref<mutex<i64>>)`
+                    // specialize downstream callees with `foo::m` and detect interprocedural DoubleLock!
                     out_.graph.set_node_property(param_node, "type", "pthread_mutex_t");
                     concrete_mutex_nodes_.insert(param_node);
-                } else if (p.type.kind == TypeKind::Ref && p.type.elem &&
-                           p.type.elem->kind == TypeKind::Mutex) {
-                    // Default to pthread_mutex_t so standalone functions with ref<mutex<T>> still
-                    // detect intra-function double-lock; pass3_close_lock_aliases switches to
-                    // "ref_handle" whenever bound to a caller's concrete mutex via POINTS_TO!
-                    out_.graph.set_node_property(param_node, "type", "pthread_mutex_t");
-                    ref_mutex_param_nodes_.insert(param_node);
-                    fn_ref_mutex_params_[fn.id].emplace_back(p_idx, param_node);
                 } else if (p.type.kind == TypeKind::Atomic) {
                     out_.graph.set_node_property(param_node, "type", "std::atomic");
                 } else {
                     out_.graph.set_node_property(param_node, "type", std::string(type_to_string(p.type)));
                 }
+                var_node_types_[param_node] = p.type;
 
                 out_.graph.add_edge(sym, param_node, insight::EdgeKind::CONTAINS);
                 out_.graph.add_edge(fn_entry, param_node, insight::EdgeKind::DEFINES);
@@ -733,6 +973,47 @@ private:
                     }
                     LoweredExpr sub =
                         lower_expr_anf(*node.base, pred_bb, fn_sym, stmt_path, scopes, depth + 1);
+                    if (sub.value_node != 0) {
+                        if (auto vit = var_node_types_.find(sub.value_node);
+                            vit != var_node_types_.end()) {
+                            const TelosType* u = &vit->second;
+                            uint32_t hops = 0;
+                            while ((u->kind == TypeKind::Own || u->kind == TypeKind::Box ||
+                                    u->kind == TypeKind::Ref || u->kind == TypeKind::MutRef) &&
+                                   u->elem != nullptr && hops < kMaxTypeDepth) {
+                                u = u->elem.get();
+                                ++hops;
+                            }
+                            if (u->kind == TypeKind::Struct) {
+                                if (auto sit = structs_.find(u->name); sit != structs_.end()) {
+                                    for (const auto& f : sit->second->fields) {
+                                        if (f.name == node.field_name) {
+                                            const TelosType* fu = &f.type;
+                                            uint32_t f_hops = 0;
+                                            while ((fu->kind == TypeKind::Own ||
+                                                    fu->kind == TypeKind::Box) &&
+                                                   fu->elem != nullptr && f_hops < kMaxTypeDepth) {
+                                                fu = fu->elem.get();
+                                                ++f_hops;
+                                            }
+                                            if (is_mutex_value_type(f.type) ||
+                                                (fu->kind == TypeKind::Struct &&
+                                                 struct_contains_mutex(fu->name))) {
+                                                const insight::NodeId field_nid =
+                                                    get_or_create_struct_field_node(
+                                                        sub.value_node, node.field_name, f.type,
+                                                        stmt_path);
+                                                return LoweredExpr{sub.tail_bb, field_nid,
+                                                                   std::move(sub.deps), false, false,
+                                                                   false};
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     return LoweredExpr{sub.tail_bb, sub.value_node, std::move(sub.deps), false, false, false};
                 } else if constexpr (std::is_same_v<T, Expr::SliceLen>) {
                     if (!node.slice) {
@@ -969,14 +1250,24 @@ private:
                     std::vector<insight::NodeId> mut_borrowed_var_ids;
 
                     for (size_t k = 0; k < node.args.size(); ++k) {
-                        arg_is_borrow_mut[k] =
+                        bool is_mut_arg =
                             std::holds_alternative<Expr::BorrowMut>(node.args[k].node) ||
                             std::holds_alternative<Expr::BufAsMutSlice>(node.args[k].node);
                         LoweredExpr arg_res = lower_expr_anf(
                             node.args[k], cur_bb, fn_sym, stmt_path, scopes, depth + 1);
                         cur_bb = arg_res.tail_bb;
                         arg_nodes[k] = arg_res.value_node;
-                        if (arg_is_borrow_mut[k] && arg_res.value_node != 0) {
+                        if (!is_mut_arg && arg_res.value_node != 0 &&
+                            std::holds_alternative<Expr::Var>(node.args[k].node)) {
+                            if (auto vit = var_node_types_.find(arg_res.value_node);
+                                vit != var_node_types_.end() &&
+                                (vit->second.kind == TypeKind::MutRef ||
+                                 vit->second.kind == TypeKind::MutSlice)) {
+                                is_mut_arg = true;
+                            }
+                        }
+                        arg_is_borrow_mut[k] = is_mut_arg;
+                        if (is_mut_arg && arg_res.value_node != 0) {
                             mut_borrowed_var_ids.push_back(arg_res.value_node);
                         }
                     }
@@ -1034,15 +1325,32 @@ private:
                         out_.graph.set_node_property(call_bb, "is_close", "true");
                     }
 
+                    std::optional<SpecResult> spec_target;
+                    if (auto fn_it = fn_idx_by_id_.find(node.callee_id);
+                        fn_it != fn_idx_by_id_.end()) {
+                        spec_target = get_or_create_specialization(fn_it->second, arg_nodes);
+                    }
+
                     if (auto it = out_.symbol_id_to_node_id.find(node.callee_id);
                         it != out_.symbol_id_to_node_id.end()) {
-                        const insight::NodeId callee_sym = it->second;
-                        out_.graph.add_edge(call_bb, callee_sym, insight::EdgeKind::CALLS);
+                        const insight::NodeId base_callee_sym = it->second;
+                        const insight::NodeId target_sym =
+                            spec_target.has_value() ? spec_target->sym : base_callee_sym;
+                        out_.graph.add_edge(call_bb, target_sym, insight::EdgeKind::CALLS);
+                        if (spec_target.has_value()) {
+                            // Keep base function symbol referenced for GraphStatsAnalyzer!
+                            out_.graph.add_edge(call_bb, base_callee_sym, insight::EdgeKind::USES);
+                        }
                         if (!is_sanitizer) {
-                            out_.graph.add_edge(call_bb, callee_sym, insight::EdgeKind::INVOKE_CALL);
-                            if (auto exit_it = fn_exit_nodes_.find(node.callee_id);
-                                exit_it != fn_exit_nodes_.end()) {
-                                insight::Edge ret_edge(exit_it->second, call_bb, insight::EdgeKind::RET_FLOW);
+                            out_.graph.add_edge(call_bb, target_sym, insight::EdgeKind::INVOKE_CALL);
+                            const insight::NodeId target_exit =
+                                spec_target.has_value()
+                                    ? spec_target->exit
+                                    : (fn_exit_nodes_.contains(node.callee_id)
+                                           ? fn_exit_nodes_.at(node.callee_id)
+                                           : insight::NodeId{0});
+                            if (target_exit != 0) {
+                                insight::Edge ret_edge(target_exit, call_bb, insight::EdgeKind::RET_FLOW);
                                 ret_edge.set_context(insight::ContextKind::CallSite, call_bb);
                                 out_.graph.add_edge(ret_edge);
                             }
@@ -1076,17 +1384,6 @@ private:
                             typestate_op == TypestateOp::None) {
                             // Opaque unannotated extern without a CFG body: conservative DFG propagation
                             out_.graph.add_edge(arg_id, lhs_var_id, insight::EdgeKind::DFG);
-                        }
-                    }
-
-                    // Link ref<mutex<T>> parameters of internal callees to the passed mutex argument
-                    // via POINTS_TO so insight::ConcurrencyAnalyzer resolves interprocedural lock identity!
-                    if (auto rmit = fn_ref_mutex_params_.find(node.callee_id);
-                        rmit != fn_ref_mutex_params_.end()) {
-                        for (const auto& [p_idx, param_node] : rmit->second) {
-                            if (p_idx < arg_nodes.size() && arg_nodes[p_idx] != 0) {
-                                record_alias_points_to(param_node, arg_nodes[p_idx]);
-                            }
                         }
                     }
 
@@ -1162,16 +1459,22 @@ private:
                         out_.graph.set_node_property(spawn_bb, "callee_name", cname);
                     }
 
+                    // Asynchronous Spawn edge discipline: specialize lock-carrying callees per
+                    // concrete mutex tuple and emit EdgeKind::REFERENCES (NOT synchronous CALLS /
+                    // INVOKE_CALL) so GraphStatsAnalyzer marks spawned targets reachable while
+                    // ConcurrencyAnalyzer analyzes the spawned thread entry with an empty lockset!
+                    std::optional<SpecResult> spec_target;
+                    if (auto fn_it = fn_idx_by_id_.find(node.callee_id);
+                        fn_it != fn_idx_by_id_.end()) {
+                        spec_target = get_or_create_specialization(fn_it->second, arg_nodes);
+                    }
+
                     if (auto it = out_.symbol_id_to_node_id.find(node.callee_id);
                         it != out_.symbol_id_to_node_id.end()) {
-                        const insight::NodeId callee_sym = it->second;
-                        out_.graph.add_edge(spawn_bb, callee_sym, insight::EdgeKind::CALLS);
-                        out_.graph.add_edge(spawn_bb, callee_sym, insight::EdgeKind::INVOKE_CALL);
-                        if (auto exit_it = fn_exit_nodes_.find(node.callee_id);
-                            exit_it != fn_exit_nodes_.end()) {
-                            insight::Edge ret_edge(exit_it->second, spawn_bb, insight::EdgeKind::RET_FLOW);
-                            ret_edge.set_context(insight::ContextKind::CallSite, spawn_bb);
-                            out_.graph.add_edge(ret_edge);
+                        const insight::NodeId base_callee_sym = it->second;
+                        out_.graph.add_edge(spawn_bb, base_callee_sym, insight::EdgeKind::USES);
+                        if (spec_target.has_value()) {
+                            out_.graph.add_edge(spawn_bb, spec_target->sym, insight::EdgeKind::USES);
                         }
                     }
 
@@ -1187,15 +1490,6 @@ private:
                         insight::Edge cs_pb(cs_node, arg_id, insight::EdgeKind::PARAM_BINDING);
                         cs_pb.set_attribute("arg_index", std::to_string(k));
                         out_.graph.add_edge(cs_pb);
-                    }
-
-                    if (auto rmit = fn_ref_mutex_params_.find(node.callee_id);
-                        rmit != fn_ref_mutex_params_.end()) {
-                        for (const auto& [p_idx, param_node] : rmit->second) {
-                            if (p_idx < arg_nodes.size() && arg_nodes[p_idx] != 0) {
-                                record_alias_points_to(param_node, arg_nodes[p_idx]);
-                            }
-                        }
                     }
 
                     const insight::NodeId post_spawn_bb = add_bb(
@@ -1252,7 +1546,7 @@ private:
                         const insight::NodeId var_id =
                             out_.graph.add_data(insight::DataKind::Variable, node.name);
                         out_.graph.set_node_property(var_id, "var_name", node.name);
-                        if (node.type.kind == TypeKind::Mutex) {
+                        if (is_mutex_value_type(node.type)) {
                             out_.graph.set_node_property(var_id, "type", "pthread_mutex_t");
                             concrete_mutex_nodes_.insert(var_id);
                         } else if (node.type.kind == TypeKind::Atomic) {
@@ -1260,6 +1554,7 @@ private:
                         } else {
                             out_.graph.set_node_property(var_id, "type", std::string(type_to_string(node.type)));
                         }
+                        var_node_types_[var_id] = node.type;
                         out_.graph.set_node_property(var_id, "has_init", node.init.has_value() ? "true" : "false");
                         out_.graph.add_edge(fn_sym, var_id, insight::EdgeKind::CONTAINS);
                         out_.node_id_to_json_path[var_id] = stmt_path;
@@ -1441,6 +1736,55 @@ private:
                                     out_.graph.add_data(insight::DataKind::Variable, *arm.bind_name);
                                 out_.graph.set_node_property(bind_id, "var_name", *arm.bind_name);
                                 out_.graph.set_node_property(bind_id, "has_init", "true");
+                                // Infer payload type for Result/Enum match bindings so Box<Mutex<T>>
+                                // or Struct-with-mutex payloads are tracked cleanly!
+                                std::optional<TelosType> scrut_ty;
+                                if (scrut_res.value_node != 0) {
+                                    if (auto vit = var_node_types_.find(scrut_res.value_node);
+                                        vit != var_node_types_.end()) {
+                                        scrut_ty = vit->second;
+                                    }
+                                }
+                                if (scrut_ty.has_value()) {
+                                    const TelosType* su = &(*scrut_ty);
+                                    while ((su->kind == TypeKind::Own || su->kind == TypeKind::Ref ||
+                                            su->kind == TypeKind::MutRef) &&
+                                           su->elem != nullptr) {
+                                        su = su->elem.get();
+                                    }
+                                    std::optional<TelosType> payload_ty;
+                                    if (su->kind == TypeKind::Result) {
+                                        if (arm.variant_name == "Ok" && su->elem) {
+                                            payload_ty = *su->elem;
+                                        } else if (arm.variant_name == "Err" && su->err_type) {
+                                            payload_ty = *su->err_type;
+                                        }
+                                    } else if (su->kind == TypeKind::Enum) {
+                                        for (const auto& ed : mod_.enums) {
+                                            if (ed.name == su->name) {
+                                                for (const auto& v : ed.variants) {
+                                                    if (v.name == arm.variant_name) {
+                                                        payload_ty = v.payload;
+                                                        break;
+                                                    }
+                                                }
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if (payload_ty.has_value()) {
+                                        var_node_types_[bind_id] = *payload_ty;
+                                        if (is_mutex_value_type(*payload_ty)) {
+                                            out_.graph.set_node_property(
+                                                bind_id, "type", "pthread_mutex_t");
+                                            concrete_mutex_nodes_.insert(bind_id);
+                                        } else {
+                                            out_.graph.set_node_property(
+                                                bind_id, "type",
+                                                std::string(type_to_string(*payload_ty)));
+                                        }
+                                    }
+                                }
                                 out_.graph.add_edge(fn_sym, bind_id, insight::EdgeKind::CONTAINS);
                                 out_.graph.add_edge(arm_entry, bind_id, insight::EdgeKind::DECLARES);
                                 out_.graph.add_edge(arm_entry, bind_id, insight::EdgeKind::DEFINES);
@@ -1523,8 +1867,19 @@ private:
                             return sanitize_smt_ident(vname);
                         };
 
-                        const std::string cond_str =
-                            format_smt_condition_scoped(node.cond, smt_var_resolver, smt_opaque_counter_);
+                        const auto smt_type_resolver =
+                            [&](std::string_view vname) -> std::optional<TelosType> {
+                            if (const auto vid = lookup_var(scopes, std::string(vname)); vid.has_value()) {
+                                if (auto vit = var_node_types_.find(*vid); vit != var_node_types_.end()) {
+                                    return vit->second;
+                                }
+                            }
+                            return std::nullopt;
+                        };
+
+                        const std::string cond_str = format_smt_condition_scoped(
+                            node.cond, smt_var_resolver, smt_opaque_counter_, smt_type_resolver,
+                            &structs_);
 
                         const insight::NodeId cond_bb = add_bb(
                             fn_sym,
@@ -1563,15 +1918,17 @@ private:
                         out_.graph.add_edge(branch_node, then_entry, insight::EdgeKind::CONTROLS);
                         out_.graph.add_edge(branch_node, else_entry, insight::EdgeKind::CONTROLS);
 
-                        out_.branches.push_back(BranchRecord{
-                            fn.id,
-                            fn_entry,
-                            branch_node,
-                            then_entry,
-                            else_entry,
-                            cond_str,
-                            stmt_path,
-                        });
+                        if (record_branches_) {
+                            out_.branches.push_back(BranchRecord{
+                                fn.id,
+                                fn_entry,
+                                branch_node,
+                                then_entry,
+                                else_entry,
+                                cond_str,
+                                stmt_path,
+                            });
+                        }
 
                         const auto pre_versions = var_ssa_version_;
 
@@ -1675,8 +2032,19 @@ private:
                             return sanitize_smt_ident(vname);
                         };
 
-                        const std::string cond_str =
-                            format_smt_condition_scoped(node.cond, smt_var_resolver, smt_opaque_counter_);
+                        const auto smt_type_resolver =
+                            [&](std::string_view vname) -> std::optional<TelosType> {
+                            if (const auto vid = lookup_var(scopes, std::string(vname)); vid.has_value()) {
+                                if (auto vit = var_node_types_.find(*vid); vit != var_node_types_.end()) {
+                                    return vit->second;
+                                }
+                            }
+                            return std::nullopt;
+                        };
+
+                        const std::string cond_str = format_smt_condition_scoped(
+                            node.cond, smt_var_resolver, smt_opaque_counter_, smt_type_resolver,
+                            &structs_);
 
                         const insight::NodeId cond_bb = add_bb(
                             fn_sym,
@@ -1716,15 +2084,17 @@ private:
                         out_.graph.add_edge(header_node, body_entry, insight::EdgeKind::CONTROLS);
                         out_.graph.add_edge(header_node, exit_node, insight::EdgeKind::CONTROLS);
 
-                        out_.branches.push_back(BranchRecord{
-                            fn.id,
-                            fn_entry,
-                            header_node,
-                            body_entry,
-                            exit_node,
-                            cond_str,
-                            stmt_path,
-                        });
+                        if (record_branches_) {
+                            out_.branches.push_back(BranchRecord{
+                                fn.id,
+                                fn_entry,
+                                header_node,
+                                body_entry,
+                                exit_node,
+                                cond_str,
+                                stmt_path,
+                            });
+                        }
 
                         const auto header_versions = var_ssa_version_;
 
@@ -1892,6 +2262,20 @@ private:
                         out_.graph.set_node_property(guard_id, "var_name", node.guard_name);
                         out_.graph.set_node_property(guard_id, "type", "guard_ref");
                         out_.graph.set_node_property(guard_id, "has_init", "true");
+                        if (mutex_node != 0) {
+                            if (auto vit = var_node_types_.find(mutex_node);
+                                vit != var_node_types_.end()) {
+                                const TelosType* mu = &vit->second;
+                                while ((mu->kind == TypeKind::Ref || mu->kind == TypeKind::Own ||
+                                        mu->kind == TypeKind::Box) &&
+                                       mu->elem != nullptr) {
+                                    mu = mu->elem.get();
+                                }
+                                if (mu->kind == TypeKind::Mutex && mu->elem != nullptr) {
+                                    var_node_types_[guard_id] = TelosType::make_mut_ref(*mu->elem);
+                                }
+                            }
+                        }
                         out_.graph.add_edge(fn_sym, guard_id, insight::EdgeKind::CONTAINS);
                         out_.graph.add_edge(lock_bb, guard_id, insight::EdgeKind::DECLARES);
                         out_.graph.add_edge(lock_bb, guard_id, insight::EdgeKind::DEFINES);
@@ -1945,6 +2329,133 @@ private:
         return curr_tail;
     }
 
+    std::optional<SpecResult> get_or_create_specialization(
+        size_t fn_idx, const std::vector<insight::NodeId>& arg_nodes) {
+        const auto& fn = mod_.functions[fn_idx];
+        std::vector<insight::NodeId> bindings(fn.params.size(), 0);
+        bool has_any_binding = false;
+
+        for (size_t p_idx = 0; p_idx < fn.params.size() && p_idx < arg_nodes.size(); ++p_idx) {
+            const auto& p = fn.params[p_idx];
+            if (!is_lock_carrying_ref_param(p.type) || arg_nodes[p_idx] == 0) {
+                continue;
+            }
+            const insight::NodeId root = resolve_canonical_lock_root(arg_nodes[p_idx]);
+            if (is_ref_mutex_type(p.type)) {
+                if (concrete_mutex_nodes_.contains(root)) {
+                    bindings[p_idx] = root;
+                    has_any_binding = true;
+                }
+            } else {
+                // ref<StructWithMutex>
+                bindings[p_idx] = root;
+                has_any_binding = true;
+            }
+        }
+
+        if (!has_any_binding) {
+            return std::nullopt;
+        }
+
+        const std::pair<size_t, std::vector<insight::NodeId>> key{fn_idx, bindings};
+        if (auto it = specializations_.find(key); it != specializations_.end()) {
+            return it->second;
+        }
+        if (active_specs_.contains(key) ||
+            spec_count_per_fn_[fn_idx] >= kMaxSpecializationsPerFn) {
+            return std::nullopt;
+        }
+
+        const size_t clone_id = ++spec_count_per_fn_[fn_idx];
+        const std::string fn_path = "$.functions[" + std::to_string(fn_idx) + "]";
+        const std::string spec_name = fn.name + "__spec_" + std::to_string(clone_id);
+
+        const insight::NodeId sym =
+            out_.graph.add_symbol(insight::SymbolKind::Function, spec_name);
+        out_.graph.set_node_property(sym, "simple_name", spec_name);
+        out_.graph.set_node_property(sym, "ret_type", std::string(type_to_string(fn.ret_type)));
+        out_.node_id_to_json_path[sym] = fn_path;
+
+        const insight::NodeId fn_entry =
+            out_.graph.add_control(insight::ControlKind::FunctionEntry, spec_name + "_entry");
+        const insight::NodeId fn_exit =
+            out_.graph.add_control(insight::ControlKind::FunctionExit, spec_name + "_exit");
+        out_.graph.add_edge(sym, fn_entry, insight::EdgeKind::CONTAINS);
+        out_.graph.add_edge(sym, fn_exit, insight::EdgeKind::CONTAINS);
+        out_.graph.add_edge(sym, fn_entry, insight::EdgeKind::CONTROLS);
+        out_.node_id_to_json_path[fn_entry] = fn_path;
+        out_.node_id_to_json_path[fn_exit] = fn_path;
+
+        ScopeMap spec_param_scope;
+        for (size_t p_idx = 0; p_idx < fn.params.size(); ++p_idx) {
+            const auto& p = fn.params[p_idx];
+            const insight::NodeId param_node =
+                out_.graph.add_data(insight::DataKind::Parameter, p.name);
+            out_.graph.set_node_property(param_node, "var_name", p.name);
+            out_.graph.set_node_property(param_node, "is_parameter", "true");
+            out_.graph.set_node_property(param_node, "param_index", std::to_string(p_idx));
+            if (bindings[p_idx] != 0) {
+                // Non-mutex type so ConcurrencyAnalyzer::scan_primitives() does NOT add param_node
+                // to known_locks_, allowing resolve_target_lock to hop 1-to-1 along POINTS_TO!
+                out_.graph.set_node_property(param_node, "type", "ref_handle");
+                canonical_lock_target_[param_node] = bindings[p_idx];
+                if (is_ref_mutex_type(p.type)) {
+                    record_alias_points_to(param_node, bindings[p_idx]);
+                }
+            } else if (is_mutex_value_type(p.type) || is_ref_mutex_type(p.type)) {
+                out_.graph.set_node_property(param_node, "type", "pthread_mutex_t");
+                concrete_mutex_nodes_.insert(param_node);
+            } else if (p.type.kind == TypeKind::Atomic) {
+                out_.graph.set_node_property(param_node, "type", "std::atomic");
+            } else {
+                out_.graph.set_node_property(param_node, "type", std::string(type_to_string(p.type)));
+            }
+            var_node_types_[param_node] = p.type;
+            out_.graph.add_edge(sym, param_node, insight::EdgeKind::CONTAINS);
+            out_.graph.add_edge(fn_entry, param_node, insight::EdgeKind::DEFINES);
+            out_.node_id_to_json_path[param_node] =
+                fn_path + ".params[" + std::to_string(p_idx) + "]";
+            spec_param_scope[p.name] = param_node;
+            var_ssa_version_[param_node] = 0;
+            var_next_version_[param_node] = 1;
+        }
+
+        const SpecResult res{sym, fn_entry, fn_exit};
+        specializations_.emplace(key, res);
+        active_specs_.insert(key);
+
+        // Save caller lowering state before recursively lowering specialized callee body
+        auto saved_locks = std::move(active_locks_);
+        active_locks_.clear();
+        auto saved_ssa = var_ssa_version_;
+        const bool saved_record_branches = record_branches_;
+        record_branches_ = false;
+
+        ScopeStack spec_scopes;
+        spec_scopes.push_back(global_var_nodes_);
+        spec_scopes.push_back(std::move(spec_param_scope));
+
+        const auto tail = lower_stmt_list(
+            fn.body,
+            fn_path + ".body",
+            fn_entry,
+            fn,
+            sym,
+            fn_entry,
+            fn_exit,
+            spec_scopes,
+            1);
+        if (tail.has_value()) {
+            out_.graph.add_edge(*tail, fn_exit, insight::EdgeKind::FLOWS_TO);
+        }
+
+        record_branches_ = saved_record_branches;
+        var_ssa_version_ = std::move(saved_ssa);
+        active_locks_ = std::move(saved_locks);
+        active_specs_.erase(key);
+        return res;
+    }
+
     void pass2_lower_bodies() {
         for (size_t i = 0; i < mod_.functions.size(); ++i) {
             const auto& fn = mod_.functions[i];
@@ -1954,6 +2465,7 @@ private:
             const insight::NodeId fn_exit = fn_exit_by_index_[i];
 
             active_locks_.clear();
+            record_branches_ = true;
             ScopeStack scopes;
             scopes.push_back(global_var_nodes_);
             scopes.push_back(fn_param_scopes_[i]);
@@ -1975,51 +2487,20 @@ private:
         }
     }
 
-    void pass3_close_lock_aliases() {
-        // Transitive POINTS_TO closure for ref<mutex<T>> parameters so ConcurrencyAnalyzer's
-        // 2-hop resolve_target_lock (lock_bb -> param_node -> concrete_mutex) resolves chains of
-        // arbitrary depth regardless of function declaration order.
-        for (insight::NodeId param_node : ref_mutex_param_nodes_) {
-            std::queue<insight::NodeId> q;
-            std::unordered_set<insight::NodeId> visited;
-            std::vector<insight::NodeId> concrete_targets;
-            q.push(param_node);
-            visited.insert(param_node);
-            while (!q.empty()) {
-                const insight::NodeId curr = q.front();
-                q.pop();
-                for (const auto& e :
-                     out_.graph.get_outgoing_edges(curr, insight::EdgeKind::POINTS_TO)) {
-                    if (!visited.insert(e.target).second) {
-                        continue;
-                    }
-                    if (concrete_mutex_nodes_.contains(e.target)) {
-                        concrete_targets.push_back(e.target);
-                    } else {
-                        q.push(e.target);
-                    }
-                }
-            }
-            if (!concrete_targets.empty()) {
-                // Switch param_node's type away from "pthread_mutex_t" so scan_primitives() does
-                // not add param_node itself to known_locks_, allowing resolve_target_lock to
-                // follow POINTS_TO directly to the canonical mutex node!
-                out_.graph.set_node_property(param_node, "type", "ref_handle");
-                std::sort(concrete_targets.begin(), concrete_targets.end());
-                for (insight::NodeId tgt : concrete_targets) {
-                    record_alias_points_to(param_node, tgt);
-                }
-            }
-        }
-    }
-
     const TelosModule& mod_;
     LoweredGraph out_;
+    StructLookupMap structs_;
     ScopeMap global_var_nodes_;
+    std::unordered_map<insight::NodeId, TelosType> var_node_types_;
     std::unordered_set<insight::NodeId> concrete_mutex_nodes_;
-    std::unordered_set<insight::NodeId> ref_mutex_param_nodes_;
-    std::unordered_map<std::string, std::vector<std::pair<size_t, insight::NodeId>>> fn_ref_mutex_params_;
+    std::unordered_map<insight::NodeId, insight::NodeId> canonical_lock_target_;
+    std::map<std::pair<insight::NodeId, std::string>, insight::NodeId> struct_field_nodes_;
+    std::unordered_map<std::string, size_t> fn_idx_by_id_;
+    std::map<std::pair<size_t, std::vector<insight::NodeId>>, SpecResult> specializations_;
+    std::unordered_map<size_t, size_t> spec_count_per_fn_;
+    std::set<std::pair<size_t, std::vector<insight::NodeId>>> active_specs_;
     std::vector<insight::NodeId> active_locks_;
+    bool record_branches_ = true;
     std::unordered_map<std::string, TaintRole> callee_taint_role_;
     std::unordered_map<std::string, TypestateOp> callee_typestate_op_;
     std::unordered_map<std::string, std::string> callee_name_;

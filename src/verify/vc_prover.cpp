@@ -790,6 +790,27 @@ public:
             SymEnv taut_env = entry_env_;
             z3::expr taut_pc = req_pc;
             z3::expr taut_extra = ctx_.bool_val(true);
+            // Refresh MutRef and MutSlice params to fresh post-state values (matching
+            // verify_postconditions and `result`) so valid postconditions like
+            // `requires *r > 0; ensures *r > 0` are not falsely flagged as tautological!
+            const size_t param_scope_idx = taut_env.scopes.size() - 1;
+            for (const auto& param : fn_.params) {
+                if (param.type.kind == TypeKind::MutRef) {
+                    taut_env.scopes[param_scope_idx].insert_or_assign(
+                        param.name,
+                        make_fresh_sym("taut_" + sanitize_ident(param.name), param.type, &taut_pc));
+                } else if (param.type.kind == TypeKind::MutSlice) {
+                    if (auto it = taut_env.scopes[param_scope_idx].find(param.name);
+                        it != taut_env.scopes[param_scope_idx].end() &&
+                        it->second.slice_data.has_value()) {
+                        const std::string arr_name =
+                            "taut_" + sanitize_ident(param.name) + "_data_f" +
+                            std::to_string(fn_idx_) + "_" + std::to_string(++fresh_counter_);
+                        it->second.slice_data =
+                            ctx_.constant(arr_name.c_str(), it->second.slice_data->get_sort());
+                    }
+                }
+            }
             if (fn_.ret_type.kind != TypeKind::Void) {
                 taut_env.scopes.back().emplace(
                     "result", make_fresh_sym("taut_result", fn_.ret_type, &taut_pc));
@@ -1606,7 +1627,7 @@ private:
                                     "Remainder by zero is possible",
                                     "divisor != 0",
                                     "rem");
-                                if (opts_.check_overflow && is_signed_int(lhs.type.kind)) {
+                                if (check_fn_overflow_ && is_signed_int(lhs.type.kind)) {
                                     prove_obligation(
                                         pc && (b != zero),
                                         z3::bvsdiv_no_overflow(a, b),
@@ -1721,6 +1742,28 @@ private:
                                             arr_name.c_str(), cur->slice_data->get_sort());
                                     }
                                 }
+                            } else if (const auto* v = std::get_if<Expr::Var>(&arg.node)) {
+                                if (SymVal* cur = env.lookup_mut(v->name)) {
+                                    if (cur->type.kind == TypeKind::MutRef) {
+                                        z3::expr assump = ctx_.bool_val(true);
+                                        SymVal fresh = make_fresh_sym(
+                                            "mutcall_" + sanitize_ident(v->name), cur->type, &assump);
+                                        if (!assump.is_true()) {
+                                            pc = pc && assump;
+                                            extra_pc = extra_pc && assump;
+                                        }
+                                        env.assign(v->name, std::move(fresh));
+                                    } else if (cur->type.kind == TypeKind::MutSlice) {
+                                        if (cur->slice_data.has_value()) {
+                                            const std::string arr_name =
+                                                "mutslice_" + sanitize_ident(v->name) + "_f" +
+                                                std::to_string(fn_idx_) + "_" +
+                                                std::to_string(++fresh_counter_);
+                                            cur->slice_data = ctx_.constant(
+                                                arr_name.c_str(), cur->slice_data->get_sort());
+                                        }
+                                    }
+                                }
                             }
                         }
                     };
@@ -1768,7 +1811,18 @@ private:
                     ActiveContractGuard guard{active_contract_callees_, callee.id};
 
                     SymEnv callee_env;
-                    callee_env.push_scope();
+                    callee_env.push_scope();  // Scope 0: module globals (fresh symbolic state)
+                    for (const auto& g : mod_.globals) {
+                        z3::expr g_assump = ctx_.bool_val(true);
+                        callee_env.scopes.back().emplace(
+                            g.name,
+                            make_fresh_sym("callee_global_" + sanitize_ident(g.name), g.type, &g_assump));
+                        if (!g_assump.is_true()) {
+                            pc = pc && g_assump;
+                            extra_pc = extra_pc && g_assump;
+                        }
+                    }
+                    callee_env.push_scope();  // Scope 1: callee parameters
                     const size_t n_params = std::min(callee.params->size(), arg_vals.size());
                     for (size_t k = 0; k < n_params; ++k) {
                         callee_env.scopes.back().emplace((*callee.params)[k].name, arg_vals[k]);
@@ -1830,6 +1884,14 @@ private:
                                     wrapped.type = (*callee.params)[k].type;
                                     callee_env.scopes.back().insert_or_assign(
                                         (*callee.params)[k].name, std::move(wrapped));
+                                }
+                            } else if (const auto* v = std::get_if<Expr::Var>(&node.args[k].node)) {
+                                if (const SymVal* post = env.lookup(v->name)) {
+                                    if (post->type.kind == TypeKind::MutRef ||
+                                        post->type.kind == TypeKind::MutSlice) {
+                                        callee_env.scopes.back().insert_or_assign(
+                                            (*callee.params)[k].name, *post);
+                                    }
                                 }
                             }
                         }
@@ -2171,6 +2233,49 @@ private:
                     }
                     if (is_float_kind(src_k) && dw > 0) {
                         const z3::expr rtz(ctx_, Z3_mk_fpa_rtz(ctx_));
+                        if (check_safety) {
+                            auto fp_const = [&](double v) -> z3::expr {
+                                return (src_k == TypeKind::F32)
+                                           ? ctx_.fpa_val(static_cast<float>(v))
+                                           : ctx_.fpa_val(v);
+                            };
+                            const z3::expr trunc(
+                                ctx_, Z3_mk_fpa_round_to_integral(ctx_, rtz, *op.expr));
+                            double lo_val = 0.0;
+                            double hi_val = 0.0;
+                            if (is_signed_int(dst_k)) {
+                                if (dw == 32) {
+                                    lo_val = -0x1p31;
+                                    hi_val = 0x1p31;
+                                } else {
+                                    lo_val = -0x1p63;
+                                    hi_val = 0x1p63;
+                                }
+                            } else {
+                                lo_val = 0.0;
+                                if (dw == 8) {
+                                    hi_val = 0x1p8;
+                                } else if (dw == 32) {
+                                    hi_val = 0x1p32;
+                                } else {
+                                    hi_val = 0x1p64;
+                                }
+                            }
+                            const z3::expr in_range =
+                                z3::expr(ctx_, Z3_mk_fpa_geq(ctx_, trunc, fp_const(lo_val))) &&
+                                z3::expr(ctx_, Z3_mk_fpa_lt(ctx_, trunc, fp_const(hi_val)));
+                            prove_obligation(
+                                pc,
+                                in_range,
+                                env.snapshot_visible(),
+                                "FloatCastOutOfRange",
+                                path,
+                                "Floating-point to integer cast may overflow or convert NaN/Inf to " +
+                                    type_to_string(node.target_type),
+                                "finite float within target integer range [" +
+                                    std::to_string(lo_val) + ", " + std::to_string(hi_val) + ")",
+                                "cast<" + type_to_string(node.target_type) + ">");
+                        }
                         const z3::expr res =
                             is_signed_int(dst_k)
                                 ? z3::expr(ctx_, Z3_mk_fpa_to_sbv(ctx_, rtz, *op.expr, dw))
@@ -2421,7 +2526,19 @@ private:
                         ActiveGuard guard{active_contract_callees_, callee.id};
 
                         SymEnv callee_env;
-                        callee_env.push_scope();
+                        callee_env.push_scope();  // Scope 0: module globals
+                        for (const auto& g : mod_.globals) {
+                            z3::expr g_assump = ctx_.bool_val(true);
+                            callee_env.scopes.back().emplace(
+                                g.name,
+                                make_fresh_sym("spawn_global_" + sanitize_ident(g.name), g.type,
+                                               &g_assump));
+                            if (!g_assump.is_true()) {
+                                pc = pc && g_assump;
+                                extra_pc = extra_pc && g_assump;
+                            }
+                        }
+                        callee_env.push_scope();  // Scope 1: callee parameters
                         const size_t n_params = std::min(callee.params->size(), arg_vals.size());
                         for (size_t k = 0; k < n_params; ++k) {
                             callee_env.scopes.back().emplace((*callee.params)[k].name, arg_vals[k]);
@@ -2996,8 +3113,23 @@ private:
                         } else if constexpr (std::is_same_v<E, Expr::Binary>) {
                             if (node.lhs) self_e(self_e, *node.lhs);
                             if (node.rhs) self_e(self_e, *node.rhs);
-                        } else if constexpr (std::is_same_v<E, Expr::Call> ||
-                                             std::is_same_v<E, Expr::Spawn>) {
+                        } else if constexpr (std::is_same_v<E, Expr::Call>) {
+                            for (const auto& a : node.args) {
+                                if (const auto* av = std::get_if<Expr::Var>(&a.node)) {
+                                    if (!is_sh(av->name) && outer_names.contains(av->name)) {
+                                        if (const SymVal* sv = env.lookup(av->name)) {
+                                            if (sv->type.kind == TypeKind::MutRef) {
+                                                modified_vars.insert(av->name);
+                                                length_may_change.insert(av->name);
+                                            } else if (sv->type.kind == TypeKind::MutSlice) {
+                                                modified_vars.insert(av->name);
+                                            }
+                                        }
+                                    }
+                                }
+                                self_e(self_e, a);
+                            }
+                        } else if constexpr (std::is_same_v<E, Expr::Spawn>) {
                             for (const auto& a : node.args) self_e(self_e, a);
                         } else if constexpr (std::is_same_v<E, Expr::StructInit>) {
                             for (const auto& fv : node.field_values) self_e(self_e, fv);
@@ -3104,7 +3236,12 @@ private:
             if (cur == nullptr) {
                 return;
             }
-            if ((cur->type.kind == TypeKind::MutSlice || cur->type.kind == TypeKind::Buf) &&
+            const TelosType* unwrapped_ty = &cur->type;
+            while ((unwrapped_ty->kind == TypeKind::Own || unwrapped_ty->kind == TypeKind::MutRef) &&
+                   unwrapped_ty->elem != nullptr) {
+                unwrapped_ty = unwrapped_ty->elem.get();
+            }
+            if ((unwrapped_ty->kind == TypeKind::MutSlice || unwrapped_ty->kind == TypeKind::Buf) &&
                 !length_may_change.contains(name) && cur->slice_len.has_value()) {
                 SymVal updated = *cur;
                 if (updated.slice_data.has_value()) {
