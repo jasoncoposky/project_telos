@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -725,16 +726,16 @@ bool capture_stdout_during(const std::function<void()>& fn,
 
     std::fflush(stdout);
 
-    const int saved_stdout = dup(STDOUT_FILENO);
+    const int saved_stdout = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 0);
     if (saved_stdout < 0) {
-        capture_err = std::string("dup(STDOUT_FILENO) failed: ") + std::strerror(errno);
+        capture_err = std::string("fcntl(F_DUPFD_CLOEXEC) failed: ") + std::strerror(errno);
         return false;
     }
 
     int cap_pipe[2] = {-1, -1};
-    if (pipe(cap_pipe) != 0) {
+    if (pipe2(cap_pipe, O_CLOEXEC) != 0) {
         close(saved_stdout);
-        capture_err = std::string("pipe() failed: ") + std::strerror(errno);
+        capture_err = std::string("pipe2() failed: ") + std::strerror(errno);
         return false;
     }
 

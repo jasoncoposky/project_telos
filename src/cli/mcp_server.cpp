@@ -23,6 +23,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
 #include <utility>
@@ -1473,7 +1474,40 @@ OrderedJson tool_mutate_audit(const Json& args, const SealerConfig& server_seale
     return make_tool_result(out, !cap.report.ok);
 }
 
-using WarmWorkspaceMap = std::unordered_map<std::string, std::unique_ptr<telos::TelosWorkspace>>;
+struct WarmWorkspaceEntry {
+    std::unique_ptr<telos::TelosWorkspace> ws;
+    dev_t store_dev = 0;
+    ino_t store_ino = 0;
+    bool has_store_stat = false;
+};
+
+using WarmWorkspaceMap = std::unordered_map<std::string, WarmWorkspaceEntry>;
+
+bool stat_workspace_store_dir(const std::filesystem::path& root,
+                              dev_t& dev_out,
+                              ino_t& ino_out) noexcept {
+    const std::filesystem::path db_dir = root / telos::kWorkspaceStateDirName / "l3kvg";
+    struct stat st {};
+    if (::stat(db_dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
+        return false;
+    }
+    dev_out = st.st_dev;
+    ino_out = st.st_ino;
+    return true;
+}
+
+void evict_deleted_workspaces(WarmWorkspaceMap& open_workspaces) {
+    std::error_code ec;
+    for (auto it = open_workspaces.begin(); it != open_workspaces.end();) {
+        const std::filesystem::path manifest_path =
+            it->second.ws->root_dir() / telos::kWorkspaceManifestFilename;
+        if (!std::filesystem::is_regular_file(manifest_path, ec)) {
+            it = open_workspaces.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
 
 bool parse_ws_verify_opts(const Json& args, telos::TelosVerifyOptions& opts, std::string& err) {
     return parse_optional_bool(args, "strict_dead_branches", opts.strict_dead_branches, err) &&
@@ -1536,6 +1570,9 @@ WarmWorkspaceLookup get_or_open_warm_workspace(const Json& args,
                                                WarmWorkspaceMap& open_workspaces,
                                                bool force_rebuild) {
     WarmWorkspaceLookup out;
+    // Evict any cached workspaces whose manifest was deleted on disk so l3kvg FDs never leak
+    evict_deleted_workspaces(open_workspaces);
+
     if (!args.contains("workspace_dir") || !args["workspace_dir"].is_string() ||
         args["workspace_dir"].get<std::string>().empty()) {
         out.error = "Missing required non-empty string 'workspace_dir'";
@@ -1555,20 +1592,25 @@ WarmWorkspaceLookup get_or_open_warm_workspace(const Json& args,
     const std::string key = ec ? found_root->string() : canon_root.string();
 
     if (auto it = open_workspaces.find(key); it != open_workspaces.end()) {
-        // If .telos_ws/l3kvg was removed externally while server stayed warm, re-open cleanly!
-        const bool store_alive = std::filesystem::exists(
-            it->second->root_dir() / telos::kWorkspaceStateDirName / "l3kvg", ec);
-        if (!store_alive) {
+        // Re-open cleanly if .telos_ws/l3kvg was removed OR replaced (st_dev/st_ino changed)!
+        dev_t cur_dev = 0;
+        ino_t cur_ino = 0;
+        const bool store_alive =
+            stat_workspace_store_dir(it->second.ws->root_dir(), cur_dev, cur_ino);
+        const bool same_store =
+            store_alive && it->second.has_store_stat &&
+            cur_dev == it->second.store_dev && cur_ino == it->second.store_ino;
+        if (!same_store) {
             open_workspaces.erase(it);
         } else {
-            auto sr = it->second->sync(force_rebuild);
+            auto sr = it->second.ws->sync(force_rebuild);
             if (!sr.ok) {
                 out.diagnostics = std::move(sr.diagnostics);
                 out.error = out.diagnostics.empty() ? "Failed syncing workspace"
                                                     : out.diagnostics.front().message;
                 return out;
             }
-            out.ws = it->second.get();
+            out.ws = it->second.ws.get();
             return out;
         }
     }
@@ -1588,8 +1630,13 @@ WarmWorkspaceLookup get_or_open_warm_workspace(const Json& args,
             return out;
         }
     }
-    auto [ins_it, _] = open_workspaces.emplace(key, std::move(open_res.workspace));
-    out.ws = ins_it->second.get();
+
+    WarmWorkspaceEntry entry;
+    entry.has_store_stat =
+        stat_workspace_store_dir(open_res.workspace->root_dir(), entry.store_dev, entry.store_ino);
+    entry.ws = std::move(open_res.workspace);
+    auto [ins_it, _] = open_workspaces.emplace(key, std::move(entry));
+    out.ws = ins_it->second.ws.get();
     return out;
 }
 
@@ -1714,6 +1761,15 @@ OrderedJson tool_ws_build(const Json& args, WarmWorkspaceMap& open_workspaces) {
         !parse_optional_string(args, "emit_lib", req.emit_lib, err) ||
         !parse_optional_string(args, "emit_header", req.emit_header, err)) {
         return make_tool_error(err);
+    }
+    if (req.emit_exe.has_value() && req.emit_exe->empty()) {
+        return make_tool_error("'emit_exe' must be a non-empty path string");
+    }
+    if (req.emit_lib.has_value() && req.emit_lib->empty()) {
+        return make_tool_error("'emit_lib' must be a non-empty path string");
+    }
+    if (req.emit_header.has_value() && req.emit_header->empty()) {
+        return make_tool_error("'emit_header' must be a non-empty path string");
     }
     if (target_triple_opt.has_value()) {
         req.target_triple = *target_triple_opt;

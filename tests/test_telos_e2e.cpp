@@ -908,7 +908,7 @@ void test_mcp_stdio_agent_self_repair_loop() {
         }
     }
 
-    // 4d. tools/list — assert all 10 tools present
+    // 4d. tools/list — assert all 15 tools present (including baseline 10)
     {
         const auto resp = mcp.rpc_call({
             {"jsonrpc", "2.0"},
@@ -2316,14 +2316,14 @@ void test_cli_verify_v3_security_and_slice_build() {
 }
 
 // ============================================================================
-// Test 10: MCP Milestone 3 — 10 Tools & telos_mutate_audit Resolution Loop
+// Test 10: MCP Milestone 3 — 15 Tools & telos_mutate_audit Resolution Loop
 // ============================================================================
 
 void test_mcp_ten_tools_and_mutate_audit_loop() {
     McpSession mcp;
     CHECK(mcp.start({"--allow-unkeyed"}, /*use_mcp_subcommand=*/true));
 
-    // 10a. initialize -> version 0.4.0
+    // 10a. initialize -> version 0.5.0
     {
         const auto resp = mcp.rpc_call({
             {"jsonrpc", "2.0"},
@@ -2337,7 +2337,7 @@ void test_mcp_ten_tools_and_mutate_audit_loop() {
         }
     }
 
-    // 10b. tools/list -> 10 tools including telos_mutate_audit
+    // 10b. tools/list -> 15 tools including telos_mutate_audit
     {
         const auto resp = mcp.rpc_call({
             {"jsonrpc", "2.0"},
@@ -3079,7 +3079,7 @@ void test_cli_m4_concurrency_and_multithreaded_build() {
 }
 
 // ============================================================================
-// Test 13: Milestone 4 MCP — v0.4.0, strict_concurrency, Deadlock Reject &
+// Test 13: Milestone 4 MCP — v0.5.0, strict_concurrency, Deadlock Reject &
 //          2-Thread Fork-Join Parallel Slice Sum via ORC JIT
 // ============================================================================
 
@@ -3087,7 +3087,7 @@ void test_mcp_m4_concurrency_verify_and_jit() {
     McpSession mcp;
     CHECK(mcp.start({"--allow-unkeyed"}, /*use_mcp_subcommand=*/true));
 
-    // 13a. initialize -> serverInfo.version == "0.4.0"
+    // 13a. initialize -> serverInfo.version == "0.5.0"
     {
         const auto resp = mcp.rpc_call({
             {"jsonrpc", "2.0"},
@@ -3101,8 +3101,8 @@ void test_mcp_m4_concurrency_verify_and_jit() {
         }
     }
 
-    // 13b. tools/list -> 10 tools & strict_concurrency on telos_verify, telos_patch_and_verify,
-    //      telos_mutate_audit; resources/list -> v1/v2/v3/v4 schema display name
+    // 13b. tools/list -> 15 tools & strict_concurrency on telos_verify, telos_patch_and_verify,
+    //      telos_mutate_audit; resources/list -> v1/v2/v3/v4/v5 schema display name
     {
         const auto resp = mcp.rpc_call({
             {"jsonrpc", "2.0"},
@@ -3605,7 +3605,8 @@ void test_cli_m5a_workspace_lifecycle() {
         CHECK(run2.stdout_data == "WS_OK_V2\n");
     }
 
-    // 14i. Delete .telos_ws/ completely -> telos ws sync -> telos ws verify passes!
+    // 14i. Delete .telos_ws/ completely -> telos ws sync reports rebuilt_store=true & synced_modules
+    //      -> telos ws verify passes! Plus dry-run patch, failing patch exit 2 rollback, & empty-arg guards.
     {
         std::error_code ec;
         std::filesystem::remove_all(ws_dir / ".telos_ws", ec);
@@ -3615,11 +3616,65 @@ void test_cli_m5a_workspace_lifecycle() {
         CHECK(sr.spawned && sr.exit_code == 0);
         const auto sj = nlohmann::json::parse(sr.stdout_data, nullptr, false);
         CHECK(!sj.is_discarded() && sj["ok"] == true);
+        if (!sj.is_discarded()) {
+            CHECK(sj["rebuilt_store"] == true);
+            CHECK(sj["synced_modules"].is_array() && sj["synced_modules"].size() == 2);
+        }
 
         const ProcResult vr = run_telos({"ws", "verify", "--dir", ws_dir.string()});
         CHECK(vr.spawned && vr.exit_code == 0);
         const auto vj = nlohmann::json::parse(vr.stdout_data, nullptr, false);
         CHECK(!vj.is_discarded() && vj["ok"] == true);
+
+        // Dry-run patch leaves disk & epoch unchanged
+        const auto dry_patch_path = tmp.dir / "dry_patch.json";
+        const char* kExtraMod = R"sexpr(
+(module "extra_dry"
+  (ir_version 5)
+  (fn "fn:id1" (name "id1") (export_c true) (vis public)
+    (params (x i32)) (ret i32) (effects pure)
+    (body (ret (var x)))))
+)sexpr";
+        CHECK(write_text_file(
+            dry_patch_path,
+            nlohmann::json{{"add_modules", nlohmann::json::array({kExtraMod})}}.dump(2)));
+        const ProcResult dr = run_telos(
+            {"ws", "patch", "--dir", ws_dir.string(), "--patch", dry_patch_path.string(), "--dry-run"});
+        CHECK(dr.spawned && dr.exit_code == 0);
+        const auto dj = nlohmann::json::parse(dr.stdout_data, nullptr, false);
+        CHECK(!dj.is_discarded() && dj["ok"] == true && dj["dry_run"] == true &&
+              dj["committed"] == false);
+        CHECK(!std::filesystem::exists(ws_dir / "modules" / "extra_dry.telos"));
+
+        // Failing patch exits with code 2 & rolls back cleanly
+        const auto bad_patch_path = tmp.dir / "bad_patch.json";
+        const char* kBadMod = R"sexpr(
+(module "bad_cli"
+  (ir_version 5)
+  (fn "fn:bad" (name "bad") (export_c true) (vis public)
+    (params (x i32)) (ret i32) (effects pure)
+    (requires (gt (var x) (i32 0)))
+    (ensures (lt (var result) (i32 0)))
+    (body (ret (var x)))))
+)sexpr";
+        CHECK(write_text_file(
+            bad_patch_path,
+            nlohmann::json{{"add_modules", nlohmann::json::array({kBadMod})}}.dump(2)));
+        const ProcResult fr = run_telos(
+            {"ws", "patch", "--dir", ws_dir.string(), "--patch", bad_patch_path.string()});
+        CHECK(fr.spawned && fr.exit_code == 2);
+        const auto fj = nlohmann::json::parse(fr.stdout_data, nullptr, false);
+        CHECK(!fj.is_discarded() && fj["ok"] == false && fj["committed"] == false);
+        CHECK(!std::filesystem::exists(ws_dir / "modules" / "bad_cli.telos"));
+
+        // Fail-closed rejection of empty --dir "" and empty --emit-exe ""
+        const ProcResult empty_dir_st = run_telos({"ws", "status", "--dir", ""});
+        CHECK(empty_dir_st.spawned && empty_dir_st.exit_code == 1);
+        const ProcResult empty_dir_init = run_telos({"ws", "init", "--dir", ""});
+        CHECK(empty_dir_init.spawned && empty_dir_init.exit_code == 1);
+        const ProcResult empty_exe =
+            run_telos({"ws", "build", "--dir", ws_dir.string(), "--emit-exe", ""});
+        CHECK(empty_exe.spawned && empty_exe.exit_code == 1);
     }
 }
 
@@ -4037,6 +4092,130 @@ void test_mcp_m5a_fifteen_tools_warm_workspace_loop() {
         CHECK(ping.has_value() && (*ping)["id"] == 14 && (*ping).contains("result"));
     }
 
+    // 15j. Stage 2 hardening: warm MCP recovery after external .telos_ws/ wipe + CLI rebuild
+    //      (store inode change!) + external Git edit, plus deeply-nested patch & empty emit_exe guards.
+    {
+        // Capture old source hash of `lib`
+        std::string old_lib_hash;
+        {
+            const auto st0 = mcp.rpc_call({
+                {"jsonrpc", "2.0"},
+                {"id", 15},
+                {"method", "tools/call"},
+                {"params",
+                 {{"name", "telos_ws_status"}, {"arguments", {{"workspace_dir", ws_dir.string()}}}}},
+            });
+            CHECK(st0.has_value());
+            if (st0.has_value()) {
+                const auto inner = nlohmann::json::parse(
+                    (*st0)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+                if (!inner.is_discarded() && inner["module_source_hashes"].contains("lib")) {
+                    old_lib_hash = inner["module_source_hashes"]["lib"].get<std::string>();
+                }
+            }
+        }
+        CHECK(!old_lib_hash.empty());
+
+        // Externally edit modules/lib.telos (Git edit) AND wipe + CLI-rebuild .telos_ws/ (new inode!)
+        {
+            std::ifstream ifs(ws_dir / "modules" / "lib.telos", std::ios::binary);
+            std::string lib_src((std::istreambuf_iterator<char>(ifs)),
+                                std::istreambuf_iterator<char>());
+            lib_src = "; external git comment edit\n" + lib_src;
+            CHECK(write_text_file(ws_dir / "modules" / "lib.telos", lib_src));
+
+            std::error_code ec;
+            std::filesystem::remove_all(ws_dir / ".telos_ws", ec);
+            CHECK(!std::filesystem::exists(ws_dir / ".telos_ws"));
+
+            const ProcResult cli_sync = run_telos({"ws", "sync", "--dir", ws_dir.string()});
+            CHECK(cli_sync.spawned && cli_sync.exit_code == 0);
+        }
+
+        // Same warm MCP session MUST detect the changed l3kvg inode, re-open cleanly, and reflect new hash!
+        {
+            const auto st1 = mcp.rpc_call({
+                {"jsonrpc", "2.0"},
+                {"id", 16},
+                {"method", "tools/call"},
+                {"params",
+                 {{"name", "telos_ws_status"}, {"arguments", {{"workspace_dir", ws_dir.string()}}}}},
+            });
+            CHECK(st1.has_value());
+            if (st1.has_value()) {
+                CHECK((*st1)["result"]["isError"] == false);
+                const auto inner = nlohmann::json::parse(
+                    (*st1)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+                CHECK(!inner.is_discarded() && inner["ok"] == true);
+                if (!inner.is_discarded() && inner["module_source_hashes"].contains("lib")) {
+                    CHECK(inner["module_source_hashes"]["lib"].get<std::string>() != old_lib_hash);
+                }
+            }
+
+            const auto v_after = mcp.rpc_call({
+                {"jsonrpc", "2.0"},
+                {"id", 17},
+                {"method", "tools/call"},
+                {"params",
+                 {{"name", "telos_ws_verify"}, {"arguments", {{"workspace_dir", ws_dir.string()}}}}},
+            });
+            CHECK(v_after.has_value());
+            if (v_after.has_value()) {
+                const auto inner = nlohmann::json::parse(
+                    (*v_after)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+                CHECK(!inner.is_discarded() && inner["ok"] == true);
+            }
+        }
+
+        // Fail-closed rejection of deeply nested stringified "patch" (1000 nested brackets)
+        {
+            std::string deep_patch(1000, '[');
+            deep_patch.append(1000, ']');
+            const auto resp = mcp.rpc_call({
+                {"jsonrpc", "2.0"},
+                {"id", 18},
+                {"method", "tools/call"},
+                {"params",
+                 {
+                     {"name", "telos_ws_patch"},
+                     {"arguments",
+                      {{"workspace_dir", ws_dir.string()}, {"patch", deep_patch}}},
+                 }},
+            });
+            CHECK(resp.has_value());
+            if (resp.has_value()) {
+                CHECK((*resp)["result"]["isError"] == true);
+                const auto inner = nlohmann::json::parse(
+                    (*resp)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+                CHECK(!inner.is_discarded() && inner["ok"] == false);
+                if (!inner.is_discarded()) {
+                    CHECK(inner["error"].get<std::string>().find("nesting") != std::string::npos);
+                }
+            }
+        }
+
+        // Fail-closed rejection of empty emit_exe: "" in telos_ws_build
+        {
+            const auto resp = mcp.rpc_call({
+                {"jsonrpc", "2.0"},
+                {"id", 19},
+                {"method", "tools/call"},
+                {"params",
+                 {
+                     {"name", "telos_ws_build"},
+                     {"arguments", {{"workspace_dir", ws_dir.string()}, {"emit_exe", ""}}},
+                 }},
+            });
+            CHECK(resp.has_value());
+            if (resp.has_value()) {
+                CHECK((*resp)["result"]["isError"] == true);
+                const auto inner = nlohmann::json::parse(
+                    (*resp)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+                CHECK(!inner.is_discarded() && inner["ok"] == false);
+            }
+        }
+    }
+
     CHECK(mcp.close_session() == 0);
 }
 
@@ -4114,7 +4293,7 @@ void test_m5a_antigravity_plugin_integrity() {
         }
     }
 
-    // 16e. plugin/install.sh exists, executable, and passes `bash -n`
+    // 16e. plugin/install.sh exists, executable, passes `bash -n`, and works safely in temp HOME
     {
         const auto install_sh = repo_root / "plugin" / "install.sh";
         CHECK(std::filesystem::is_regular_file(install_sh));
@@ -4123,6 +4302,53 @@ void test_m5a_antigravity_plugin_integrity() {
         CHECK(!ec && (perms & std::filesystem::perms::owner_exec) != std::filesystem::perms::none);
         const ProcResult syntax_chk = run_exec({"/bin/bash", "-n", install_sh.string()});
         CHECK(syntax_chk.spawned && syntax_chk.exit_code == 0);
+
+        TempDirGuard fake_home("telos_e2e_plugin_home");
+        const std::vector<std::pair<std::string, std::string>> env = {
+            {"HOME", fake_home.dir.string()},
+        };
+
+        // Install into isolated fake HOME
+        const ProcResult inst = run_exec({install_sh.string()}, {}, true, env);
+        if (inst.exit_code != 0) {
+            std::cerr << "install.sh stderr: " << inst.stderr_data << "\n";
+        }
+        CHECK(inst.spawned && inst.exit_code == 0);
+
+        const auto installed_plugin = fake_home.dir / ".gemini" / "config" / "plugins" / "telos";
+        const auto installed_bin = fake_home.dir / ".local" / "bin" / "telos";
+        CHECK(std::filesystem::is_symlink(installed_plugin));
+        CHECK(std::filesystem::is_symlink(installed_bin));
+        CHECK(std::filesystem::weakly_canonical(installed_plugin) ==
+              std::filesystem::weakly_canonical(plugin_root));
+        CHECK(std::filesystem::weakly_canonical(installed_bin) ==
+              std::filesystem::weakly_canonical(repo_root / "build" / "telos"));
+
+        // Reject unexpected extra arguments with --uninstall
+        const ProcResult bad_uninst =
+            run_exec({install_sh.string(), "--uninstall", "extra_arg"}, {}, true, env);
+        CHECK(bad_uninst.spawned && bad_uninst.exit_code == 1);
+        CHECK(std::filesystem::is_symlink(installed_plugin));
+
+        // Uninstall removes both owned symlinks cleanly
+        const ProcResult uninst = run_exec({install_sh.string(), "--uninstall"}, {}, true, env);
+        CHECK(uninst.spawned && uninst.exit_code == 0);
+        CHECK(!std::filesystem::exists(installed_plugin) &&
+              !std::filesystem::is_symlink(installed_plugin));
+        CHECK(!std::filesystem::exists(installed_bin) &&
+              !std::filesystem::is_symlink(installed_bin));
+
+        // --uninstall MUST refuse to remove a foreign symlink pointing elsewhere!
+        const auto foreign_target = fake_home.dir / "foreign_plugin";
+        std::filesystem::create_directories(foreign_target, ec);
+        std::filesystem::create_symlink(foreign_target, installed_plugin, ec);
+        CHECK(!ec && std::filesystem::is_symlink(installed_plugin));
+
+        const ProcResult foreign_uninst =
+            run_exec({install_sh.string(), "--uninstall"}, {}, true, env);
+        CHECK(foreign_uninst.spawned && foreign_uninst.exit_code == 0);
+        CHECK(std::filesystem::is_symlink(installed_plugin));
+        CHECK(std::filesystem::read_symlink(installed_plugin) == foreign_target);
     }
 }
 

@@ -526,6 +526,7 @@ WorkspaceOpenResult TelosWorkspace::open(const std::filesystem::path& dir) {
     }
 
     res.workspace = std::move(ws);
+    res.sync_result = std::move(sync_res);
     res.ok = true;
     return res;
 }

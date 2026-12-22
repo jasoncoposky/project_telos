@@ -30,21 +30,62 @@ Options:
 EOF
 }
 
+resolve_path_canon() {
+    local p="$1"
+    if readlink -m -- "${p}" >/dev/null 2>&1; then
+        readlink -m -- "${p}"
+    else
+        local dir base
+        dir="$(dirname -- "${p}")"
+        base="$(basename -- "${p}")"
+        if [[ -d "${dir}" ]]; then
+            printf '%s/%s\n' "$(cd "${dir}" && pwd -P)" "${base}"
+        else
+            printf '%s\n' "${p}"
+        fi
+    fi
+}
+
+unlink_if_owned() {
+    local dest="$1"
+    local expected_src="$2"
+    if [[ ! -L "${dest}" ]]; then
+        return 0
+    fi
+    local raw_target resolved_target resolved_expected
+    raw_target="$(readlink -- "${dest}")"
+    if [[ "${raw_target}" != /* ]]; then
+        raw_target="$(dirname -- "${dest}")/${raw_target}"
+    fi
+    resolved_target="$(resolve_path_canon "${raw_target}")"
+    resolved_expected="$(resolve_path_canon "${expected_src}")"
+    if [[ "${resolved_target}" == "${resolved_expected}" ]]; then
+        rm -f "${dest}"
+        echo "Removed symlink: ${dest}"
+    else
+        echo "Warning: skipping '${dest}' (points to '${resolved_target}', not '${resolved_expected}')" >&2
+    fi
+}
+
 if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+    if [[ $# -ne 1 ]]; then
+        echo "Error: unexpected extra arguments with '$1'" >&2
+        usage >&2
+        exit 1
+    fi
     usage
     exit 0
 fi
 
 if [[ "${1:-}" == "--uninstall" ]]; then
-    if [[ -L "${PLUGIN_DEST}" ]]; then
-        rm -f "${PLUGIN_DEST}"
-        echo "Removed symlink: ${PLUGIN_DEST}"
+    if [[ $# -ne 1 ]]; then
+        echo "Error: --uninstall takes no additional arguments" >&2
+        usage >&2
+        exit 1
     fi
-    if [[ -L "${BIN_DEST}" ]]; then
-        rm -f "${BIN_DEST}"
-        echo "Removed symlink: ${BIN_DEST}"
-    fi
-    echo "Project Telos plugin uninstalled."
+    unlink_if_owned "${PLUGIN_DEST}" "${PLUGIN_SRC}"
+    unlink_if_owned "${BIN_DEST}" "${BIN_SRC}"
+    echo "Project Telos plugin uninstall check complete."
     exit 0
 fi
 

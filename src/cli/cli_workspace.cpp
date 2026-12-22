@@ -82,6 +82,10 @@ bool try_parse_strictness_flag(std::string_view arg, telos::TelosVerifyOptions& 
 std::optional<std::filesystem::path> resolve_ws_root_for_cli(
     const std::optional<std::string>& dir_opt,
     std::string& err_out) {
+    if (dir_opt.has_value() && dir_opt->empty()) {
+        err_out = "--dir path must not be empty";
+        return std::nullopt;
+    }
     std::error_code ec;
     const std::filesystem::path start =
         dir_opt.has_value() ? std::filesystem::path(*dir_opt) : std::filesystem::current_path(ec);
@@ -249,6 +253,15 @@ WorkspacePatchDecodeResult decode_workspace_patch_json(const Json& j) {
 
 WorkspacePatchDecodeResult decode_workspace_patch_text(std::string_view text) {
     WorkspacePatchDecodeResult res;
+    if (text.size() > telos::kMaxWireBytes) {
+        res.error = "WorkspacePatch exceeds maximum limit (" +
+                    std::to_string(telos::kMaxWireBytes) + " bytes)";
+        return res;
+    }
+    if (!check_mcp_json_nesting(text, kMaxMcpJsonNestingDepth)) {
+        res.error = "WorkspacePatch JSON nesting depth exceeds maximum limit";
+        return res;
+    }
     const Json parsed = Json::parse(text, nullptr, false);
     if (parsed.is_discarded()) {
         res.error = "Invalid JSON in WorkspacePatch";
@@ -457,11 +470,37 @@ WorkspaceBuildResult build_workspace_with_cache(telos::TelosWorkspace& ws,
     }
     const std::string eff_opt_str = opt_level_to_string(eff_opt);
 
+    // Fail closed on empty artifact output paths
+    if (req.emit_exe.has_value() && req.emit_exe->empty()) {
+        out.ok = false;
+        out.exit_code = 1;
+        out.error = "'emit_exe' path must not be empty";
+        return out;
+    }
+    if (req.emit_lib.has_value() && req.emit_lib->empty()) {
+        out.ok = false;
+        out.exit_code = 1;
+        out.error = "'emit_lib' path must not be empty";
+        return out;
+    }
+    if (req.emit_header.has_value() && req.emit_header->empty()) {
+        out.ok = false;
+        out.exit_code = 1;
+        out.error = "'emit_header' path must not be empty";
+        return out;
+    }
+
     std::string eff_cpu = req.cpu;
     if (eff_cpu.empty() && !ws.manifest().build.cpu.empty()) {
+        if (!is_valid_cpu_name(ws.manifest().build.cpu)) {
+            out.ok = false;
+            out.exit_code = 1;
+            out.error = "Invalid cpu in workspace manifest: '" + ws.manifest().build.cpu + "'";
+            return out;
+        }
         eff_cpu = ws.manifest().build.cpu;
     }
-    const std::string key_cpu = eff_cpu.empty() ? std::string("generic") : eff_cpu;
+    const std::string key_cpu = eff_cpu.empty() ? std::string("default") : eff_cpu;
 
     // Step 1: Verify whole workspace (reuses persistent Z3 proof cache!)
     auto vo = ws.verify(req.verify_opts);
@@ -679,6 +718,11 @@ int ws_action_init(int argc, char** argv) {
         return 1;
     }
 
+    if (dir_opt.has_value() && dir_opt->empty()) {
+        std::cerr << "Error: --dir path must not be empty\n";
+        return 1;
+    }
+
     std::error_code ec;
     const std::filesystem::path target_dir =
         dir_opt.has_value() ? std::filesystem::path(*dir_opt) : std::filesystem::current_path(ec);
@@ -743,9 +787,6 @@ int ws_action_sync(int argc, char** argv) {
         return 1;
     }
 
-    std::error_code ec;
-    const bool had_store = std::filesystem::exists(*root / telos::kWorkspaceStateDirName / "l3kvg", ec);
-
     auto open_res = telos::TelosWorkspace::open(*root);
     if (!open_res.ok || !open_res.workspace) {
         if (!open_res.diagnostics.empty()) {
@@ -760,15 +801,8 @@ int ws_action_sync(int argc, char** argv) {
         return 1;
     }
 
-    telos::WorkspaceSyncResult sr;
-    if (rebuild) {
-        sr = open_res.workspace->sync(/*force_rebuild=*/true);
-    } else {
-        sr = open_res.workspace->sync(/*force_rebuild=*/false);
-        if (!had_store) {
-            sr.rebuilt_store = true;
-        }
-    }
+    telos::WorkspaceSyncResult sr =
+        rebuild ? open_res.workspace->sync(/*force_rebuild=*/true) : std::move(open_res.sync_result);
 
     OrderedJson out = workspace_sync_result_to_json(sr);
     if (sr.ok) {
@@ -906,19 +940,34 @@ int ws_action_build(int argc, char** argv) {
                 std::cerr << "Error: " << arg << " requires an output path\n";
                 return 1;
             }
-            req.emit_exe = argv[++i];
+            const std::string_view p = argv[++i];
+            if (p.empty()) {
+                std::cerr << "Error: " << arg << " path must not be empty\n";
+                return 1;
+            }
+            req.emit_exe = std::string(p);
         } else if (arg == "--emit-lib") {
             if (i + 1 >= argc) {
                 std::cerr << "Error: --emit-lib requires an output path (.a)\n";
                 return 1;
             }
-            req.emit_lib = argv[++i];
+            const std::string_view p = argv[++i];
+            if (p.empty()) {
+                std::cerr << "Error: --emit-lib path must not be empty\n";
+                return 1;
+            }
+            req.emit_lib = std::string(p);
         } else if (arg == "--emit-header" || arg == "--header") {
             if (i + 1 >= argc) {
                 std::cerr << "Error: " << arg << " requires an output path (.h)\n";
                 return 1;
             }
-            req.emit_header = argv[++i];
+            const std::string_view p = argv[++i];
+            if (p.empty()) {
+                std::cerr << "Error: " << arg << " path must not be empty\n";
+                return 1;
+            }
+            req.emit_header = std::string(p);
         } else if (try_parse_strictness_flag(arg, req.verify_opts)) {
             // parsed
         } else {

@@ -313,6 +313,7 @@ class TelosWorkspace;
 struct WorkspaceOpenResult {
     bool ok = false;
     std::unique_ptr<TelosWorkspace> workspace;
+    WorkspaceSyncResult sync_result;
     std::string error;
     std::vector<dendron::synth::RepairDiagnostic> diagnostics;
 };

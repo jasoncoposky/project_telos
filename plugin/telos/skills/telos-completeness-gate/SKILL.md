@@ -13,9 +13,9 @@ Call `telos_ws_verify` with all strictness flags at their default `true` values 
 
 ## Step 2: Path-Complete Test Execution & Synthesis
 1. Call `telos_ws_build` with `run_tests: true` and `require_path_complete: true`.
-2. If any feasible CFG path is uncovered (`coverage.uncovered_paths` non-empty):
-   - Use `telos_synth_tests` on the module/function (or inspect `uncovered_paths[*].witness_json`) to synthesize the missing branch-covering `(test ...)` declarations.
-   - Commit the new tests via `telos_ws_patch` and re-run `telos_ws_build` (`run_tests: true`, `require_path_complete: true`) until `coverage_pct == 100` and `failed_tests == 0`.
+2. If any feasible CFG path is uncovered (`test_result.coverage.uncovered_paths` non-empty):
+   - Use `telos_synth_tests` on the module/function (or inspect `test_result.coverage.uncovered_paths[*].witness_json`) to synthesize the missing branch-covering `(test ...)` declarations.
+   - Commit the new tests via `telos_ws_patch` and re-run `telos_ws_build` (`run_tests: true`, `require_path_complete: true`) until `test_result.coverage.coverage_pct == 100` and `test_result.failed_tests == 0`.
 
 ## Step 3: Zero-SpecAmbiguity Mutation Audit
 For critical functions and public APIs:
