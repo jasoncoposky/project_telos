@@ -1223,6 +1223,98 @@ void test_proof_powered_ir_attributes() {
             CHECK(ir.llvm_ir.find("add nsw i32") == std::string::npos);
         }
     }
+
+    // 5c. Transitive unproved while loop MUST suppress `willreturn` on caller!
+    {
+        TelosModule mod;
+        mod.ir_version = 3;
+        mod.module_name = "transitive_while_mod";
+
+        // Helper with a while loop (unproved when verify_contracts = false)
+        {
+            FuncDecl loop_fn;
+            loop_fn.id = "fn:unproved_loop";
+            loop_fn.name = "unproved_loop";
+            loop_fn.export_c = true;
+            loop_fn.effects = EffectBits::Pure;
+            loop_fn.params = {ParamDecl{"n", TelosType{TypeKind::I32}}};
+            loop_fn.ret_type = TelosType{TypeKind::I32};
+            loop_fn.body.push_back(Stmt::Let{"i", TelosType{TypeKind::I32}, Expr::make_i32(0)});
+            loop_fn.body.push_back(Stmt::make_while(
+                Expr::make_binary(BinaryOp::Lt, Expr::make_var("i"), Expr::make_var("n")),
+                {},
+                std::nullopt,
+                {Stmt::Assign{"i", Expr::make_binary(BinaryOp::Add, Expr::make_var("i"), Expr::make_i32(1))}}));
+            loop_fn.body.push_back(Stmt::Return{Expr::make_var("i")});
+            mod.functions.push_back(std::move(loop_fn));
+        }
+
+        // Loop-free Pure wrapper calling fn:unproved_loop
+        {
+            FuncDecl wrap_fn;
+            wrap_fn.id = "fn:call_unproved_loop";
+            wrap_fn.name = "call_unproved_loop";
+            wrap_fn.export_c = true;
+            wrap_fn.effects = EffectBits::Pure;
+            wrap_fn.params = {ParamDecl{"n", TelosType{TypeKind::I32}}};
+            wrap_fn.ret_type = TelosType{TypeKind::I32};
+            wrap_fn.body.push_back(
+                Stmt::Return{Expr::make_call("fn:unproved_loop", {Expr::make_var("n")})});
+            mod.functions.push_back(std::move(wrap_fn));
+        }
+
+        // Independent loop-free Pure function (should STILL get willreturn!)
+        {
+            FuncDecl leaf_fn;
+            leaf_fn.id = "fn:pure_leaf";
+            leaf_fn.name = "pure_leaf";
+            leaf_fn.export_c = true;
+            leaf_fn.effects = EffectBits::Pure;
+            leaf_fn.params = {ParamDecl{"x", TelosType{TypeKind::I32}}};
+            leaf_fn.ret_type = TelosType{TypeKind::I32};
+            leaf_fn.body.push_back(Stmt::Return{Expr::make_var("x")});
+            mod.functions.push_back(std::move(leaf_fn));
+        }
+
+        TelosVerifyOptions vopts;
+        vopts.verify_contracts = false;
+        const auto ver = TelosVerifier::verify(mod, vopts);
+        CHECK(ver.ok && ver.verified.has_value());
+        if (ver.verified.has_value()) {
+            const CodegenResult ir = TelosLlvmBackend::emit_ir(
+                *ver.verified, CodegenOptions{.opt_level = OptLevel::O0, .emit_node_metadata = false});
+            CHECK(ir.ok);
+
+            auto fn_attr_line = [&](const std::string& def_prefix) -> std::string {
+                const auto pos = ir.llvm_ir.find(def_prefix);
+                if (pos == std::string::npos) return {};
+                const auto line_end = ir.llvm_ir.find('\n', pos);
+                const std::string def_line = ir.llvm_ir.substr(pos, line_end - pos);
+                const auto hash_pos = def_line.find('#');
+                if (hash_pos == std::string::npos) return {};
+                const auto sp_pos = def_line.find(' ', hash_pos);
+                const std::string attr_ref = def_line.substr(
+                    hash_pos, sp_pos == std::string::npos ? std::string::npos : sp_pos - hash_pos);
+                const auto apos = ir.llvm_ir.find("attributes " + attr_ref + " =");
+                if (apos == std::string::npos) return {};
+                const auto aend = ir.llvm_ir.find('\n', apos);
+                return ir.llvm_ir.substr(apos, aend - apos);
+            };
+
+            const std::string loop_attrs = fn_attr_line("define i32 @unproved_loop(");
+            const std::string wrap_attrs = fn_attr_line("define i32 @call_unproved_loop(");
+            const std::string leaf_attrs = fn_attr_line("define i32 @pure_leaf(");
+
+            CHECK(!loop_attrs.empty());
+            CHECK(loop_attrs.find("willreturn") == std::string::npos);
+            CHECK(!wrap_attrs.empty());
+            CHECK(wrap_attrs.find("willreturn") == std::string::npos);
+            CHECK(!leaf_attrs.empty());
+            CHECK(leaf_attrs.find("willreturn") != std::string::npos);
+            CHECK(leaf_attrs.find("memory(none)") != std::string::npos ||
+                  leaf_attrs.find("readnone") != std::string::npos);
+        }
+    }
 }
 
 // ============================================================================
@@ -1373,6 +1465,121 @@ void test_c_abi_header_v3_types() {
         std::cerr << "v3_hdr clang-18 stderr:\n" << clang_chk.stderr_data << "\nHeader:\n" << hdr << "\n";
     }
     CHECK(clang_chk.spawned && clang_chk.exit_code == 0);
+
+    // 6b. Self-referential EnumDecl (`enum Tree { Leaf(i32), Branch(slice<Tree>) }`)
+    //     and mutually recursive Struct/Enum through Slice MUST emit valid C11 without crashing!
+    {
+        TelosModule rmod;
+        rmod.ir_version = 3;
+        rmod.module_name = "recursive_enum_hdr_mod";
+
+        EnumDecl tree_ed;
+        tree_ed.name = "Tree";
+        tree_ed.variants = {
+            VariantDecl{"Leaf", TelosType{TypeKind::I32}},
+            VariantDecl{"Branch", TelosType::make_slice(TelosType::make_enum("Tree"))},
+        };
+        rmod.enums.push_back(std::move(tree_ed));
+
+        // Mutual recursion: struct MutA { bs: slice<MutB> } <-> enum MutB { Wrap(MutA) }
+        StructDecl mut_a;
+        mut_a.name = "MutA";
+        mut_a.fields = {FieldDecl{"bs", TelosType::make_slice(TelosType::make_enum("MutB"))}};
+        rmod.structs.push_back(std::move(mut_a));
+
+        EnumDecl mut_b;
+        mut_b.name = "MutB";
+        mut_b.variants = {VariantDecl{"Wrap", TelosType::make_struct("MutA")}};
+        rmod.enums.push_back(std::move(mut_b));
+
+        // Mutual recursion reverse: enum MutE { Kids(slice<MutS>) } <-> struct MutS { e: MutE }
+        EnumDecl mut_e;
+        mut_e.name = "MutE";
+        mut_e.variants = {
+            VariantDecl{"Empty", std::nullopt},
+            VariantDecl{"Kids", TelosType::make_slice(TelosType::make_struct("MutS"))},
+        };
+        rmod.enums.push_back(std::move(mut_e));
+
+        StructDecl mut_s;
+        mut_s.name = "MutS";
+        mut_s.fields = {FieldDecl{"e", TelosType::make_enum("MutE")}};
+        rmod.structs.push_back(std::move(mut_s));
+
+        FuncDecl fn;
+        fn.id = "fn:tree_root_val";
+        fn.name = "tree_root_val";
+        fn.export_c = true;
+        fn.effects = EffectBits::Pure;
+        fn.params = {
+            ParamDecl{"t", TelosType::make_enum("Tree")},
+            ParamDecl{"a", TelosType::make_struct("MutA")},
+            ParamDecl{"e", TelosType::make_enum("MutE")},
+        };
+        fn.ret_type = TelosType{TypeKind::I32};
+        std::vector<MatchArm> arms;
+        arms.push_back(MatchArm{"Leaf", std::string("v"), {Stmt::Return{Expr::make_var("v")}}});
+        arms.push_back(MatchArm{"Branch", std::string("kids"), {Stmt::Return{Expr::make_i32(0)}}});
+        fn.body.push_back(Stmt::make_match(Expr::make_var("t"), std::move(arms)));
+        rmod.functions.push_back(std::move(fn));
+
+        const auto rver = TelosVerifier::verify(rmod);
+        if (!rver.ok) {
+            for (const auto& d : rver.diagnostics) {
+                std::cerr << "recursive_enum verify diag: " << d.code << " @ " << d.json_path
+                          << ": " << d.message << "\n";
+            }
+        }
+        CHECK(rver.ok && rver.verified.has_value());
+        if (rver.verified.has_value()) {
+            const CodegenResult rir = TelosLlvmBackend::emit_ir(
+                *rver.verified, CodegenOptions{.opt_level = OptLevel::O2});
+            CHECK(rir.ok);
+
+            const std::string rhdr = TelosLlvmBackend::emit_c_header(*rver.verified);
+            CHECK(rhdr.find("typedef struct Tree Tree;") != std::string::npos);
+            CHECK(rhdr.find("telos_slice_Tree") != std::string::npos);
+            CHECK(rhdr.find("struct Tree {") != std::string::npos);
+
+            const auto rhdr_path = tmp.dir / "rec_tree.h";
+            const auto rc_path = tmp.dir / "check_rec_tree.c";
+            const auto robj_cc = tmp.dir / "check_rec_cc.o";
+            const auto robj_clang = tmp.dir / "check_rec_clang.o";
+            CHECK(write_text_file(rhdr_path, rhdr));
+            CHECK(write_text_file(
+                rc_path,
+                "#include \"rec_tree.h\"\n"
+                "int check_rec(void) {\n"
+                "    Tree leaf = {Tree_Leaf, {.Leaf = 7}};\n"
+                "    telos_slice_Tree kids = {&leaf, 1};\n"
+                "    Tree branch = {Tree_Branch, {.Branch = kids}};\n"
+                "    MutA a = {{NULL, 0}};\n"
+                "    MutB b = {MutB_Wrap, {.Wrap = a}};\n"
+                "    MutE e = {MutE_Empty, {.Kids = {NULL, 0}}};\n"
+                "    MutS s = {e};\n"
+                "    (void)branch; (void)b; (void)s;\n"
+                "    return (int)leaf.payload.Leaf;\n"
+                "}\n"));
+
+            const ProcResult rcc = spawn_process(
+                {"cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-c",
+                 rc_path.string(), "-o", robj_cc.string()},
+                true);
+            if (rcc.exit_code != 0) {
+                std::cerr << "rec_tree cc stderr:\n" << rcc.stderr_data << "\nHeader:\n" << rhdr << "\n";
+            }
+            CHECK(rcc.spawned && rcc.exit_code == 0);
+
+            const ProcResult rclang = spawn_process(
+                {"clang-18", "-std=c11", "-Wall", "-Wextra", "-Werror", "-c",
+                 rc_path.string(), "-o", robj_clang.string()},
+                true);
+            if (rclang.exit_code != 0) {
+                std::cerr << "rec_tree clang-18 stderr:\n" << rclang.stderr_data << "\nHeader:\n" << rhdr << "\n";
+            }
+            CHECK(rclang.spawned && rclang.exit_code == 0);
+        }
+    }
 }
 
 // ============================================================================

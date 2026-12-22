@@ -415,27 +415,33 @@ void collect_callees_in_stmts(const std::vector<Stmt>& stmts,
 
 void compute_call_graph_facts(const TelosModule& mod,
                               std::unordered_set<std::string>& cyclic_fn_ids,
-                              std::unordered_set<std::string>& calls_extern_fn_ids) {
+                              std::unordered_set<std::string>& calls_extern_fn_ids,
+                              std::unordered_set<std::string>& reaches_while_fn_ids) {
     std::unordered_set<std::string> extern_ids;
     extern_ids.reserve(mod.externs.size());
     for (const auto& ext : mod.externs) {
         extern_ids.insert(ext.id);
     }
 
+    std::unordered_set<std::string> local_while_fn_ids;
     std::unordered_map<std::string, std::unordered_set<std::string>> adj;
     adj.reserve(mod.functions.size());
     for (const auto& fn : mod.functions) {
+        if (count_while_in_stmts(fn.body) > 0) {
+            local_while_fn_ids.insert(fn.id);
+        }
         std::unordered_set<std::string> callees;
         collect_callees_in_stmts(fn.body, callees);
         adj.emplace(fn.id, std::move(callees));
     }
 
-    // For each function, DFS to see if it can reach a cycle or an extern call.
+    // For each function, DFS to see if it can reach a cycle, an extern call, or a while loop.
     for (const auto& fn : mod.functions) {
         std::unordered_set<std::string> visited;
         std::unordered_set<std::string> on_stack;
         bool reaches_cycle = false;
         bool reaches_extern = false;
+        bool reaches_while = false;
 
         auto dfs = [&](auto& self, const std::string& cur) -> void {
             if (extern_ids.contains(cur)) {
@@ -448,6 +454,9 @@ void compute_call_graph_facts(const TelosModule& mod,
             }
             if (!visited.insert(cur).second) {
                 return;
+            }
+            if (local_while_fn_ids.contains(cur)) {
+                reaches_while = true;
             }
             on_stack.insert(cur);
             if (auto it = adj.find(cur); it != adj.end()) {
@@ -464,6 +473,9 @@ void compute_call_graph_facts(const TelosModule& mod,
         }
         if (reaches_extern) {
             calls_extern_fn_ids.insert(fn.id);
+        }
+        if (reaches_while) {
+            reaches_while_fn_ids.insert(fn.id);
         }
     }
 }
@@ -568,7 +580,8 @@ public:
         for (const auto& fn : mod_ir_.functions) {
             total_module_loops_ += count_while_in_stmts(fn.body);
         }
-        compute_call_graph_facts(mod_ir_, cyclic_fn_ids_, calls_extern_fn_ids_);
+        compute_call_graph_facts(
+            mod_ir_, cyclic_fn_ids_, calls_extern_fn_ids_, reaches_while_fn_ids_);
 
         if (emit_node_metadata_) {
             telos_node_md_kind_ = ctx_.getMDKindID("telos.node_id");
@@ -1108,9 +1121,9 @@ private:
 
             // Proof-powered function attributes for verified Pure terminating functions
             // (M1 Hello World `main` has EffectBits::Io, so it remains 100% untouched!)
-            const bool fn_has_while = (count_while_in_stmts(fn_decl.body) > 0);
+            const bool fn_reaches_while = reaches_while_fn_ids_.contains(fn_decl.id);
             const bool loops_verified =
-                !fn_has_while ||
+                !fn_reaches_while ||
                 (verified_.report().vc_checks_failed == 0 &&
                  verified_.report().loops_proved >= total_module_loops_ &&
                  total_module_loops_ > 0);
@@ -2327,6 +2340,7 @@ private:
     std::unordered_set<std::string> overflow_proved_fn_ids_;
     std::unordered_set<std::string> cyclic_fn_ids_;
     std::unordered_set<std::string> calls_extern_fn_ids_;
+    std::unordered_set<std::string> reaches_while_fn_ids_;
     size_t total_module_loops_ = 0;
 
     std::string cur_fn_id_;
@@ -2409,6 +2423,10 @@ public:
             for (const auto& p : fn.params) {
                 emit_type_deps(p.type);
             }
+        }
+        // Drain any forward-declared Result/Slice definitions deferred to break cycles
+        for (size_t i = 0; i < deferred_types_.size(); ++i) {
+            emit_type_deps(deferred_types_[i]);
         }
 
         std::ostringstream oss;
@@ -2495,6 +2513,70 @@ private:
         return "void";
     }
 
+    bool reaches_in_progress(const TelosType& t,
+                             std::unordered_set<std::string>& seen,
+                             uint32_t depth = 0) const {
+        if (depth > kMaxTypeDepth) {
+            return false;
+        }
+        switch (t.kind) {
+            case TypeKind::Void:
+            case TypeKind::Bool:
+            case TypeKind::I32:
+            case TypeKind::I64:
+            case TypeKind::U8:
+            case TypeKind::StrZ:
+            case TypeKind::Handle:
+                return false;
+            case TypeKind::Own:
+            case TypeKind::Ref:
+            case TypeKind::MutRef:
+            case TypeKind::Slice:
+                return t.elem && reaches_in_progress(*t.elem, seen, depth + 1);
+            case TypeKind::Result:
+                return (t.elem && reaches_in_progress(*t.elem, seen, depth + 1)) ||
+                       (t.err_type && reaches_in_progress(*t.err_type, seen, depth + 1));
+            case TypeKind::Struct: {
+                if (in_progress_structs_.contains(t.name)) {
+                    return true;
+                }
+                if (!seen.insert("struct:" + t.name).second) {
+                    return false;
+                }
+                auto it = struct_map_.find(t.name);
+                if (it == struct_map_.end()) {
+                    return false;
+                }
+                for (const auto& f : it->second->fields) {
+                    if (reaches_in_progress(f.type, seen, depth + 1)) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            case TypeKind::Enum: {
+                if (in_progress_enums_.contains(t.name)) {
+                    return true;
+                }
+                if (!seen.insert("enum:" + t.name).second) {
+                    return false;
+                }
+                auto it = enum_map_.find(t.name);
+                if (it == enum_map_.end()) {
+                    return false;
+                }
+                for (const auto& v : it->second->variants) {
+                    if (v.payload.has_value() &&
+                        reaches_in_progress(*v.payload, seen, depth + 1)) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
+        return false;
+    }
+
     void emit_type_deps(const TelosType& t, uint32_t depth = 0) {
         if (depth > kMaxTypeDepth) {
             return;
@@ -2529,21 +2611,53 @@ private:
                     if (emitted_.contains("slice:" + sname)) {
                         break;
                     }
-                    // If elem is a struct currently in progress (self-referential slice),
-                    // forward-declare it so the pointer field is valid C11.
+                    // A slice holds only `const Elem* data;`, so if Elem is currently in progress
+                    // or transitively reaches an in-progress type (direct or mutual recursion
+                    // through slices), emit a C11 forward declaration `typedef struct T T;` to
+                    // break the cycle cleanly without incomplete-type errors or stack overflow.
                     const TelosType& unwrapped = unwrap_own(*t.elem);
-                    if (unwrapped.kind == TypeKind::Struct &&
-                        in_progress_structs_.contains(unwrapped.name)) {
+                    std::unordered_set<std::string> seen;
+                    const bool cyclic = reaches_in_progress(unwrapped, seen);
+                    if (cyclic && unwrapped.kind == TypeKind::Struct &&
+                        !emitted_.contains("struct:" + unwrapped.name)) {
                         if (forward_declared_structs_.insert(unwrapped.name).second) {
                             defs_ << "typedef struct " << unwrapped.name << " " << unwrapped.name
                                   << ";\n";
+                        }
+                    } else if (cyclic && unwrapped.kind == TypeKind::Enum &&
+                               !emitted_.contains("enum:" + unwrapped.name)) {
+                        if (forward_declared_enums_.insert(unwrapped.name).second) {
+                            defs_ << "typedef struct " << unwrapped.name << " " << unwrapped.name
+                                  << ";\n";
+                        }
+                    } else if (cyclic && unwrapped.kind == TypeKind::Result) {
+                        const std::string rname = c_type_name(unwrapped);
+                        if (!emitted_.contains("result:" + rname)) {
+                            if (forward_declared_results_.insert(rname).second) {
+                                defs_ << "typedef struct " << rname << " " << rname << ";\n";
+                                deferred_types_.push_back(unwrapped);
+                            }
+                        }
+                    } else if (cyclic && unwrapped.kind == TypeKind::Slice) {
+                        const std::string inner_sname = c_type_name(unwrapped);
+                        if (!emitted_.contains("slice:" + inner_sname)) {
+                            if (forward_declared_slices_.insert(inner_sname).second) {
+                                defs_ << "typedef struct " << inner_sname << " " << inner_sname
+                                      << ";\n";
+                                deferred_types_.push_back(unwrapped);
+                            }
                         }
                     } else {
                         emit_type_deps(*t.elem, depth + 1);
                     }
                     if (emitted_.insert("slice:" + sname).second) {
-                        defs_ << "typedef struct { " << c_const_ptr_to(*t.elem)
-                              << " data; int64_t len; } " << sname << ";\n";
+                        if (forward_declared_slices_.contains(sname)) {
+                            defs_ << "struct " << sname << " { " << c_const_ptr_to(*t.elem)
+                                  << " data; int64_t len; };\n";
+                        } else {
+                            defs_ << "typedef struct { " << c_const_ptr_to(*t.elem)
+                                  << " data; int64_t len; } " << sname << ";\n";
+                        }
                     }
                 }
                 break;
@@ -2556,13 +2670,22 @@ private:
                     emit_type_deps(*t.elem, depth + 1);
                     emit_type_deps(*t.err_type, depth + 1);
                     if (emitted_.insert("result:" + rname).second) {
-                        defs_ << "typedef struct {\n"
-                              << "    int32_t tag;\n"
+                        const bool was_fwd = forward_declared_results_.contains(rname);
+                        if (was_fwd) {
+                            defs_ << "struct " << rname << " {\n";
+                        } else {
+                            defs_ << "typedef struct {\n";
+                        }
+                        defs_ << "    int32_t tag;\n"
                               << "    union {\n"
                               << "        " << c_type_name(*t.elem) << " ok;\n"
                               << "        " << c_type_name(*t.err_type) << " err;\n"
-                              << "    } payload;\n"
-                              << "} " << rname << ";\n";
+                              << "    } payload;\n";
+                        if (was_fwd) {
+                            defs_ << "};\n";
+                        } else {
+                            defs_ << "} " << rname << ";\n";
+                        }
                     }
                 }
                 break;
@@ -2608,13 +2731,14 @@ private:
     }
 
     void emit_enum(const std::string& name) {
-        if (emitted_.contains("enum:" + name)) {
+        if (emitted_.contains("enum:" + name) || in_progress_enums_.contains(name)) {
             return;
         }
         auto it = enum_map_.find(name);
         if (it == enum_map_.end()) {
             return;
         }
+        in_progress_enums_.insert(name);
         const EnumDecl& ed = *it->second;
         bool has_payload = false;
         for (const auto& v : ed.variants) {
@@ -2623,6 +2747,8 @@ private:
                 emit_type_deps(*v.payload);
             }
         }
+        in_progress_enums_.erase(name);
+
         if (!emitted_.insert("enum:" + name).second) {
             return;
         }
@@ -2637,21 +2763,36 @@ private:
         }
         defs_ << "};\n";
 
+        const bool was_fwd = forward_declared_enums_.contains(name);
         if (has_payload) {
-            defs_ << "typedef struct {\n"
-                  << "    int32_t tag;\n"
+            if (was_fwd) {
+                defs_ << "struct " << ed.name << " {\n";
+            } else {
+                defs_ << "typedef struct {\n";
+            }
+            defs_ << "    int32_t tag;\n"
                   << "    union {\n";
             for (const auto& v : ed.variants) {
                 if (v.payload.has_value()) {
                     defs_ << "        " << c_type_name(*v.payload) << " " << v.name << ";\n";
                 }
             }
-            defs_ << "    } payload;\n"
-                  << "} " << ed.name << ";\n";
+            defs_ << "    } payload;\n";
+            if (was_fwd) {
+                defs_ << "};\n";
+            } else {
+                defs_ << "} " << ed.name << ";\n";
+            }
         } else {
-            defs_ << "typedef struct {\n"
-                  << "    int32_t tag;\n"
-                  << "} " << ed.name << ";\n";
+            if (was_fwd) {
+                defs_ << "struct " << ed.name << " {\n"
+                      << "    int32_t tag;\n"
+                      << "};\n";
+            } else {
+                defs_ << "typedef struct {\n"
+                      << "    int32_t tag;\n"
+                      << "} " << ed.name << ";\n";
+            }
         }
     }
 
@@ -2661,6 +2802,11 @@ private:
     std::unordered_set<std::string> emitted_;
     std::unordered_set<std::string> in_progress_structs_;
     std::unordered_set<std::string> forward_declared_structs_;
+    std::unordered_set<std::string> in_progress_enums_;
+    std::unordered_set<std::string> forward_declared_enums_;
+    std::unordered_set<std::string> forward_declared_results_;
+    std::unordered_set<std::string> forward_declared_slices_;
+    std::vector<TelosType> deferred_types_;
     std::ostringstream defs_;
 };
 
