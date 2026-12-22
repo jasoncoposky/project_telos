@@ -6,6 +6,7 @@
 #include "buffer.hpp"
 #endif
 
+#include <bit>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -45,14 +46,22 @@ std::optional<uint64_t> parse_node_key_id(std::string_view key) noexcept {
     return std::nullopt;
 }
 
+using EdgeKeyTuple = std::tuple<uint64_t, uint64_t, std::string, uint32_t>;
+
 struct EdgeTupleHash {
-    size_t operator()(const std::tuple<uint64_t, uint64_t, std::string>& t) const noexcept {
+    size_t operator()(const EdgeKeyTuple& t) const noexcept {
         size_t h = std::hash<uint64_t>{}(std::get<0>(t));
         h ^= std::hash<uint64_t>{}(std::get<1>(t)) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
         h ^= std::hash<std::string>{}(std::get<2>(t)) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= std::hash<uint32_t>{}(std::get<3>(t)) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
         return h;
     }
 };
+
+uint32_t float_weight_bits(double w) noexcept {
+    const float fw = static_cast<float>(w);
+    return std::bit_cast<uint32_t>(fw == 0.0f ? 0.0f : fw);
+}
 
 class L3KVGWorkspaceStore final : public IWorkspaceStore {
 public:
@@ -83,7 +92,7 @@ public:
         }
 
         StoredWorkspaceMeta meta;
-        if (auto sv = buf.try_get_i64(0, lite3cpp::HashedKey("schema_version"))) {
+        if (auto sv = buf.try_get_i64(0, lite3cpp::HashedKey("schema_version")); sv && *sv >= 0) {
             meta.schema_version = static_cast<uint32_t>(*sv);
         }
         if (auto tv = buf.try_get_str(0, lite3cpp::HashedKey("telos_version"))) {
@@ -92,7 +101,7 @@ public:
         if (auto mh = buf.try_get_str(0, lite3cpp::HashedKey("manifest_sha256"))) {
             meta.manifest_sha256 = std::string(*mh);
         }
-        if (auto ep = buf.try_get_i64(0, lite3cpp::HashedKey("epoch"))) {
+        if (auto ep = buf.try_get_i64(0, lite3cpp::HashedKey("epoch")); ep && *ep >= 0) {
             meta.epoch = static_cast<uint64_t>(*ep);
         }
         if (auto arr_ofs = buf.try_get_arr(0, lite3cpp::HashedKey("topological_order"))) {
@@ -252,13 +261,13 @@ public:
 
         FnProofCacheEntry entry;
         entry.proved = *proved;
-        if (auto v = buf.try_get_i64(0, lite3cpp::HashedKey("vc_checks_passed"))) {
+        if (auto v = buf.try_get_i64(0, lite3cpp::HashedKey("vc_checks_passed")); v && *v >= 0) {
             entry.vc_checks_passed = static_cast<size_t>(*v);
         }
-        if (auto v = buf.try_get_i64(0, lite3cpp::HashedKey("loops_proved"))) {
+        if (auto v = buf.try_get_i64(0, lite3cpp::HashedKey("loops_proved")); v && *v >= 0) {
             entry.loops_proved = static_cast<size_t>(*v);
         }
-        if (auto v = buf.try_get_i64(0, lite3cpp::HashedKey("slice_bounds_proved"))) {
+        if (auto v = buf.try_get_i64(0, lite3cpp::HashedKey("slice_bounds_proved")); v && *v >= 0) {
             entry.slice_bounds_proved = static_cast<size_t>(*v);
         }
         if (auto v = buf.try_get_bool(0, lite3cpp::HashedKey("overflow_proved"))) {
@@ -293,7 +302,9 @@ public:
     }
 
     size_t count_proof_entries() const override {
-        return engine_->scan_kv_prefix(std::string(kProofPrefix), "", kScanLimit).size();
+        auto* store = engine_->get_store();
+        if (store == nullptr) return 0;
+        return store->get_prefix_keys_all_shards(std::string(kProofPrefix), "", kScanLimit).size();
     }
 
     // ------------------------------------------------------------------------
@@ -349,7 +360,9 @@ public:
     }
 
     size_t count_obj_entries() const override {
-        return engine_->scan_kv_prefix(std::string(kObjPrefix), "", kScanLimit).size();
+        auto* store = engine_->get_store();
+        if (store == nullptr) return 0;
+        return store->get_prefix_keys_all_shards(std::string(kObjPrefix), "", kScanLimit).size();
     }
 
     // ------------------------------------------------------------------------
@@ -384,11 +397,11 @@ public:
             engine_->put_node(n.node_id, buf.move_to_string());
         }
 
-        // Reconcile edges against AdjacencyStore
-        std::unordered_set<std::tuple<uint64_t, uint64_t, std::string>, EdgeTupleHash> desired_edges;
+        // Reconcile edges against AdjacencyStore (including float weight matching AdjacencyStore)
+        std::unordered_set<EdgeKeyTuple, EdgeTupleHash> desired_edges;
         desired_edges.reserve(edges.size());
         for (const auto& e : edges) {
-            desired_edges.emplace(e.src_id, e.dst_id, e.label);
+            desired_edges.emplace(e.src_id, e.dst_id, e.label, float_weight_bits(e.weight));
         }
 
         struct OldEdge {
@@ -398,7 +411,7 @@ public:
             double weight;
         };
         std::vector<OldEdge> stale_edges;
-        std::unordered_set<std::tuple<uint64_t, uint64_t, std::string>, EdgeTupleHash> active_set;
+        std::unordered_set<EdgeKeyTuple, EdgeTupleHash> active_set;
 
         const auto& label_reg = engine_->get_label_registry();
         engine_->get_adjacency_store().snapshot_active_edges(
@@ -408,10 +421,11 @@ public:
             },
             [&](uint64_t src_id, const l3kvg::PackedEdge& pe) {
                 std::string label(label_reg.get_label(pe.label_id));
-                auto tup = std::make_tuple(src_id, pe.target_id, label);
+                auto tup = std::make_tuple(
+                    src_id, pe.target_id, label, float_weight_bits(static_cast<double>(pe.weight)));
                 if (!desired_edges.contains(tup)) {
-                    stale_edges.push_back(
-                        OldEdge{src_id, pe.target_id, std::move(label), static_cast<double>(pe.weight)});
+                    stale_edges.push_back(OldEdge{
+                        src_id, pe.target_id, std::move(label), static_cast<double>(pe.weight)});
                 } else {
                     active_set.insert(std::move(tup));
                 }
@@ -421,16 +435,19 @@ public:
             engine_->del_edge(se.src, se.label, se.weight, se.dst);
         }
         for (const auto& e : edges) {
-            if (!active_set.contains(std::make_tuple(e.src_id, e.dst_id, e.label))) {
+            auto tup = std::make_tuple(e.src_id, e.dst_id, e.label, float_weight_bits(e.weight));
+            if (active_set.insert(std::move(tup)).second) {
                 engine_->add_edge(e.src_id, e.label, e.weight, e.dst_id);
             }
         }
     }
 
     size_t graph_node_count() const override {
-        const auto existing_nodes = engine_->scan_kv_prefix("n:", "", kScanLimit);
+        auto* store = engine_->get_store();
+        if (store == nullptr) return 0;
+        const auto keys = store->get_prefix_keys_all_shards("n:", "", kScanLimit);
         size_t count = 0;
-        for (const auto& [key, _] : existing_nodes) {
+        for (const auto& key : keys) {
             if (parse_node_key_id(key).has_value()) {
                 ++count;
             }
@@ -487,8 +504,10 @@ private:
         } else {
             return std::nullopt;
         }
-        if (auto v = buf.try_get_str(0, lite3cpp::HashedKey("symbol_id"))) {
+        if (auto v = buf.try_get_str(0, lite3cpp::HashedKey("symbol_id")); v && !v->empty()) {
             rec.symbol_id = std::string(*v);
+        } else {
+            return std::nullopt;
         }
         if (auto v = buf.try_get_str(0, lite3cpp::HashedKey("kind"))) {
             rec.kind = std::string(*v);
@@ -499,7 +518,7 @@ private:
         if (auto v = buf.try_get_i64(0, lite3cpp::HashedKey("visibility"))) {
             rec.visibility = (*v != 0) ? Visibility::Public : Visibility::Private;
         }
-        if (auto v = buf.try_get_i64(0, lite3cpp::HashedKey("node_id"))) {
+        if (auto v = buf.try_get_i64(0, lite3cpp::HashedKey("node_id")); v && *v >= 0) {
             rec.node_id = static_cast<uint64_t>(*v);
         }
         if (auto v = buf.try_get_str(0, lite3cpp::HashedKey("body_sha256"))) {

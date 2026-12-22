@@ -60,6 +60,8 @@ struct ManifestResult {
     std::vector<dendron::synth::RepairDiagnostic> diagnostics;
 };
 
+[[nodiscard]] bool is_valid_workspace_module_name(std::string_view module_name) noexcept;
+
 [[nodiscard]] bool is_safe_workspace_relative_path(
     const std::filesystem::path& workspace_root,
     std::string_view rel_path,
@@ -354,7 +356,8 @@ public:
         const std::string& opt_level,
         const std::string& cpu,
         const std::vector<std::string>& overflow_proved_fn_ids,
-        const std::vector<std::string>& loops_proved_fn_ids) const;
+        const std::vector<std::string>& loops_proved_fn_ids,
+        std::string_view target_triple = {}) const;
 
     [[nodiscard]] std::optional<std::filesystem::path> lookup_cached_obj(
         const std::string& mod_name,

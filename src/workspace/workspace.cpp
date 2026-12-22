@@ -278,23 +278,32 @@ void accumulate_workspace_slice(
     forward_nodes_accum += fwd_union.size();
     backward_nodes_accum += bwd_union.size();
 
+    auto record_node = [&](insight::NodeId nid) {
+        if (auto sit = node_to_sym.find(nid); sit != node_to_sym.end()) {
+            affected_syms.insert(sit->second.module_name + "::" + sit->second.symbol_id);
+            return;
+        }
+        const insight::Node* n = graph.get_node(nid);
+        if (n == nullptr) return;
+        const std::string mod = n->get_attribute("telos.module_name");
+        std::string sid = n->get_attribute("telos.symbol_id");
+        if (sid.empty()) {
+            sid = n->get_attribute("telos.origin_symbol_id");
+        }
+        if (!mod.empty() && !sid.empty()) {
+            affected_syms.insert(mod + "::" + sid);
+        } else if (!sid.empty()) {
+            affected_syms.insert(sid);
+        }
+    };
+
     auto collect = [&](const std::unordered_set<insight::NodeId>& nodes) {
         for (insight::NodeId nid : nodes) {
-            if (auto sit = node_to_sym.find(nid); sit != node_to_sym.end()) {
-                affected_syms.insert(sit->second.module_name + "::" + sit->second.symbol_id);
-                continue;
-            }
-            const insight::Node* n = graph.get_node(nid);
-            if (n == nullptr) continue;
-            const std::string mod = n->get_attribute("telos.module_name");
-            std::string sid = n->get_attribute("telos.symbol_id");
-            if (sid.empty()) {
-                sid = n->get_attribute("telos.origin_symbol_id");
-            }
-            if (!mod.empty() && !sid.empty()) {
-                affected_syms.insert(mod + "::" + sid);
-            } else if (!sid.empty()) {
-                affected_syms.insert(sid);
+            record_node(nid);
+            for (const auto& edge : graph.get_incoming_edges(nid)) {
+                if (edge.kind == insight::EdgeKind::CONTAINS) {
+                    record_node(edge.source);
+                }
             }
         }
     };
@@ -387,7 +396,10 @@ TelosWorkspace::TelosWorkspace(std::filesystem::path root_dir,
 
 TelosWorkspace::~TelosWorkspace() {
     if (store_) {
-        store_->flush();
+        try {
+            store_->flush();
+        } catch (...) {
+        }
     }
 }
 
@@ -1007,6 +1019,27 @@ WorkspacePatchOutcome TelosWorkspace::apply_and_verify_patch(const WorkspacePatc
                 "Added module_name must not be empty"));
             continue;
         }
+        if (!is_valid_workspace_module_name(am.module_name)) {
+            out.diagnostics.push_back(make_ws_diag(
+                ErrorCode::DomainValidationFailed,
+                "InvalidModuleName",
+                base_path + ".module_name",
+                "Added module_name '" + am.module_name + "' contains disallowed characters",
+                "ASCII [A-Za-z0-9_-]+",
+                am.module_name));
+            continue;
+        }
+        if (removed_set.contains(am.module_name)) {
+            out.diagnostics.push_back(make_ws_diag(
+                ErrorCode::DomainValidationFailed,
+                "RemoveAndAddSameModule",
+                base_path + ".module_name",
+                "Cannot remove and re-add module '" + am.module_name +
+                    "' in the same WorkspacePatch; use module_patches to modify an existing module",
+                "module_patches entry",
+                am.module_name));
+            continue;
+        }
         if (surviving_names.contains(am.module_name) || !added_names.insert(am.module_name).second) {
             out.diagnostics.push_back(make_ws_diag(
                 ErrorCode::DuplicateDefinition,
@@ -1180,18 +1213,47 @@ WorkspacePatchOutcome TelosWorkspace::apply_and_verify_patch(const WorkspacePatc
     }
 
     std::unordered_map<std::string, std::string> next_rel_paths;
+    std::unordered_set<std::string> next_owned_norm_paths;
     for (const auto& entry : next_manifest.modules) {
         next_rel_paths.emplace(entry.name, entry.path);
+        std::filesystem::path resolved;
+        if (is_safe_workspace_relative_path(root_dir_, entry.path, &resolved)) {
+            next_owned_norm_paths.insert(resolved.lexically_normal().string());
+        }
     }
 
-    // Write added & modified module files atomically
-    std::unordered_map<std::string, std::string> written_source_hashes;
-    std::unordered_set<std::string> to_write_mods(out.blast_radius.added_modules.begin(),
-                                                  out.blast_radius.added_modules.end());
-    to_write_mods.insert(out.blast_radius.modified_modules.begin(),
-                         out.blast_radius.modified_modules.end());
+    // Prepare deterministic write list & backup existing file contents for best-effort rollback
+    std::vector<std::string> ordered_write_mods;
+    ordered_write_mods.reserve(out.blast_radius.added_modules.size() +
+                               out.blast_radius.modified_modules.size());
+    ordered_write_mods.insert(ordered_write_mods.end(),
+                              out.blast_radius.added_modules.begin(),
+                              out.blast_radius.added_modules.end());
+    ordered_write_mods.insert(ordered_write_mods.end(),
+                              out.blast_radius.modified_modules.begin(),
+                              out.blast_radius.modified_modules.end());
+    std::sort(ordered_write_mods.begin(), ordered_write_mods.end());
+    ordered_write_mods.erase(std::unique(ordered_write_mods.begin(), ordered_write_mods.end()),
+                             ordered_write_mods.end());
 
-    for (const auto& mod_name : to_write_mods) {
+    struct PlannedWrite {
+        std::string mod_name;
+        std::filesystem::path abs_path;
+        std::string serialized;
+        std::string source_sha256;
+    };
+    struct FileBackup {
+        std::filesystem::path path;
+        bool existed = false;
+        std::string original_bytes;
+    };
+
+    std::vector<PlannedWrite> planned_writes;
+    planned_writes.reserve(ordered_write_mods.size());
+    std::vector<FileBackup> file_backups;
+    file_backups.reserve(ordered_write_mods.size() + (manifest_changed ? 1 : 0));
+
+    for (const auto& mod_name : ordered_write_mods) {
         const TelosModule* mod_ptr = staged_by_name.at(mod_name);
         const std::string& rel_path = next_rel_paths.at(mod_name);
         std::filesystem::path abs_path;
@@ -1203,24 +1265,60 @@ WorkspacePatchOutcome TelosWorkspace::apply_and_verify_patch(const WorkspacePatc
                 "Unsafe path during commit: " + rel_path));
             return out;
         }
-
-        const std::string serialized =
+        std::string serialized =
             serialize_module_for_path(*mod_ptr, rel_path, next_manifest.default_format);
-        auto wres = write_file_atomic(abs_path, serialized);
+        std::string sha = dendron::synth::sha256_hex(std::string_view(serialized));
+        planned_writes.push_back(
+            PlannedWrite{mod_name, abs_path, std::move(serialized), std::move(sha)});
+    }
+
+    auto record_backup = [&](const std::filesystem::path& p) {
+        FileBackup b;
+        b.path = p;
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(p, ec)) {
+            if (auto orig = read_file_bytes(p); orig.has_value()) {
+                b.existed = true;
+                b.original_bytes = std::move(*orig);
+            }
+        }
+        file_backups.push_back(std::move(b));
+    };
+
+    auto rollback_disk_files = [&]() noexcept {
+        for (auto it = file_backups.rbegin(); it != file_backups.rend(); ++it) {
+            try {
+                if (it->existed) {
+                    (void)write_file_atomic(it->path, it->original_bytes);
+                } else {
+                    std::error_code ec;
+                    std::filesystem::remove(it->path, ec);
+                }
+            } catch (...) {
+            }
+        }
+    };
+
+    std::unordered_map<std::string, std::string> written_source_hashes;
+    for (const auto& pw : planned_writes) {
+        record_backup(pw.abs_path);
+        auto wres = write_file_atomic(pw.abs_path, pw.serialized);
         if (!wres.ok) {
+            rollback_disk_files();
             out.ok = false;
             out.committed = false;
             out.diagnostics.push_back(make_ws_diag(
                 ErrorCode::DomainValidationFailed, "WorkspaceWriteFailed", "$", wres.error));
             return out;
         }
-        written_source_hashes.emplace(
-            mod_name, dendron::synth::sha256_hex(std::string_view(serialized)));
+        written_source_hashes.emplace(pw.mod_name, pw.source_sha256);
     }
 
     if (manifest_changed) {
+        record_backup(root_dir_ / kWorkspaceManifestFilename);
         auto mres = save_workspace_manifest_atomic(root_dir_, next_manifest);
         if (!mres.ok) {
+            rollback_disk_files();
             out.ok = false;
             out.committed = false;
             out.diagnostics.push_back(make_ws_diag(
@@ -1229,54 +1327,76 @@ WorkspacePatchOutcome TelosWorkspace::apply_and_verify_patch(const WorkspacePatc
         }
     }
 
-    // Delete removed module files only after all new writes & manifest succeeded
+    // Commit to l3kvg store (exception-safe: rolls back disk writes on store failure!)
+    try {
+        staging_cache.flush_to(*store_);
+
+        for (const auto& rem_name : out.blast_radius.removed_modules) {
+            store_->remove_module(rem_name);
+            store_->remove_module_symbols(rem_name);
+            store_->remove_obj_cache(rem_name);
+        }
+
+        for (const auto& mod_name : ordered_write_mods) {
+            const TelosModule* mod_ptr = staged_by_name.at(mod_name);
+            auto enc = encode_lite3(*mod_ptr);
+            StoredModuleRecord rec;
+            rec.module_name = mod_name;
+            rec.rel_path = next_rel_paths.at(mod_name);
+            rec.source_sha256 = written_source_hashes.at(mod_name);
+            rec.interface_sha256 = staged_iface_hashes.at(mod_name);
+            if (enc.ok) {
+                rec.lite3_blob.assign(enc.value.data(), enc.value.data() + enc.value.size());
+            }
+            store_->save_module(rec);
+        }
+
+        for (const auto& dm : out.blast_radius.dirty_modules) {
+            store_->remove_obj_cache(dm);
+        }
+
+        persist_verified_graph_and_symbols(*vres.verified);
+
+        StoredWorkspaceMeta meta = store_->load_meta().value_or(StoredWorkspaceMeta{});
+        meta.schema_version = next_manifest.schema_version;
+        meta.telos_version = std::string(kTelosVersion);
+        meta.manifest_sha256 = compute_manifest_file_sha256(root_dir_);
+        meta.epoch += 1;
+        meta.topological_order = vres.ordered_module_names;
+        store_->save_meta(meta);
+        store_->flush();
+    } catch (const std::exception& e) {
+        rollback_disk_files();
+        out.ok = false;
+        out.committed = false;
+        out.diagnostics.push_back(make_ws_diag(
+            ErrorCode::DomainValidationFailed, "StoreCommitFailed", "$",
+            std::string("Failed to commit workspace update to store: ") + e.what()));
+        return out;
+    } catch (...) {
+        rollback_disk_files();
+        out.ok = false;
+        out.committed = false;
+        out.diagnostics.push_back(make_ws_diag(
+            ErrorCode::DomainValidationFailed, "StoreCommitFailed", "$",
+            "Unknown error committing workspace update to store"));
+        return out;
+    }
+
+    // Delete removed module files only after all new writes, manifest & store commit succeeded,
+    // and NEVER delete a path now owned by a surviving/added module in next_manifest!
     for (const auto& rem_name : out.blast_radius.removed_modules) {
         if (auto pit = existing_rel_paths.find(rem_name); pit != existing_rel_paths.end()) {
             std::filesystem::path abs_path;
             if (is_safe_workspace_relative_path(root_dir_, pit->second, &abs_path)) {
-                std::error_code ec;
-                std::filesystem::remove(abs_path, ec);
+                const std::string norm = abs_path.lexically_normal().string();
+                if (!next_owned_norm_paths.contains(norm)) {
+                    std::error_code ec;
+                    std::filesystem::remove(abs_path, ec);
+                }
             }
         }
     }
-
-    // Commit to l3kvg store
-    staging_cache.flush_to(*store_);
-
-    for (const auto& rem_name : out.blast_radius.removed_modules) {
-        store_->remove_module(rem_name);
-        store_->remove_module_symbols(rem_name);
-        store_->remove_obj_cache(rem_name);
-    }
-
-    for (const auto& mod_name : to_write_mods) {
-        const TelosModule* mod_ptr = staged_by_name.at(mod_name);
-        auto enc = encode_lite3(*mod_ptr);
-        StoredModuleRecord rec;
-        rec.module_name = mod_name;
-        rec.rel_path = next_rel_paths.at(mod_name);
-        rec.source_sha256 = written_source_hashes.at(mod_name);
-        rec.interface_sha256 = staged_iface_hashes.at(mod_name);
-        if (enc.ok) {
-            rec.lite3_blob.assign(enc.value.data(), enc.value.data() + enc.value.size());
-        }
-        store_->save_module(rec);
-    }
-
-    for (const auto& dm : out.blast_radius.dirty_modules) {
-        store_->remove_obj_cache(dm);
-    }
-
-    persist_verified_graph_and_symbols(*vres.verified);
-
-    StoredWorkspaceMeta meta = store_->load_meta().value_or(StoredWorkspaceMeta{});
-    meta.schema_version = next_manifest.schema_version;
-    meta.telos_version = std::string(kTelosVersion);
-    meta.manifest_sha256 = compute_manifest_file_sha256(root_dir_);
-    meta.epoch += 1;
-    meta.topological_order = vres.ordered_module_names;
-    store_->save_meta(meta);
-    store_->flush();
 
     // Update in-memory workspace state
     manifest_ = std::move(next_manifest);
@@ -1373,17 +1493,58 @@ std::string TelosWorkspace::compute_obj_cache_key(
     const std::string& opt_level,
     const std::string& cpu,
     const std::vector<std::string>& overflow_proved_fn_ids,
-    const std::vector<std::string>& loops_proved_fn_ids) const {
-    const TelosModule* mod = nullptr;
+    const std::vector<std::string>& loops_proved_fn_ids,
+    std::string_view target_triple) const {
+    std::unordered_map<std::string, const TelosModule*> mod_map;
+    mod_map.reserve(modules_.size());
     for (const auto& m : modules_) {
-        if (m.module_name == mod_name) {
-            mod = &m;
-            break;
-        }
+        mod_map.emplace(m.module_name, &m);
     }
-    if (mod == nullptr) {
+
+    const auto mod_it = mod_map.find(mod_name);
+    if (mod_it == mod_map.end()) {
         return {};
     }
+    const TelosModule* mod = mod_it->second;
+
+    // Traverse full transitive upstream import closure (fail closed if any upstream module is absent)
+    std::vector<std::pair<std::string, std::string>> direct_bindings;
+    direct_bindings.reserve(mod->imports.size());
+    std::queue<std::string> q;
+    std::unordered_set<std::string> visited_deps;
+
+    for (const auto& imp : mod->imports) {
+        direct_bindings.emplace_back(std::string(imp.effective_alias()), imp.module_name);
+        if (visited_deps.insert(imp.module_name).second) {
+            q.push(imp.module_name);
+        }
+    }
+    std::sort(direct_bindings.begin(), direct_bindings.end());
+
+    std::vector<std::pair<std::string, std::string>> transitive_ifaces;
+    while (!q.empty()) {
+        const std::string dep_name = std::move(q.front());
+        q.pop();
+        const auto dep_it = mod_map.find(dep_name);
+        if (dep_it == mod_map.end()) {
+            return {};  // Fail closed on unresolved transitive dependency
+        }
+        std::string iface_hash;
+        if (auto it = module_interface_hashes_.find(dep_name);
+            it != module_interface_hashes_.end()) {
+            iface_hash = it->second;
+        } else {
+            iface_hash = compute_interface_sha256(*dep_it->second);
+        }
+        transitive_ifaces.emplace_back(dep_name, std::move(iface_hash));
+
+        for (const auto& sub_imp : dep_it->second->imports) {
+            if (visited_deps.insert(sub_imp.module_name).second) {
+                q.push(sub_imp.module_name);
+            }
+        }
+    }
+    std::sort(transitive_ifaces.begin(), transitive_ifaces.end());
 
     std::string payload;
     payload.reserve(1024);
@@ -1391,6 +1552,7 @@ std::string TelosWorkspace::compute_obj_cache_key(
     append_lp(payload, kTelosVersion);
     append_lp(payload, opt_level);
     append_lp(payload, cpu);
+    append_lp(payload, target_triple);
 
     auto enc = encode_lite3(*mod);
     if (enc.ok) {
@@ -1400,28 +1562,15 @@ std::string TelosWorkspace::compute_obj_cache_key(
         append_lp(payload, encode_json(*mod));
     }
 
-    // Sorted (alias, imported_module.interface_sha256) pairs
-    std::vector<std::pair<std::string, std::string>> imp_pairs;
-    imp_pairs.reserve(mod->imports.size());
-    for (const auto& imp : mod->imports) {
-        std::string iface_hash;
-        if (auto it = module_interface_hashes_.find(imp.module_name);
-            it != module_interface_hashes_.end()) {
-            iface_hash = it->second;
-        } else {
-            for (const auto& m : modules_) {
-                if (m.module_name == imp.module_name) {
-                    iface_hash = compute_interface_sha256(m);
-                    break;
-                }
-            }
-        }
-        imp_pairs.emplace_back(std::string(imp.effective_alias()), std::move(iface_hash));
-    }
-    std::sort(imp_pairs.begin(), imp_pairs.end());
-    append_lp(payload, "imports:" + std::to_string(imp_pairs.size()));
-    for (const auto& [alias, ih] : imp_pairs) {
+    append_lp(payload, "direct_imports:" + std::to_string(direct_bindings.size()));
+    for (const auto& [alias, target_mod] : direct_bindings) {
         append_lp(payload, alias);
+        append_lp(payload, target_mod);
+    }
+
+    append_lp(payload, "transitive_ifaces:" + std::to_string(transitive_ifaces.size()));
+    for (const auto& [dep_mod, ih] : transitive_ifaces) {
+        append_lp(payload, dep_mod);
         append_lp(payload, ih);
     }
 

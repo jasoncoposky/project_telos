@@ -976,6 +976,286 @@ void test_sync_fail_closed_and_patch_autosync() {
     CHECK(found_core_v7);
 }
 
+// ============================================================================
+// Scenario 9: Stage 2 Code Quality Regression Tests
+//  - 3-module A -> B -> C transitive dirty cone & .o cache invalidation + target_triple
+//  - Symlink into .telos_ws/ & telos.workspace.json + backslash + trailing slash rejection
+//  - Remove+add same path (preserves new file) & remove+add same name (rejected)
+//  - Cross-module CONTAINS blast_radius attribution (app::fn:run_step)
+//  - Manifest schema_version overflow, non-string build.*, invalid module_name, json format
+// ============================================================================
+void test_stage2_hardening_regressions() {
+    using namespace telos;
+
+    // 9a: 3-module chain (leaf -> mid -> top) transitive dirty cone & .o cache invalidation
+    {
+        TempDir tmp("chain3");
+        auto init_res = TelosWorkspace::init(tmp.path, "chain3_ws", "sexpr");
+        CHECK(init_res.ok && init_res.workspace != nullptr);
+        auto& ws = *init_res.workspace;
+
+        TelosModule leaf;
+        leaf.ir_version = 5;
+        leaf.module_name = "leaf";
+        {
+            FuncDecl f;
+            f.id = "fn:base_val";
+            f.name = "base_val";
+            f.visibility = Visibility::Public;
+            f.visibility_explicit = true;
+            f.params = {{"x", TelosType::make_primitive(TypeKind::I32)}};
+            f.ret_type = TelosType::make_primitive(TypeKind::I32);
+            f.effects = EffectBits::Pure;
+            f.requires_exprs.push_back(
+                Expr::make_binary(BinaryOp::Gt, Expr::make_var("x"), Expr::make_i32(0)));
+            f.requires_exprs.push_back(
+                Expr::make_binary(BinaryOp::Lt, Expr::make_var("x"), Expr::make_i32(1000)));
+            f.ensures_exprs.push_back(
+                Expr::make_binary(BinaryOp::Gt, Expr::make_var("result"), Expr::make_i32(0)));
+            f.body = {Stmt{Stmt::Return{
+                Expr::make_binary(BinaryOp::Add, Expr::make_var("x"), Expr::make_i32(1))}}};
+            leaf.functions.push_back(std::move(f));
+        }
+
+        TelosModule mid;
+        mid.ir_version = 5;
+        mid.module_name = "mid";
+        mid.imports.push_back(ImportDecl{"leaf", "leaf", {}});
+        {
+            FuncDecl f;
+            f.id = "fn:wrap";
+            f.name = "wrap";
+            f.visibility = Visibility::Public;
+            f.visibility_explicit = true;
+            f.params = {{"x", TelosType::make_primitive(TypeKind::I32)}};
+            f.ret_type = TelosType::make_primitive(TypeKind::I32);
+            f.effects = EffectBits::Pure;
+            f.requires_exprs.push_back(
+                Expr::make_binary(BinaryOp::Gt, Expr::make_var("x"), Expr::make_i32(0)));
+            f.requires_exprs.push_back(
+                Expr::make_binary(BinaryOp::Lt, Expr::make_var("x"), Expr::make_i32(1000)));
+            f.ensures_exprs.push_back(
+                Expr::make_binary(BinaryOp::Gt, Expr::make_var("result"), Expr::make_i32(0)));
+            f.body = {Stmt{Stmt::Return{
+                Expr::make_call("leaf::fn:base_val", {Expr::make_var("x")})}}};
+            mid.functions.push_back(std::move(f));
+        }
+
+        TelosModule top;
+        top.ir_version = 5;
+        top.module_name = "top";
+        top.imports.push_back(ImportDecl{"mid", "mid", {}});
+        {
+            FuncDecl f;
+            f.id = "fn:entry";
+            f.name = "entry";
+            f.export_c = true;
+            f.visibility = Visibility::Public;
+            f.visibility_explicit = true;
+            f.params = {{"x", TelosType::make_primitive(TypeKind::I32)}};
+            f.ret_type = TelosType::make_primitive(TypeKind::I32);
+            f.effects = EffectBits::Pure;
+            f.requires_exprs.push_back(
+                Expr::make_binary(BinaryOp::Gt, Expr::make_var("x"), Expr::make_i32(0)));
+            f.requires_exprs.push_back(
+                Expr::make_binary(BinaryOp::Lt, Expr::make_var("x"), Expr::make_i32(1000)));
+            f.ensures_exprs.push_back(
+                Expr::make_binary(BinaryOp::Gt, Expr::make_var("result"), Expr::make_i32(0)));
+            f.body = {Stmt{Stmt::Return{
+                Expr::make_call("mid::fn:wrap", {Expr::make_var("x")})}}};
+            top.functions.push_back(std::move(f));
+        }
+
+        WorkspacePatch seed;
+        seed.add_modules = {top, mid, leaf};
+        auto pres = ws.apply_and_verify_patch(seed, strict_vc_opts());
+        if (!pres.ok) dump_diags(pres.diagnostics, "chain3_seed");
+        CHECK(pres.ok && pres.committed);
+
+        // target_triple changes obj cache key
+        const std::string top_key_default =
+            ws.compute_obj_cache_key("top", "O2", "generic", {}, {}, "");
+        const std::string top_key_x86 =
+            ws.compute_obj_cache_key("top", "O2", "generic", {}, {}, "x86_64-unknown-linux-gnu");
+        const std::string top_key_arm =
+            ws.compute_obj_cache_key("top", "O2", "generic", {}, {}, "aarch64-unknown-linux-gnu");
+        CHECK(!top_key_default.empty());
+        CHECK(top_key_default != top_key_x86);
+        CHECK(top_key_x86 != top_key_arm);
+
+        // Changing leaf's Public interface (adding an extra Public ensures) keeps mid's own
+        // interface identical, YET MUST invalidate top's transitive .o cache key & mark top dirty!
+        TelosModule leaf_v2 = leaf;
+        leaf_v2.functions[0].ensures_exprs.push_back(
+            Expr::make_binary(BinaryOp::Gte, Expr::make_var("result"), Expr::make_i32(1)));
+        WorkspacePatch leaf_iface_patch;
+        leaf_iface_patch.module_patches["leaf"].upsert_functions.push_back(leaf_v2.functions[0]);
+
+        auto res = ws.apply_and_verify_patch(leaf_iface_patch, strict_vc_opts());
+        if (!res.ok) dump_diags(res.diagnostics, "chain3_leaf_iface");
+        CHECK(res.ok && res.committed);
+        CHECK(contains_str(res.blast_radius.dirty_modules, "leaf"));
+        CHECK(contains_str(res.blast_radius.dirty_modules, "mid"));
+        CHECK(contains_str(res.blast_radius.dirty_modules, "top"));
+
+        const std::string top_key_after =
+            ws.compute_obj_cache_key("top", "O2", "generic", {}, {}, "");
+        CHECK(top_key_after != top_key_default);
+    }
+
+    // 9b: Cross-module CONTAINS blast_radius attribution (patching core::fn:inc_pos affects app::fn:run_step)
+    //     + remove+add same path preserves new file & remove+add same name rejected!
+    {
+        TempDir tmp("blast_and_replace");
+        auto init_res = TelosWorkspace::init(tmp.path, "br_ws", "sexpr");
+        CHECK(init_res.ok);
+        auto& ws = *init_res.workspace;
+
+        WorkspacePatch seed;
+        seed.add_modules = {make_core_module(), make_app_module()};
+        CHECK(ws.apply_and_verify_patch(seed, strict_vc_opts()).ok);
+
+        // Body edit on core::fn:inc_pos must attribute downstream app::fn:run_step in affected_symbol_ids
+        WorkspacePatch body_edit;
+        body_edit.module_patches["core"].upsert_functions.push_back(
+            make_core_module(4, 0).functions[0]);
+        auto bres = ws.apply_and_verify_patch(body_edit, strict_vc_opts(), /*dry_run=*/true);
+        CHECK(bres.ok);
+        CHECK(contains_str(bres.blast_radius.affected_symbol_ids, "core::fn:inc_pos"));
+        CHECK(contains_str(bres.blast_radius.affected_symbol_ids, "app::fn:run_step"));
+
+        // Reject removing and re-adding the SAME module_name in one patch
+        WorkspacePatch same_name;
+        same_name.remove_modules.push_back("app");
+        same_name.add_modules.push_back(make_app_module());
+        auto sn_res = ws.apply_and_verify_patch(same_name, strict_vc_opts());
+        CHECK(!sn_res.ok);
+        CHECK(!sn_res.committed);
+        CHECK(has_diag_code(sn_res.diagnostics, "RemoveAndAddSameModule"));
+
+        // Removing 'app' at modules/app.telos and adding 'app2' at the SAME path modules/app.telos
+        // MUST succeed and MUST NOT delete modules/app.telos after writing it!
+        TelosModule app2 = make_app_module();
+        app2.module_name = "app2";
+        WorkspacePatch same_path;
+        same_path.remove_modules.push_back("app");
+        same_path.add_modules.push_back(std::move(app2));
+        same_path.add_module_paths["app2"] = "modules/app.telos";
+        auto sp_res = ws.apply_and_verify_patch(same_path, strict_vc_opts());
+        if (!sp_res.ok) dump_diags(sp_res.diagnostics, "same_path");
+        CHECK(sp_res.ok && sp_res.committed);
+        CHECK(std::filesystem::is_regular_file(tmp.path / "modules" / "app.telos"));
+        auto dec_app2 = decode_sexpr(read_file_text(tmp.path / "modules" / "app.telos"));
+        CHECK(dec_app2.ok && dec_app2.value.module_name == "app2");
+    }
+
+    // 9c: Symlink into .telos_ws/, symlink to telos.workspace.json, backslash, trailing slash
+    {
+        TempDir tmp("symlink_sec");
+        auto init_res = TelosWorkspace::init(tmp.path, "sym_ws", "sexpr");
+        CHECK(init_res.ok);
+
+        std::filesystem::create_directories(tmp.path / "modules");
+        std::error_code ec;
+        std::filesystem::create_symlink(tmp.path / ".telos_ws" / "l3kvg",
+                                        tmp.path / "modules" / "link_ws", ec);
+        if (!ec) {
+            CHECK(!is_safe_workspace_relative_path(tmp.path, "modules/link_ws/kv.wal"));
+        }
+        std::filesystem::create_symlink(tmp.path / "telos.workspace.json",
+                                        tmp.path / "modules" / "link_manifest.telos", ec);
+        if (!ec) {
+            CHECK(!is_safe_workspace_relative_path(tmp.path, "modules/link_manifest.telos"));
+        }
+        CHECK(!is_safe_workspace_relative_path(tmp.path, "telos.workspace.json"));
+        CHECK(!is_safe_workspace_relative_path(tmp.path, "modules/foo.telos/"));
+        CHECK(!is_safe_workspace_relative_path(tmp.path, "modules\\foo.telos"));
+    }
+
+    // 9d: Manifest validation errors (schema_version overflow, non-string fields, reserved module names)
+    {
+        TempDir tmp("man_val");
+        auto write_and_load = [&](std::string_view json_text) {
+            CHECK(write_file_atomic(tmp.path / "telos.workspace.json", json_text).ok);
+            return load_workspace_manifest(tmp.path);
+        };
+
+        // 4294967297 == (1ULL << 32) + 1 -> must NOT wrap to schema_version 1!
+        CHECK(!write_and_load(R"({
+            "schema_version": 4294967297,
+            "workspace_name": "ovf",
+            "default_format": "sexpr",
+            "modules": []
+        })")
+                   .ok);
+
+        // Non-string workspace_name
+        CHECK(!write_and_load(R"({
+            "schema_version": 1,
+            "workspace_name": 123,
+            "default_format": "sexpr",
+            "modules": []
+        })")
+                   .ok);
+
+        // Non-string build.opt_level / build.cpu / build.artifact_kind
+        CHECK(!write_and_load(R"({
+            "schema_version": 1,
+            "workspace_name": "w",
+            "default_format": "sexpr",
+            "modules": [],
+            "build": { "opt_level": 2, "cpu": "generic", "artifact_kind": "exe" }
+        })")
+                   .ok);
+        CHECK(!write_and_load(R"({
+            "schema_version": 1,
+            "workspace_name": "w",
+            "default_format": "sexpr",
+            "modules": [],
+            "build": { "opt_level": "O2", "cpu": true, "artifact_kind": "exe" }
+        })")
+                   .ok);
+        CHECK(!write_and_load(R"({
+            "schema_version": 1,
+            "workspace_name": "w",
+            "default_format": "sexpr",
+            "modules": [],
+            "build": { "opt_level": "O2", "cpu": "generic", "artifact_kind": [] }
+        })")
+                   .ok);
+
+        // Reserved/disallowed module names (:meta, ::, {tag}, whitespace)
+        CHECK(!is_valid_workspace_module_name("foo:meta"));
+        CHECK(!is_valid_workspace_module_name("a::b"));
+        CHECK(!is_valid_workspace_module_name("mod{shard}"));
+        CHECK(!is_valid_workspace_module_name("has space"));
+        CHECK(is_valid_workspace_module_name("math_utils-2"));
+
+        CHECK(!write_and_load(R"({
+            "schema_version": 1,
+            "workspace_name": "w",
+            "default_format": "sexpr",
+            "modules": [{ "name": "evil:meta", "path": "modules/evil.telos" }]
+        })")
+                   .ok);
+    }
+
+    // 9e: default_format = "json" workspace round-trip
+    {
+        TempDir tmp("json_fmt");
+        auto init_res = TelosWorkspace::init(tmp.path, "json_ws", "json");
+        CHECK(init_res.ok && init_res.workspace != nullptr);
+        WorkspacePatch seed;
+        seed.add_modules = {make_core_module(), make_app_module()};
+        auto pres = init_res.workspace->apply_and_verify_patch(seed, strict_vc_opts());
+        CHECK(pres.ok && pres.committed);
+        CHECK(std::filesystem::is_regular_file(tmp.path / "modules" / "core.telos.json"));
+        CHECK(std::filesystem::is_regular_file(tmp.path / "modules" / "app.telos.json"));
+        auto dec = decode_json(read_file_text(tmp.path / "modules" / "core.telos.json"));
+        CHECK(dec.ok && dec.value.module_name == "core");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -987,6 +1267,7 @@ int main() {
     test_transactional_run_refactor_all_6_ops();
     test_obj_cache_and_path_traversal();
     test_sync_fail_closed_and_patch_autosync();
+    test_stage2_hardening_regressions();
 
     std::cout << "test_telos_workspace: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

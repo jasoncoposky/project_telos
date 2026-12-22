@@ -127,11 +127,13 @@ if(DEFINED ENV{L3KVG_ROOT})
 elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../l3kvg")
     set(DEFAULT_L3KVG_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../l3kvg")
 else()
-    set(DEFAULT_L3KVG_ROOT "/home/darkfell/dev/l3kvg")
+    set(DEFAULT_L3KVG_ROOT "")
 endif()
 set(L3KVG_ROOT "${DEFAULT_L3KVG_ROOT}" CACHE PATH "Path to L3KVG installation/repository")
 
-if(EXISTS "${L3KVG_ROOT}/include/L3KVG/Engine.hpp" AND EXISTS "${L3KVG_ROOT}/build/libl3kvg_engine.a")
+if(EXISTS "${L3KVG_ROOT}/include/L3KVG/Engine.hpp"
+   AND EXISTS "${L3KVG_ROOT}/build/libl3kvg_engine.a"
+   AND EXISTS "${L3KVG_ROOT}/build/L3KV/libl3kv_engine.a")
     message(STATUS "Telos found native L3KVG at ${L3KVG_ROOT}")
     target_compile_definitions(telos_workspace PRIVATE TELOS_HAS_L3KVG=1)
     target_include_directories(telos_workspace SYSTEM PRIVATE

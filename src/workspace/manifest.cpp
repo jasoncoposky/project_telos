@@ -127,6 +127,14 @@ std::vector<RepairDiagnostic> validate_manifest(const std::filesystem::path& wor
                 "Module entry name must not be empty",
                 "non-empty module name",
                 ""));
+        } else if (!is_valid_workspace_module_name(mod.name)) {
+            diags.push_back(make_manifest_diag(
+                ErrorCode::DomainValidationFailed,
+                "InvalidModuleName",
+                base + ".name",
+                "Module name '" + mod.name + "' contains disallowed characters",
+                "ASCII [A-Za-z0-9_-]+",
+                mod.name));
         } else if (!seen_names.insert(mod.name).second) {
             diags.push_back(make_manifest_diag(
                 ErrorCode::DuplicateDefinition,
@@ -165,10 +173,24 @@ std::vector<RepairDiagnostic> validate_manifest(const std::filesystem::path& wor
 
 }  // namespace
 
+bool is_valid_workspace_module_name(std::string_view module_name) noexcept {
+    if (module_name.empty()) {
+        return false;
+    }
+    for (unsigned char c : module_name) {
+        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                        (c >= '0' && c <= '9') || c == '_' || c == '-';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool is_safe_workspace_relative_path(const std::filesystem::path& workspace_root,
                                      std::string_view rel_path,
                                      std::filesystem::path* resolved_out) {
-    if (rel_path.empty()) {
+    if (rel_path.empty() || rel_path.back() == '/') {
         return false;
     }
     if (rel_path.find('\0') != std::string_view::npos ||
@@ -198,7 +220,8 @@ bool is_safe_workspace_relative_path(const std::filesystem::path& workspace_root
     }
 
     const std::filesystem::path lex_norm = rel.lexically_normal();
-    if (lex_norm.empty() || lex_norm == "." || lex_norm.is_absolute()) {
+    if (lex_norm.empty() || lex_norm == "." || lex_norm.is_absolute() ||
+        lex_norm == kWorkspaceManifestFilename) {
         return false;
     }
     for (const auto& part : lex_norm) {
@@ -219,6 +242,17 @@ bool is_safe_workspace_relative_path(const std::filesystem::path& workspace_root
     }
     if (!path_is_strictly_within(root_canon, full_canon)) {
         return false;
+    }
+
+    // Re-check canonicalized relative path so symlinks into .telos_ws/ or telos.workspace.json fail closed
+    const std::filesystem::path rel_canon = full_canon.lexically_relative(root_canon);
+    if (rel_canon.empty() || rel_canon == "." || rel_canon == kWorkspaceManifestFilename) {
+        return false;
+    }
+    for (const auto& part : rel_canon) {
+        if (part.empty() || part == "." || part == ".." || part == kWorkspaceStateDirName) {
+            return false;
+        }
     }
 
     if (resolved_out != nullptr) {
@@ -242,7 +276,7 @@ WorkspaceIoResult write_file_atomic(const std::filesystem::path& path, std::stri
         parent / (path.filename().string() + ".tmp." + std::to_string(::getpid()) + "." +
                   std::to_string(seq));
 
-    const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
+    const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
     if (fd < 0) {
         return {false, "Failed to open temp file '" + tmp_path.string() +
                            "': " + std::strerror(errno)};
@@ -261,11 +295,19 @@ WorkspaceIoResult write_file_atomic(const std::filesystem::path& path, std::stri
             std::filesystem::remove(tmp_path, ec);
             return {false, "Failed to write temp file '" + tmp_path.string() + "': " + err};
         }
+        if (written == 0) {
+            ::close(fd);
+            std::filesystem::remove(tmp_path, ec);
+            return {false, "Short zero-byte write to temp file '" + tmp_path.string() + "'"};
+        }
         ptr += static_cast<size_t>(written);
         remaining -= static_cast<size_t>(written);
     }
 
-    if (::fsync(fd) != 0) {
+    while (::fsync(fd) != 0) {
+        if (errno == EINTR) {
+            continue;
+        }
         const std::string err = std::strerror(errno);
         ::close(fd);
         std::filesystem::remove(tmp_path, ec);
@@ -285,12 +327,12 @@ WorkspaceIoResult write_file_atomic(const std::filesystem::path& path, std::stri
                            path.string() + "': " + err};
     }
 
-    if (!parent.empty()) {
-        const int dir_fd = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY);
-        if (dir_fd >= 0) {
-            (void)::fsync(dir_fd);
-            ::close(dir_fd);
+    const std::filesystem::path dir_to_sync = parent.empty() ? std::filesystem::path(".") : parent;
+    const int dir_fd = ::open(dir_to_sync.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir_fd >= 0) {
+        while (::fsync(dir_fd) != 0 && errno == EINTR) {
         }
+        ::close(dir_fd);
     }
 
     return {true, {}};
@@ -408,14 +450,34 @@ ManifestResult load_workspace_manifest(const std::filesystem::path& workspace_ro
 
     WorkspaceManifest m;
     if (j.contains("schema_version")) {
-        if (!j["schema_version"].is_number_unsigned() && !j["schema_version"].is_number_integer()) {
+        const auto& sv_j = j["schema_version"];
+        if (!sv_j.is_number_unsigned() && !sv_j.is_number_integer()) {
             res.error = "schema_version must be an integer";
             res.diagnostics.push_back(make_manifest_diag(
                 ErrorCode::TypeMismatch, "InvalidSchemaVersion", "$.schema_version", res.error));
             return res;
         }
-        const int64_t sv = j["schema_version"].get<int64_t>();
-        m.schema_version = sv < 0 ? 0u : static_cast<uint32_t>(sv);
+        if (sv_j.is_number_unsigned()) {
+            const uint64_t sv = sv_j.get<uint64_t>();
+            if (sv != 1ULL) {
+                res.error = "Unsupported telos.workspace.json schema_version";
+                res.diagnostics.push_back(make_manifest_diag(
+                    ErrorCode::DomainValidationFailed, "UnsupportedWorkspaceSchema",
+                    "$.schema_version", res.error, "1", std::to_string(sv)));
+                return res;
+            }
+            m.schema_version = 1u;
+        } else {
+            const int64_t sv = sv_j.get<int64_t>();
+            if (sv != 1LL) {
+                res.error = "Unsupported telos.workspace.json schema_version";
+                res.diagnostics.push_back(make_manifest_diag(
+                    ErrorCode::DomainValidationFailed, "UnsupportedWorkspaceSchema",
+                    "$.schema_version", res.error, "1", std::to_string(sv)));
+                return res;
+            }
+            m.schema_version = 1u;
+        }
     } else {
         res.error = "Missing required 'schema_version' in telos.workspace.json";
         res.diagnostics.push_back(make_manifest_diag(
@@ -423,7 +485,14 @@ ManifestResult load_workspace_manifest(const std::filesystem::path& workspace_ro
         return res;
     }
 
-    if (j.contains("workspace_name") && j["workspace_name"].is_string()) {
+    if (j.contains("workspace_name")) {
+        if (!j["workspace_name"].is_string()) {
+            res.error = "workspace_name must be a string";
+            res.diagnostics.push_back(make_manifest_diag(
+                ErrorCode::TypeMismatch, "InvalidWorkspaceName", "$.workspace_name", res.error,
+                "string", j["workspace_name"].type_name()));
+            return res;
+        }
         m.workspace_name = j["workspace_name"].get<std::string>();
     }
     if (j.contains("default_format")) {
@@ -470,13 +539,34 @@ ManifestResult load_workspace_manifest(const std::filesystem::path& workspace_ro
             return res;
         }
         const auto& bj = j["build"];
-        if (bj.contains("opt_level") && bj["opt_level"].is_string()) {
+        if (bj.contains("opt_level")) {
+            if (!bj["opt_level"].is_string()) {
+                res.error = "build.opt_level must be a string";
+                res.diagnostics.push_back(make_manifest_diag(
+                    ErrorCode::TypeMismatch, "InvalidBuildOptLevel", "$.build.opt_level", res.error,
+                    "string", bj["opt_level"].type_name()));
+                return res;
+            }
             m.build.opt_level = bj["opt_level"].get<std::string>();
         }
-        if (bj.contains("cpu") && bj["cpu"].is_string()) {
+        if (bj.contains("cpu")) {
+            if (!bj["cpu"].is_string()) {
+                res.error = "build.cpu must be a string";
+                res.diagnostics.push_back(make_manifest_diag(
+                    ErrorCode::TypeMismatch, "InvalidBuildCpu", "$.build.cpu", res.error,
+                    "string", bj["cpu"].type_name()));
+                return res;
+            }
             m.build.cpu = bj["cpu"].get<std::string>();
         }
-        if (bj.contains("artifact_kind") && bj["artifact_kind"].is_string()) {
+        if (bj.contains("artifact_kind")) {
+            if (!bj["artifact_kind"].is_string()) {
+                res.error = "build.artifact_kind must be a string";
+                res.diagnostics.push_back(make_manifest_diag(
+                    ErrorCode::TypeMismatch, "InvalidArtifactKind", "$.build.artifact_kind",
+                    res.error, "string", bj["artifact_kind"].type_name()));
+                return res;
+            }
             m.build.artifact_kind = bj["artifact_kind"].get<std::string>();
         }
     }
