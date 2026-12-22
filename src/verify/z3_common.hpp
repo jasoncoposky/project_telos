@@ -710,11 +710,15 @@ inline Z3ScalarEvalResult z3_eval_unary_scalar(z3::context& ctx,
 inline Z3ScalarEvalResult z3_eval_binary_scalar(z3::context& ctx,
                                                 BinaryOp op,
                                                 TypeKind lhs_kind,
+                                                TypeKind rhs_kind,
                                                 const z3::expr& a,
                                                 const z3::expr& b,
                                                 z3::expr& safe_out,
                                                 bool check_signed_overflow) {
-    if (is_float_kind(lhs_kind)) {
+    if (lhs_kind != rhs_kind || is_float_kind(lhs_kind)) {
+        return {};
+    }
+    if (!Z3_is_eq_sort(ctx, a.get_sort(), b.get_sort())) {
         return {};
     }
     const bool is_unsigned = is_unsigned_int(lhs_kind);

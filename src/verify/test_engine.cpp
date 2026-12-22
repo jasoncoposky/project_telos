@@ -228,6 +228,7 @@ public:
                         ctx_,
                         node.op,
                         lhs.type.kind,
+                        rhs.type.kind,
                         *lhs.expr,
                         *rhs.expr,
                         extra_pc,

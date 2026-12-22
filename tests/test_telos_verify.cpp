@@ -1601,7 +1601,14 @@ void test_v4_patch_globals_and_schema() {
 void test_patch_global_decl_blast_radius() {
     using namespace telos;
 
-    // 1. Base module with GlobalDecl g:counter (atomic<i64>, init 0) read by fn:reader
+    auto contains = [](const std::vector<std::string>& v, std::string_view item) {
+        return std::find(v.begin(), v.end(), item) != v.end();
+    };
+
+    // 1. Base module with:
+    //    - g:counter (atomic<i64>, init 0) read by fn:reader
+    //    - g:mtx (mutex<i64>, init 10) locked via with_lock by fn:locker
+    //    - fn:unrelated (pure i64 returning 99) to verify blast-radius specificity
     TelosModule base;
     base.ir_version = 4;
     base.module_name = "global_blast_mod";
@@ -1610,6 +1617,12 @@ void test_patch_global_decl_blast_radius() {
         "g_counter",
         TelosType::make_atomic(TelosType{TypeKind::I64}),
         Expr::make_i64(0),
+    });
+    base.globals.push_back(GlobalDecl{
+        "g:mtx",
+        "g_mtx",
+        TelosType::make_mutex(TelosType{TypeKind::I64}),
+        Expr::make_i64(10),
     });
 
     FuncDecl reader;
@@ -1622,10 +1635,31 @@ void test_patch_global_decl_blast_radius() {
         Expr::make_atomic_load(Expr::make_var("g_counter"), MemoryOrder::SeqCst)});
     base.functions.push_back(std::move(reader));
 
+    FuncDecl locker;
+    locker.id = "fn:locker";
+    locker.name = "locker";
+    locker.export_c = true;
+    locker.effects = EffectBits::Lock;
+    locker.ret_type = TelosType{TypeKind::I64};
+    locker.body.push_back(Stmt::make_with_lock(
+        Expr::make_var("g_mtx"),
+        "guard",
+        {Stmt::Return{Expr::make_deref(Expr::make_var("guard"))}}));
+    base.functions.push_back(std::move(locker));
+
+    FuncDecl unrelated;
+    unrelated.id = "fn:unrelated";
+    unrelated.name = "unrelated";
+    unrelated.export_c = true;
+    unrelated.effects = EffectBits::Pure;
+    unrelated.ret_type = TelosType{TypeKind::I64};
+    unrelated.body.push_back(Stmt::Return{Expr::make_i64(99)});
+    base.functions.push_back(std::move(unrelated));
+
     const TelosVerifyOutcome base_ver = TelosVerifier::verify(base);
     CHECK(base_ver.ok);
 
-    // 2. Patch modifying g:counter init 0 -> 42
+    // 2. Patch modifying g:counter init 0 -> 42 (affects g:counter & fn:reader, NOT fn:unrelated/fn:locker)
     {
         TelosPatch mod_g;
         mod_g.upsert_globals.push_back(GlobalDecl{
@@ -1637,17 +1671,35 @@ void test_patch_global_decl_blast_radius() {
         const PatchOutcome out = TelosVerifier::apply_and_verify_patch(base, mod_g);
         CHECK(out.ok);
         CHECK(out.verified.has_value());
-        CHECK(std::find(out.blast_radius.modified_symbols.begin(),
-                        out.blast_radius.modified_symbols.end(),
-                        "g:counter") != out.blast_radius.modified_symbols.end());
-        CHECK(std::find(out.blast_radius.affected_symbol_ids.begin(),
-                        out.blast_radius.affected_symbol_ids.end(),
-                        "fn:reader") != out.blast_radius.affected_symbol_ids.end());
+        CHECK(contains(out.blast_radius.modified_symbols, "g:counter"));
+        CHECK(contains(out.blast_radius.affected_symbol_ids, "g:counter"));
+        CHECK(contains(out.blast_radius.affected_symbol_ids, "fn:reader"));
+        CHECK(!contains(out.blast_radius.affected_symbol_ids, "fn:unrelated"));
+        CHECK(!contains(out.blast_radius.affected_symbol_ids, "fn:locker"));
         CHECK(out.blast_radius.forward_slice_nodes > 0 ||
               out.blast_radius.backward_slice_nodes > 0);
     }
 
-    // 3. Patch adding a new global g:extra
+    // 3. Patch modifying g:mtx (Mutex<i64> used via with_lock in fn:locker)
+    {
+        TelosPatch mod_m;
+        mod_m.upsert_globals.push_back(GlobalDecl{
+            "g:mtx",
+            "g_mtx",
+            TelosType::make_mutex(TelosType{TypeKind::I64}),
+            Expr::make_i64(77),
+        });
+        const PatchOutcome out = TelosVerifier::apply_and_verify_patch(base, mod_m);
+        CHECK(out.ok);
+        CHECK(out.verified.has_value());
+        CHECK(contains(out.blast_radius.modified_symbols, "g:mtx"));
+        CHECK(contains(out.blast_radius.affected_symbol_ids, "g:mtx"));
+        CHECK(contains(out.blast_radius.affected_symbol_ids, "fn:locker"));
+        CHECK(!contains(out.blast_radius.affected_symbol_ids, "fn:unrelated"));
+        CHECK(!contains(out.blast_radius.affected_symbol_ids, "fn:reader"));
+    }
+
+    // 4. Patch adding an unused global g:extra (affects ONLY g:extra, NOT fn:reader/fn:unrelated)
     {
         TelosPatch add_g;
         add_g.upsert_globals.push_back(GlobalDecl{
@@ -1658,23 +1710,65 @@ void test_patch_global_decl_blast_radius() {
         });
         const PatchOutcome out = TelosVerifier::apply_and_verify_patch(base, add_g);
         CHECK(out.ok);
-        CHECK(std::find(out.blast_radius.added_symbols.begin(),
-                        out.blast_radius.added_symbols.end(),
-                        "g:extra") != out.blast_radius.added_symbols.end());
+        CHECK(contains(out.blast_radius.added_symbols, "g:extra"));
+        CHECK(contains(out.blast_radius.affected_symbol_ids, "g:extra"));
+        CHECK(!contains(out.blast_radius.affected_symbol_ids, "fn:reader"));
+        CHECK(!contains(out.blast_radius.affected_symbol_ids, "fn:unrelated"));
     }
 
-    // 4. Patch removing g:counter (breaks fn:reader, records g:counter in removed_symbols & fn:reader affected)
+    // 5. Patch removing g:counter (breaks fn:reader, records g:counter & fn:reader in affected_symbol_ids)
     {
         TelosPatch rm_g;
         rm_g.remove_global_ids = {"g:counter"};
         const PatchOutcome out = TelosVerifier::apply_and_verify_patch(base, rm_g);
         CHECK(!out.ok);
-        CHECK(std::find(out.blast_radius.removed_symbols.begin(),
-                        out.blast_radius.removed_symbols.end(),
-                        "g:counter") != out.blast_radius.removed_symbols.end());
-        CHECK(std::find(out.blast_radius.affected_symbol_ids.begin(),
-                        out.blast_radius.affected_symbol_ids.end(),
-                        "fn:reader") != out.blast_radius.affected_symbol_ids.end());
+        CHECK(contains(out.blast_radius.removed_symbols, "g:counter"));
+        CHECK(contains(out.blast_radius.affected_symbol_ids, "g:counter"));
+        CHECK(contains(out.blast_radius.affected_symbol_ids, "fn:reader"));
+        CHECK(!contains(out.blast_radius.affected_symbol_ids, "fn:unrelated"));
+    }
+
+    // 6. Cross-kind ID collision checks (SymbolKindConflict):
+    //    (a) upserting a global with an existing function ID
+    {
+        TelosPatch bad_g;
+        bad_g.upsert_globals.push_back(GlobalDecl{
+            "fn:reader",
+            "g_collide",
+            TelosType::make_atomic(TelosType{TypeKind::I64}),
+            Expr::make_i64(0),
+        });
+        const PatchOutcome out = TelosVerifier::apply_and_verify_patch(base, bad_g);
+        CHECK(!out.ok);
+        CHECK(has_diag_code(out.diagnostics, "SymbolKindConflict"));
+    }
+    //    (b) upserting a function with an existing global ID
+    {
+        FuncDecl bad_fn;
+        bad_fn.id = "g:counter";
+        bad_fn.name = "collide_fn";
+        bad_fn.export_c = true;
+        bad_fn.ret_type = TelosType{TypeKind::I64};
+        bad_fn.body.push_back(Stmt::Return{Expr::make_i64(0)});
+
+        TelosPatch p;
+        p.upsert_functions.push_back(std::move(bad_fn));
+        const PatchOutcome out = TelosVerifier::apply_and_verify_patch(base, p);
+        CHECK(!out.ok);
+        CHECK(has_diag_code(out.diagnostics, "SymbolKindConflict"));
+    }
+    //    (c) upserting an extern with an existing global ID
+    {
+        ExternFuncDecl bad_ext;
+        bad_ext.id = "g:counter";
+        bad_ext.c_name = "collide_ext";
+        bad_ext.ret_type = TelosType{TypeKind::I64};
+
+        TelosPatch p;
+        p.upsert_externs.push_back(std::move(bad_ext));
+        const PatchOutcome out = TelosVerifier::apply_and_verify_patch(base, p);
+        CHECK(!out.ok);
+        CHECK(has_diag_code(out.diagnostics, "SymbolKindConflict"));
     }
 }
 

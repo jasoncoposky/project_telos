@@ -2372,6 +2372,7 @@ private:
 
         const insight::NodeId sym =
             out_.graph.add_symbol(insight::SymbolKind::Function, spec_name);
+        out_.graph.set_node_property(sym, "telos.origin_symbol_id", fn.id);
         out_.graph.set_node_property(sym, "simple_name", spec_name);
         out_.graph.set_node_property(sym, "ret_type", std::string(type_to_string(fn.ret_type)));
         out_.node_id_to_json_path[sym] = fn_path;

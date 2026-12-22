@@ -174,6 +174,8 @@ bool type_contains_mutable_or_drop(const TelosType& t,
     return type_needs_drop_impl(t, structs, enums, visited);
 }
 
+namespace {
+
 bool type_contains_interior_mutability_impl(
     const TelosType& t,
     const std::unordered_map<std::string, const StructDecl*>& structs,
@@ -237,6 +239,8 @@ bool type_contains_interior_mutability_impl(
             return false;
     }
 }
+
+}  // namespace
 
 bool type_contains_interior_mutability(
     const TelosType& t,
@@ -1238,8 +1242,11 @@ ModuleLowerer::ConstTypedVal ModuleLowerer::lower_const_init_ssa(const Expr& exp
                             TelosType{TypeKind::Bool}};
                 }
                 ConstTypedVal lv = lower_const_init_ssa(*node.lhs, depth + 1);
+                if (lv.val == nullptr) {
+                    return {};
+                }
                 ConstTypedVal rv = lower_const_init_ssa(*node.rhs, depth + 1);
-                if (lv.val == nullptr || rv.val == nullptr) {
+                if (rv.val == nullptr) {
                     return {};
                 }
                 const TypeKind lk = unwrap_own(lv.type).kind;
@@ -1404,11 +1411,8 @@ ModuleLowerer::ConstTypedVal ModuleLowerer::lower_const_init_ssa(const Expr& exp
                         return {llvm::ConstantInt::getBool(ctx_, is_u ? a.uge(b) : a.sge(b)),
                                 TelosType{TypeKind::Bool}};
                     case BinaryOp::And:
-                        return {llvm::ConstantInt::getBool(ctx_, !a.isZero() && !b.isZero()),
-                                TelosType{TypeKind::Bool}};
                     case BinaryOp::Or:
-                        return {llvm::ConstantInt::getBool(ctx_, !a.isZero() || !b.isZero()),
-                                TelosType{TypeKind::Bool}};
+                        break;
                 }
                 set_error("Unsupported binary op in global constant initializer");
                 return {};

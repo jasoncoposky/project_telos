@@ -46,78 +46,6 @@ namespace telos {
 
 namespace codegen_detail {
 
-void init_llvm_targets_once() {
-    static std::once_flag init_flag;
-    std::call_once(init_flag, []() {
-        llvm::InitializeAllTargetInfos();
-        llvm::InitializeAllTargets();
-        llvm::InitializeAllTargetMCs();
-        llvm::InitializeAllAsmPrinters();
-        llvm::InitializeAllAsmParsers();
-    });
-}
-
-TargetSetup create_target_machine(const CodegenOptions& opts,
-                                  const std::string& override_triple) {
-    init_llvm_targets_once();
-
-    TargetSetup setup;
-    if (!override_triple.empty()) {
-        setup.triple = override_triple;
-    } else if (!opts.target_triple.empty()) {
-        setup.triple = opts.target_triple;
-    } else {
-        setup.triple = llvm::sys::getDefaultTargetTriple();
-    }
-
-    const llvm::Triple parsed_triple(setup.triple);
-    if (!opts.cpu.empty()) {
-        setup.cpu = opts.cpu;
-    } else if (parsed_triple.getArch() == llvm::Triple::x86_64) {
-        setup.cpu = "x86-64";
-    } else {
-        setup.cpu = "generic";
-    }
-
-    std::string lookup_err;
-    const llvm::Target* target = llvm::TargetRegistry::lookupTarget(setup.triple, lookup_err);
-    if (target == nullptr) {
-        setup.error = "Unsupported target triple '" + setup.triple + "': " + lookup_err;
-        return setup;
-    }
-
-    llvm::TargetOptions topts;
-    llvm::CodeGenOptLevel cg_opt = llvm::CodeGenOptLevel::None;
-    switch (opts.opt_level) {
-        case OptLevel::O0:
-            cg_opt = llvm::CodeGenOptLevel::None;
-            break;
-        case OptLevel::O2:
-            cg_opt = llvm::CodeGenOptLevel::Default;
-            break;
-        case OptLevel::O3:
-            cg_opt = llvm::CodeGenOptLevel::Aggressive;
-            break;
-    }
-
-    setup.tm.reset(target->createTargetMachine(
-        setup.triple,
-        setup.cpu,
-        "",
-        topts,
-        llvm::Reloc::PIC_,
-        llvm::CodeModel::Small,
-        cg_opt));
-    if (!setup.tm) {
-        setup.error = "Failed to create TargetMachine for triple '" + setup.triple +
-                      "' cpu '" + setup.cpu + "'";
-        return setup;
-    }
-
-    setup.ok = true;
-    return setup;
-}
-
 std::optional<ConcreteValue> eval_test_literal_concrete(const Expr& expr, TelosType expected_type) {
     if (const auto* lit_b = std::get_if<Expr::LitBool>(&expr.node)) {
         if (expected_type.kind != TypeKind::Bool) {
@@ -243,6 +171,95 @@ std::optional<ConcreteValue> eval_test_literal_concrete(const Expr& expr, TelosT
     return std::nullopt;
 }
 
+}  // namespace codegen_detail
+
+using codegen_detail::ConcreteValue;
+using codegen_detail::ModuleLowerer;
+using codegen_detail::ThunkSpec;
+using codegen_detail::eval_test_literal_concrete;
+
+namespace {
+
+struct TargetSetup {
+    bool ok = false;
+    std::string triple;
+    std::string cpu;
+    std::unique_ptr<llvm::TargetMachine> tm;
+    std::string error;
+};
+
+void init_llvm_targets_once() {
+    static std::once_flag init_flag;
+    std::call_once(init_flag, []() {
+        llvm::InitializeAllTargetInfos();
+        llvm::InitializeAllTargets();
+        llvm::InitializeAllTargetMCs();
+        llvm::InitializeAllAsmPrinters();
+        llvm::InitializeAllAsmParsers();
+    });
+}
+
+TargetSetup create_target_machine(const CodegenOptions& opts,
+                                  const std::string& override_triple = {}) {
+    init_llvm_targets_once();
+
+    TargetSetup setup;
+    if (!override_triple.empty()) {
+        setup.triple = override_triple;
+    } else if (!opts.target_triple.empty()) {
+        setup.triple = opts.target_triple;
+    } else {
+        setup.triple = llvm::sys::getDefaultTargetTriple();
+    }
+
+    const llvm::Triple parsed_triple(setup.triple);
+    if (!opts.cpu.empty()) {
+        setup.cpu = opts.cpu;
+    } else if (parsed_triple.getArch() == llvm::Triple::x86_64) {
+        setup.cpu = "x86-64";
+    } else {
+        setup.cpu = "generic";
+    }
+
+    std::string lookup_err;
+    const llvm::Target* target = llvm::TargetRegistry::lookupTarget(setup.triple, lookup_err);
+    if (target == nullptr) {
+        setup.error = "Unsupported target triple '" + setup.triple + "': " + lookup_err;
+        return setup;
+    }
+
+    llvm::TargetOptions topts;
+    llvm::CodeGenOptLevel cg_opt = llvm::CodeGenOptLevel::None;
+    switch (opts.opt_level) {
+        case OptLevel::O0:
+            cg_opt = llvm::CodeGenOptLevel::None;
+            break;
+        case OptLevel::O2:
+            cg_opt = llvm::CodeGenOptLevel::Default;
+            break;
+        case OptLevel::O3:
+            cg_opt = llvm::CodeGenOptLevel::Aggressive;
+            break;
+    }
+
+    setup.tm.reset(target->createTargetMachine(
+        setup.triple,
+        setup.cpu,
+        "",
+        topts,
+        llvm::Reloc::PIC_,
+        llvm::CodeModel::Small,
+        cg_opt));
+    if (!setup.tm) {
+        setup.error = "Failed to create TargetMachine for triple '" + setup.triple +
+                      "' cpu '" + setup.cpu + "'";
+        return setup;
+    }
+
+    setup.ok = true;
+    return setup;
+}
+
 std::string format_concrete_value(const ConcreteValue& v) {
     switch (v.kind) {
         case TypeKind::Void:
@@ -340,18 +357,7 @@ bool run_optimization_pipeline(llvm::Module& mod,
     return true;
 }
 
-}  // namespace codegen_detail
-
-using codegen_detail::ConcreteValue;
-using codegen_detail::ModuleLowerer;
-using codegen_detail::TargetSetup;
-using codegen_detail::ThunkSpec;
-using codegen_detail::concrete_values_equal;
-using codegen_detail::create_target_machine;
-using codegen_detail::eval_test_literal_concrete;
-using codegen_detail::format_concrete_value;
-using codegen_detail::init_llvm_targets_once;
-using codegen_detail::run_optimization_pipeline;
+}  // namespace
 
 CodegenResult TelosLlvmBackend::emit_ir(const VerifiedTelosModule& verified,
                                         const CodegenOptions& opts) {

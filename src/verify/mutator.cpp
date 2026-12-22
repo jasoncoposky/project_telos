@@ -238,6 +238,7 @@ public:
                         ctx_,
                         node.op,
                         lhs.kind,
+                        rhs.kind,
                         *lhs.expr,
                         *rhs.expr,
                         safe_out,

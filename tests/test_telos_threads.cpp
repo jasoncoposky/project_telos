@@ -2297,84 +2297,147 @@ void test_review_regressions() {
 void test_const_global_short_circuit_and_or() {
     using namespace telos;
 
-    TelosModule mod;
-    mod.ir_version = 4;
-    mod.module_name = "const_short_circuit_globals";
+    auto make_div0_eq0 = []() {
+        return Expr::make_binary(
+            BinaryOp::Eq,
+            Expr::make_binary(
+                BinaryOp::Div,
+                Expr::make_i64(1),
+                Expr::make_binary(BinaryOp::Sub, Expr::make_i64(1), Expr::make_i64(1))),
+            Expr::make_i64(0));
+    };
 
-    // g:flag1 = false && (1 / (1 - 1) == 0)  -> must short-circuit to false without div-by-zero error
-    mod.globals.push_back(GlobalDecl{
-        "g:flag1",
-        "g_flag1",
-        TelosType::make_mutex(TelosType{TypeKind::Bool}),
-        Expr::make_binary(
+    // Part 1: Full truth table + short-circuiting RHS traps
+    {
+        TelosModule mod;
+        mod.ir_version = 4;
+        mod.module_name = "const_short_circuit_globals";
+
+        // g:flag1 = false && (1 / (1 - 1) == 0)  -> short-circuits to false
+        mod.globals.push_back(GlobalDecl{
+            "g:flag1",
+            "g_flag1",
+            TelosType::make_mutex(TelosType{TypeKind::Bool}),
+            Expr::make_binary(BinaryOp::And, Expr::make_bool(false), make_div0_eq0()),
+        });
+
+        // g:flag2 = true || (1 / (1 - 1) == 0)   -> short-circuits to true
+        mod.globals.push_back(GlobalDecl{
+            "g:flag2",
+            "g_flag2",
+            TelosType::make_mutex(TelosType{TypeKind::Bool}),
+            Expr::make_binary(BinaryOp::Or, Expr::make_bool(true), make_div0_eq0()),
+        });
+
+        // g:flag3 = true && false                -> evaluates RHS, yields false
+        mod.globals.push_back(GlobalDecl{
+            "g:flag3",
+            "g_flag3",
+            TelosType::make_mutex(TelosType{TypeKind::Bool}),
+            Expr::make_binary(BinaryOp::And, Expr::make_bool(true), Expr::make_bool(false)),
+        });
+
+        // g:flag4 = false || true                -> evaluates RHS, yields true
+        mod.globals.push_back(GlobalDecl{
+            "g:flag4",
+            "g_flag4",
+            TelosType::make_mutex(TelosType{TypeKind::Bool}),
+            Expr::make_binary(BinaryOp::Or, Expr::make_bool(false), Expr::make_bool(true)),
+        });
+
+        FuncDecl fn;
+        fn.id = "fn:check_flags";
+        fn.name = "check_flags";
+        fn.export_c = true;
+        fn.effects = EffectBits::Lock;
+        fn.ret_type = TelosType{TypeKind::I64};
+
+        fn.body.push_back(Stmt::Let{"f1", TelosType{TypeKind::Bool}, Expr::make_bool(true)});
+        fn.body.push_back(Stmt::Let{"f2", TelosType{TypeKind::Bool}, Expr::make_bool(false)});
+        fn.body.push_back(Stmt::Let{"f3", TelosType{TypeKind::Bool}, Expr::make_bool(true)});
+        fn.body.push_back(Stmt::Let{"f4", TelosType{TypeKind::Bool}, Expr::make_bool(false)});
+        fn.body.push_back(Stmt::make_with_lock(
+            Expr::make_var("g_flag1"),
+            "guard1",
+            {Stmt::Assign{"f1", Expr::make_deref(Expr::make_var("guard1"))}}));
+        fn.body.push_back(Stmt::make_with_lock(
+            Expr::make_var("g_flag2"),
+            "guard2",
+            {Stmt::Assign{"f2", Expr::make_deref(Expr::make_var("guard2"))}}));
+        fn.body.push_back(Stmt::make_with_lock(
+            Expr::make_var("g_flag3"),
+            "guard3",
+            {Stmt::Assign{"f3", Expr::make_deref(Expr::make_var("guard3"))}}));
+        fn.body.push_back(Stmt::make_with_lock(
+            Expr::make_var("g_flag4"),
+            "guard4",
+            {Stmt::Assign{"f4", Expr::make_deref(Expr::make_var("guard4"))}}));
+
+        Stmt::If ok_if;
+        ok_if.cond = Expr::make_binary(
             BinaryOp::And,
-            Expr::make_bool(false),
             Expr::make_binary(
-                BinaryOp::Eq,
-                Expr::make_binary(
-                    BinaryOp::Div,
-                    Expr::make_i64(1),
-                    Expr::make_binary(BinaryOp::Sub, Expr::make_i64(1), Expr::make_i64(1))),
-                Expr::make_i64(0))),
-    });
-
-    // g:flag2 = true || (1 / (1 - 1) == 0)   -> must short-circuit to true without div-by-zero error
-    mod.globals.push_back(GlobalDecl{
-        "g:flag2",
-        "g_flag2",
-        TelosType::make_mutex(TelosType{TypeKind::Bool}),
-        Expr::make_binary(
-            BinaryOp::Or,
-            Expr::make_bool(true),
+                BinaryOp::And,
+                Expr::make_unary(UnaryOp::Not, Expr::make_var("f1")),
+                Expr::make_var("f2")),
             Expr::make_binary(
-                BinaryOp::Eq,
-                Expr::make_binary(
-                    BinaryOp::Div,
-                    Expr::make_i64(1),
-                    Expr::make_binary(BinaryOp::Sub, Expr::make_i64(1), Expr::make_i64(1))),
-                Expr::make_i64(0))),
-    });
+                BinaryOp::And,
+                Expr::make_unary(UnaryOp::Not, Expr::make_var("f3")),
+                Expr::make_var("f4")));
+        ok_if.then_body.push_back(Stmt::Return{Expr::make_i64(1)});
+        fn.body.push_back(std::move(ok_if));
+        fn.body.push_back(Stmt::Return{Expr::make_i64(0)});
+        mod.functions.push_back(std::move(fn));
 
-    FuncDecl fn;
-    fn.id = "fn:check_flags";
-    fn.name = "check_flags";
-    fn.export_c = true;
-    fn.effects = EffectBits::Lock;
-    fn.ret_type = TelosType{TypeKind::I64};
-
-    fn.body.push_back(Stmt::Let{"f1", TelosType{TypeKind::Bool}, Expr::make_bool(true)});
-    fn.body.push_back(Stmt::Let{"f2", TelosType{TypeKind::Bool}, Expr::make_bool(false)});
-    fn.body.push_back(Stmt::make_with_lock(
-        Expr::make_var("g_flag1"),
-        "guard1",
-        {Stmt::Assign{"f1", Expr::make_deref(Expr::make_var("guard1"))}}));
-    fn.body.push_back(Stmt::make_with_lock(
-        Expr::make_var("g_flag2"),
-        "guard2",
-        {Stmt::Assign{"f2", Expr::make_deref(Expr::make_var("guard2"))}}));
-
-    Stmt::If ok_if;
-    ok_if.cond = Expr::make_binary(
-        BinaryOp::And,
-        Expr::make_unary(UnaryOp::Not, Expr::make_var("f1")),
-        Expr::make_var("f2"));
-    ok_if.then_body.push_back(Stmt::Return{Expr::make_i64(1)});
-    fn.body.push_back(std::move(ok_if));
-    fn.body.push_back(Stmt::Return{Expr::make_i64(0)});
-    mod.functions.push_back(std::move(fn));
-
-    const TelosVerifyOutcome ver = TelosVerifier::verify(mod);
-    dump_verify_diagnostics(ver, "test_const_global_short_circuit_and_or");
-    CHECK(ver.ok);
-    CHECK(ver.verified.has_value());
-    if (!ver.verified.has_value()) {
-        return;
+        const TelosVerifyOutcome ver = TelosVerifier::verify(mod);
+        dump_verify_diagnostics(ver, "test_const_global_short_circuit_and_or");
+        CHECK(ver.ok);
+        CHECK(ver.verified.has_value());
+        if (ver.verified.has_value()) {
+            const JitRunResult jit = TelosLlvmBackend::run_jit(
+                *ver.verified, "check_flags", CodegenOptions{.opt_level = OptLevel::O2});
+            CHECK(jit.ok);
+            CHECK(jit.exit_value == 1);
+        }
     }
 
-    const JitRunResult jit = TelosLlvmBackend::run_jit(
-        *ver.verified, "check_flags", CodegenOptions{.opt_level = OptLevel::O2});
-    CHECK(jit.ok);
-    CHECK(jit.exit_value == 1);
+    // Part 2: Non-short-circuiting traps MUST fail closed in TelosLlvmBackend::emit_ir
+    auto check_trap_fails_closed = [&](const char* mod_name, BinaryOp op, bool lhs_val) {
+        TelosModule trap_mod;
+        trap_mod.ir_version = 4;
+        trap_mod.module_name = mod_name;
+        trap_mod.globals.push_back(GlobalDecl{
+            "g:trap",
+            "g_trap",
+            TelosType::make_mutex(TelosType{TypeKind::Bool}),
+            Expr::make_binary(op, Expr::make_bool(lhs_val), make_div0_eq0()),
+        });
+        FuncDecl fn;
+        fn.id = "fn:read_trap";
+        fn.name = "read_trap";
+        fn.export_c = true;
+        fn.effects = EffectBits::Lock;
+        fn.ret_type = TelosType{TypeKind::Bool};
+        fn.body.push_back(Stmt::make_with_lock(
+            Expr::make_var("g_trap"),
+            "g",
+            {Stmt::Return{Expr::make_deref(Expr::make_var("g"))}}));
+        trap_mod.functions.push_back(std::move(fn));
+
+        const TelosVerifyOutcome ver = TelosVerifier::verify(trap_mod);
+        CHECK(ver.ok);
+        CHECK(ver.verified.has_value());
+        if (ver.verified.has_value()) {
+            const CodegenResult ir = TelosLlvmBackend::emit_ir(*ver.verified);
+            CHECK(!ir.ok);
+            CHECK(ir.error.find("Division by zero") != std::string::npos);
+        }
+    };
+
+    // true && (1 / (1 - 1) == 0) MUST evaluate RHS and fail closed
+    check_trap_fails_closed("const_trap_true_and", BinaryOp::And, true);
+    // false || (1 / (1 - 1) == 0) MUST evaluate RHS and fail closed
+    check_trap_fails_closed("const_trap_false_or", BinaryOp::Or, false);
 }
 
 }  // namespace

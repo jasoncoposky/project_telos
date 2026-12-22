@@ -19,7 +19,6 @@
 #include <llvm/IR/Type.h>
 #include <llvm/Support/Alignment.h>
 #include <llvm/Support/AtomicOrdering.h>
-#include <llvm/Target/TargetMachine.h>
 
 #include <cstdint>
 #include <map>
@@ -36,25 +35,8 @@
 namespace telos::codegen_detail {
 
 // ============================================================================
-// Target Setup, Optimization Pipeline & JIT Concrete Test Value Helpers
-// (implemented in llvm_driver.cpp)
+// Shared JIT Test Thunk & Concrete Literal Helpers (implemented in llvm_driver.cpp)
 // ============================================================================
-
-struct TargetSetup {
-    bool ok = false;
-    std::string triple;
-    std::string cpu;
-    std::unique_ptr<llvm::TargetMachine> tm;
-    std::string error;
-};
-
-void init_llvm_targets_once();
-TargetSetup create_target_machine(const CodegenOptions& opts,
-                                  const std::string& override_triple = {});
-bool run_optimization_pipeline(llvm::Module& mod,
-                               llvm::TargetMachine& tm,
-                               OptLevel opt_level,
-                               std::string& error_out);
 
 struct ThunkSpec {
     std::string thunk_name;
@@ -77,11 +59,9 @@ struct ConcreteValue {
 };
 
 std::optional<ConcreteValue> eval_test_literal_concrete(const Expr& expr, TelosType expected_type);
-std::string format_concrete_value(const ConcreteValue& v);
-bool concrete_values_equal(const ConcreteValue& a, const ConcreteValue& b) noexcept;
 
 // ============================================================================
-// Shared Scalar / Type-Trait / Call-Graph Helpers
+// Shared Scalar / Type-Trait Helpers
 // ============================================================================
 
 constexpr bool is_signed_int_kind(TypeKind k) noexcept {
@@ -113,16 +93,6 @@ bool type_contains_interior_mutability(
     const std::unordered_map<std::string, const StructDecl*>& structs,
     const std::unordered_map<std::string, const EnumDecl*>& enums);
 llvm::AtomicOrdering to_llvm_ordering(MemoryOrder ord) noexcept;
-
-// Implemented in llvm_lower.cpp
-void compute_call_graph_facts(const TelosModule& mod,
-                              const std::unordered_map<std::string, const StructDecl*>& structs,
-                              const std::unordered_map<std::string, const EnumDecl*>& enums,
-                              const std::unordered_set<std::string>& loops_proved_fn_ids,
-                              std::unordered_set<std::string>& cyclic_fn_ids,
-                              std::unordered_set<std::string>& calls_extern_fn_ids,
-                              std::unordered_set<std::string>& reaches_unproved_while_fn_ids,
-                              std::unordered_set<std::string>& touches_mutex_fn_ids);
 
 // ============================================================================
 // ModuleLowerer (methods partitioned across llvm_abi.cpp & llvm_lower.cpp)

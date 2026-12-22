@@ -251,6 +251,21 @@ void compute_slice_impact(const insight::InsightGraph& graph,
     forward_nodes_accum += fwd_union.size();
     backward_nodes_accum += bwd_union.size();
 
+    auto collect_fn_symbol = [&](const insight::Node* fn_node) {
+        if (fn_node == nullptr ||
+            fn_node->category != insight::NodeCategory::Symbol ||
+            fn_node->subkind != static_cast<uint32_t>(insight::SymbolKind::Function)) {
+            return;
+        }
+        std::string sid = fn_node->get_attribute("telos.symbol_id");
+        if (sid.empty()) {
+            sid = fn_node->get_attribute("telos.origin_symbol_id");
+        }
+        if (!sid.empty()) {
+            affected_symbol_ids.insert(std::move(sid));
+        }
+    };
+
     auto collect_symbols = [&](const std::unordered_set<insight::NodeId>& nodes) {
         for (insight::NodeId nid : nodes) {
             const insight::Node* n = graph.get_node(nid);
@@ -259,10 +274,7 @@ void compute_slice_impact(const insight::InsightGraph& graph,
             }
             if (n->category == insight::NodeCategory::Symbol &&
                 n->subkind == static_cast<uint32_t>(insight::SymbolKind::Function)) {
-                const std::string sid = n->get_attribute("telos.symbol_id");
-                if (!sid.empty()) {
-                    affected_symbol_ids.insert(sid);
-                }
+                collect_fn_symbol(n);
             } else if (n->category == insight::NodeCategory::Data &&
                        n->subkind == static_cast<uint32_t>(insight::DataKind::Variable)) {
                 const std::string gid = n->get_attribute("telos.global_id");
@@ -272,15 +284,7 @@ void compute_slice_impact(const insight::InsightGraph& graph,
             }
             for (const auto& edge : graph.get_incoming_edges(nid)) {
                 if (edge.kind == insight::EdgeKind::CONTAINS) {
-                    const insight::Node* parent = graph.get_node(edge.source);
-                    if (parent != nullptr &&
-                        parent->category == insight::NodeCategory::Symbol &&
-                        parent->subkind == static_cast<uint32_t>(insight::SymbolKind::Function)) {
-                        const std::string sid = parent->get_attribute("telos.symbol_id");
-                        if (!sid.empty()) {
-                            affected_symbol_ids.insert(sid);
-                        }
-                    }
+                    collect_fn_symbol(graph.get_node(edge.source));
                 }
             }
         }
@@ -1267,38 +1271,7 @@ PatchOutcome TelosVerifier::apply_and_verify_patch(const TelosModule& base,
         }
     }
 
-    // 0f. Validate and apply upsert_globals
-    {
-        std::unordered_set<std::string> seen_global_upserts;
-        for (size_t i = 0; i < patch.upsert_globals.size(); ++i) {
-            const auto& g = patch.upsert_globals[i];
-            const std::string path = "$.upsert_globals[" + std::to_string(i) + "]";
-            if (g.id.empty()) {
-                out.diagnostics.push_back(make_diag(
-                    SynthStage::Validate, ErrorCode::MissingRequiredAttr, "EmptyGlobalId",
-                    path + ".id", "Upserted global id must not be empty", "non-empty global id", ""));
-                continue;
-            }
-            if (!seen_global_upserts.insert(g.id).second) {
-                out.diagnostics.push_back(make_diag(
-                    SynthStage::Validate, ErrorCode::DuplicateDefinition, "DuplicateUpsertGlobal",
-                    path + ".id", "Duplicate global id '" + g.id + "' in upsert_globals",
-                    "unique global id", g.id));
-                continue;
-            }
-            auto it = std::find_if(staged.globals.begin(), staged.globals.end(),
-                                   [&](const GlobalDecl& existing) { return existing.id == g.id; });
-            if (it != staged.globals.end()) {
-                *it = g;
-                out.blast_radius.modified_symbols.push_back(g.id);
-            } else {
-                staged.globals.push_back(g);
-                out.blast_radius.added_symbols.push_back(g.id);
-            }
-        }
-    }
-
-    // 1. Validate and apply remove_symbol_ids
+    // 1. Validate and apply remove_symbol_ids (before upserts so cross-kind replace is clean)
     {
         std::unordered_set<std::string> seen_removals;
         for (size_t i = 0; i < patch.remove_symbol_ids.size(); ++i) {
@@ -1355,6 +1328,55 @@ PatchOutcome TelosVerifier::apply_and_verify_patch(const TelosModule& base,
         }
     }
 
+    // 1b. Validate and apply upsert_globals
+    {
+        std::unordered_set<std::string> seen_global_upserts;
+        for (size_t i = 0; i < patch.upsert_globals.size(); ++i) {
+            const auto& g = patch.upsert_globals[i];
+            const std::string path = "$.upsert_globals[" + std::to_string(i) + "]";
+            if (g.id.empty()) {
+                out.diagnostics.push_back(make_diag(
+                    SynthStage::Validate, ErrorCode::MissingRequiredAttr, "EmptyGlobalId",
+                    path + ".id", "Upserted global id must not be empty", "non-empty global id", ""));
+                continue;
+            }
+            if (!seen_global_upserts.insert(g.id).second) {
+                out.diagnostics.push_back(make_diag(
+                    SynthStage::Validate, ErrorCode::DuplicateDefinition, "DuplicateUpsertGlobal",
+                    path + ".id", "Duplicate global id '" + g.id + "' in upsert_globals",
+                    "unique global id", g.id));
+                continue;
+            }
+            const bool collides_with_ext = std::any_of(
+                staged.externs.begin(), staged.externs.end(),
+                [&](const ExternFuncDecl& e) { return e.id == g.id; });
+            const bool collides_with_fn = std::any_of(
+                staged.functions.begin(), staged.functions.end(),
+                [&](const FuncDecl& f) { return f.id == g.id; });
+            if (collides_with_ext || collides_with_fn) {
+                out.diagnostics.push_back(make_diag(
+                    SynthStage::Validate,
+                    ErrorCode::DuplicateDefinition,
+                    "SymbolKindConflict",
+                    path + ".id",
+                    "Global upsert id '" + g.id + "' collides with an existing " +
+                        std::string(collides_with_ext ? "extern" : "function") + " symbol",
+                    "distinct symbol id",
+                    g.id));
+                continue;
+            }
+            auto it = std::find_if(staged.globals.begin(), staged.globals.end(),
+                                   [&](const GlobalDecl& existing) { return existing.id == g.id; });
+            if (it != staged.globals.end()) {
+                *it = g;
+                out.blast_radius.modified_symbols.push_back(g.id);
+            } else {
+                staged.globals.push_back(g);
+                out.blast_radius.added_symbols.push_back(g.id);
+            }
+        }
+    }
+
     // 2. Validate and apply upsert_externs
     {
         std::unordered_set<std::string> seen_extern_upserts;
@@ -1386,13 +1408,17 @@ PatchOutcome TelosVerifier::apply_and_verify_patch(const TelosModule& base,
             const bool collides_with_fn = std::any_of(
                 staged.functions.begin(), staged.functions.end(),
                 [&](const FuncDecl& f) { return f.id == ext.id; });
-            if (collides_with_fn) {
+            const bool collides_with_global = std::any_of(
+                staged.globals.begin(), staged.globals.end(),
+                [&](const GlobalDecl& g) { return g.id == ext.id; });
+            if (collides_with_fn || collides_with_global) {
                 out.diagnostics.push_back(make_diag(
                     SynthStage::Validate,
                     ErrorCode::DuplicateDefinition,
                     "SymbolKindConflict",
                     path + ".id",
-                    "Extern upsert id '" + ext.id + "' collides with an existing function symbol",
+                    "Extern upsert id '" + ext.id + "' collides with an existing " +
+                        std::string(collides_with_fn ? "function" : "global") + " symbol",
                     "distinct symbol id",
                     ext.id));
                 continue;
@@ -1441,13 +1467,17 @@ PatchOutcome TelosVerifier::apply_and_verify_patch(const TelosModule& base,
             const bool collides_with_ext = std::any_of(
                 staged.externs.begin(), staged.externs.end(),
                 [&](const ExternFuncDecl& e) { return e.id == fn.id; });
-            if (collides_with_ext) {
+            const bool collides_with_global = std::any_of(
+                staged.globals.begin(), staged.globals.end(),
+                [&](const GlobalDecl& g) { return g.id == fn.id; });
+            if (collides_with_ext || collides_with_global) {
                 out.diagnostics.push_back(make_diag(
                     SynthStage::Validate,
                     ErrorCode::DuplicateDefinition,
                     "SymbolKindConflict",
                     path + ".id",
-                    "Function upsert id '" + fn.id + "' collides with an existing extern symbol",
+                    "Function upsert id '" + fn.id + "' collides with an existing " +
+                        std::string(collides_with_ext ? "extern" : "global") + " symbol",
                     "distinct symbol id",
                     fn.id));
                 continue;

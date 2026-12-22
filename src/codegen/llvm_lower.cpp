@@ -337,8 +337,6 @@ bool stmts_touch_mutex(const std::vector<Stmt>& stmts,
     return false;
 }
 
-}  // namespace
-
 void compute_call_graph_facts(const TelosModule& mod,
                               const std::unordered_map<std::string, const StructDecl*>& structs,
                               const std::unordered_map<std::string, const EnumDecl*>& enums,
@@ -431,6 +429,8 @@ void compute_call_graph_facts(const TelosModule& mod,
         }
     }
 }
+
+}  // namespace
 
 ModuleLowerer::ModuleLowerer(const VerifiedTelosModule& verified,
               llvm::LLVMContext& ctx,
