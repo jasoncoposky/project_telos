@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/telos-logo.jpeg" alt="Project Telos — Zero-Human-Review AST-to-LLVM Synthesis Compiler" width="100%" />
+</p>
+
 # Project Telos
 
 **Zero-Human-Review AST-to-LLVM Synthesis Compiler**
