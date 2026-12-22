@@ -19,8 +19,8 @@ Project Telos separates **intent** from **implementation**:
 1. **Humans and AI collaborate on contracts, types, and security policies** (static algebraic types `struct`/`enum`/`result<T,E>`, numeric & bitwise primitives `u32`/`u64`/`f32`/`f64`/`cast`, bounds-tracked `slice<T>` & `mut_slice<T>`, owned heap values `box<T>`/`buf<T>` with deterministic LIFO RAII drops, lexical affine ownership/borrowing `own`/`ref`/`mut_ref`/`handle`, concurrency primitives `GlobalDecl`/`mutex<T>`/`atomic<T>`/`thread_handle<R>`/`with_lock`/`spawn`/`join`, effect capabilities including `thread`, taint/typestate annotations, formal `requires`/`ensures` contracts, inductive `while` loop `invariant`/`decreases` clauses, and first-class `test` declarations).
 2. **Implementation is synthesized directly as a canonical Abstract Syntax Tree (AST)** (`TelosModule`, `ir_version: 1 | 2 | 3 | 4`), represented losslessly in Draft-2020-12 JSON, compact bijective S-expressions, and binary Lite3 buffers.
 3. **Every module passes a type-enforced pre-commit verification barrier before code generation**:
-   - `TelosTypeChecker` validates scopes, numeric/bitwise/`cast` rules, algebraic types, exhaustive `match` arms, `GlobalDecl` initializers, definite returns, literal divide-by-zero, contract/loop/test well-formedness, and transitive effect containment (`callee.effects ⊆ caller.effects`, including `thread` and `lock`), emitting machine-actionable `RepairDiagnostic`s with JSONPath locations and edit-distance candidates.
-   - `TelosBorrowChecker` enforces lexical affine ownership, scoped borrowing, `buf<T>`/`box<T>` drop lifetimes, thread-handle join-before-exit discipline, and `Send`/`Sync` thread-crossing safety (`UseAfterMove`, `UseAfterMoveInLoop`, `BorrowConflict`, `MoveOutOfBorrow`, `EscapingBorrow`, `UnjoinedThreadHandle`, `ThreadCrossingViolation`), proving aliasing and concurrency soundness without garbage collection.
+   - `TelosTypeChecker` validates scopes, numeric/bitwise/`cast` rules, algebraic types, exhaustive `match` arms, `GlobalDecl` initializers, `DataRaceHazard` rejection for `mut_ref`/`mut_slice` crossing `spawn`, definite returns, literal divide-by-zero, contract/loop/test well-formedness, and transitive effect containment (`callee.effects ⊆ caller.effects`, including `thread` and `lock`), emitting machine-actionable `RepairDiagnostic`s with JSONPath locations and edit-distance candidates.
+   - `TelosBorrowChecker` enforces lexical affine ownership, scoped borrowing, `buf<T>`/`box<T>` drop lifetimes, thread-handle join-before-exit discipline, and scoped-spawn borrow soundness (`UseAfterMove`, `UseAfterMoveInLoop`, `BorrowConflict`, `MoveOutOfBorrow`, `EscapingBorrow`, `UnjoinedThread`, `SpawnedBorrowConflict`, `CannotMoveGlobal`), proving aliasing and concurrency soundness without garbage collection.
    - `GraphLowerer` deterministically lowers `TelosModule` into `project_insight`'s coupled **Control Flow Graph (CFG)** + **Data Flow Graph (DFG)** (`InsightGraph`), including lock acquisition/release edges, spawn/join concurrency edges, and shared global accesses.
    - `insight_analysis` runs **IFDS** uninitialized-variable tracking, **IFDS Taint** (`source` → `sink` / `sanitizer` enforcement), **IDE Typestate** (`open` → `use` → `close` leak/double-close/use-after-close enforcement), **Stage 3c `insight::ConcurrencyAnalyzer`** (`DeadlockCycle` AB/BA lock-order inversion, interprocedural `DoubleLock`, and unsynchronized `DataRaceHazard` → `ConcurrencyViolation`), **SMT** branch-feasibility proofs via **Z3**, and whole-graph dead-code analysis.
    - `TelosVcProver` runs modular Z3 bitvector (`bv32`/`bv64`/`bv8`) & IEEE-754 floating-point (`f32`/`f64`) contract verification (`requires`/`ensures`), shift-range (`ShiftOutOfRange`) and float-to-int cast-range (`FloatCastOutOfRange`) safety proofs, aggregate (`struct`/`enum`/`result`) and `slice<T>`/`mut_slice<T>`/`buf<T>` bounds proofs (`SliceOutOfBounds`), signed overflow and divide-by-zero safety proofs, and inductive `while`-loop verification (`invariant` + `decreases`), returning concrete JSON counterexample witnesses on any failure.
@@ -88,8 +88,8 @@ Custom sibling paths can be passed via `-DDENDRON_DIR=/path/to/project_dendron` 
 
 | Test Target | Coverage |
 |---|---|
-| `test_telos_ir` | Bijective JSON ↔ Lite3 ↔ S-expr round-trips (v1, v2, v3, & v4 numeric/bitwise/cast, `mut_slice`/`box`/`buf`, `GlobalDecl`/`mutex`/`atomic`/`thread_handle`, `LegacyOrigin`), nesting depth bounds, `TelosTypeChecker` error matrix & edit-distance candidates |
-| `test_telos_borrow` | `TelosBorrowChecker` lexical affine ownership, scoped borrows (`UseAfterMove`, `UseAfterMoveInLoop`, `BorrowConflict`, `MoveOutOfBorrow`, `EscapingBorrow`), `buf<T>`/`box<T>`/`mutex<T>` drop lifetimes, `UnjoinedThreadHandle`, `ThreadCrossingViolation` (`Send`/`Sync`), and exhaustive `Match` checking |
+| `test_telos_ir` | Bijective JSON ↔ Lite3 ↔ S-expr round-trips (v1, v2, v3, & v4 numeric/bitwise/cast, `mut_slice`/`box`/`buf`, `GlobalDecl`/`mutex`/`atomic`/`thread_handle`, `LegacyOrigin`), nesting depth bounds, `TelosTypeChecker` error matrix (including `DataRaceHazard` for `mut_ref`/`mut_slice` crossing `spawn`) & edit-distance candidates |
+| `test_telos_borrow` | `TelosBorrowChecker` lexical affine ownership, scoped borrows (`UseAfterMove`, `UseAfterMoveInLoop`, `BorrowConflict`, `MoveOutOfBorrow`, `EscapingBorrow`), `buf<T>`/`box<T>`/`mutex<T>` drop lifetimes, `UnjoinedThread`, `SpawnedBorrowConflict`, `CannotMoveGlobal`, and exhaustive `Match` checking |
 | `test_telos_verify` | `InsightGraph` CFG+DFG lowering, IFDS uninitialized variable tracking, Z3 SMT dead-branch detection with SSA versioning, `GraphStatsAnalyzer` dead-code gate, speculative `TelosPatch` rollback + `SDGSlicer` blast radius + O(1) rename, `telos.ir.v1` sealed bundle round-trip |
 | `test_telos_vc` | Modular Z3 bitvector (`bv32`/`bv64`/`bv8`) contract verification (`requires`/`ensures`), `SignedOverflow` / `DivByZero` counterexample witnesses, inductive `while` loop `invariant`/`decreases` proofs, tautological postcondition checks, and cyclic contract guards |
 | `test_telos_security` | Z3 `Struct`/`Enum`/`Result` & `slice<T>` bounds VCs (`SliceOutOfBounds` + witnesses), `insight_analysis` IFDS Taint (`TaintViolation`, multi-hop & sanitizer soundness), and IDE Typestate (`TypestateViolation`: `RESOURCE_LEAK`, `USE_AFTER_CLOSE`, `DOUBLE_CLOSE`) |
@@ -209,6 +209,56 @@ TelosIR v0.2 adds first-class Z3 bitvector contracts (`requires`/`ensures`), ver
 ```
 
 If `requires (gt (var x) (i32 -2147483648))` is omitted on `abs_i32`, `telos verify` rejects the module with a `SignedOverflow` diagnostic carrying the exact Z3 counterexample witness `{"x": -2147483648}`.
+
+---
+
+## Verified Concurrency, Atomics & Owned Buffers (`v0.4.0`)
+
+TelosIR v0.4 adds `GlobalDecl` shared `mutex<T>`/`atomic<T>`, lexical `with_lock` guards, zero-malloc scoped `spawn`/`join`, and LIFO RAII `box<T>`/`buf<T>`—verified by `TelosTypeChecker` (`DataRaceHazard`), `TelosBorrowChecker` (`UnjoinedThread`/`SpawnedBorrowConflict`/`CannotMoveGlobal`), and Stage 3c `insight::ConcurrencyAnalyzer` (`DeadlockCycle`/`DoubleLock`) before lowering directly to inline LLVM 18 hardware atomics and `pthread` calls with zero custom runtime:
+
+```lisp
+(module "parallel_counter"
+  (ir_version 4)
+  (global "g:mtx" "g_mtx" (mutex i64) (i64 0))
+  (global "g:atm" "g_atm" (atomic i64) (i64 0))
+  (extern "extern:puts" (c_name "puts") (params (s str_z)) (ret i32) (effects ffi io))
+
+  (fn "fn:worker" (name "worker") (export_c false) (params (iters i64)) (ret void) (effects lock)
+    (requires (and (gte (var iters) (i64 0)) (lte (var iters) (i64 100000))))
+    (body
+      (let i i64 (i64 0))
+      (while (lt (var i) (var iters))
+        (invariant (and (lte (i64 0) (var i)) (lte (var i) (var iters))))
+        (decreases (sub (var iters) (var i)))
+        (body
+          (with_lock (var g_mtx) g
+            (if (lt (deref (var g)) (i64 1000000000))
+              (then (deref_set g (add (deref (var g)) (i64 1))))))
+          (expr (atomic_fetch_add acq_rel (var g_atm) (i64 1)))
+          (set i (add (var i) (i64 1)))))))
+
+  (fn "fn:main" (name "main") (export_c true) (params) (ret i32) (effects ffi io lock thread)
+    (body
+      (let t1 (thread_handle void) (spawn "fn:worker" (i64 25000)))
+      (let t2 (thread_handle void) (spawn "fn:worker" (i64 25000)))
+      (let t3 (thread_handle void) (spawn "fn:worker" (i64 25000)))
+      (let t4 (thread_handle void) (spawn "fn:worker" (i64 25000)))
+      (expr (join t1)) (expr (join t2)) (expr (join t3)) (expr (join t4))
+      (let mv i64 (i64 0))
+      (with_lock (var g_mtx) g (set mv (deref (var g))))
+      (let av i64 (atomic_load acquire (var g_atm)))
+      (if (and (eq (var mv) (i64 100000)) (eq (var av) (i64 100000)))
+        (then (expr (call "extern:puts" (str_z "100000 100000"))) (ret (i32 0)))
+        (else (ret (i32 1)))))))
+```
+
+Build and run natively (AOT ELF linked with `-pthread`, or directly in-process via ORC JIT):
+
+```bash
+./build/telos build --input parallel_counter.telos --emit-exe ./parallel_counter -O2
+./parallel_counter          # prints: 100000 100000 (exit 0)
+./build/telos run --input parallel_counter.telos -O2
+```
 
 ---
 
