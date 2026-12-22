@@ -517,6 +517,15 @@ WorkspaceBuildResult build_workspace_with_cache(telos::TelosWorkspace& ws,
     const telos::VerifiedWorkspace& verified_ws = *vo.verified;
     const auto hints = telos::TelosLlvmBackend::build_workspace_proof_hints(verified_ws);
 
+    std::unordered_map<std::string, std::vector<std::string>> pure_term_by_mod;
+    pure_term_by_mod.reserve(hints.size());
+    for (const auto& [mname, mh] : hints) {
+        std::vector<std::string> ids(mh.pure_terminating_fn_ids.begin(),
+                                     mh.pure_terminating_fn_ids.end());
+        std::sort(ids.begin(), ids.end());
+        pure_term_by_mod.emplace(mname, std::move(ids));
+    }
+
     telos::CodegenOptions cg_opts;
     cg_opts.opt_level = eff_opt;
     cg_opts.cpu = eff_cpu;
@@ -529,7 +538,8 @@ WorkspaceBuildResult build_workspace_with_cache(telos::TelosWorkspace& ws,
             mod_name, eff_opt_str, key_cpu,
             vm.report().overflow_proved_fn_ids,
             vm.report().loops_proved_fn_ids,
-            req.target_triple);
+            req.target_triple,
+            &pure_term_by_mod);
         if (cache_key.empty()) {
             out.ok = false;
             out.exit_code = 1;
@@ -1064,10 +1074,19 @@ int ws_action_test(int argc, char** argv) {
     }
 
     if (!explicit_opt && !open_res.workspace->manifest().build.opt_level.empty()) {
-        (void)parse_opt_level(open_res.workspace->manifest().build.opt_level,
-                              cg_opts.opt_level, /*cli_flag=*/false);
+        if (!parse_opt_level(open_res.workspace->manifest().build.opt_level,
+                             cg_opts.opt_level, /*cli_flag=*/false)) {
+            std::cerr << "Error: Invalid manifest build.opt_level: '"
+                      << open_res.workspace->manifest().build.opt_level << "'\n";
+            return 1;
+        }
     }
     if (cg_opts.cpu.empty() && !open_res.workspace->manifest().build.cpu.empty()) {
+        if (!is_valid_cpu_name(open_res.workspace->manifest().build.cpu)) {
+            std::cerr << "Error: Invalid manifest build.cpu: '"
+                      << open_res.workspace->manifest().build.cpu << "'\n";
+            return 1;
+        }
         cg_opts.cpu = open_res.workspace->manifest().build.cpu;
     }
 

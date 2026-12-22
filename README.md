@@ -355,12 +355,12 @@ Sealing (`telos verify`) and unpacking `.l3b` bundles (`telos run` / `telos buil
       ```bash
       ./build/telos ws patch --dir ./my_ws --patch workspace_patch.json [--dry-run]
       ```
-    - **`telos ws refactor`** — Graph-native transactional refactoring (`rename`, `move`, `extract`, `inline`, `dce`, `cluster`) verified before commit (supports `--dry-run`):
+    - **`telos ws refactor`** — Graph-native transactional refactoring (`rename`, `move`, `extract`, `inline`, `dce`, `cluster`) verified before commit (supports `--dry-run`, `--allow-export-c-rename`, `--call-site <idx>`, `--keep-unused`):
       ```bash
-      ./build/telos ws refactor --dir ./my_ws rename --module math --symbol fn:old --new-id fn:new --new-name new
+      ./build/telos ws refactor --dir ./my_ws rename --module math --symbol fn:old --new-id fn:new --new-name new [--allow-export-c-rename]
       ./build/telos ws refactor --dir ./my_ws move --from math --to core --symbol fn:helper
       ./build/telos ws refactor --dir ./my_ws extract --module lib --fn fn:run --start 1 --end 3 --new-id fn:step --new-name step
-      ./build/telos ws refactor --dir ./my_ws inline --module lib --target fn:step --caller fn:run
+      ./build/telos ws refactor --dir ./my_ws inline --module lib --target fn:step --caller fn:run [--call-site 0] [--keep-unused]
       ./build/telos ws refactor --dir ./my_ws dce [--module lib]
       ./build/telos ws refactor --dir ./my_ws cluster --min-size 2
       ```
@@ -368,9 +368,9 @@ Sealing (`telos verify`) and unpacking `.l3b` bundles (`telos run` / `telos buil
       ```bash
       ./build/telos ws test --dir ./my_ws -O2 [--require-path-complete]
       ```
-    - **`telos ws build`** — Incremental content-addressed `.o` compilation + native ELF executable (`--emit-exe`), static archive (`--emit-lib`), and unified C11/C++20 header (`--emit-header`), combinable in a single invocation:
+    - **`telos ws build`** — Incremental content-addressed `.o` compilation + native ELF executable (`--emit-exe`), static archive (`--emit-lib`), and unified C11/C++20 header (`--emit-header`), combinable in a single invocation (also supports `--cpu <name>` and `--target <triple>`):
       ```bash
-      ./build/telos ws build --dir ./my_ws -O2 --emit-exe ./app --emit-lib ./libapp.a --emit-header ./app.h
+      ./build/telos ws build --dir ./my_ws -O2 [--target <triple>] --emit-exe ./app --emit-lib ./libapp.a --emit-header ./app.h
       ```
 
 ---

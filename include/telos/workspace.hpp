@@ -358,7 +358,9 @@ public:
         const std::string& cpu,
         const std::vector<std::string>& overflow_proved_fn_ids,
         const std::vector<std::string>& loops_proved_fn_ids,
-        std::string_view target_triple = {}) const;
+        std::string_view target_triple = {},
+        const std::unordered_map<std::string, std::vector<std::string>>*
+            imported_pure_terminating_fn_ids = nullptr) const;
 
     [[nodiscard]] std::optional<std::filesystem::path> lookup_cached_obj(
         const std::string& mod_name,

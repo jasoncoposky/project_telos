@@ -1495,7 +1495,9 @@ std::string TelosWorkspace::compute_obj_cache_key(
     const std::string& cpu,
     const std::vector<std::string>& overflow_proved_fn_ids,
     const std::vector<std::string>& loops_proved_fn_ids,
-    std::string_view target_triple) const {
+    std::string_view target_triple,
+    const std::unordered_map<std::string, std::vector<std::string>>*
+        imported_pure_terminating_fn_ids) const {
     std::unordered_map<std::string, const TelosModule*> mod_map;
     mod_map.reserve(modules_.size());
     for (const auto& m : modules_) {
@@ -1587,6 +1589,27 @@ std::string TelosWorkspace::compute_obj_cache_key(
     append_lp(payload, "loops:" + std::to_string(sorted_loops.size()));
     for (const auto& id : sorted_loops) {
         append_lp(payload, id);
+    }
+
+    if (imported_pure_terminating_fn_ids != nullptr) {
+        append_lp(payload, "upstream_pure_terminating:" + std::to_string(transitive_ifaces.size()));
+        for (const auto& [dep_mod, _ih] : transitive_ifaces) {
+            append_lp(payload, dep_mod);
+            const auto hint_it = imported_pure_terminating_fn_ids->find(dep_mod);
+            if (hint_it == imported_pure_terminating_fn_ids->end()) {
+                append_lp(payload, "0");
+            } else {
+                std::vector<std::string> sorted_pt = hint_it->second;
+                std::sort(sorted_pt.begin(), sorted_pt.end());
+                sorted_pt.erase(std::unique(sorted_pt.begin(), sorted_pt.end()), sorted_pt.end());
+                append_lp(payload, std::to_string(sorted_pt.size()));
+                for (const auto& fn_id : sorted_pt) {
+                    append_lp(payload, fn_id);
+                }
+            }
+        }
+    } else {
+        append_lp(payload, "upstream_pure_terminating:none");
     }
 
     return dendron::synth::sha256_hex(std::string_view(payload));

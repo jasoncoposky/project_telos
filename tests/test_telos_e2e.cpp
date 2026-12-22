@@ -3603,6 +3603,117 @@ void test_cli_m5a_workspace_lifecycle() {
         const ProcResult run2 = run_exec({exe_path.string()});
         CHECK(run2.spawned && run2.exit_code == 0);
         CHECK(run2.stdout_data == "WS_OK_V2\n");
+
+        // Upstream pure-to-pure body edit on `math::fn:double_pos` (same interface_sha256 AND
+        // still in pure_terminating_fn_ids) -> Build #4: ONLY math recompiles (1/1)!
+        const auto get_math_iface_hash = [&]() -> std::string {
+            const ProcResult st = run_telos({"ws", "status", "--dir", ws_dir.string()});
+            if (!st.spawned || st.exit_code != 0) return {};
+            const auto sj = nlohmann::json::parse(st.stdout_data, nullptr, false);
+            if (sj.is_discarded() || !sj.contains("module_interface_hashes") ||
+                !sj["module_interface_hashes"].contains("math")) {
+                return {};
+            }
+            return sj["module_interface_hashes"]["math"].get<std::string>();
+        };
+        const std::string math_iface_before = get_math_iface_hash();
+        CHECK(!math_iface_before.empty());
+
+        telos::FuncDecl math_pure_v2;
+        math_pure_v2.id = "fn:double_pos";
+        math_pure_v2.name = "double_pos";
+        math_pure_v2.export_c = true;
+        math_pure_v2.visibility = telos::Visibility::Public;
+        math_pure_v2.visibility_explicit = true;
+        math_pure_v2.params = {{"x", telos::TelosType{telos::TypeKind::I32}}};
+        math_pure_v2.ret_type = telos::TelosType{telos::TypeKind::I32};
+        math_pure_v2.effects = telos::EffectBits::Pure;
+        math_pure_v2.requires_exprs.push_back(telos::Expr::make_binary(
+            telos::BinaryOp::And,
+            telos::Expr::make_binary(telos::BinaryOp::Gt, telos::Expr::make_var("x"),
+                                     telos::Expr::make_i32(0)),
+            telos::Expr::make_binary(telos::BinaryOp::Lt, telos::Expr::make_var("x"),
+                                     telos::Expr::make_i32(10000))));
+        math_pure_v2.ensures_exprs.push_back(telos::Expr::make_binary(
+            telos::BinaryOp::Eq, telos::Expr::make_var("result"),
+            telos::Expr::make_binary(telos::BinaryOp::Mul, telos::Expr::make_var("x"),
+                                     telos::Expr::make_i32(2))));
+        math_pure_v2.body.push_back(telos::Stmt::Return{telos::Expr::make_binary(
+            telos::BinaryOp::Mul, telos::Expr::make_var("x"), telos::Expr::make_i32(2))});
+        {
+            telos::TelosPatch mp;
+            mp.upsert_functions.push_back(math_pure_v2);
+            const nlohmann::json wp = {
+                {"module_patches", {{"math", nlohmann::json::parse(telos::encode_patch_json(mp))}}},
+            };
+            const auto wp_path = tmp.dir / "math_pure_body_patch.json";
+            CHECK(write_text_file(wp_path, wp.dump(2)));
+            const ProcResult mpr = run_telos(
+                {"ws", "patch", "--dir", ws_dir.string(), "--patch", wp_path.string()});
+            CHECK(mpr.spawned && mpr.exit_code == 0);
+            CHECK(get_math_iface_hash() == math_iface_before);
+
+            const ProcResult b4 = run_telos({
+                "ws", "build", "--dir", ws_dir.string(), "-O2",
+                "--emit-exe", exe_path.string(),
+            });
+            CHECK(b4.spawned && b4.exit_code == 0);
+            const auto j4 = nlohmann::json::parse(b4.stdout_data, nullptr, false);
+            CHECK(!j4.is_discarded() && j4["ok"] == true);
+            CHECK(j4["compiled_modules"] == 1);
+            CHECK(j4["cached_modules"] == 1);
+        }
+
+        // Upstream pure-to-extern body edit on `math::fn:double_pos` (identical interface_sha256,
+        // but calling a Pure C `extern:abs` removes it from pure_terminating_fn_ids!)
+        // -> Build #5 MUST invalidate & recompile BOTH math AND downstream app (2/0)!
+        {
+            telos::ExternFuncDecl ext_abs;
+            ext_abs.id = "extern:abs";
+            ext_abs.c_name = "abs";
+            ext_abs.params = {{"n", telos::TelosType{telos::TypeKind::I32}}};
+            ext_abs.ret_type = telos::TelosType{telos::TypeKind::I32};
+            ext_abs.effects = telos::EffectBits::Pure;
+            ext_abs.requires_exprs.push_back(telos::Expr::make_binary(
+                telos::BinaryOp::Gte, telos::Expr::make_var("n"), telos::Expr::make_i32(0)));
+            ext_abs.ensures_exprs.push_back(telos::Expr::make_binary(
+                telos::BinaryOp::Eq, telos::Expr::make_var("result"), telos::Expr::make_var("n")));
+
+            telos::FuncDecl math_ext_v3 = math_pure_v2;
+            math_ext_v3.body.clear();
+            math_ext_v3.body.push_back(telos::Stmt::Let{
+                "ax", telos::TelosType{telos::TypeKind::I32},
+                telos::Expr::make_call("extern:abs", {telos::Expr::make_var("x")})});
+            math_ext_v3.body.push_back(telos::Stmt::Return{telos::Expr::make_binary(
+                telos::BinaryOp::Add, telos::Expr::make_var("ax"), telos::Expr::make_var("ax"))});
+
+            telos::TelosPatch mp;
+            mp.upsert_externs.push_back(std::move(ext_abs));
+            mp.upsert_functions.push_back(std::move(math_ext_v3));
+            const nlohmann::json wp = {
+                {"module_patches", {{"math", nlohmann::json::parse(telos::encode_patch_json(mp))}}},
+            };
+            const auto wp_path = tmp.dir / "math_extern_body_patch.json";
+            CHECK(write_text_file(wp_path, wp.dump(2)));
+            const ProcResult mpr = run_telos(
+                {"ws", "patch", "--dir", ws_dir.string(), "--patch", wp_path.string()});
+            CHECK(mpr.spawned && mpr.exit_code == 0);
+            CHECK(get_math_iface_hash() == math_iface_before);
+
+            const ProcResult b5 = run_telos({
+                "ws", "build", "--dir", ws_dir.string(), "-O2",
+                "--emit-exe", exe_path.string(),
+            });
+            CHECK(b5.spawned && b5.exit_code == 0);
+            const auto j5 = nlohmann::json::parse(b5.stdout_data, nullptr, false);
+            CHECK(!j5.is_discarded() && j5["ok"] == true);
+            CHECK(j5["compiled_modules"] == 2);
+            CHECK(j5["cached_modules"] == 0);
+
+            const ProcResult run3 = run_exec({exe_path.string()});
+            CHECK(run3.spawned && run3.exit_code == 0);
+            CHECK(run3.stdout_data == "WS_OK_V2\n");
+        }
     }
 
     // 14i. Delete .telos_ws/ completely -> telos ws sync reports rebuilt_store=true & synced_modules
