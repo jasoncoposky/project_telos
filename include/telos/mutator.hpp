@@ -72,6 +72,7 @@ struct SurvivingMutantCandidate {
     std::string operator_name;
     std::string original_sexpr;
     std::string mutated_sexpr;
+    bool has_distinguishing_witness = false;
     std::vector<Expr> distinguishing_args;
     std::string distinguishing_args_json;
     std::optional<VerifiedTelosModule> verified_mutant;

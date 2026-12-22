@@ -3111,9 +3111,30 @@ MutationAuditReport TelosLlvmBackend::audit_mutations_jit(const VerifiedTelosMod
                                                           const CodegenOptions& cg_opts) {
     StaticMutationStageResult stage_a = TelosMutator::analyze_static(verified.module(), opts);
     MutationAuditReport report = std::move(stage_a.partial_report);
+    const bool static_ok = report.ok;
+
+    std::unordered_map<std::string, const FuncDecl*> fn_by_id;
+    fn_by_id.reserve(verified.module().functions.size());
+    for (const auto& fn : verified.module().functions) {
+        fn_by_id.emplace(fn.id, &fn);
+    }
+
+    auto push_jit_error = [&](const std::string& json_path, const std::string& message,
+                              const std::string& actual) {
+        dendron::synth::RepairDiagnostic diag;
+        diag.stage = dendron::synth::SynthStage::FormalProof;
+        diag.error_code = dendron::ErrorCode::DomainValidationFailed;
+        diag.code = "JitExecutionError";
+        diag.json_path = json_path;
+        diag.message = message;
+        diag.expected = "successful JIT mutant execution";
+        diag.actual = actual;
+        report.diagnostics.push_back(std::move(diag));
+    };
 
     std::vector<ThunkSpec> orig_thunks;
     std::vector<size_t> orig_thunk_rec_indices;
+    std::vector<bool> rec_impure_skipped;
     bool jit_infra_error = false;
 
     for (const auto& candidate : stage_a.contract_survivors) {
@@ -3122,50 +3143,104 @@ MutationAuditReport TelosLlvmBackend::audit_mutations_jit(const VerifiedTelosMod
         }
         const VerifiedTelosModule& mutant_verified = *candidate.verified_mutant;
 
-        bool has_target_tests = false;
+        const auto fn_it = fn_by_id.find(candidate.function_id);
+        const FuncDecl* target_fn = (fn_it != fn_by_id.end()) ? fn_it->second : nullptr;
+
+        // Guard impure (Io/Ffi) functions: never execute mutated bodies with host I/O or FFI
+        // side effects in-process via LLJIT.
+        const bool is_impure =
+            target_fn != nullptr &&
+            ((target_fn->effects & (EffectBits::Io | EffectBits::Ffi)) != 0u);
+        if (is_impure) {
+            ++report.survived_ambiguities;
+            SpecAmbiguityRecord rec;
+            rec.mutant_id = candidate.mutant_id;
+            rec.function_id = candidate.function_id;
+            rec.json_path = candidate.json_path;
+            rec.operator_name = candidate.operator_name;
+            rec.original_sexpr = candidate.original_sexpr;
+            rec.mutated_sexpr = candidate.mutated_sexpr;
+            rec.distinguishing_args_json = candidate.distinguishing_args_json;
+            report.spec_ambiguities.push_back(std::move(rec));
+            rec_impure_skipped.push_back(true);
+            continue;
+        }
+
+        // Collect all targeting tests and batch test thunks + optional witness thunk into ONE
+        // single-pass LLJIT invocation per mutant (no redundant module-wide coverage audit).
+        std::vector<const TestDecl*> target_tests;
         for (const auto& t : mutant_verified.module().tests) {
             if (t.target_fn_id == candidate.function_id) {
-                has_target_tests = true;
+                target_tests.push_back(&t);
+            }
+        }
+
+        std::vector<ThunkSpec> mut_thunks;
+        mut_thunks.reserve(target_tests.size() + (candidate.has_distinguishing_witness ? 1u : 0u));
+        for (size_t k = 0; k < target_tests.size(); ++k) {
+            mut_thunks.push_back(ThunkSpec{
+                "__telos_mut_test_" + std::to_string(k),
+                candidate.function_id,
+                target_tests[k]->args,
+            });
+        }
+        if (candidate.has_distinguishing_witness) {
+            mut_thunks.push_back(ThunkSpec{
+                "__telos_mut_witness",
+                candidate.function_id,
+                candidate.distinguishing_args,
+            });
+        }
+
+        ThunkBatchResult mut_batch;
+        if (!mut_thunks.empty()) {
+            mut_batch = execute_thunks_jit(mutant_verified, mut_thunks, cg_opts);
+            if (!mut_batch.ok || mut_batch.values.size() != mut_thunks.size()) {
+                jit_infra_error = true;
+                push_jit_error(
+                    candidate.json_path,
+                    "Failed to execute JIT thunks on mutant '" + candidate.mutant_id +
+                        "': " + mut_batch.error,
+                    mut_batch.error);
+                continue;
+            }
+        }
+
+        // Check if any targeting test killed the mutant.
+        std::string killing_test_id;
+        for (size_t k = 0; k < target_tests.size(); ++k) {
+            const TestDecl& test = *target_tests[k];
+            const ConcreteValue& actual = mut_batch.values[k];
+            bool passed = false;
+            if (target_fn != nullptr) {
+                if (target_fn->ret_type.kind == TypeKind::Void) {
+                    passed = !test.expected_ret.has_value();
+                } else if (test.expected_ret.has_value()) {
+                    const auto expected =
+                        eval_test_literal_concrete(*test.expected_ret, target_fn->ret_type);
+                    if (expected.has_value()) {
+                        passed = concrete_values_equal(actual, *expected);
+                    }
+                }
+            }
+            if (!passed) {
+                killing_test_id = test.id;
                 break;
             }
         }
 
-        if (has_target_tests) {
-            const TestSuiteRunResult run = run_tests_jit(mutant_verified, cg_opts);
-            if (!run.ok && run.results.empty() && !run.error.empty()) {
-                jit_infra_error = true;
-                dendron::synth::RepairDiagnostic diag;
-                diag.stage = dendron::synth::SynthStage::FormalProof;
-                diag.error_code = dendron::ErrorCode::DomainValidationFailed;
-                diag.code = "JitExecutionError";
-                diag.json_path = candidate.json_path;
-                diag.message = "Failed to execute JIT tests on mutant '" + candidate.mutant_id +
-                               "': " + run.error;
-                diag.expected = "successful JIT mutant test execution";
-                diag.actual = run.error;
-                report.diagnostics.push_back(std::move(diag));
-            } else {
-                std::string killing_test_id;
-                for (const auto& tc : run.results) {
-                    if (tc.target_fn_id == candidate.function_id && !tc.passed) {
-                        killing_test_id = tc.test_id;
-                        break;
-                    }
-                }
-                if (!killing_test_id.empty()) {
-                    ++report.killed_by_test;
-                    ContractWeaknessRecord cw;
-                    cw.mutant_id = candidate.mutant_id;
-                    cw.function_id = candidate.function_id;
-                    cw.json_path = candidate.json_path;
-                    cw.operator_name = candidate.operator_name;
-                    cw.original_sexpr = candidate.original_sexpr;
-                    cw.mutated_sexpr = candidate.mutated_sexpr;
-                    cw.killed_by_test_id = std::move(killing_test_id);
-                    report.contract_weaknesses.push_back(std::move(cw));
-                    continue;
-                }
-            }
+        if (!killing_test_id.empty()) {
+            ++report.killed_by_test;
+            ContractWeaknessRecord cw;
+            cw.mutant_id = candidate.mutant_id;
+            cw.function_id = candidate.function_id;
+            cw.json_path = candidate.json_path;
+            cw.operator_name = candidate.operator_name;
+            cw.original_sexpr = candidate.original_sexpr;
+            cw.mutated_sexpr = candidate.mutated_sexpr;
+            cw.killed_by_test_id = std::move(killing_test_id);
+            report.contract_weaknesses.push_back(std::move(cw));
+            continue;
         }
 
         // Survived both Z3 contracts and test suite -> SpecAmbiguity!
@@ -3180,19 +3255,8 @@ MutationAuditReport TelosLlvmBackend::audit_mutations_jit(const VerifiedTelosMod
         rec.distinguishing_args_json = candidate.distinguishing_args_json;
 
         const size_t rec_idx = report.spec_ambiguities.size();
-        if (!candidate.distinguishing_args.empty()) {
-            std::vector<ThunkSpec> mut_thunk;
-            mut_thunk.push_back(ThunkSpec{
-                "__telos_mut_witness_0",
-                candidate.function_id,
-                candidate.distinguishing_args,
-            });
-            const ThunkBatchResult mut_batch =
-                execute_thunks_jit(mutant_verified, mut_thunk, cg_opts);
-            if (mut_batch.ok && !mut_batch.values.empty()) {
-                rec.mutant_output = format_concrete_value(mut_batch.values[0]);
-            }
-
+        if (candidate.has_distinguishing_witness) {
+            rec.mutant_output = format_concrete_value(mut_batch.values[target_tests.size()]);
             orig_thunks.push_back(ThunkSpec{
                 "__telos_mut_orig_witness_" + std::to_string(orig_thunks.size()),
                 candidate.function_id,
@@ -3202,11 +3266,19 @@ MutationAuditReport TelosLlvmBackend::audit_mutations_jit(const VerifiedTelosMod
         }
 
         report.spec_ambiguities.push_back(std::move(rec));
+        rec_impure_skipped.push_back(false);
     }
 
     if (!orig_thunks.empty()) {
         const ThunkBatchResult orig_batch = execute_thunks_jit(verified, orig_thunks, cg_opts);
-        if (orig_batch.ok && orig_batch.values.size() == orig_thunk_rec_indices.size()) {
+        if (!orig_batch.ok || orig_batch.values.size() != orig_thunk_rec_indices.size()) {
+            jit_infra_error = true;
+            push_jit_error(
+                "$",
+                "Failed to execute original witness JIT thunks during mutation audit: " +
+                    orig_batch.error,
+                orig_batch.error);
+        } else {
             for (size_t i = 0; i < orig_thunk_rec_indices.size(); ++i) {
                 report.spec_ambiguities[orig_thunk_rec_indices[i]].orig_output =
                     format_concrete_value(orig_batch.values[i]);
@@ -3214,7 +3286,10 @@ MutationAuditReport TelosLlvmBackend::audit_mutations_jit(const VerifiedTelosMod
         }
     }
 
-    for (const auto& rec : report.spec_ambiguities) {
+    for (size_t i = 0; i < report.spec_ambiguities.size(); ++i) {
+        const auto& rec = report.spec_ambiguities[i];
+        const bool impure_skipped = (i < rec_impure_skipped.size()) && rec_impure_skipped[i];
+
         dendron::synth::RepairDiagnostic diag;
         diag.stage = dendron::synth::SynthStage::FormalProof;
         diag.error_code = dendron::ErrorCode::DomainValidationFailed;
@@ -3222,8 +3297,14 @@ MutationAuditReport TelosLlvmBackend::audit_mutations_jit(const VerifiedTelosMod
         diag.json_path = rec.json_path;
         diag.message = "Mutant '" + rec.mutant_id + "' (" + rec.operator_name + ": " +
                        rec.original_sexpr + " -> " + rec.mutated_sexpr +
-                       ") survived both Z3 contracts and test suite for function '" +
-                       rec.function_id + "'";
+                       ") survived Z3 contracts";
+        if (impure_skipped) {
+            diag.message +=
+                " (in-process JIT test/witness execution skipped for impure Io/Ffi function '" +
+                rec.function_id + "')";
+        } else {
+            diag.message += " and test suite for function '" + rec.function_id + "'";
+        }
         if (!rec.distinguishing_args_json.empty()) {
             diag.message += " on input " + rec.distinguishing_args_json;
             if (!rec.orig_output.empty() || !rec.mutant_output.empty()) {
@@ -3243,7 +3324,8 @@ MutationAuditReport TelosLlvmBackend::audit_mutations_jit(const VerifiedTelosMod
             ? 100.0
             : (100.0 * static_cast<double>(report.killed_by_contract + report.killed_by_test) /
                static_cast<double>(non_equiv));
-    report.ok = !jit_infra_error && !(opts.fail_on_ambiguity && report.survived_ambiguities > 0);
+    report.ok =
+        static_ok && !jit_infra_error && !(opts.fail_on_ambiguity && report.survived_ambiguities > 0);
     return report;
 }
 

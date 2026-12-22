@@ -6,11 +6,13 @@
 #include <nlohmann/json.hpp>
 
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <limits>
 #include <string>
 #include <string_view>
+#include <unistd.h>
 
 using namespace telos;
 
@@ -530,11 +532,477 @@ void test_stage_a_zero_llvm_static_analysis() {
         CHECK(!cand.original_sexpr.empty());
         CHECK(!cand.mutated_sexpr.empty());
         CHECK(cand.original_sexpr != cand.mutated_sexpr);
-        if (!cand.distinguishing_args.empty() && !cand.distinguishing_args_json.empty()) {
+        if (cand.has_distinguishing_witness && !cand.distinguishing_args.empty() &&
+            !cand.distinguishing_args_json.empty()) {
             saw_witness = true;
         }
     }
     CHECK(saw_witness);
+}
+
+// (a) 0-parameter scalar function witness evaluation
+void test_zero_arg_scalar_witness() {
+    TelosModule mod;
+    mod.ir_version = 2;
+    mod.module_name = "zero_arg_mod";
+
+    FuncDecl fn;
+    fn.id = "fn_answer";
+    fn.name = "answer";
+    fn.export_c = true;
+    fn.ret_type = TelosType{TypeKind::I32};
+    fn.effects = EffectBits::Pure;
+    fn.body.push_back(Stmt::Return{Expr::make_i32(42)});
+    mod.functions.push_back(std::move(fn));
+
+    const auto ver = TelosVerifier::verify(mod);
+    CHECK(ver.ok);
+    CHECK(ver.verified.has_value());
+    if (!ver.verified.has_value()) {
+        return;
+    }
+
+    MutationAuditOptions opts;
+    opts.fail_on_ambiguity = true;
+    const MutationAuditReport rep = TelosLlvmBackend::audit_mutations_jit(*ver.verified, opts);
+
+    CHECK(!rep.ok);
+    CHECK(rep.survived_ambiguities >= 1);
+    CHECK(!rep.spec_ambiguities.empty());
+    bool found_42_vs_0 = false;
+    for (const auto& sa : rep.spec_ambiguities) {
+        CHECK(sa.distinguishing_args_json == "{}");
+        CHECK(sa.orig_output == "42");
+        CHECK(sa.mutant_output == "0");
+        if (sa.orig_output == "42" && sa.mutant_output == "0") {
+            found_42_vs_0 = true;
+        }
+    }
+    CHECK(found_42_vs_0);
+}
+
+// (b) Contract-less wrapping-arithmetic function MUST fail closed (NOT falsely Equivalent!)
+void test_contractless_wrapping_not_equivalent() {
+    TelosModule mod;
+    mod.ir_version = 2;
+    mod.module_name = "wrap_arith_mod";
+
+    // if (x > 1) { return x + 2147483647; }
+    // return 0;
+    // Notice: for all x > 1, x + INT32_MAX wraps (signed overflow), so orig_safe is false on x > 1!
+    // Mutating (x > 1) -> (x >= 1) or (x + INT32_MAX) -> (x - INT32_MAX) MUST NOT be marked Equivalent!
+    FuncDecl fn;
+    fn.id = "fn_wrap_add";
+    fn.name = "wrap_add";
+    fn.export_c = true;
+    fn.params = {{"x", TelosType{TypeKind::I32}}};
+    fn.ret_type = TelosType{TypeKind::I32};
+    fn.effects = EffectBits::Pure;
+    fn.body.push_back(Stmt::If{
+        Expr::make_binary(BinaryOp::Gt, Expr::make_var("x"), Expr::make_i32(1)),
+        {Stmt::Return{Expr::make_binary(
+            BinaryOp::Add,
+            Expr::make_var("x"),
+            Expr::make_i32(std::numeric_limits<int32_t>::max()))}},
+        {},
+    });
+    fn.body.push_back(Stmt::Return{Expr::make_i32(0)});
+    mod.functions.push_back(std::move(fn));
+
+    const auto ver = TelosVerifier::verify(mod);
+    CHECK(ver.ok);
+    CHECK(ver.verified.has_value());
+    if (!ver.verified.has_value()) {
+        return;
+    }
+
+    const StaticMutationStageResult stage_a = TelosMutator::analyze_static(mod);
+    CHECK(stage_a.partial_report.total_mutants >= 4);
+    // NONE of these mutants are semantically equivalent!
+    CHECK(stage_a.partial_report.equivalent_mutants == 0);
+}
+
+// (c) JIT infrastructure failure fails closed without falling through to bogus SpecAmbiguity
+void test_jit_infra_error_fail_closed() {
+    CodegenOptions bad_cg;
+    bad_cg.target_triple = "aarch64-unknown-linux-gnu";
+
+    // Case 1: Function with tests -> JIT failure must NOT fall through to survived_ambiguities!
+    {
+        const TelosModule mod = make_abs_module(
+            /*tight_ensures=*/false,
+            /*include_pos_test=*/true,
+            /*include_neg_test=*/false,
+            /*include_zero_test=*/false);
+        const auto ver = TelosVerifier::verify(mod);
+        CHECK(ver.ok);
+        if (ver.verified.has_value()) {
+            const MutationAuditReport rep =
+                TelosLlvmBackend::audit_mutations_jit(*ver.verified, {}, bad_cg);
+            CHECK(!rep.ok);
+            CHECK(has_diag_code(rep.diagnostics, "JitExecutionError"));
+            CHECK(rep.survived_ambiguities == 0);
+            CHECK(rep.spec_ambiguities.empty());
+        }
+    }
+
+    // Case 2: Function with zero tests + witness -> witness JIT failure must propagate cleanly!
+    {
+        TelosModule mod;
+        mod.ir_version = 2;
+        mod.module_name = "bad_jit_witness_mod";
+        FuncDecl fn;
+        fn.id = "fn_ans";
+        fn.name = "ans";
+        fn.export_c = true;
+        fn.ret_type = TelosType{TypeKind::I32};
+        fn.effects = EffectBits::Pure;
+        fn.body.push_back(Stmt::Return{Expr::make_i32(7)});
+        mod.functions.push_back(std::move(fn));
+
+        const auto ver = TelosVerifier::verify(mod);
+        CHECK(ver.ok);
+        if (ver.verified.has_value()) {
+            const MutationAuditReport rep =
+                TelosLlvmBackend::audit_mutations_jit(*ver.verified, {}, bad_cg);
+            CHECK(!rep.ok);
+            CHECK(has_diag_code(rep.diagnostics, "JitExecutionError"));
+            CHECK(rep.survived_ambiguities == 0);
+        }
+    }
+}
+
+// (d) U8 scalar function mutation & witness evaluation (both u8 params and u8 return)
+void test_u8_scalar_mutation_and_witness() {
+    TelosModule mod;
+    mod.ir_version = 2;
+    mod.module_name = "u8_mut_mod";
+
+    // u8 params -> bool return: Eq -> Neq + ret_zero -> false
+    FuncDecl fn_eq;
+    fn_eq.id = "fn_u8_eq";
+    fn_eq.name = "u8_eq";
+    fn_eq.export_c = true;
+    fn_eq.params = {
+        {"a", TelosType{TypeKind::U8}},
+        {"b", TelosType{TypeKind::U8}},
+    };
+    fn_eq.ret_type = TelosType{TypeKind::Bool};
+    fn_eq.effects = EffectBits::Pure;
+    fn_eq.body.push_back(Stmt::Return{
+        Expr::make_binary(BinaryOp::Eq, Expr::make_var("a"), Expr::make_var("b")),
+    });
+    mod.functions.push_back(std::move(fn_eq));
+
+    // u8 params -> u8 return: if (a == b) return a; else return b; (wait: if a==b both equal -> Equivalent!
+    // Use (flag == true) -> if (flag) return a; else return b; with Eq -> Neq on (a == c)!)
+    FuncDecl fn_pick;
+    fn_pick.id = "fn_u8_pick";
+    fn_pick.name = "u8_pick";
+    fn_pick.export_c = true;
+    fn_pick.params = {
+        {"a", TelosType{TypeKind::U8}},
+        {"b", TelosType{TypeKind::U8}},
+        {"sel", TelosType{TypeKind::U8}},
+    };
+    fn_pick.ret_type = TelosType{TypeKind::U8};
+    fn_pick.effects = EffectBits::Pure;
+    fn_pick.body.push_back(Stmt::If{
+        Expr::make_binary(BinaryOp::Eq, Expr::make_var("sel"), Expr::make_var("a")),
+        {Stmt::Return{Expr::make_var("a")}},
+        {Stmt::Return{Expr::make_var("b")}},
+    });
+    mod.functions.push_back(std::move(fn_pick));
+
+    const auto ver = TelosVerifier::verify(mod);
+    CHECK(ver.ok);
+    CHECK(ver.verified.has_value());
+    if (!ver.verified.has_value()) {
+        return;
+    }
+
+    MutationAuditOptions opts;
+    opts.fail_on_ambiguity = true;
+    const MutationAuditReport rep = TelosLlvmBackend::audit_mutations_jit(*ver.verified, opts);
+
+    CHECK(!rep.ok);
+    // fn_u8_eq: rel_flip (Eq->Neq), ret_zero (false) -> 2 mutants
+    // fn_u8_pick: rel_flip (Eq->Neq), NO ret_zero for U8 -> 1 mutant
+    CHECK(rep.total_mutants == 3);
+    CHECK(rep.survived_ambiguities == 3);
+    for (const auto& sa : rep.spec_ambiguities) {
+        CHECK(!sa.distinguishing_args_json.empty());
+        CHECK(!sa.orig_output.empty());
+        CHECK(!sa.mutant_output.empty());
+        CHECK(sa.orig_output != sa.mutant_output);
+    }
+}
+
+// (e) While loop: invariants and decreases are NEVER mutated; broken loop killed by Z3
+void test_while_invariants_and_decreases_never_mutated() {
+    TelosModule mod;
+    mod.ir_version = 2;
+    mod.module_name = "while_mut_mod";
+
+    // fn count_down(n: i32) -> i32
+    //   requires n >= 0
+    //   ensures result == 0
+    // {
+    //   let i: i32 = n;
+    //   while (i > 0) invariant (i >= 0) decreases (i) {
+    //     i = i - 1;
+    //   }
+    //   return i;
+    // }
+    FuncDecl fn;
+    fn.id = "fn_count_down";
+    fn.name = "count_down";
+    fn.export_c = true;
+    fn.params = {{"n", TelosType{TypeKind::I32}}};
+    fn.ret_type = TelosType{TypeKind::I32};
+    fn.effects = EffectBits::Pure;
+    fn.requires_exprs.push_back(
+        Expr::make_binary(BinaryOp::Gte, Expr::make_var("n"), Expr::make_i32(0)));
+    fn.ensures_exprs.push_back(
+        Expr::make_binary(BinaryOp::Eq, Expr::make_var("result"), Expr::make_i32(0)));
+    fn.body.push_back(Stmt::Let{"i", TelosType{TypeKind::I32}, Expr::make_var("n")});
+    Stmt::While loop;
+    loop.cond = Expr::make_binary(BinaryOp::Gt, Expr::make_var("i"), Expr::make_i32(0));
+    loop.invariants.push_back(
+        Expr::make_binary(BinaryOp::Gte, Expr::make_var("i"), Expr::make_i32(0)));
+    loop.decreases = Expr::make_var("i");
+    loop.body.push_back(Stmt::Assign{
+        "i", Expr::make_binary(BinaryOp::Sub, Expr::make_var("i"), Expr::make_i32(1))});
+    fn.body.push_back(Stmt{std::move(loop)});
+    fn.body.push_back(Stmt::Return{Expr::make_var("i")});
+    mod.functions.push_back(std::move(fn));
+
+    const auto ver = TelosVerifier::verify(mod);
+    CHECK(ver.ok);
+    CHECK(ver.verified.has_value());
+    if (!ver.verified.has_value()) {
+        return;
+    }
+
+    const MutationAuditReport rep = TelosLlvmBackend::audit_mutations_jit(*ver.verified);
+    CHECK(rep.ok);
+    CHECK(rep.total_mutants >= 4);
+    CHECK(rep.killed_by_contract >= 3);
+    for (const auto& sa : rep.spec_ambiguities) {
+        CHECK(sa.json_path.find(".invariants") == std::string::npos);
+        CHECK(sa.json_path.find(".decreases") == std::string::npos);
+    }
+    for (const auto& cw : rep.contract_weaknesses) {
+        CHECK(cw.json_path.find(".invariants") == std::string::npos);
+        CHECK(cw.json_path.find(".decreases") == std::string::npos);
+    }
+}
+
+// (f) Non-scalar (Struct + Result/Match) fails closed on scalar oracle without crashing
+void test_non_scalar_struct_match_fails_closed() {
+    TelosModule mod;
+    mod.ir_version = 3;
+    mod.module_name = "struct_match_mut_mod";
+
+    mod.structs.push_back(StructDecl{
+        "Point",
+        {{"x", TelosType{TypeKind::I32}}, {"y", TelosType{TypeKind::I32}}},
+    });
+
+    // fn unwrap_or_zero(r: result<i32, i32>) -> i32
+    //   ensures true-ish? No, weak: no ensures, just verifies clean mutation & fail-closed oracle
+    FuncDecl fn1;
+    fn1.id = "fn_point_x";
+    fn1.name = "point_x";
+    fn1.export_c = true;
+    fn1.params = {{"p", TelosType::make_struct("Point")}};
+    fn1.ret_type = TelosType{TypeKind::I32};
+    fn1.effects = EffectBits::Pure;
+    fn1.ensures_exprs.push_back(Expr::make_binary(
+        BinaryOp::Eq,
+        Expr::make_var("result"),
+        Expr::make_field_get(Expr::make_var("p"), "x")));
+    fn1.body.push_back(Stmt::Return{Expr::make_field_get(Expr::make_var("p"), "x")});
+    mod.functions.push_back(std::move(fn1));
+
+    FuncDecl fn2;
+    fn2.id = "fn_unwrap_res";
+    fn2.name = "unwrap_res";
+    fn2.export_c = true;
+    fn2.params = {{"r", TelosType::make_result(TelosType{TypeKind::I32}, TelosType{TypeKind::I32})}};
+    fn2.ret_type = TelosType{TypeKind::I32};
+    fn2.effects = EffectBits::Pure;
+    Stmt::Match m;
+    m.scrutinee = Expr::make_var("r");
+    m.arms.push_back(MatchArm{"Ok", "v", {Stmt::Return{Expr::make_var("v")}}});
+    m.arms.push_back(MatchArm{"Err", "e", {Stmt::Return{Expr::make_i32(1)}}});
+    fn2.body.push_back(Stmt{std::move(m)});
+    mod.functions.push_back(std::move(fn2));
+
+    const auto ver = TelosVerifier::verify(mod);
+    CHECK(ver.ok);
+    CHECK(ver.verified.has_value());
+    if (!ver.verified.has_value()) {
+        return;
+    }
+
+    const MutationAuditReport rep = TelosLlvmBackend::audit_mutations_jit(*ver.verified);
+    CHECK(rep.ok);
+    // fn_point_x's ret_zero is killed by Z3 contract on struct field!
+    CHECK(rep.killed_by_contract >= 1);
+    // fn_unwrap_res has surviving mutants with empty witness (non-scalar param -> oracle fails closed)
+    CHECK(rep.survived_ambiguities >= 1);
+    for (const auto& sa : rep.spec_ambiguities) {
+        CHECK(sa.function_id == "fn_unwrap_res");
+        CHECK(sa.distinguishing_args_json.empty());
+        CHECK(sa.orig_output.empty());
+        CHECK(sa.mutant_output.empty());
+    }
+}
+
+// (g) Short-circuit (y != 0) && (x / y > 0) + sequential requires safety in equivalence oracle
+void test_short_circuit_and_div_safety() {
+    TelosModule mod;
+    mod.ir_version = 2;
+    mod.module_name = "short_circuit_div_mod";
+
+    // requires[0]: y != 0
+    // requires[1]: x > INT32_MIN && (x / y >= 0)  (div0 & overflow guarded by prior requires!)
+    // body: if ((y != 0) && ((x + 0) / y > 0)) { return 1; } return 0;
+    // Mutating (x + 0) -> (x - 0) MUST be proven Equivalent cleanly!
+    FuncDecl fn;
+    fn.id = "fn_sc_div";
+    fn.name = "sc_div";
+    fn.export_c = true;
+    fn.params = {
+        {"x", TelosType{TypeKind::I32}},
+        {"y", TelosType{TypeKind::I32}},
+    };
+    fn.ret_type = TelosType{TypeKind::I32};
+    fn.effects = EffectBits::Pure;
+    fn.requires_exprs.push_back(
+        Expr::make_binary(BinaryOp::Neq, Expr::make_var("y"), Expr::make_i32(0)));
+    fn.requires_exprs.push_back(Expr::make_binary(
+        BinaryOp::And,
+        Expr::make_binary(
+            BinaryOp::Gt,
+            Expr::make_var("x"),
+            Expr::make_i32(std::numeric_limits<int32_t>::min())),
+        Expr::make_binary(
+            BinaryOp::Gte,
+            Expr::make_binary(BinaryOp::Div, Expr::make_var("x"), Expr::make_var("y")),
+            Expr::make_i32(0))));
+
+    Expr cond = Expr::make_binary(
+        BinaryOp::And,
+        Expr::make_binary(BinaryOp::Neq, Expr::make_var("y"), Expr::make_i32(0)),
+        Expr::make_binary(
+            BinaryOp::Gt,
+            Expr::make_binary(
+                BinaryOp::Div,
+                Expr::make_binary(BinaryOp::Add, Expr::make_var("x"), Expr::make_i32(0)),
+                Expr::make_var("y")),
+            Expr::make_i32(0)));
+    fn.body.push_back(Stmt::If{std::move(cond), {Stmt::Return{Expr::make_i32(1)}}, {}});
+    fn.body.push_back(Stmt::Return{Expr::make_i32(0)});
+    mod.functions.push_back(std::move(fn));
+
+    const auto ver = TelosVerifier::verify(mod);
+    CHECK(ver.ok);
+    CHECK(ver.verified.has_value());
+    if (!ver.verified.has_value()) {
+        return;
+    }
+
+    const StaticMutationStageResult stage_a = TelosMutator::analyze_static(mod);
+    // (x + 0) -> (x - 0) is Equivalent because sequential requires guard y != 0 & x > INT32_MIN!
+    CHECK(stage_a.partial_report.equivalent_mutants >= 1);
+}
+
+// (h) Impure EffectBits::Io function must NOT execute mutated body in-process during audit_mutations_jit
+void test_impure_io_not_executed_in_process() {
+    TelosModule mod;
+    mod.ir_version = 2;
+    mod.module_name = "impure_io_mut_mod";
+
+    ExternFuncDecl ext_puts;
+    ext_puts.id = "ext_puts";
+    ext_puts.c_name = "puts";
+    ext_puts.params = {{"s", TelosType{TypeKind::StrZ}}};
+    ext_puts.ret_type = TelosType{TypeKind::I32};
+    ext_puts.effects = EffectBits::Io;
+    mod.externs.push_back(std::move(ext_puts));
+
+    FuncDecl fn;
+    fn.id = "fn_noisy";
+    fn.name = "noisy";
+    fn.export_c = true;
+    fn.params = {{"x", TelosType{TypeKind::I32}}};
+    fn.ret_type = TelosType{TypeKind::I32};
+    fn.effects = EffectBits::Io;
+    fn.body.push_back(Stmt::ExprStmt{
+        Expr::make_call("ext_puts", {Expr::make_str_z("MUTATOR_SHOULD_NOT_RUN_IO")}),
+    });
+    fn.body.push_back(Stmt::Return{
+        Expr::make_binary(BinaryOp::Add, Expr::make_var("x"), Expr::make_i32(1)),
+    });
+    mod.functions.push_back(std::move(fn));
+
+    mod.tests.push_back(TestDecl{
+        "test_noisy",
+        "fn_noisy",
+        {Expr::make_i32(5)},
+        Expr::make_i32(6),
+        false,
+    });
+
+    const auto ver = TelosVerifier::verify(mod);
+    CHECK(ver.ok);
+    CHECK(ver.verified.has_value());
+    if (!ver.verified.has_value()) {
+        return;
+    }
+
+    // Capture stdout during audit_mutations_jit to prove puts() was NEVER executed in-process!
+    std::fflush(stdout);
+    const int saved_stdout = dup(STDOUT_FILENO);
+    int pipe_fds[2] = {-1, -1};
+    CHECK(saved_stdout >= 0);
+    CHECK(pipe(pipe_fds) == 0);
+
+    MutationAuditReport rep;
+    if (saved_stdout >= 0 && pipe_fds[0] >= 0 && pipe_fds[1] >= 0) {
+        dup2(pipe_fds[1], STDOUT_FILENO);
+        close(pipe_fds[1]);
+
+        MutationAuditOptions opts;
+        opts.fail_on_ambiguity = true;
+        rep = TelosLlvmBackend::audit_mutations_jit(*ver.verified, opts);
+
+        std::fflush(stdout);
+        dup2(saved_stdout, STDOUT_FILENO);
+        close(saved_stdout);
+
+        std::string captured;
+        char buf[256];
+        ssize_t n = 0;
+        while ((n = read(pipe_fds[0], buf, sizeof(buf))) > 0) {
+            captured.append(buf, static_cast<size_t>(n));
+        }
+        close(pipe_fds[0]);
+
+        CHECK(captured.find("MUTATOR_SHOULD_NOT_RUN_IO") == std::string::npos);
+        CHECK(captured.empty());
+    }
+
+    CHECK(!rep.ok);
+    CHECK(rep.survived_ambiguities >= 1);
+    CHECK(rep.killed_by_test == 0);
+    CHECK(has_diag_code(rep.diagnostics, "SpecAmbiguity"));
+    for (const auto& sa : rep.spec_ambiguities) {
+        CHECK(sa.orig_output.empty());
+        CHECK(sa.mutant_output.empty());
+    }
 }
 
 }  // namespace
@@ -547,6 +1015,14 @@ int main() {
     test_bounded_max_mutants_and_fn_filter();
     test_bool_and_i64_operators();
     test_stage_a_zero_llvm_static_analysis();
+    test_zero_arg_scalar_witness();
+    test_contractless_wrapping_not_equivalent();
+    test_jit_infra_error_fail_closed();
+    test_u8_scalar_mutation_and_witness();
+    test_while_invariants_and_decreases_never_mutated();
+    test_non_scalar_struct_match_fails_closed();
+    test_short_circuit_and_div_safety();
+    test_impure_io_not_executed_in_process();
 
     std::cout << "test_telos_mutation: " << g_pass << " passed, " << g_fail << " failed\n";
     return g_fail == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

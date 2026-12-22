@@ -49,7 +49,11 @@ void append_escaped_str(std::string& out, std::string_view s) {
     out.push_back('"');
 }
 
-void format_type_snippet(const TelosType& t, std::string& out) {
+void format_type_snippet(const TelosType& t, std::string& out, uint32_t depth = 0) {
+    if (depth > kMaxTypeDepth) {
+        out.append("(...)");
+        return;
+    }
     switch (t.kind) {
         case TypeKind::Void:
         case TypeKind::Bool:
@@ -77,13 +81,13 @@ void format_type_snippet(const TelosType& t, std::string& out) {
         case TypeKind::Result:
             out.append("(result ");
             if (t.elem) {
-                format_type_snippet(*t.elem, out);
+                format_type_snippet(*t.elem, out, depth + 1);
             } else {
                 out.append("void");
             }
             out.push_back(' ');
             if (t.err_type) {
-                format_type_snippet(*t.err_type, out);
+                format_type_snippet(*t.err_type, out, depth + 1);
             } else {
                 out.append("void");
             }
@@ -97,7 +101,7 @@ void format_type_snippet(const TelosType& t, std::string& out) {
             out.append(primitive_type_to_string(t.kind));
             out.push_back(' ');
             if (t.elem) {
-                format_type_snippet(*t.elem, out);
+                format_type_snippet(*t.elem, out, depth + 1);
             } else {
                 out.append("void");
             }
@@ -274,19 +278,23 @@ bool is_scalar_equiv_kind(TypeKind k) noexcept {
     return k == TypeKind::Bool || k == TypeKind::I32 || k == TypeKind::I64 || k == TypeKind::U8;
 }
 
-bool block_has_while(const std::vector<Stmt>& stmts) {
+bool block_has_while(const std::vector<Stmt>& stmts, uint32_t depth = 0) {
+    if (depth > kMaxIrDepth) {
+        return true;  // Fail closed when nesting exceeds kMaxIrDepth
+    }
     for (const auto& s : stmts) {
         if (std::holds_alternative<Stmt::While>(s.node)) {
             return true;
         }
         if (const auto* if_s = std::get_if<Stmt::If>(&s.node)) {
-            if (block_has_while(if_s->then_body) || block_has_while(if_s->else_body)) {
+            if (block_has_while(if_s->then_body, depth + 1) ||
+                block_has_while(if_s->else_body, depth + 1)) {
                 return true;
             }
         }
         if (const auto* m_s = std::get_if<Stmt::Match>(&s.node)) {
             for (const auto& arm : m_s->arms) {
-                if (block_has_while(arm.body)) {
+                if (block_has_while(arm.body, depth + 1)) {
                     return true;
                 }
             }
@@ -303,6 +311,7 @@ enum class EquivOutcome : uint8_t {
 
 struct EquivOracleResult {
     EquivOutcome outcome = EquivOutcome::Unknown;
+    bool has_witness = false;
     std::vector<Expr> distinguishing_args;
     std::string distinguishing_args_json;
 };
@@ -706,10 +715,12 @@ EquivOracleResult check_equivalence_and_witness(const FuncDecl& orig_fn,
     z3::expr req_pc = ctx.bool_val(true);
     z3::expr req_safe = ctx.bool_val(true);
     for (const auto& req_e : orig_fn.requires_exprs) {
-        ScalarSymVal rv = eval.eval_expr(req_e, entry_env, req_safe);
+        z3::expr this_safe = ctx.bool_val(true);
+        ScalarSymVal rv = eval.eval_expr(req_e, entry_env, this_safe);
         if (!rv.expr.has_value()) {
             return result;
         }
+        req_safe = req_safe && z3::implies(req_pc, this_safe);
         req_pc = req_pc && *rv.expr;
     }
 
@@ -760,6 +771,7 @@ EquivOracleResult check_equivalence_and_witness(const FuncDecl& orig_fn,
 
         result.outcome = EquivOutcome::Distinguished;
         if (all_ok) {
+            result.has_witness = true;
             result.distinguishing_args = std::move(args);
             result.distinguishing_args_json = wj.dump();
         }
@@ -772,13 +784,13 @@ EquivOracleResult check_equivalence_and_witness(const FuncDecl& orig_fn,
         return result;
     }
 
-    // Query 2: cr1 was unsat. Only mark Equivalent if mut_fn ALSO never introduces UB or missing
-    // return on any valid input where orig_fn is safe.
+    // Query 2: cr1 was unsat. Only mark Equivalent if BOTH orig and mut are UB-free and return
+    // on every input satisfying requires (so contract-less wrapping-arithmetic functions fail
+    // closed to Unknown rather than falsely claiming Equivalent).
     solver.push();
     solver.add(req_pc);
-    solver.add(req_safe);
-    solver.add(orig_eval.safe_cond);
-    solver.add(!mut_eval.safe_cond || !orig_eval.has_returned || !mut_eval.has_returned);
+    solver.add(!req_safe || !orig_eval.safe_cond || !mut_eval.safe_cond ||
+               !orig_eval.has_returned || !mut_eval.has_returned);
     const z3::check_result cr2 = solver.check();
     solver.pop();
 
@@ -926,6 +938,19 @@ private:
 
         TelosVerifyOutcome ver = TelosVerifier::verify(scratch_, vopts);
         if (!ver.ok || !ver.verified.has_value()) {
+            bool is_indeterminate = false;
+            for (const auto& d : ver.diagnostics) {
+                if (d.code == "ProofTimeout" || d.code == "ProofIncomplete") {
+                    is_indeterminate = true;
+                    out_.partial_report.diagnostics.push_back(d);
+                }
+            }
+            if (is_indeterminate) {
+                // Do not inflate killed_by_contract or mutation_score_pct on solver timeout /
+                // incomplete proof; fail closed on partial_report.ok.
+                out_.partial_report.ok = false;
+                return;
+            }
             ++out_.partial_report.killed_by_contract;
             return;
         }
@@ -938,6 +963,7 @@ private:
         cand.operator_name = operator_name;
         cand.original_sexpr = std::move(original_sexpr);
         cand.mutated_sexpr = std::move(mutated_sexpr);
+        cand.has_distinguishing_witness = eq.has_witness;
         cand.distinguishing_args = eq.distinguishing_args;
         cand.distinguishing_args_json = eq.distinguishing_args_json;
         cand.verified_mutant = std::move(ver.verified);
@@ -1213,7 +1239,6 @@ StaticMutationStageResult TelosMutator::analyze_static(const TelosModule& mod,
             ? 100.0
             : (100.0 * static_cast<double>(result.partial_report.killed_by_contract) /
                static_cast<double>(non_equiv));
-    result.partial_report.ok = true;
     return result;
 }
 
