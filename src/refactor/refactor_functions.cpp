@@ -1,5 +1,7 @@
 #include "refactor_internal.hpp"
 
+#include "telos/borrow_check.hpp"
+
 #include <algorithm>
 #include <functional>
 #include <optional>
@@ -910,6 +912,351 @@ void collect_all_local_names_in_stmts(const std::vector<Stmt>& stmts,
     }
 }
 
+// ============================================================================
+// Type classification & definite-initialization helpers
+// ============================================================================
+
+bool type_contains_borrow_or_slice_impl(const TelosType& t,
+                                        const TelosModule& mod,
+                                        const ImportedSymbolTable* imports,
+                                        std::unordered_set<std::string>& visited,
+                                        uint32_t depth) {
+    if (depth > kMaxTypeDepth) return false;
+    if (t.kind == TypeKind::Ref || t.kind == TypeKind::MutRef ||
+        t.kind == TypeKind::Slice || t.kind == TypeKind::MutSlice) {
+        return true;
+    }
+    if (t.elem && type_contains_borrow_or_slice_impl(*t.elem, mod, imports, visited, depth + 1)) {
+        return true;
+    }
+    if (t.err_type &&
+        type_contains_borrow_or_slice_impl(*t.err_type, mod, imports, visited, depth + 1)) {
+        return true;
+    }
+    if (t.kind == TypeKind::Struct) {
+        const std::string key = "S:" + t.name;
+        if (!visited.insert(key).second) return false;
+        const StructDecl* sd = nullptr;
+        if (t.name.find("::") == std::string::npos) {
+            for (const auto& s : mod.structs) {
+                if (s.name == t.name) {
+                    sd = &s;
+                    break;
+                }
+            }
+        } else if (imports != nullptr) {
+            sd = imports->resolve_canonical_struct(t.name, mod.module_name);
+        }
+        if (sd != nullptr) {
+            for (const auto& f : sd->fields) {
+                if (type_contains_borrow_or_slice_impl(f.type, mod, imports, visited, depth + 1)) {
+                    return true;
+                }
+            }
+        }
+    } else if (t.kind == TypeKind::Enum) {
+        const std::string key = "E:" + t.name;
+        if (!visited.insert(key).second) return false;
+        const EnumDecl* ed = nullptr;
+        if (t.name.find("::") == std::string::npos) {
+            for (const auto& e : mod.enums) {
+                if (e.name == t.name) {
+                    ed = &e;
+                    break;
+                }
+            }
+        } else if (imports != nullptr) {
+            ed = imports->resolve_canonical_enum(t.name, mod.module_name);
+        }
+        if (ed != nullptr) {
+            for (const auto& v : ed->variants) {
+                if (v.payload &&
+                    type_contains_borrow_or_slice_impl(*v.payload, mod, imports, visited, depth + 1)) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+bool type_contains_borrow_or_slice(const TelosType& t,
+                                   const TelosModule& mod,
+                                   const ImportedSymbolTable* imports) {
+    std::unordered_set<std::string> visited;
+    return type_contains_borrow_or_slice_impl(t, mod, imports, visited, 0);
+}
+
+bool type_contains_thread_handle_impl(const TelosType& t,
+                                      const TelosModule& mod,
+                                      const ImportedSymbolTable* imports,
+                                      std::unordered_set<std::string>& visited,
+                                      uint32_t depth) {
+    if (depth > kMaxTypeDepth) return false;
+    if (t.kind == TypeKind::ThreadHandle) return true;
+    if (t.elem && type_contains_thread_handle_impl(*t.elem, mod, imports, visited, depth + 1)) {
+        return true;
+    }
+    if (t.err_type &&
+        type_contains_thread_handle_impl(*t.err_type, mod, imports, visited, depth + 1)) {
+        return true;
+    }
+    if (t.kind == TypeKind::Struct) {
+        const std::string key = "S:" + t.name;
+        if (!visited.insert(key).second) return false;
+        const StructDecl* sd = nullptr;
+        if (t.name.find("::") == std::string::npos) {
+            for (const auto& s : mod.structs) {
+                if (s.name == t.name) {
+                    sd = &s;
+                    break;
+                }
+            }
+        } else if (imports != nullptr) {
+            sd = imports->resolve_canonical_struct(t.name, mod.module_name);
+        }
+        if (sd != nullptr) {
+            for (const auto& f : sd->fields) {
+                if (type_contains_thread_handle_impl(f.type, mod, imports, visited, depth + 1)) {
+                    return true;
+                }
+            }
+        }
+    } else if (t.kind == TypeKind::Enum) {
+        const std::string key = "E:" + t.name;
+        if (!visited.insert(key).second) return false;
+        const EnumDecl* ed = nullptr;
+        if (t.name.find("::") == std::string::npos) {
+            for (const auto& e : mod.enums) {
+                if (e.name == t.name) {
+                    ed = &e;
+                    break;
+                }
+            }
+        } else if (imports != nullptr) {
+            ed = imports->resolve_canonical_enum(t.name, mod.module_name);
+        }
+        if (ed != nullptr) {
+            for (const auto& v : ed->variants) {
+                if (v.payload &&
+                    type_contains_thread_handle_impl(*v.payload, mod, imports, visited, depth + 1)) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+bool type_contains_thread_handle(const TelosType& t,
+                                 const TelosModule& mod,
+                                 const ImportedSymbolTable* imports) {
+    std::unordered_set<std::string> visited;
+    return type_contains_thread_handle_impl(t, mod, imports, visited, 0);
+}
+
+// Compute definite initialization of outer variables across stmts[start_idx .. end_idx).
+void compute_def_init_stmts(const std::vector<Stmt>& stmts,
+                            size_t start_idx,
+                            size_t end_idx,
+                            std::unordered_set<std::string>& def_init,
+                            uint32_t depth = 0) {
+    if (depth > kMaxIrDepth) return;
+    std::unordered_set<std::string> inner_declared;
+    for (size_t i = start_idx; i < end_idx; ++i) {
+        std::visit(
+            [&](const auto& node) {
+                using T = std::decay_t<decltype(node)>;
+                if constexpr (std::is_same_v<T, Stmt::Let>) {
+                    if (depth == 0) {
+                        if (node.init.has_value()) {
+                            def_init.insert(node.name);
+                        } else {
+                            def_init.erase(node.name);
+                        }
+                    } else {
+                        inner_declared.insert(node.name);
+                    }
+                } else if constexpr (std::is_same_v<T, Stmt::Assign>) {
+                    if (!inner_declared.contains(node.name)) {
+                        def_init.insert(node.name);
+                    }
+                } else if constexpr (std::is_same_v<T, Stmt::If>) {
+                    if (!node.else_body.empty()) {
+                        auto then_init = def_init;
+                        auto else_init = def_init;
+                        compute_def_init_stmts(node.then_body, 0, node.then_body.size(), then_init,
+                                               depth + 1);
+                        compute_def_init_stmts(node.else_body, 0, node.else_body.size(), else_init,
+                                               depth + 1);
+                        for (const auto& v : then_init) {
+                            if (else_init.contains(v) && !inner_declared.contains(v)) {
+                                def_init.insert(v);
+                            }
+                        }
+                    }
+                } else if constexpr (std::is_same_v<T, Stmt::Match>) {
+                    if (!node.arms.empty()) {
+                        std::vector<std::unordered_set<std::string>> arm_inits;
+                        arm_inits.reserve(node.arms.size());
+                        for (const auto& arm : node.arms) {
+                            auto ai = def_init;
+                            compute_def_init_stmts(arm.body, 0, arm.body.size(), ai, depth + 1);
+                            arm_inits.push_back(std::move(ai));
+                        }
+                        for (const auto& v : arm_inits[0]) {
+                            if (inner_declared.contains(v)) continue;
+                            bool all_have = true;
+                            for (size_t k = 1; k < arm_inits.size(); ++k) {
+                                if (!arm_inits[k].contains(v)) {
+                                    all_have = false;
+                                    break;
+                                }
+                            }
+                            if (all_have) def_init.insert(v);
+                        }
+                    }
+                } else if constexpr (std::is_same_v<T, Stmt::WithLock>) {
+                    auto li = def_init;
+                    compute_def_init_stmts(node.body, 0, node.body.size(), li, depth + 1);
+                    for (const auto& v : li) {
+                        if (v != node.guard_name && !inner_declared.contains(v)) {
+                            def_init.insert(v);
+                        }
+                    }
+                }
+            },
+            stmts[i].node);
+    }
+}
+
+bool expr_is_pure_and_trap_free(const Expr& expr, uint32_t depth = 0) {
+    if (depth > kMaxIrDepth) return false;
+    return std::visit(
+        [&](const auto& node) -> bool {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, Expr::LitBool> ||
+                          std::is_same_v<T, Expr::LitI32> ||
+                          std::is_same_v<T, Expr::LitI64> ||
+                          std::is_same_v<T, Expr::LitU32> ||
+                          std::is_same_v<T, Expr::LitU64> ||
+                          std::is_same_v<T, Expr::LitF32> ||
+                          std::is_same_v<T, Expr::LitF64> ||
+                          std::is_same_v<T, Expr::LitStrZ> ||
+                          std::is_same_v<T, Expr::Var> ||
+                          std::is_same_v<T, Expr::Borrow> ||
+                          std::is_same_v<T, Expr::BorrowMut> ||
+                          std::is_same_v<T, Expr::BufAsSlice> ||
+                          std::is_same_v<T, Expr::BufAsMutSlice>) {
+                return true;
+            } else if constexpr (std::is_same_v<T, Expr::Unary>) {
+                return node.operand && expr_is_pure_and_trap_free(*node.operand, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::Cast>) {
+                return node.operand && expr_is_pure_and_trap_free(*node.operand, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::Binary>) {
+                if (node.op == BinaryOp::Div || node.op == BinaryOp::Rem ||
+                    node.op == BinaryOp::Shl || node.op == BinaryOp::Shr) {
+                    return false;
+                }
+                return node.lhs && node.rhs &&
+                       expr_is_pure_and_trap_free(*node.lhs, depth + 1) &&
+                       expr_is_pure_and_trap_free(*node.rhs, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::StructInit>) {
+                for (const auto& fv : node.field_values) {
+                    if (!expr_is_pure_and_trap_free(fv, depth + 1)) return false;
+                }
+                return true;
+            } else if constexpr (std::is_same_v<T, Expr::FieldGet>) {
+                return node.base && expr_is_pure_and_trap_free(*node.base, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::EnumInit>) {
+                return !node.payload || expr_is_pure_and_trap_free(*node.payload, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::OkExpr> ||
+                                 std::is_same_v<T, Expr::ErrExpr>) {
+                return node.value && expr_is_pure_and_trap_free(*node.value, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::SliceLen>) {
+                return node.slice && expr_is_pure_and_trap_free(*node.slice, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
+                return node.buf && expr_is_pure_and_trap_free(*node.buf, depth + 1);
+            } else {
+                // Call, Spawn, Join, Deref, SliceIndex, BoxNew, BufAlloc, MutexNew, Atomic*
+                return false;
+            }
+        },
+        expr.node);
+}
+
+size_t count_calls_in_expr(const Expr& expr,
+                           std::string_view target_callee_id,
+                           uint32_t depth = 0) {
+    if (depth > kMaxIrDepth) return 0;
+    return std::visit(
+        [&](const auto& node) -> size_t {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, Expr::Call>) {
+                size_t n = (node.callee_id == target_callee_id) ? 1 : 0;
+                for (const auto& a : node.args) n += count_calls_in_expr(a, target_callee_id, depth + 1);
+                return n;
+            } else if constexpr (std::is_same_v<T, Expr::Spawn>) {
+                size_t n = 0;
+                for (const auto& a : node.args) n += count_calls_in_expr(a, target_callee_id, depth + 1);
+                return n;
+            } else if constexpr (std::is_same_v<T, Expr::Unary> ||
+                                 std::is_same_v<T, Expr::Deref> ||
+                                 std::is_same_v<T, Expr::Cast>) {
+                return node.operand ? count_calls_in_expr(*node.operand, target_callee_id, depth + 1) : 0;
+            } else if constexpr (std::is_same_v<T, Expr::Binary>) {
+                size_t n = 0;
+                if (node.lhs) n += count_calls_in_expr(*node.lhs, target_callee_id, depth + 1);
+                if (node.rhs) n += count_calls_in_expr(*node.rhs, target_callee_id, depth + 1);
+                return n;
+            } else if constexpr (std::is_same_v<T, Expr::StructInit>) {
+                size_t n = 0;
+                for (const auto& fv : node.field_values) {
+                    n += count_calls_in_expr(fv, target_callee_id, depth + 1);
+                }
+                return n;
+            } else if constexpr (std::is_same_v<T, Expr::FieldGet>) {
+                return node.base ? count_calls_in_expr(*node.base, target_callee_id, depth + 1) : 0;
+            } else if constexpr (std::is_same_v<T, Expr::EnumInit>) {
+                return node.payload ? count_calls_in_expr(*node.payload, target_callee_id, depth + 1) : 0;
+            } else if constexpr (std::is_same_v<T, Expr::OkExpr> ||
+                                 std::is_same_v<T, Expr::ErrExpr> ||
+                                 std::is_same_v<T, Expr::BoxNew>) {
+                return node.value ? count_calls_in_expr(*node.value, target_callee_id, depth + 1) : 0;
+            } else if constexpr (std::is_same_v<T, Expr::SliceLen>) {
+                return node.slice ? count_calls_in_expr(*node.slice, target_callee_id, depth + 1) : 0;
+            } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
+                size_t n = 0;
+                if (node.slice) n += count_calls_in_expr(*node.slice, target_callee_id, depth + 1);
+                if (node.index) n += count_calls_in_expr(*node.index, target_callee_id, depth + 1);
+                return n;
+            } else if constexpr (std::is_same_v<T, Expr::BufAlloc>) {
+                return node.len ? count_calls_in_expr(*node.len, target_callee_id, depth + 1) : 0;
+            } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
+                return node.buf ? count_calls_in_expr(*node.buf, target_callee_id, depth + 1) : 0;
+            } else if constexpr (std::is_same_v<T, Expr::MutexNew> ||
+                                 std::is_same_v<T, Expr::AtomicNew>) {
+                return node.init ? count_calls_in_expr(*node.init, target_callee_id, depth + 1) : 0;
+            } else if constexpr (std::is_same_v<T, Expr::AtomicLoad>) {
+                return node.target ? count_calls_in_expr(*node.target, target_callee_id, depth + 1) : 0;
+            } else if constexpr (std::is_same_v<T, Expr::AtomicFetchAdd>) {
+                size_t n = 0;
+                if (node.target) n += count_calls_in_expr(*node.target, target_callee_id, depth + 1);
+                if (node.delta) n += count_calls_in_expr(*node.delta, target_callee_id, depth + 1);
+                return n;
+            } else if constexpr (std::is_same_v<T, Expr::AtomicCas>) {
+                size_t n = 0;
+                if (node.target) n += count_calls_in_expr(*node.target, target_callee_id, depth + 1);
+                if (node.expected) n += count_calls_in_expr(*node.expected, target_callee_id, depth + 1);
+                if (node.desired) n += count_calls_in_expr(*node.desired, target_callee_id, depth + 1);
+                return n;
+            } else {
+                return 0;
+            }
+        },
+        expr.node);
+}
+
 struct InlineExpansion {
     std::string prefix;
     std::vector<Stmt> prelude;
@@ -917,9 +1264,10 @@ struct InlineExpansion {
 };
 
 bool build_inline_expansion(const FuncDecl& callee,
+                            const std::unordered_set<std::string>& callee_binding_names,
                             const Expr::Call& call,
                             size_t& inl_seq,
-                            const std::unordered_set<std::string>& caller_names,
+                            std::unordered_set<std::string>& caller_names,
                             InlineExpansion& out,
                             std::string& err) {
     if (call.args.size() != callee.params.size()) {
@@ -928,26 +1276,36 @@ bool build_inline_expansion(const FuncDecl& callee,
         return false;
     }
     for (const auto& arg : call.args) {
-        if (std::holds_alternative<Expr::BufAsSlice>(arg.node)) {
-            err = "Cannot inline call passing second-class buf_as_slice argument";
+        if (std::holds_alternative<Expr::Borrow>(arg.node) ||
+            std::holds_alternative<Expr::BorrowMut>(arg.node) ||
+            std::holds_alternative<Expr::BufAsSlice>(arg.node) ||
+            std::holds_alternative<Expr::BufAsMutSlice>(arg.node)) {
+            err = "Cannot inline call passing second-class borrow/slice argument into let binding";
             return false;
         }
     }
 
-    // Pick a collision-free prefix __inl_<seq>_
+    // Pick a collision-free prefix __inl_<seq>_ checking ALL callee params AND body locals!
     std::string prefix;
     for (;;) {
         prefix = "__inl_" + std::to_string(inl_seq++) + "_";
-        bool collides = false;
-        for (const auto& p : callee.params) {
-            if (caller_names.contains(prefix + p.name)) {
-                collides = true;
-                break;
+        bool collides = caller_names.contains(prefix + "ret");
+        if (!collides) {
+            for (const auto& bname : callee_binding_names) {
+                if (caller_names.contains(prefix + bname)) {
+                    collides = true;
+                    break;
+                }
             }
         }
-        if (!collides && !caller_names.contains(prefix + "ret")) {
+        if (!collides) {
             break;
         }
+    }
+
+    // Reserve every generated name in caller_names so sequential inlining never collides!
+    for (const auto& bname : callee_binding_names) {
+        caller_names.insert(prefix + bname);
     }
 
     out.prefix = prefix;
@@ -979,12 +1337,16 @@ bool build_inline_expansion(const FuncDecl& callee,
 
 struct InlinerContext {
     const FuncDecl& callee;
+    const std::unordered_set<std::string>& callee_binding_names;
+    const std::unordered_set<std::string>& callee_used_globals;
     std::optional<size_t> target_site_idx;
     size_t seen_sites = 0;
     size_t inlined_count = 0;
     size_t inl_seq = 0;
     std::unordered_set<std::string> caller_names;
+    ShadowStack caller_shadows;
     std::string error;
+    std::string error_code = "RefactorPreconditionFailed";
 
     bool should_inline_current() {
         const size_t idx = seen_sites++;
@@ -994,18 +1356,39 @@ struct InlinerContext {
         return false;
     }
 
+    bool check_no_global_capture() {
+        for (const auto& gname : callee_used_globals) {
+            if (is_shadowed(caller_shadows, gname)) {
+                error_code = "SymbolCollision";
+                error = "Inlining '" + callee.id + "' would capture module global '" + gname +
+                        "' via caller local binding '" + gname + "'";
+                return false;
+            }
+        }
+        return true;
+    }
+
     // Hoist nested calls inside an expression into `hoisted_before`.
+    // `blocked_by_earlier_effect` is true if an earlier sibling operand is non-trivial/impure
+    // (hoisting a call before it would reverse left-to-right evaluation order!).
     void inline_nested_in_expr(Expr& expr,
                                std::vector<Stmt>& hoisted_before,
                                bool in_short_circuit_rhs = false,
+                               bool blocked_by_earlier_effect = false,
                                uint32_t depth = 0) {
         if (!error.empty() || depth > kMaxIrDepth) return;
 
         if (auto* call = std::get_if<Expr::Call>(&expr.node)) {
+            bool arg_non_trivial = blocked_by_earlier_effect;
             for (auto& a : call->args) {
-                inline_nested_in_expr(a, hoisted_before, in_short_circuit_rhs, depth + 1);
+                const bool was_non_trivial = !expr_is_pure_and_trap_free(a);
+                inline_nested_in_expr(a, hoisted_before, in_short_circuit_rhs, arg_non_trivial,
+                                      depth + 1);
+                if (!error.empty()) return;
+                if (was_non_trivial || !expr_is_pure_and_trap_free(a)) {
+                    arg_non_trivial = true;
+                }
             }
-            if (!error.empty()) return;
             if (call->callee_id == callee.id) {
                 if (in_short_circuit_rhs) {
                     if (should_inline_current()) {
@@ -1014,12 +1397,23 @@ struct InlinerContext {
                     return;
                 }
                 if (should_inline_current()) {
+                    if (blocked_by_earlier_effect) {
+                        error = "Cannot hoist nested call to '" + callee.id +
+                                "' past earlier non-trivial/side-effecting sibling operand";
+                        return;
+                    }
+                    if (!check_no_global_capture()) return;
                     if (callee.ret_type.kind == TypeKind::Void) {
                         error = "Cannot inline void callee inside value expression";
                         return;
                     }
                     InlineExpansion exp;
-                    if (!build_inline_expansion(callee, *call, inl_seq, caller_names, exp, error)) {
+                    if (!build_inline_expansion(callee, callee_binding_names, *call, inl_seq,
+                                                caller_names, exp, error)) {
+                        return;
+                    }
+                    if (!exp.ret_expr.has_value()) {
+                        error = "Cannot inline void callee inside value expression";
                         return;
                     }
                     for (auto& ps : exp.prelude) hoisted_before.push_back(std::move(ps));
@@ -1041,107 +1435,143 @@ struct InlinerContext {
                               std::is_same_v<T, Expr::Cast>) {
                     if (node.operand) {
                         inline_nested_in_expr(*node.operand, hoisted_before, in_short_circuit_rhs,
-                                              depth + 1);
+                                              blocked_by_earlier_effect, depth + 1);
                     }
                 } else if constexpr (std::is_same_v<T, Expr::Binary>) {
                     const bool sc = (node.op == BinaryOp::And || node.op == BinaryOp::Or);
+                    bool lhs_non_trivial = blocked_by_earlier_effect;
                     if (node.lhs) {
+                        const bool was_nt = !expr_is_pure_and_trap_free(*node.lhs);
                         inline_nested_in_expr(*node.lhs, hoisted_before, in_short_circuit_rhs,
-                                              depth + 1);
+                                              blocked_by_earlier_effect, depth + 1);
+                        if (was_nt || !expr_is_pure_and_trap_free(*node.lhs)) {
+                            lhs_non_trivial = true;
+                        }
                     }
                     if (node.rhs) {
                         inline_nested_in_expr(*node.rhs, hoisted_before,
-                                              in_short_circuit_rhs || sc, depth + 1);
+                                              in_short_circuit_rhs || sc, lhs_non_trivial,
+                                              depth + 1);
                     }
                 } else if constexpr (std::is_same_v<T, Expr::Spawn>) {
+                    bool arg_nt = blocked_by_earlier_effect;
                     for (auto& a : node.args) {
-                        inline_nested_in_expr(a, hoisted_before, in_short_circuit_rhs, depth + 1);
+                        const bool was_nt = !expr_is_pure_and_trap_free(a);
+                        inline_nested_in_expr(a, hoisted_before, in_short_circuit_rhs, arg_nt,
+                                              depth + 1);
+                        if (was_nt || !expr_is_pure_and_trap_free(a)) arg_nt = true;
                     }
                 } else if constexpr (std::is_same_v<T, Expr::StructInit>) {
+                    bool fv_nt = blocked_by_earlier_effect;
                     for (auto& fv : node.field_values) {
-                        inline_nested_in_expr(fv, hoisted_before, in_short_circuit_rhs, depth + 1);
+                        const bool was_nt = !expr_is_pure_and_trap_free(fv);
+                        inline_nested_in_expr(fv, hoisted_before, in_short_circuit_rhs, fv_nt,
+                                              depth + 1);
+                        if (was_nt || !expr_is_pure_and_trap_free(fv)) fv_nt = true;
                     }
                 } else if constexpr (std::is_same_v<T, Expr::FieldGet>) {
                     if (node.base) {
                         inline_nested_in_expr(*node.base, hoisted_before, in_short_circuit_rhs,
-                                              depth + 1);
+                                              blocked_by_earlier_effect, depth + 1);
                     }
                 } else if constexpr (std::is_same_v<T, Expr::EnumInit>) {
                     if (node.payload) {
                         inline_nested_in_expr(*node.payload, hoisted_before, in_short_circuit_rhs,
-                                              depth + 1);
+                                              blocked_by_earlier_effect, depth + 1);
                     }
                 } else if constexpr (std::is_same_v<T, Expr::OkExpr> ||
                                      std::is_same_v<T, Expr::ErrExpr> ||
                                      std::is_same_v<T, Expr::BoxNew>) {
                     if (node.value) {
                         inline_nested_in_expr(*node.value, hoisted_before, in_short_circuit_rhs,
-                                              depth + 1);
+                                              blocked_by_earlier_effect, depth + 1);
                     }
                 } else if constexpr (std::is_same_v<T, Expr::SliceLen>) {
                     if (node.slice) {
                         inline_nested_in_expr(*node.slice, hoisted_before, in_short_circuit_rhs,
-                                              depth + 1);
+                                              blocked_by_earlier_effect, depth + 1);
                     }
                 } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
+                    bool sl_nt = blocked_by_earlier_effect;
                     if (node.slice) {
+                        const bool was_nt = !expr_is_pure_and_trap_free(*node.slice);
                         inline_nested_in_expr(*node.slice, hoisted_before, in_short_circuit_rhs,
-                                              depth + 1);
+                                              blocked_by_earlier_effect, depth + 1);
+                        if (was_nt || !expr_is_pure_and_trap_free(*node.slice)) sl_nt = true;
                     }
                     if (node.index) {
                         inline_nested_in_expr(*node.index, hoisted_before, in_short_circuit_rhs,
-                                              depth + 1);
+                                              sl_nt, depth + 1);
                     }
                 } else if constexpr (std::is_same_v<T, Expr::BufAlloc>) {
                     if (node.len) {
                         inline_nested_in_expr(*node.len, hoisted_before, in_short_circuit_rhs,
-                                              depth + 1);
+                                              blocked_by_earlier_effect, depth + 1);
                     }
                 } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
                     if (node.buf) {
                         inline_nested_in_expr(*node.buf, hoisted_before, in_short_circuit_rhs,
-                                              depth + 1);
+                                              blocked_by_earlier_effect, depth + 1);
                     }
                 } else if constexpr (std::is_same_v<T, Expr::MutexNew> ||
                                      std::is_same_v<T, Expr::AtomicNew>) {
                     if (node.init) {
                         inline_nested_in_expr(*node.init, hoisted_before, in_short_circuit_rhs,
-                                              depth + 1);
+                                              blocked_by_earlier_effect, depth + 1);
                     }
                 } else if constexpr (std::is_same_v<T, Expr::AtomicLoad>) {
                     if (node.target) {
                         inline_nested_in_expr(*node.target, hoisted_before, in_short_circuit_rhs,
-                                              depth + 1);
+                                              blocked_by_earlier_effect, depth + 1);
                     }
                 } else if constexpr (std::is_same_v<T, Expr::AtomicFetchAdd>) {
+                    bool tgt_nt = blocked_by_earlier_effect;
                     if (node.target) {
+                        const bool was_nt = !expr_is_pure_and_trap_free(*node.target);
                         inline_nested_in_expr(*node.target, hoisted_before, in_short_circuit_rhs,
-                                              depth + 1);
+                                              blocked_by_earlier_effect, depth + 1);
+                        if (was_nt || !expr_is_pure_and_trap_free(*node.target)) tgt_nt = true;
                     }
                     if (node.delta) {
                         inline_nested_in_expr(*node.delta, hoisted_before, in_short_circuit_rhs,
-                                              depth + 1);
+                                              tgt_nt, depth + 1);
                     }
                 } else if constexpr (std::is_same_v<T, Expr::AtomicCas>) {
+                    bool nt = blocked_by_earlier_effect;
                     if (node.target) {
+                        const bool was_nt = !expr_is_pure_and_trap_free(*node.target);
                         inline_nested_in_expr(*node.target, hoisted_before, in_short_circuit_rhs,
-                                              depth + 1);
+                                              nt, depth + 1);
+                        if (was_nt || !expr_is_pure_and_trap_free(*node.target)) nt = true;
                     }
                     if (node.expected) {
+                        const bool was_nt = !expr_is_pure_and_trap_free(*node.expected);
                         inline_nested_in_expr(*node.expected, hoisted_before, in_short_circuit_rhs,
-                                              depth + 1);
+                                              nt, depth + 1);
+                        if (was_nt || !expr_is_pure_and_trap_free(*node.expected)) nt = true;
                     }
                     if (node.desired) {
                         inline_nested_in_expr(*node.desired, hoisted_before, in_short_circuit_rhs,
-                                              depth + 1);
+                                              nt, depth + 1);
                     }
                 }
             },
             expr.node);
     }
 
+    void inline_direct_call_args(Expr::Call& call, std::vector<Stmt>& out, uint32_t depth) {
+        bool arg_nt = false;
+        for (auto& a : call.args) {
+            const bool was_nt = !expr_is_pure_and_trap_free(a);
+            inline_nested_in_expr(a, out, false, arg_nt, depth + 1);
+            if (!error.empty()) return;
+            if (was_nt || !expr_is_pure_and_trap_free(a)) arg_nt = true;
+        }
+    }
+
     void inline_in_stmts(std::vector<Stmt>& stmts, uint32_t depth = 0) {
         if (!error.empty() || depth > kMaxIrDepth) return;
+        caller_shadows.emplace_back();
         std::vector<Stmt> out;
         out.reserve(stmts.size());
 
@@ -1152,12 +1582,13 @@ struct InlinerContext {
             if (auto* es = std::get_if<Stmt::ExprStmt>(&s.node)) {
                 if (auto* call = std::get_if<Expr::Call>(&es->expr.node);
                     call != nullptr && call->callee_id == callee.id) {
-                    for (auto& a : call->args) inline_nested_in_expr(a, out, false, depth + 1);
+                    inline_direct_call_args(*call, out, depth);
                     if (!error.empty()) break;
                     if (should_inline_current()) {
+                        if (!check_no_global_capture()) break;
                         InlineExpansion exp;
-                        if (!build_inline_expansion(callee, *call, inl_seq, caller_names, exp,
-                                                    error)) {
+                        if (!build_inline_expansion(callee, callee_binding_names, *call, inl_seq,
+                                                    caller_names, exp, error)) {
                             break;
                         }
                         for (auto& ps : exp.prelude) out.push_back(std::move(ps));
@@ -1168,7 +1599,7 @@ struct InlinerContext {
                         continue;
                     }
                 } else {
-                    inline_nested_in_expr(es->expr, out, false, depth + 1);
+                    inline_nested_in_expr(es->expr, out, false, false, depth + 1);
                 }
                 out.push_back(std::move(s));
                 continue;
@@ -1176,28 +1607,36 @@ struct InlinerContext {
 
             // Direct Stmt::Let(name, type, Call)
             if (auto* ls = std::get_if<Stmt::Let>(&s.node)) {
+                const std::string let_name = ls->name;
                 if (ls->init.has_value()) {
                     if (auto* call = std::get_if<Expr::Call>(&ls->init->node);
                         call != nullptr && call->callee_id == callee.id) {
-                        for (auto& a : call->args) inline_nested_in_expr(a, out, false, depth + 1);
+                        inline_direct_call_args(*call, out, depth);
                         if (!error.empty()) break;
                         if (should_inline_current()) {
+                            if (!check_no_global_capture()) break;
                             InlineExpansion exp;
-                            if (!build_inline_expansion(callee, *call, inl_seq, caller_names, exp,
-                                                        error)) {
+                            if (!build_inline_expansion(callee, callee_binding_names, *call,
+                                                        inl_seq, caller_names, exp, error)) {
+                                break;
+                            }
+                            if (!exp.ret_expr.has_value()) {
+                                error = "Cannot bind result of void callee '" + callee.id + "'";
                                 break;
                             }
                             for (auto& ps : exp.prelude) out.push_back(std::move(ps));
                             ls->init = std::move(exp.ret_expr);
                             out.push_back(std::move(s));
+                            caller_shadows.back().insert(let_name);
                             ++inlined_count;
                             continue;
                         }
                     } else {
-                        inline_nested_in_expr(*ls->init, out, false, depth + 1);
+                        inline_nested_in_expr(*ls->init, out, false, false, depth + 1);
                     }
                 }
                 out.push_back(std::move(s));
+                caller_shadows.back().insert(let_name);
                 continue;
             }
 
@@ -1205,12 +1644,13 @@ struct InlinerContext {
             if (auto* as = std::get_if<Stmt::Assign>(&s.node)) {
                 if (auto* call = std::get_if<Expr::Call>(&as->value.node);
                     call != nullptr && call->callee_id == callee.id) {
-                    for (auto& a : call->args) inline_nested_in_expr(a, out, false, depth + 1);
+                    inline_direct_call_args(*call, out, depth);
                     if (!error.empty()) break;
                     if (should_inline_current()) {
+                        if (!check_no_global_capture()) break;
                         InlineExpansion exp;
-                        if (!build_inline_expansion(callee, *call, inl_seq, caller_names, exp,
-                                                    error)) {
+                        if (!build_inline_expansion(callee, callee_binding_names, *call, inl_seq,
+                                                    caller_names, exp, error)) {
                             break;
                         }
                         if (!exp.ret_expr.has_value()) {
@@ -1224,7 +1664,7 @@ struct InlinerContext {
                         continue;
                     }
                 } else {
-                    inline_nested_in_expr(as->value, out, false, depth + 1);
+                    inline_nested_in_expr(as->value, out, false, false, depth + 1);
                 }
                 out.push_back(std::move(s));
                 continue;
@@ -1235,12 +1675,13 @@ struct InlinerContext {
                 if (rs->value.has_value()) {
                     if (auto* call = std::get_if<Expr::Call>(&rs->value->node);
                         call != nullptr && call->callee_id == callee.id) {
-                        for (auto& a : call->args) inline_nested_in_expr(a, out, false, depth + 1);
+                        inline_direct_call_args(*call, out, depth);
                         if (!error.empty()) break;
                         if (should_inline_current()) {
+                            if (!check_no_global_capture()) break;
                             InlineExpansion exp;
-                            if (!build_inline_expansion(callee, *call, inl_seq, caller_names, exp,
-                                                        error)) {
+                            if (!build_inline_expansion(callee, callee_binding_names, *call,
+                                                        inl_seq, caller_names, exp, error)) {
                                 break;
                             }
                             for (auto& ps : exp.prelude) out.push_back(std::move(ps));
@@ -1250,7 +1691,7 @@ struct InlinerContext {
                             continue;
                         }
                     } else {
-                        inline_nested_in_expr(*rs->value, out, false, depth + 1);
+                        inline_nested_in_expr(*rs->value, out, false, false, depth + 1);
                     }
                 }
                 out.push_back(std::move(s));
@@ -1259,40 +1700,61 @@ struct InlinerContext {
 
             // Remaining statement kinds: recurse into sub-expressions and nested blocks
             if (auto* ifs = std::get_if<Stmt::If>(&s.node)) {
-                inline_nested_in_expr(ifs->cond, out, false, depth + 1);
+                inline_nested_in_expr(ifs->cond, out, false, false, depth + 1);
                 inline_in_stmts(ifs->then_body, depth + 1);
                 inline_in_stmts(ifs->else_body, depth + 1);
             } else if (auto* wh = std::get_if<Stmt::While>(&s.node)) {
-                // Do not hoist calls out of while condition (would execute only once before loop!)
-                std::unordered_set<std::string> cond_callees;
-                collect_callees_in_expr(wh->cond, cond_callees);
-                if (cond_callees.contains(callee.id)) {
+                // Count EVERY occurrence of callee in while cond / invariants / decreases so
+                // call_site_index stays exact!
+                size_t cond_occ = count_calls_in_expr(wh->cond, callee.id);
+                for (const auto& inv : wh->invariants) {
+                    cond_occ += count_calls_in_expr(inv, callee.id);
+                }
+                if (wh->decreases.has_value()) {
+                    cond_occ += count_calls_in_expr(*wh->decreases, callee.id);
+                }
+                for (size_t k = 0; k < cond_occ; ++k) {
                     if (should_inline_current()) {
-                        error = "Cannot inline call inside while loop condition";
+                        error = "Cannot inline call inside while loop condition or loop clause";
                         break;
                     }
                 }
+                if (!error.empty()) break;
                 inline_in_stmts(wh->body, depth + 1);
             } else if (auto* fs = std::get_if<Stmt::FieldSet>(&s.node)) {
-                inline_nested_in_expr(fs->value, out, false, depth + 1);
+                inline_nested_in_expr(fs->value, out, false, false, depth + 1);
             } else if (auto* da = std::get_if<Stmt::DerefAssign>(&s.node)) {
-                inline_nested_in_expr(da->value, out, false, depth + 1);
+                inline_nested_in_expr(da->value, out, false, false, depth + 1);
             } else if (auto* m = std::get_if<Stmt::Match>(&s.node)) {
-                inline_nested_in_expr(m->scrutinee, out, false, depth + 1);
-                for (auto& arm : m->arms) inline_in_stmts(arm.body, depth + 1);
+                inline_nested_in_expr(m->scrutinee, out, false, false, depth + 1);
+                for (auto& arm : m->arms) {
+                    caller_shadows.emplace_back();
+                    if (arm.bind_name) caller_shadows.back().insert(*arm.bind_name);
+                    inline_in_stmts(arm.body, depth + 1);
+                    caller_shadows.pop_back();
+                }
             } else if (auto* ss = std::get_if<Stmt::SliceSet>(&s.node)) {
-                inline_nested_in_expr(ss->index, out, false, depth + 1);
-                inline_nested_in_expr(ss->value, out, false, depth + 1);
+                const bool idx_nt = !expr_is_pure_and_trap_free(ss->index);
+                inline_nested_in_expr(ss->index, out, false, false, depth + 1);
+                inline_nested_in_expr(ss->value, out, false,
+                                      idx_nt || !expr_is_pure_and_trap_free(ss->index), depth + 1);
             } else if (auto* ast = std::get_if<Stmt::AtomicStore>(&s.node)) {
-                inline_nested_in_expr(ast->target, out, false, depth + 1);
-                inline_nested_in_expr(ast->value, out, false, depth + 1);
+                const bool tgt_nt = !expr_is_pure_and_trap_free(ast->target);
+                inline_nested_in_expr(ast->target, out, false, false, depth + 1);
+                inline_nested_in_expr(ast->value, out, false,
+                                      tgt_nt || !expr_is_pure_and_trap_free(ast->target),
+                                      depth + 1);
             } else if (auto* wl = std::get_if<Stmt::WithLock>(&s.node)) {
-                inline_nested_in_expr(wl->mutex_expr, out, false, depth + 1);
+                inline_nested_in_expr(wl->mutex_expr, out, false, false, depth + 1);
+                caller_shadows.emplace_back();
+                caller_shadows.back().insert(wl->guard_name);
                 inline_in_stmts(wl->body, depth + 1);
+                caller_shadows.pop_back();
             }
             out.push_back(std::move(s));
         }
 
+        caller_shadows.pop_back();
         stmts = std::move(out);
     }
 };
@@ -1429,12 +1891,14 @@ RefactorResult TelosRefactorEngine::extract_function(const std::vector<TelosModu
         return res;
     }
 
-    // Build pre-slice type environment (declaration order preserved)
+    // Build pre-slice type environment (declaration order preserved) and definite-initialization set
     std::vector<std::string> pre_order;
     std::unordered_map<std::string, TelosType> pre_env;
+    std::unordered_set<std::string> def_init_before_slice;
     for (const auto& p : fn->params) {
         if (!pre_env.contains(p.name)) pre_order.push_back(p.name);
         pre_env[p.name] = p.type;
+        def_init_before_slice.insert(p.name);
     }
     for (size_t i = 0; i < req.stmt_start; ++i) {
         if (const auto* ls = std::get_if<Stmt::Let>(&fn->body[i].node)) {
@@ -1442,6 +1906,7 @@ RefactorResult TelosRefactorEngine::extract_function(const std::vector<TelosModu
             pre_env[ls->name] = ls->type;
         }
     }
+    compute_def_init_stmts(fn->body, 0, req.stmt_start, def_init_before_slice);
 
     std::unordered_set<std::string> global_names;
     for (const auto& g : mod->globals) {
@@ -1532,6 +1997,81 @@ RefactorResult TelosRefactorEngine::extract_function(const std::vector<TelosModu
         }
     }
 
+    const ImportedSymbolTable* imp_ptr = imp_res.ok ? &imp_res.table : nullptr;
+
+    // Soundness guards on input parameters crossing [stmt_start, stmt_end):
+    // 1. Definite initialization (never pass an uninitialized pre-slice local as an input param)
+    // 2. ThreadHandle cannot cross extraction boundary
+    // 3. Affine (non-Copy) input used after stmt_end would be moved unless it is the sole returned live-out!
+    for (const auto& v : pre_order) {
+        if (!analysis.read_before_write_pre.contains(v)) continue;
+        const TelosType& ty = pre_env.at(v);
+        if (!def_init_before_slice.contains(v)) {
+            res.diagnostics.push_back(make_diag(
+                dendron::ErrorCode::DomainValidationFailed,
+                "RefactorPreconditionFailed",
+                "$.stmt_start",
+                "Cannot extract slice passing potentially uninitialized variable '" + v +
+                    "' as input parameter",
+                "definitely initialized variable before stmt_start",
+                v));
+            return res;
+        }
+        if (type_contains_thread_handle(ty, *mod, imp_ptr)) {
+            res.diagnostics.push_back(make_diag(
+                dendron::ErrorCode::DomainValidationFailed,
+                "RefactorPreconditionFailed",
+                "$.stmt_start",
+                "Cannot extract slice with thread_handle variable '" + v +
+                    "' crossing extraction boundary",
+                "non-thread_handle boundary variable",
+                type_to_string(ty)));
+            return res;
+        }
+        if (!is_copy_type(ty, *mod, imp_ptr) && used_after.contains(v)) {
+            const bool returned_back =
+                (live_outs.size() == 1 && live_outs[0].from_pre && live_outs[0].name == v);
+            if (!returned_back) {
+                res.diagnostics.push_back(make_diag(
+                    dendron::ErrorCode::DomainValidationFailed,
+                    "RefactorPreconditionFailed",
+                    "$.stmt_start",
+                    "Cannot extract slice: non-Copy variable '" + v + "' of type '" +
+                        type_to_string(ty) + "' would be moved into helper but is still used after stmt_end",
+                    "Copy type or returned live-out variable",
+                    v));
+                return res;
+            }
+        }
+    }
+
+    // Soundness guards on live-out return value:
+    // Cannot return Ref/MutRef/Slice/MutSlice/slice-bearing aggregate or ThreadHandle!
+    for (const auto& lo : live_outs) {
+        if (type_contains_borrow_or_slice(lo.type, *mod, imp_ptr)) {
+            res.diagnostics.push_back(make_diag(
+                dendron::ErrorCode::DomainValidationFailed,
+                "RefactorPreconditionFailed",
+                "$.stmt_start",
+                "Cannot extract slice returning borrowed/slice type '" + type_to_string(lo.type) +
+                    "' for live-out variable '" + lo.name + "'",
+                "owned or Copy non-borrowed return type",
+                type_to_string(lo.type)));
+            return res;
+        }
+        if (type_contains_thread_handle(lo.type, *mod, imp_ptr)) {
+            res.diagnostics.push_back(make_diag(
+                dendron::ErrorCode::DomainValidationFailed,
+                "RefactorPreconditionFailed",
+                "$.stmt_start",
+                "Cannot extract slice returning thread_handle type '" + type_to_string(lo.type) +
+                    "' for live-out variable '" + lo.name + "'",
+                "non-thread_handle return type",
+                type_to_string(lo.type)));
+            return res;
+        }
+    }
+
     // Build helper FuncDecl
     FuncDecl helper;
     helper.id = new_id;
@@ -1549,9 +2089,12 @@ RefactorResult TelosRefactorEngine::extract_function(const std::vector<TelosModu
         }
     }
 
-    if (live_outs.size() == 1 && live_outs[0].from_pre &&
-        !analysis.read_before_write_pre.contains(live_outs[0].name)) {
-        helper.body.push_back(Stmt::Let{live_outs[0].name, live_outs[0].type, std::nullopt});
+    // Declare local storage in helper for EVERY pre-slice variable mutated in slice that is NOT
+    // an input parameter (covers BOTH dead mutated locals and unconditionally overwritten live-outs!).
+    for (const auto& v : pre_order) {
+        if (analysis.mutated_pre.contains(v) && !analysis.read_before_write_pre.contains(v)) {
+            helper.body.push_back(Stmt::Let{v, pre_env.at(v), std::nullopt});
+        }
     }
     for (auto& s : slice_stmts) {
         helper.body.push_back(std::move(s));
@@ -1688,6 +2231,26 @@ RefactorResult TelosRefactorEngine::inline_function(const std::vector<TelosModul
         return res;
     }
 
+    // Reject callees with second-class borrow/slice parameters (cannot bind in Stmt::Let safely!)
+    std::unordered_map<std::string, const TelosModule*> avail_mods;
+    for (const auto& m : mods) avail_mods[m.module_name] = &m;
+    const ImportBuildResult imp_res = build_imported_symbol_table(*mod_orig, avail_mods);
+    const ImportedSymbolTable* imp_ptr = imp_res.ok ? &imp_res.table : nullptr;
+
+    for (const auto& p : target_fn->params) {
+        if (type_contains_borrow_or_slice(p.type, *mod_orig, imp_ptr)) {
+            res.diagnostics.push_back(make_diag(
+                dendron::ErrorCode::DomainValidationFailed,
+                "RefactorPreconditionFailed",
+                "$.target_fn_id",
+                "Cannot inline function '" + target_fn->id + "' with borrowed/slice parameter '" +
+                    p.name + "' of type '" + type_to_string(p.type) + "'",
+                "non-borrowed/non-slice parameter types",
+                type_to_string(p.type)));
+            return res;
+        }
+    }
+
     std::vector<TelosModule> staged = mods;
     TelosModule* mod = nullptr;
     for (auto& m : staged) {
@@ -1726,20 +2289,61 @@ RefactorResult TelosRefactorEngine::inline_function(const std::vector<TelosModul
         }
     }
 
+    const FuncDecl callee_copy = *target_fn;
+
+    // Collect ALL binding names in callee (params + Let + MatchArm + WithLock) for prefix collision checks
+    std::unordered_set<std::string> callee_binding_names;
+    for (const auto& p : callee_copy.params) callee_binding_names.insert(p.name);
+    collect_all_local_names_in_stmts(callee_copy.body, callee_binding_names);
+
+    // Collect ALL unshadowed local module globals referenced in callee.body for capture guards!
+    std::unordered_set<std::string> mod_global_names;
+    for (const auto& g : mod_orig->globals) {
+        mod_global_names.insert(g.name);
+        mod_global_names.insert(g.id);
+    }
+    std::unordered_set<std::string> callee_free_vars;
+    {
+        ShadowStack callee_param_shadows(1);
+        for (const auto& p : callee_copy.params) callee_param_shadows[0].insert(p.name);
+        collect_used_vars_in_stmts(callee_copy.body, 0, callee_param_shadows, callee_free_vars);
+    }
+    std::unordered_set<std::string> callee_used_globals;
+    for (const auto& v : callee_free_vars) {
+        if (mod_global_names.contains(v)) {
+            callee_used_globals.insert(v);
+        }
+    }
+
     size_t total_inlined = 0;
     size_t total_seen = 0;
-    const FuncDecl callee_copy = *target_fn;
 
     for (size_t idx : caller_indices) {
         auto& caller = mod->functions[idx];
-        InlinerContext ctx{callee_copy, req.call_site_index, total_seen, 0, 0, {}, {}};
-        for (const auto& p : caller.params) ctx.caller_names.insert(p.name);
+        InlinerContext ctx{callee_copy,
+                           callee_binding_names,
+                           callee_used_globals,
+                           req.call_site_index,
+                           total_seen,
+                           0,
+                           0,
+                           {},
+                           {},
+                           {},
+                           "RefactorPreconditionFailed"};
+        ctx.caller_shadows.emplace_back();
+        for (const auto& p : caller.params) {
+            ctx.caller_names.insert(p.name);
+            ctx.caller_shadows[0].insert(p.name);
+        }
         collect_all_local_names_in_stmts(caller.body, ctx.caller_names);
         ctx.inline_in_stmts(caller.body);
         if (!ctx.error.empty()) {
             res.diagnostics.push_back(make_diag(
-                dendron::ErrorCode::DomainValidationFailed,
-                "RefactorPreconditionFailed",
+                ctx.error_code == "SymbolCollision"
+                    ? dendron::ErrorCode::DuplicateDefinition
+                    : dendron::ErrorCode::DomainValidationFailed,
+                ctx.error_code,
                 "$.target_fn_id",
                 ctx.error,
                 "inlinable call site",
@@ -1762,19 +2366,41 @@ RefactorResult TelosRefactorEngine::inline_function(const std::vector<TelosModul
         return res;
     }
 
-    // Optionally remove target_fn if unused across the entire workspace
+    // Optionally remove target_fn if unused across the entire workspace (never remove export_c or main!)
     bool removed_callee = false;
-    if (req.remove_if_unused && !callee_copy.export_c) {
+    if (req.remove_if_unused && !callee_copy.export_c && callee_copy.name != "main") {
         bool still_referenced = false;
 
-        // Check local calls, spawns, and tests in `mod`
+        auto collect_fn_and_contract_callees = [](const FuncDecl& f,
+                                                  std::unordered_set<std::string>& out) {
+            collect_callees_in_stmts(f.body, out);
+            for (const auto& r : f.requires_exprs) collect_callees_in_expr(r, out);
+            for (const auto& e : f.ensures_exprs) collect_callees_in_expr(e, out);
+        };
+        auto collect_extern_contract_callees = [](const ExternFuncDecl& ext,
+                                                  std::unordered_set<std::string>& out) {
+            for (const auto& r : ext.requires_exprs) collect_callees_in_expr(r, out);
+            for (const auto& e : ext.ensures_exprs) collect_callees_in_expr(e, out);
+        };
+
+        // Check local calls, spawns, contracts (functions + externs), and tests in `mod`
         for (const auto& f : mod->functions) {
             if (f.id == callee_copy.id) continue;
             std::unordered_set<std::string> callees;
-            collect_callees_in_stmts(f.body, callees);
+            collect_fn_and_contract_callees(f, callees);
             if (callees.contains(callee_copy.id)) {
                 still_referenced = true;
                 break;
+            }
+        }
+        if (!still_referenced) {
+            for (const auto& ext : mod->externs) {
+                std::unordered_set<std::string> callees;
+                collect_extern_contract_callees(ext, callees);
+                if (callees.contains(callee_copy.id)) {
+                    still_referenced = true;
+                    break;
+                }
             }
         }
         if (!still_referenced) {
@@ -1786,7 +2412,7 @@ RefactorResult TelosRefactorEngine::inline_function(const std::vector<TelosModul
             }
         }
 
-        // Check cross-module calls, spawns, and tests
+        // Check cross-module calls, spawns, contracts (functions + externs), and tests
         if (!still_referenced) {
             for (const auto& other : staged) {
                 if (other.module_name == mod->module_name) continue;
@@ -1806,7 +2432,20 @@ RefactorResult TelosRefactorEngine::inline_function(const std::vector<TelosModul
 
                 for (const auto& f : other.functions) {
                     std::unordered_set<std::string> callees;
-                    collect_callees_in_stmts(f.body, callees);
+                    collect_fn_and_contract_callees(f, callees);
+                    for (const auto& c : callees) {
+                        if (matches_target(c)) {
+                            still_referenced = true;
+                            break;
+                        }
+                    }
+                    if (still_referenced) break;
+                }
+                if (still_referenced) break;
+
+                for (const auto& ext : other.externs) {
+                    std::unordered_set<std::string> callees;
+                    collect_extern_contract_callees(ext, callees);
                     for (const auto& c : callees) {
                         if (matches_target(c)) {
                             still_referenced = true;

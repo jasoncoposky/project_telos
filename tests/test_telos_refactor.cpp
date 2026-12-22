@@ -1314,10 +1314,17 @@ void test_modref_cluster() {
     const auto r_high = TelosRefactorEngine::modref_cluster(*verified.verified, 10);
     CHECK(r_high.ok);
     CHECK(r_high.clusters.empty());
+
+    // Determinism across permuted module input order!
+    const auto verified_perm = TelosVerifier::verify_workspace({ext_alpha, mono}, default_ws_opts());
+    CHECK(verified_perm.ok && verified_perm.verified.has_value());
+    const auto r_perm = TelosRefactorEngine::modref_cluster(*verified_perm.verified, 2);
+    CHECK(r_perm.ok);
+    CHECK(r_perm.clusters == r.clusters);
 }
 
 // ============================================================================
-// Test 7: apply_workspace_patch_in_memory add_modules / remove_modules
+// Test 7: apply_workspace_patch_in_memory add_modules / remove_modules / multi-alias
 // ============================================================================
 
 void test_apply_workspace_patch_add_remove_modules() {
@@ -1338,6 +1345,702 @@ void test_apply_workspace_patch_add_remove_modules() {
     const auto out = apply_workspace_patch_in_memory({m1}, p);
     CHECK(out.size() == 1);
     CHECK(out[0].module_name == "m2");
+
+    // Multi-alias ImportDecl patch round-trip: module `app` imports `lib` under BOTH aliases `a1` and `a2`
+    TelosModule lib;
+    lib.ir_version = 5;
+    lib.module_name = "lib";
+    FuncDecl f1;
+    f1.id = "fn:f1";
+    f1.name = "f1";
+    f1.visibility = Visibility::Public;
+    f1.visibility_explicit = true;
+    f1.ret_type = TelosType{TypeKind::I32};
+    f1.body.push_back(Stmt::Return{Expr::make_i32(1)});
+    lib.functions.push_back(f1);
+
+    FuncDecl f2;
+    f2.id = "fn:f2";
+    f2.name = "f2";
+    f2.visibility = Visibility::Public;
+    f2.visibility_explicit = true;
+    f2.ret_type = TelosType{TypeKind::I32};
+    f2.body.push_back(Stmt::Return{Expr::make_i32(2)});
+    lib.functions.push_back(f2);
+
+    TelosModule app;
+    app.ir_version = 5;
+    app.module_name = "app";
+    app.imports.push_back(ImportDecl{"lib", "a1", {"fn:f1"}});
+    app.imports.push_back(ImportDecl{"lib", "a2", {"fn:f2"}});
+    FuncDecl main_fn;
+    main_fn.id = "fn:main";
+    main_fn.name = "main";
+    main_fn.export_c = true;
+    main_fn.visibility = Visibility::Public;
+    main_fn.visibility_explicit = true;
+    main_fn.ret_type = TelosType{TypeKind::I32};
+    main_fn.body.push_back(Stmt::Return{
+        Expr::make_binary(BinaryOp::Add, Expr::make_call("a1::fn:f1", {}),
+                          Expr::make_call("a2::fn:f2", {}))});
+    app.functions.push_back(main_fn);
+
+    // Rename fn:f2 -> fn:f2_new: must preserve BOTH aliases `a1` and `a2` in `app`!
+    const auto rr = TelosRefactorEngine::rename_symbol(
+        {lib, app}, {"lib", "fn:f2", "fn:f2_new", "f2_new", false});
+    if (!rr.ok) dump_diags(rr.diagnostics, "multi_alias_rename");
+    CHECK(rr.ok);
+    const auto patched_ma = apply_workspace_patch_in_memory({lib, app}, rr.patch);
+    const auto v_ma = TelosVerifier::verify_workspace(patched_ma, default_ws_opts());
+    if (!v_ma.ok) dump_diags(v_ma.diagnostics, "verify_multi_alias");
+    CHECK(v_ma.ok);
+    CHECK(find_mod(patched_ma, "app")->imports.size() == 2);
+
+    // Now test dropping one of two aliases via DCE (unused `a2` dropped, `a1` preserved!)
+    TelosModule app_drop = app;
+    app_drop.functions[0].body[0] = Stmt::Return{Expr::make_call("a1::fn:f1", {})};
+    const auto rd = TelosRefactorEngine::dead_code_elimination({lib, app_drop}, DeadCodeElimRequest{"app"});
+    CHECK(rd.ok);
+    const auto patched_drop = apply_workspace_patch_in_memory({lib, app_drop}, rd.patch);
+    const auto v_drop = TelosVerifier::verify_workspace(patched_drop, default_ws_opts());
+    if (!v_drop.ok) dump_diags(v_drop.diagnostics, "verify_multi_alias_drop");
+    CHECK(v_drop.ok);
+    CHECK(find_mod(patched_drop, "app")->imports.size() == 1);
+    CHECK(find_mod(patched_drop, "app")->imports[0].effective_alias() == "a1");
+}
+
+// ============================================================================
+// Test 8: Stage 2 Soundness Hardening Regression Suite
+// ============================================================================
+
+void test_stage2_extract_soundness_regressions() {
+    using namespace telos;
+
+    // 8a. Dead mutated pre-slice local (`dead_x = a + 1;` unused after stmt_end) ->
+    //     helper declares `let dead_x: i32;` internally and verifies cleanly!
+    {
+        TelosModule mod;
+        mod.ir_version = 5;
+        mod.module_name = "dead_mut_mod";
+        FuncDecl f;
+        f.id = "fn:main";
+        f.name = "main";
+        f.export_c = true;
+        f.visibility = Visibility::Public;
+        f.visibility_explicit = true;
+        f.params.push_back(ParamDecl{"a", TelosType{TypeKind::I32}});
+        f.ret_type = TelosType{TypeKind::I32};
+        f.body.push_back(Stmt::Let{"dead_x", TelosType{TypeKind::I32}, Expr::make_i32(0)});
+        f.body.push_back(Stmt::Assign{
+            "dead_x", Expr::make_binary(BinaryOp::Add, Expr::make_var("a"), Expr::make_i32(1))});
+        f.body.push_back(Stmt::Return{Expr::make_var("a")});
+        mod.functions.push_back(f);
+
+        const auto r = TelosRefactorEngine::extract_function(
+            {mod}, {"dead_mut_mod", "fn:main", 1, 2, "fn:dead_step", "dead_step"});
+        if (!r.ok) dump_diags(r.diagnostics, "extract_dead_mut");
+        CHECK(r.ok);
+        const auto patched = apply_workspace_patch_in_memory({mod}, r.patch);
+        const auto v = TelosVerifier::verify_workspace(patched, default_ws_opts());
+        if (!v.ok) dump_diags(v.diagnostics, "verify_extract_dead_mut");
+        CHECK(v.ok);
+    }
+
+    // 8b. Uninitialized pre-slice variable passed as input param -> fail closed!
+    {
+        TelosModule mod;
+        mod.ir_version = 5;
+        mod.module_name = "uninit_mod";
+        FuncDecl f;
+        f.id = "fn:main";
+        f.name = "main";
+        f.export_c = true;
+        f.visibility = Visibility::Public;
+        f.visibility_explicit = true;
+        f.params.push_back(ParamDecl{"flag", TelosType{TypeKind::Bool}});
+        f.ret_type = TelosType{TypeKind::I32};
+        f.body.push_back(Stmt::Let{"u", TelosType{TypeKind::I32}, std::nullopt});
+        f.body.push_back(Stmt::If{
+            Expr::make_var("flag"),
+            {Stmt::Assign{"u", Expr::make_i32(1)}},
+            {}});
+        f.body.push_back(Stmt::Return{Expr::make_i32(0)});
+        mod.functions.push_back(f);
+
+        // Conditional write to uninitialized `u` + read after -> requires passing `u` in, but `u` is uninit!
+        f.body[2] = Stmt::Return{Expr::make_var("u")};
+        mod.functions[0] = f;
+        const auto r = TelosRefactorEngine::extract_function(
+            {mod}, {"uninit_mod", "fn:main", 1, 2, "fn:bad_uninit", "bad_uninit"});
+        CHECK(!r.ok);
+        CHECK(has_diag_code(r.diagnostics, "RefactorPreconditionFailed"));
+    }
+
+    // 8c. Affine (non-Copy box<i32>) input used after stmt_end -> fail closed!
+    {
+        TelosModule mod;
+        mod.ir_version = 5;
+        mod.module_name = "affine_mod";
+        FuncDecl f;
+        f.id = "fn:main";
+        f.name = "main";
+        f.export_c = true;
+        f.visibility = Visibility::Public;
+        f.visibility_explicit = true;
+        f.params.push_back(ParamDecl{"bx", TelosType::make_box(TelosType{TypeKind::I32})});
+        f.ret_type = TelosType{TypeKind::I32};
+        f.body.push_back(Stmt::Let{"v1", TelosType{TypeKind::I32}, Expr::make_deref(Expr::make_var("bx"))});
+        f.body.push_back(Stmt::Let{"v2", TelosType{TypeKind::I32}, Expr::make_deref(Expr::make_var("bx"))});
+        f.body.push_back(Stmt::Return{
+            Expr::make_binary(BinaryOp::Add, Expr::make_var("v1"), Expr::make_var("v2"))});
+        mod.functions.push_back(f);
+
+        const auto r = TelosRefactorEngine::extract_function(
+            {mod}, {"affine_mod", "fn:main", 0, 1, "fn:bad_affine", "bad_affine"});
+        CHECK(!r.ok);
+        CHECK(has_diag_code(r.diagnostics, "RefactorPreconditionFailed"));
+    }
+
+    // 8d. Borrowed live-out (`ref<i32>`) rejected!
+    {
+        TelosModule mod;
+        mod.ir_version = 5;
+        mod.module_name = "borrow_out_mod";
+        FuncDecl f;
+        f.id = "fn:main";
+        f.name = "main";
+        f.export_c = true;
+        f.visibility = Visibility::Public;
+        f.visibility_explicit = true;
+        f.params.push_back(ParamDecl{"x", TelosType{TypeKind::I32}});
+        f.ret_type = TelosType{TypeKind::I32};
+        f.body.push_back(Stmt::Let{
+            "r", TelosType::make_ref(TelosType{TypeKind::I32}), Expr::make_borrow("x")});
+        f.body.push_back(Stmt::Return{Expr::make_deref(Expr::make_var("r"))});
+        mod.functions.push_back(f);
+
+        const auto r = TelosRefactorEngine::extract_function(
+            {mod}, {"borrow_out_mod", "fn:main", 0, 1, "fn:bad_borrow", "bad_borrow"});
+        CHECK(!r.ok);
+        CHECK(has_diag_code(r.diagnostics, "RefactorPreconditionFailed"));
+    }
+
+    // 8e. ThreadHandle crossing extraction boundary rejected!
+    {
+        TelosModule mod;
+        mod.ir_version = 5;
+        mod.module_name = "th_mod";
+        FuncDecl worker;
+        worker.id = "fn:worker";
+        worker.name = "worker";
+        worker.visibility = Visibility::Private;
+        worker.ret_type = TelosType{TypeKind::I32};
+        worker.body.push_back(Stmt::Return{Expr::make_i32(7)});
+        mod.functions.push_back(worker);
+
+        FuncDecl f;
+        f.id = "fn:main";
+        f.name = "main";
+        f.export_c = true;
+        f.visibility = Visibility::Public;
+        f.visibility_explicit = true;
+        f.effects = EffectBits::Thread;
+        f.ret_type = TelosType{TypeKind::I32};
+        f.body.push_back(Stmt::Let{
+            "th", TelosType::make_thread_handle(TelosType{TypeKind::I32}),
+            Expr::make_spawn("fn:worker", {})});
+        f.body.push_back(Stmt::Return{Expr::make_join("th")});
+        mod.functions.push_back(f);
+
+        const auto r = TelosRefactorEngine::extract_function(
+            {mod}, {"th_mod", "fn:main", 0, 1, "fn:bad_th", "bad_th"});
+        CHECK(!r.ok);
+        CHECK(has_diag_code(r.diagnostics, "RefactorPreconditionFailed"));
+    }
+}
+
+void test_stage2_inline_soundness_regressions() {
+    using namespace telos;
+
+    // 8f. Borrow/slice parameter rejection in inline_function
+    {
+        TelosModule mod;
+        mod.ir_version = 5;
+        mod.module_name = "inl_borrow";
+
+        FuncDecl callee;
+        callee.id = "fn:read_ref";
+        callee.name = "read_ref";
+        callee.visibility = Visibility::Private;
+        callee.params.push_back(ParamDecl{"r", TelosType::make_ref(TelosType{TypeKind::I32})});
+        callee.ret_type = TelosType{TypeKind::I32};
+        callee.body.push_back(Stmt::Return{Expr::make_deref(Expr::make_var("r"))});
+        mod.functions.push_back(callee);
+
+        FuncDecl caller;
+        caller.id = "fn:main";
+        caller.name = "main";
+        caller.export_c = true;
+        caller.visibility = Visibility::Public;
+        caller.visibility_explicit = true;
+        caller.params.push_back(ParamDecl{"x", TelosType{TypeKind::I32}});
+        caller.ret_type = TelosType{TypeKind::I32};
+        caller.body.push_back(Stmt::Return{
+            Expr::make_call("fn:read_ref", {Expr::make_borrow("x")})});
+        mod.functions.push_back(caller);
+
+        const auto r = TelosRefactorEngine::inline_function(
+            {mod}, {"inl_borrow", "fn:read_ref", "fn:main", std::nullopt, true});
+        CHECK(!r.ok);
+        CHECK(has_diag_code(r.diagnostics, "RefactorPreconditionFailed"));
+    }
+
+    // 8g. Global capture guard in inline_function (caller shadows global `g_val` with local `let g_val`)
+    {
+        TelosModule mod;
+        mod.ir_version = 5;
+        mod.module_name = "inl_gcap";
+
+        GlobalDecl gv;
+        gv.id = "g:g_val";
+        gv.name = "g_val";
+        gv.type = TelosType::make_atomic(TelosType{TypeKind::I32});
+        gv.init = Expr::make_i32(42);
+        gv.visibility = Visibility::Private;
+        mod.globals.push_back(gv);
+
+        FuncDecl callee;
+        callee.id = "fn:load_g";
+        callee.name = "load_g";
+        callee.visibility = Visibility::Private;
+        callee.effects = EffectBits::Lock;
+        callee.ret_type = TelosType{TypeKind::I32};
+        callee.body.push_back(Stmt::Return{
+            Expr::make_atomic_load(Expr::make_var("g_val"), MemoryOrder::Acquire)});
+        mod.functions.push_back(callee);
+
+        FuncDecl caller;
+        caller.id = "fn:main";
+        caller.name = "main";
+        caller.export_c = true;
+        caller.visibility = Visibility::Public;
+        caller.visibility_explicit = true;
+        caller.effects = EffectBits::Lock;
+        caller.ret_type = TelosType{TypeKind::I32};
+        caller.body.push_back(Stmt::Let{"g_val", TelosType{TypeKind::I32}, Expr::make_i32(99)});
+        caller.body.push_back(Stmt::Return{
+            Expr::make_binary(BinaryOp::Add, Expr::make_var("g_val"),
+                              Expr::make_call("fn:load_g", {}))});
+        mod.functions.push_back(caller);
+
+        const auto r = TelosRefactorEngine::inline_function(
+            {mod}, {"inl_gcap", "fn:load_g", "fn:main", std::nullopt, true});
+        CHECK(!r.ok);
+        CHECK(has_diag_code(r.diagnostics, "SymbolCollision"));
+    }
+
+    // 8h. Side-effecting nested hoisting rejection (`atomic_load(g_val) + load_g()`)
+    {
+        TelosModule mod;
+        mod.ir_version = 5;
+        mod.module_name = "inl_order";
+
+        GlobalDecl gv;
+        gv.id = "g:g_val";
+        gv.name = "g_val";
+        gv.type = TelosType::make_atomic(TelosType{TypeKind::I32});
+        gv.init = Expr::make_i32(1);
+        gv.visibility = Visibility::Private;
+        mod.globals.push_back(gv);
+
+        FuncDecl callee;
+        callee.id = "fn:bump_g";
+        callee.name = "bump_g";
+        callee.visibility = Visibility::Private;
+        callee.effects = EffectBits::Lock;
+        callee.ret_type = TelosType{TypeKind::I32};
+        callee.body.push_back(Stmt::Return{
+            Expr::make_atomic_fetch_add(Expr::make_var("g_val"), Expr::make_i32(1),
+                                        MemoryOrder::AcqRel)});
+        mod.functions.push_back(callee);
+
+        FuncDecl caller;
+        caller.id = "fn:main";
+        caller.name = "main";
+        caller.export_c = true;
+        caller.visibility = Visibility::Public;
+        caller.visibility_explicit = true;
+        caller.effects = EffectBits::Lock;
+        caller.ret_type = TelosType{TypeKind::I32};
+        caller.body.push_back(Stmt::Return{
+            Expr::make_binary(BinaryOp::Add,
+                              Expr::make_atomic_load(Expr::make_var("g_val"), MemoryOrder::Acquire),
+                              Expr::make_call("fn:bump_g", {}))});
+        mod.functions.push_back(caller);
+
+        const auto r = TelosRefactorEngine::inline_function(
+            {mod}, {"inl_order", "fn:bump_g", "fn:main", std::nullopt, true});
+        CHECK(!r.ok);
+        CHECK(has_diag_code(r.diagnostics, "RefactorPreconditionFailed"));
+    }
+
+    // 8i. Sequential inlining of two callees sharing local name `tmp` (no `__inl_0_tmp` collision!)
+    {
+        TelosModule mod;
+        mod.ir_version = 5;
+        mod.module_name = "inl_seq_col";
+
+        FuncDecl ha;
+        ha.id = "fn:ha";
+        ha.name = "ha";
+        ha.visibility = Visibility::Private;
+        ha.params.push_back(ParamDecl{"x", TelosType{TypeKind::I32}});
+        ha.ret_type = TelosType{TypeKind::I32};
+        ha.body.push_back(Stmt::Let{
+            "tmp", TelosType{TypeKind::I32},
+            Expr::make_binary(BinaryOp::Add, Expr::make_var("x"), Expr::make_i32(1))});
+        ha.body.push_back(Stmt::Return{Expr::make_var("tmp")});
+        mod.functions.push_back(ha);
+
+        FuncDecl hb;
+        hb.id = "fn:hb";
+        hb.name = "hb";
+        hb.visibility = Visibility::Private;
+        hb.params.push_back(ParamDecl{"y", TelosType{TypeKind::I32}});
+        hb.ret_type = TelosType{TypeKind::I32};
+        hb.body.push_back(Stmt::Let{
+            "tmp", TelosType{TypeKind::I32},
+            Expr::make_binary(BinaryOp::Add, Expr::make_var("y"), Expr::make_i32(2))});
+        hb.body.push_back(Stmt::Return{Expr::make_var("tmp")});
+        mod.functions.push_back(hb);
+
+        FuncDecl caller;
+        caller.id = "fn:main";
+        caller.name = "main";
+        caller.export_c = true;
+        caller.visibility = Visibility::Public;
+        caller.visibility_explicit = true;
+        caller.params.push_back(ParamDecl{"a", TelosType{TypeKind::I32}});
+        caller.ret_type = TelosType{TypeKind::I32};
+        caller.body.push_back(Stmt::Let{"u", TelosType{TypeKind::I32},
+                                        Expr::make_call("fn:ha", {Expr::make_var("a")})});
+        caller.body.push_back(Stmt::Let{"v", TelosType{TypeKind::I32},
+                                        Expr::make_call("fn:hb", {Expr::make_var("u")})});
+        caller.body.push_back(Stmt::Return{Expr::make_var("v")});
+        mod.functions.push_back(caller);
+
+        const auto r1 = TelosRefactorEngine::inline_function(
+            {mod}, {"inl_seq_col", "fn:ha", "fn:main", std::nullopt, true});
+        CHECK(r1.ok);
+        const auto ws1 = apply_workspace_patch_in_memory({mod}, r1.patch);
+        const auto r2 = TelosRefactorEngine::inline_function(
+            ws1, {"inl_seq_col", "fn:hb", "fn:main", std::nullopt, true});
+        if (!r2.ok) dump_diags(r2.diagnostics, "inl_seq_r2");
+        CHECK(r2.ok);
+        const auto ws2 = apply_workspace_patch_in_memory(ws1, r2.patch);
+        const auto v = TelosVerifier::verify_workspace(ws2, default_ws_opts());
+        if (!v.ok) dump_diags(v.diagnostics, "verify_inl_seq");
+        CHECK(v.ok);
+    }
+
+    // 8j. remove_if_unused preserves callee referenced in contracts & never deletes `main`
+    {
+        TelosModule mod;
+        mod.ir_version = 5;
+        mod.module_name = "inl_contract_keep";
+
+        FuncDecl spec_fn;
+        spec_fn.id = "fn:spec_helper";
+        spec_fn.name = "spec_helper";
+        spec_fn.visibility = Visibility::Private;
+        spec_fn.params.push_back(ParamDecl{"x", TelosType{TypeKind::I32}});
+        spec_fn.ret_type = TelosType{TypeKind::I32};
+        spec_fn.body.push_back(Stmt::Return{
+            Expr::make_binary(BinaryOp::Add, Expr::make_var("x"), Expr::make_i32(1))});
+        mod.functions.push_back(spec_fn);
+
+        FuncDecl caller;
+        caller.id = "fn:main";
+        caller.name = "main";
+        caller.export_c = true;
+        caller.visibility = Visibility::Public;
+        caller.visibility_explicit = true;
+        caller.params.push_back(ParamDecl{"a", TelosType{TypeKind::I32}});
+        caller.ret_type = TelosType{TypeKind::I32};
+        // Contract references fn:spec_helper
+        caller.ensures_exprs.push_back(
+            Expr::make_binary(BinaryOp::Eq, Expr::make_var("result"),
+                              Expr::make_call("fn:spec_helper", {Expr::make_var("a")})));
+        caller.body.push_back(Stmt::Return{
+            Expr::make_call("fn:spec_helper", {Expr::make_var("a")})});
+        mod.functions.push_back(caller);
+
+        const auto r = TelosRefactorEngine::inline_function(
+            {mod}, {"inl_contract_keep", "fn:spec_helper", "fn:main", std::nullopt, true});
+        CHECK(r.ok);
+        const auto patched = apply_workspace_patch_in_memory({mod}, r.patch);
+        // MUST keep fn:spec_helper because caller.ensures_exprs still references it!
+        CHECK(find_fn(*find_mod(patched, "inl_contract_keep"), "fn:spec_helper") != nullptr);
+    }
+
+    // 8k. Duplicate `while`-cond site counting: two calls in while cond + third call after while ->
+    //     call_site_index = 2 targets the third call cleanly!
+    {
+        TelosModule mod;
+        mod.ir_version = 5;
+        mod.module_name = "inl_while_cnt";
+
+        FuncDecl h;
+        h.id = "fn:id_i32";
+        h.name = "id_i32";
+        h.visibility = Visibility::Private;
+        h.params.push_back(ParamDecl{"x", TelosType{TypeKind::I32}});
+        h.ret_type = TelosType{TypeKind::I32};
+        h.body.push_back(Stmt::Return{Expr::make_var("x")});
+        mod.functions.push_back(h);
+
+        FuncDecl caller;
+        caller.id = "fn:main";
+        caller.name = "main";
+        caller.export_c = true;
+        caller.visibility = Visibility::Public;
+        caller.visibility_explicit = true;
+        caller.params.push_back(ParamDecl{"n", TelosType{TypeKind::I32}});
+        caller.ret_type = TelosType{TypeKind::I32};
+        caller.body.push_back(Stmt::Let{"i", TelosType{TypeKind::I32}, Expr::make_i32(0)});
+        caller.body.push_back(Stmt::make_while(
+            Expr::make_binary(BinaryOp::Lt,
+                              Expr::make_call("fn:id_i32", {Expr::make_var("i")}),
+                              Expr::make_call("fn:id_i32", {Expr::make_var("n")})),
+            {}, std::nullopt,
+            {Stmt::Assign{"i", Expr::make_binary(BinaryOp::Add, Expr::make_var("i"), Expr::make_i32(1))}}));
+        caller.body.push_back(Stmt::Return{Expr::make_call("fn:id_i32", {Expr::make_var("i")})});
+        mod.functions.push_back(caller);
+
+        // Site 0 and 1 are in while cond (must reject if targeted); site 2 is in return (must succeed!)
+        const auto r1 = TelosRefactorEngine::inline_function(
+            {mod}, {"inl_while_cnt", "fn:id_i32", "fn:main", size_t{1}, false});
+        CHECK(!r1.ok);
+        CHECK(has_diag_code(r1.diagnostics, "RefactorPreconditionFailed"));
+
+        const auto r2 = TelosRefactorEngine::inline_function(
+            {mod}, {"inl_while_cnt", "fn:id_i32", "fn:main", size_t{2}, false});
+        if (!r2.ok) dump_diags(r2.diagnostics, "inl_while_site2");
+        CHECK(r2.ok);
+    }
+}
+
+void test_stage2_move_and_dce_regressions() {
+    using namespace telos;
+
+    // 8l. move_symbol Step 4 happy path (from_mod still calls moved fn) +
+    //     Step 2 `to_alias::g:cnt` unqualification to `cnt` (g.name, NOT g.id)!
+    {
+        TelosModule mod_b;
+        mod_b.ir_version = 5;
+        mod_b.module_name = "mod_b";
+        GlobalDecl g;
+        g.id = "g:cnt";
+        g.name = "cnt";
+        g.type = TelosType::make_atomic(TelosType{TypeKind::I32});
+        g.init = Expr::make_i32(5);
+        g.visibility = Visibility::Public;
+        mod_b.globals.push_back(g);
+
+        TelosModule mod_a;
+        mod_a.ir_version = 5;
+        mod_a.module_name = "mod_a";
+        mod_a.imports.push_back(ImportDecl{"mod_b", "b", {}});
+
+        FuncDecl helper;
+        helper.id = "fn:read_cnt";
+        helper.name = "read_cnt";
+        helper.visibility = Visibility::Private;
+        helper.effects = EffectBits::Lock;
+        helper.ret_type = TelosType{TypeKind::I32};
+        // Explicitly reference using qualified ID `b::g:cnt`!
+        helper.body.push_back(Stmt::Return{
+            Expr::make_atomic_load(Expr::make_var("b::g:cnt"), MemoryOrder::Acquire)});
+        mod_a.functions.push_back(helper);
+
+        FuncDecl main_fn;
+        main_fn.id = "fn:main";
+        main_fn.name = "main";
+        main_fn.export_c = true;
+        main_fn.visibility = Visibility::Public;
+        main_fn.visibility_explicit = true;
+        main_fn.effects = EffectBits::Lock;
+        main_fn.ret_type = TelosType{TypeKind::I32};
+        main_fn.body.push_back(Stmt::Return{Expr::make_call("fn:read_cnt", {})});
+        mod_a.functions.push_back(main_fn);
+
+        const auto r = TelosRefactorEngine::move_symbol({mod_a, mod_b}, {"mod_a", "mod_b", "fn:read_cnt"});
+        if (!r.ok) dump_diags(r.diagnostics, "move_step4_and_gid");
+        CHECK(r.ok);
+        const auto patched = apply_workspace_patch_in_memory({mod_a, mod_b}, r.patch);
+        const auto v = TelosVerifier::verify_workspace(patched, default_ws_opts());
+        if (!v.ok) dump_diags(v.diagnostics, "verify_move_step4_and_gid");
+        CHECK(v.ok);
+
+        // Verify b::g:cnt unqualified to `cnt` (NOT `g:cnt`) in mod_b::fn:read_cnt!
+        const auto* moved_fn = find_fn(*find_mod(patched, "mod_b"), "fn:read_cnt");
+        CHECK(moved_fn != nullptr && moved_fn->visibility == Visibility::Public);
+        if (moved_fn != nullptr) {
+            const auto* ret = std::get_if<Stmt::Return>(&moved_fn->body[0].node);
+            const auto* load = ret && ret->value ? std::get_if<Expr::AtomicLoad>(&ret->value->node) : nullptr;
+            const auto* var = load && load->target ? std::get_if<Expr::Var>(&load->target->node) : nullptr;
+            CHECK(var != nullptr && var->name == "cnt");
+        }
+    }
+
+    // 8m. move_symbol Step 2 & Step 3 global capture guards!
+    {
+        // Step 2 capture: moved fn has local `let cnt` AND reads `b::cnt` -> moving to mod_b fails closed!
+        TelosModule mod_b;
+        mod_b.ir_version = 5;
+        mod_b.module_name = "mod_b";
+        GlobalDecl g;
+        g.id = "g:cnt";
+        g.name = "cnt";
+        g.type = TelosType::make_atomic(TelosType{TypeKind::I32});
+        g.init = Expr::make_i32(5);
+        g.visibility = Visibility::Public;
+        mod_b.globals.push_back(g);
+
+        TelosModule mod_a;
+        mod_a.ir_version = 5;
+        mod_a.module_name = "mod_a";
+        mod_a.imports.push_back(ImportDecl{"mod_b", "b", {}});
+        FuncDecl fn;
+        fn.id = "fn:cap_step2";
+        fn.name = "cap_step2";
+        fn.visibility = Visibility::Public;
+        fn.visibility_explicit = true;
+        fn.effects = EffectBits::Lock;
+        fn.ret_type = TelosType{TypeKind::I32};
+        fn.body.push_back(Stmt::Let{"cnt", TelosType{TypeKind::I32}, Expr::make_i32(1)});
+        fn.body.push_back(Stmt::Return{
+            Expr::make_binary(BinaryOp::Add, Expr::make_var("cnt"),
+                              Expr::make_atomic_load(Expr::make_var("b::cnt"), MemoryOrder::Acquire))});
+        mod_a.functions.push_back(fn);
+
+        const auto r2 = TelosRefactorEngine::move_symbol({mod_a, mod_b}, {"mod_a", "mod_b", "fn:cap_step2"});
+        CHECK(!r2.ok);
+        CHECK(has_diag_code(r2.diagnostics, "SymbolCollision"));
+
+        // Step 3 capture: moving global `g:cnt` from mod_b -> mod_a where mod_a::fn:cap_step2 shadows `cnt`!
+        const auto r3 = TelosRefactorEngine::move_symbol({mod_a, mod_b}, {"mod_b", "mod_a", "g:cnt"});
+        CHECK(!r3.ok);
+        CHECK(has_diag_code(r3.diagnostics, "SymbolCollision"));
+    }
+
+    // 8n. move_symbol copied ExternFuncDecl referencing a Private local struct!
+    {
+        TelosModule mod_a;
+        mod_a.ir_version = 5;
+        mod_a.module_name = "mod_a";
+
+        StructDecl payload;
+        payload.name = "Payload";
+        payload.visibility = Visibility::Private;
+        payload.fields.push_back(FieldDecl{"v", TelosType{TypeKind::I32}});
+        mod_a.structs.push_back(payload);
+
+        ExternFuncDecl c_fn;
+        c_fn.id = "extern:c_consume";
+        c_fn.c_name = "c_consume";
+        c_fn.params.push_back(ParamDecl{"p", TelosType::make_struct("Payload")});
+        c_fn.ret_type = TelosType{TypeKind::I32};
+        c_fn.effects = EffectBits::Ffi;
+        mod_a.externs.push_back(c_fn);
+
+        FuncDecl wrap;
+        wrap.id = "fn:wrap_ffi";
+        wrap.name = "wrap_ffi";
+        wrap.export_c = true;
+        wrap.visibility = Visibility::Public;
+        wrap.visibility_explicit = true;
+        wrap.effects = EffectBits::Ffi;
+        wrap.ret_type = TelosType{TypeKind::I32};
+        wrap.body.push_back(Stmt::Return{
+            Expr::make_call("extern:c_consume",
+                            {Expr::make_struct_init("Payload", {Expr::make_i32(9)})})});
+        mod_a.functions.push_back(wrap);
+
+        TelosModule mod_b;
+        mod_b.ir_version = 5;
+        mod_b.module_name = "mod_b";
+
+        const auto r = TelosRefactorEngine::move_symbol({mod_a, mod_b}, {"mod_a", "mod_b", "fn:wrap_ffi"});
+        if (!r.ok) dump_diags(r.diagnostics, "move_extern_struct");
+        CHECK(r.ok);
+        const auto patched = apply_workspace_patch_in_memory({mod_a, mod_b}, r.patch);
+        const auto v = TelosVerifier::verify_workspace(patched, default_ws_opts());
+        if (!v.ok) dump_diags(v.diagnostics, "verify_move_extern_struct");
+        CHECK(v.ok);
+        CHECK(find_struct(*find_mod(patched, "mod_a"), "Payload")->visibility == Visibility::Public);
+        CHECK(find_mod(patched, "mod_b")->externs.size() == 1);
+    }
+
+    // 8o. Transitive private types in DCE (LiveA -> LiveB kept; DeadC -> DeadD both pruned!)
+    {
+        TelosModule mod;
+        mod.ir_version = 5;
+        mod.module_name = "dce_trans";
+
+        StructDecl live_inner;
+        live_inner.name = "LiveInner";
+        live_inner.visibility = Visibility::Private;
+        live_inner.fields.push_back(FieldDecl{"x", TelosType{TypeKind::I32}});
+        mod.structs.push_back(live_inner);
+
+        StructDecl live_outer;
+        live_outer.name = "LiveOuter";
+        live_outer.visibility = Visibility::Private;
+        live_outer.fields.push_back(FieldDecl{"inner", TelosType::make_struct("LiveInner")});
+        mod.structs.push_back(live_outer);
+
+        StructDecl dead_inner;
+        dead_inner.name = "DeadInner";
+        dead_inner.visibility = Visibility::Private;
+        dead_inner.fields.push_back(FieldDecl{"x", TelosType{TypeKind::I32}});
+        mod.structs.push_back(dead_inner);
+
+        StructDecl dead_outer;
+        dead_outer.name = "DeadOuter";
+        dead_outer.visibility = Visibility::Private;
+        dead_outer.fields.push_back(FieldDecl{"inner", TelosType::make_struct("DeadInner")});
+        mod.structs.push_back(dead_outer);
+
+        FuncDecl main_fn;
+        main_fn.id = "fn:main";
+        main_fn.name = "main";
+        main_fn.export_c = true;
+        main_fn.visibility = Visibility::Public;
+        main_fn.visibility_explicit = true;
+        main_fn.ret_type = TelosType{TypeKind::I32};
+        main_fn.body.push_back(Stmt::Let{
+            "o", TelosType::make_struct("LiveOuter"),
+            Expr::make_struct_init("LiveOuter",
+                                   {Expr::make_struct_init("LiveInner", {Expr::make_i32(7)})})});
+        main_fn.body.push_back(Stmt::Return{
+            Expr::make_field_get(Expr::make_field_get(Expr::make_var("o"), "inner"), "x")});
+        mod.functions.push_back(main_fn);
+
+        const auto r = TelosRefactorEngine::dead_code_elimination({mod}, DeadCodeElimRequest{});
+        CHECK(r.ok);
+        const auto patched = apply_workspace_patch_in_memory({mod}, r.patch);
+        auto strict_opts = default_ws_opts();
+        strict_opts.strict_dead_code = true;
+        const auto v = TelosVerifier::verify_workspace(patched, strict_opts);
+        if (!v.ok) dump_diags(v.diagnostics, "verify_dce_trans");
+        CHECK(v.ok);
+        const auto* pm = find_mod(patched, "dce_trans");
+        CHECK(find_struct(*pm, "LiveInner") != nullptr);
+        CHECK(find_struct(*pm, "LiveOuter") != nullptr);
+        CHECK(find_struct(*pm, "DeadInner") == nullptr);
+        CHECK(find_struct(*pm, "DeadOuter") == nullptr);
+    }
 }
 
 }  // namespace
@@ -1350,6 +2053,9 @@ int main() {
     test_dead_code_elimination();
     test_modref_cluster();
     test_apply_workspace_patch_add_remove_modules();
+    test_stage2_extract_soundness_regressions();
+    test_stage2_inline_soundness_regressions();
+    test_stage2_move_and_dce_regressions();
 
     std::cout << "test_telos_refactor: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

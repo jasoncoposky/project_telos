@@ -427,8 +427,8 @@ bool import_entry_used_by_refs(const std::string& entry,
     std::string err;
     const auto resolved = resolve_decl_in_module(target_mod, entry, err);
     if (!resolved.has_value()) {
-        // Unknown entry in selective import: keep as-is unless alias itself is dead
-        return false;
+        // Conservatively preserve unknown entries so DCE never masks an invalid selective import.
+        return true;
     }
     for (const auto& r : refs) {
         if (r.kind != resolved->kind) continue;

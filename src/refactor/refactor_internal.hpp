@@ -100,7 +100,13 @@ bool rewrite_extern_decl(ExternFuncDecl& ext, const AstRewriteRules& rules);
 bool rewrite_test_decl(TestDecl& t, const AstRewriteRules& rules);
 
 // Check whether any unshadowed reference to `old_var_name` occurs inside a lexical scope where
-// `new_var_name` IS locally shadowed (would cause variable capture if renamed).
+// `new_var_name` IS locally shadowed (would cause variable capture if renamed or unqualified).
+[[nodiscard]] bool would_var_be_captured_in_func(const FuncDecl& fn,
+                                                 std::string_view old_name,
+                                                 std::string_view new_name);
+[[nodiscard]] bool would_var_be_captured_in_extern(const ExternFuncDecl& ext,
+                                                   std::string_view old_name,
+                                                   std::string_view new_name);
 [[nodiscard]] bool would_global_rename_be_captured(const TelosModule& mod,
                                                    std::string_view old_name,
                                                    std::string_view new_name);

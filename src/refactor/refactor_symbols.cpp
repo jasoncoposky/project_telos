@@ -1,6 +1,7 @@
 #include "refactor_internal.hpp"
 
 #include <algorithm>
+#include <map>
 #include <set>
 #include <type_traits>
 #include <unordered_map>
@@ -184,23 +185,49 @@ std::optional<TelosPatch> diff_module_to_patch(const TelosModule& before,
                                                const TelosModule& after) {
     TelosPatch p;
 
-    // Imports
+    // Imports (group by module_name and compare full alias-indexed sets so multi-alias
+    // imports of the same module are diffed losslessly!)
     {
-        std::unordered_map<std::string, const ImportDecl*> before_imp;
+        std::map<std::string, std::map<std::string, const ImportDecl*>> before_by_mod;
+        std::map<std::string, std::map<std::string, const ImportDecl*>> after_by_mod;
+        std::set<std::string> all_mods;
         for (const auto& imp : before.imports) {
-            before_imp[imp.module_name] = &imp;
+            before_by_mod[imp.module_name][std::string(imp.effective_alias())] = &imp;
+            all_mods.insert(imp.module_name);
         }
-        std::unordered_set<std::string> after_imp_mods;
         for (const auto& imp : after.imports) {
-            after_imp_mods.insert(imp.module_name);
-            auto it = before_imp.find(imp.module_name);
-            if (it == before_imp.end() || !(*it->second == imp)) {
-                p.upsert_imports.push_back(imp);
-            }
+            after_by_mod[imp.module_name][std::string(imp.effective_alias())] = &imp;
+            all_mods.insert(imp.module_name);
         }
-        for (const auto& imp : before.imports) {
-            if (!after_imp_mods.contains(imp.module_name)) {
-                p.remove_import_modules.push_back(imp.module_name);
+
+        for (const auto& mname : all_mods) {
+            const auto bit = before_by_mod.find(mname);
+            const auto ait = after_by_mod.find(mname);
+            if (ait == after_by_mod.end() || ait->second.empty()) {
+                p.remove_import_modules.push_back(mname);
+                continue;
+            }
+            bool any_alias_dropped = false;
+            if (bit != before_by_mod.end()) {
+                for (const auto& [alias, _] : bit->second) {
+                    if (!ait->second.contains(alias)) {
+                        any_alias_dropped = true;
+                        break;
+                    }
+                }
+            }
+            if (any_alias_dropped) {
+                p.remove_import_modules.push_back(mname);
+                for (const auto& [_, imp_ptr] : ait->second) {
+                    p.upsert_imports.push_back(*imp_ptr);
+                }
+            } else {
+                for (const auto& [alias, imp_ptr] : ait->second) {
+                    const bool existed = (bit != before_by_mod.end() && bit->second.contains(alias));
+                    if (!existed || !(*bit->second.at(alias) == *imp_ptr)) {
+                        p.upsert_imports.push_back(*imp_ptr);
+                    }
+                }
             }
         }
     }
@@ -769,24 +796,25 @@ bool rewrite_test_decl(TestDecl& t, const AstRewriteRules& rules) {
     return ch;
 }
 
-bool would_global_rename_be_captured(const TelosModule& mod,
-                                     std::string_view old_name,
-                                     std::string_view new_name) {
-    if (old_name == new_name) {
-        return false;
-    }
+namespace {
+
+bool would_var_be_captured_in_expr_list(const std::vector<Expr>& exprs,
+                                        const ShadowStack& base_shadows,
+                                        std::string_view old_name,
+                                        std::string_view new_name);
+
+struct CaptureChecker {
+    std::string_view old_name;
+    std::string_view new_name;
     bool captured = false;
 
-    std::function<void(const Expr&, const ShadowStack&, uint32_t)> check_expr;
-    std::function<void(const std::vector<Stmt>&, ShadowStack&, uint32_t)> check_stmts;
-
-    auto check_var = [&](std::string_view v, const ShadowStack& shadows) {
+    void check_var(std::string_view v, const ShadowStack& shadows) {
         if (v == old_name && !is_shadowed(shadows, old_name) && is_shadowed(shadows, new_name)) {
             captured = true;
         }
-    };
+    }
 
-    check_expr = [&](const Expr& expr, const ShadowStack& shadows, uint32_t depth) {
+    void check_expr(const Expr& expr, const ShadowStack& shadows, uint32_t depth = 0) {
         if (captured || depth > kMaxIrDepth) return;
         std::visit(
             [&](const auto& node) {
@@ -844,9 +872,9 @@ bool would_global_rename_be_captured(const TelosModule& mod,
                 }
             },
             expr.node);
-    };
+    }
 
-    check_stmts = [&](const std::vector<Stmt>& stmts, ShadowStack& shadows, uint32_t depth) {
+    void check_stmts(const std::vector<Stmt>& stmts, ShadowStack& shadows, uint32_t depth = 0) {
         if (captured || depth > kMaxIrDepth) return;
         shadows.emplace_back();
         for (const auto& s : stmts) {
@@ -903,17 +931,67 @@ bool would_global_rename_be_captured(const TelosModule& mod,
                 s.node);
         }
         shadows.pop_back();
-    };
+    }
+};
 
+bool would_var_be_captured_in_expr_list(const std::vector<Expr>& exprs,
+                                        const ShadowStack& base_shadows,
+                                        std::string_view old_name,
+                                        std::string_view new_name) {
+    CaptureChecker cc{old_name, new_name, false};
+    for (const auto& e : exprs) {
+        cc.check_expr(e, base_shadows);
+        if (cc.captured) return true;
+    }
+    return false;
+}
+
+}  // namespace
+
+bool would_var_be_captured_in_func(const FuncDecl& fn,
+                                   std::string_view old_name,
+                                   std::string_view new_name) {
+    if (old_name == new_name) return false;
+    ShadowStack shadows(1);
+    for (const auto& p : fn.params) shadows[0].insert(p.name);
+    if (would_var_be_captured_in_expr_list(fn.requires_exprs, shadows, old_name, new_name)) {
+        return true;
+    }
+    ShadowStack es = shadows;
+    es[0].insert("result");
+    if (would_var_be_captured_in_expr_list(fn.ensures_exprs, es, old_name, new_name)) {
+        return true;
+    }
+    CaptureChecker cc{old_name, new_name, false};
+    cc.check_stmts(fn.body, shadows);
+    return cc.captured;
+}
+
+bool would_var_be_captured_in_extern(const ExternFuncDecl& ext,
+                                     std::string_view old_name,
+                                     std::string_view new_name) {
+    if (old_name == new_name) return false;
+    ShadowStack shadows(1);
+    for (const auto& p : ext.params) shadows[0].insert(p.name);
+    if (would_var_be_captured_in_expr_list(ext.requires_exprs, shadows, old_name, new_name)) {
+        return true;
+    }
+    ShadowStack es = shadows;
+    es[0].insert("result");
+    return would_var_be_captured_in_expr_list(ext.ensures_exprs, es, old_name, new_name);
+}
+
+bool would_global_rename_be_captured(const TelosModule& mod,
+                                     std::string_view old_name,
+                                     std::string_view new_name) {
+    if (old_name == new_name) {
+        return false;
+    }
     for (const auto& fn : mod.functions) {
-        ShadowStack shadows(1);
-        for (const auto& p : fn.params) shadows[0].insert(p.name);
-        for (const auto& r : fn.requires_exprs) check_expr(r, shadows, 0);
-        ShadowStack es = shadows;
-        es[0].insert("result");
-        for (const auto& e : fn.ensures_exprs) check_expr(e, es, 0);
-        check_stmts(fn.body, shadows, 0);
-        if (captured) return true;
+        if (would_var_be_captured_in_func(fn, old_name, new_name)) return true;
+    }
+    for (const auto& ext : mod.externs) {
+        if (would_var_be_captured_in_extern(ext, old_name, new_name)) return true;
     }
     return false;
 }
@@ -952,19 +1030,13 @@ std::vector<TelosModule> apply_workspace_patch_in_memory(const std::vector<Telos
                     staged.imports.end());
             }
 
-            // upsert_imports
+            // upsert_imports (match strictly by (module_name, effective_alias))
             for (const auto& imp : p.upsert_imports) {
                 auto it = std::find_if(staged.imports.begin(), staged.imports.end(),
                                        [&](const ImportDecl& existing) {
                                            return existing.module_name == imp.module_name &&
                                                   existing.effective_alias() == imp.effective_alias();
                                        });
-                if (it == staged.imports.end()) {
-                    it = std::find_if(staged.imports.begin(), staged.imports.end(),
-                                      [&](const ImportDecl& existing) {
-                                          return existing.module_name == imp.module_name;
-                                      });
-                }
                 if (it != staged.imports.end()) {
                     *it = imp;
                 } else {
@@ -1085,6 +1157,12 @@ std::vector<TelosModule> apply_workspace_patch_in_memory(const std::vector<Telos
 
             if (uses_v5_features(staged) && staged.ir_version < 5) {
                 staged.ir_version = 5;
+            } else if (uses_v4_features(staged) && staged.ir_version < 4) {
+                staged.ir_version = 4;
+            } else if (uses_v3_features(staged) && staged.ir_version < 3) {
+                staged.ir_version = 3;
+            } else if (uses_v2_features(staged) && staged.ir_version < 2) {
+                staged.ir_version = 2;
             }
         }
         out.push_back(std::move(staged));
@@ -1504,7 +1582,12 @@ void collect_refs_in_expr(const Expr& expr,
     if (depth > kMaxIrDepth) return;
     auto record_var = [&](std::string_view v) {
         if (const auto q = split_qualified_name(v); q.has_value()) {
-            refs.imported_by_alias[std::string(q->alias)].insert(std::string(q->local));
+            const std::string local(q->local);
+            const std::string tagged =
+                (local.starts_with("g:") || local.starts_with("global:"))
+                    ? local
+                    : ("global:" + local);
+            refs.imported_by_alias[std::string(q->alias)].insert(tagged);
             return;
         }
         if (is_shadowed(shadows, v)) return;
@@ -1622,7 +1705,12 @@ void collect_refs_in_stmts(const std::vector<Stmt>& stmts,
     shadows.emplace_back();
     auto record_var = [&](std::string_view v) {
         if (const auto q = split_qualified_name(v); q.has_value()) {
-            refs.imported_by_alias[std::string(q->alias)].insert(std::string(q->local));
+            const std::string local(q->local);
+            const std::string tagged =
+                (local.starts_with("g:") || local.starts_with("global:"))
+                    ? local
+                    : ("global:" + local);
+            refs.imported_by_alias[std::string(q->alias)].insert(tagged);
             return;
         }
         if (is_shadowed(shadows, v)) return;
@@ -1691,6 +1779,21 @@ void collect_refs_in_stmts(const std::vector<Stmt>& stmts,
     shadows.pop_back();
 }
 
+void collect_refs_in_extern(const ExternFuncDecl& ext,
+                            const TelosModule& owner_mod,
+                            DeclRefs& refs) {
+    ShadowStack shadows(1);
+    for (const auto& p : ext.params) {
+        collect_refs_in_type(p.type, owner_mod, refs);
+        shadows[0].insert(p.name);
+    }
+    collect_refs_in_type(ext.ret_type, owner_mod, refs);
+    for (const auto& r : ext.requires_exprs) collect_refs_in_expr(r, owner_mod, shadows, refs);
+    ShadowStack es = shadows;
+    es[0].insert("result");
+    for (const auto& e : ext.ensures_exprs) collect_refs_in_expr(e, owner_mod, es, refs);
+}
+
 void collect_refs_in_func(const FuncDecl& fn, const TelosModule& owner_mod, DeclRefs& refs) {
     ShadowStack shadows(1);
     for (const auto& p : fn.params) {
@@ -1720,8 +1823,7 @@ void collect_refs_in_module(const TelosModule& mod, DeclRefs& refs) {
         collect_refs_in_expr(g.init, mod, empty, refs);
     }
     for (const auto& ext : mod.externs) {
-        for (const auto& p : ext.params) collect_refs_in_type(p.type, mod, refs);
-        collect_refs_in_type(ext.ret_type, mod, refs);
+        collect_refs_in_extern(ext, mod, refs);
     }
     for (const auto& fn : mod.functions) {
         collect_refs_in_func(fn, mod, refs);
@@ -1786,30 +1888,88 @@ std::string ensure_import_for_module(TelosModule& mod,
     return chosen;
 }
 
-// Transitively promote any Private local structs/enums referenced by types in `t`.
-void promote_signature_types_public(TelosModule& mod, const TelosType& t, uint32_t depth = 0) {
-    if (depth > kMaxTypeDepth) return;
-    if (t.kind == TypeKind::Struct && t.name.find("::") == std::string::npos) {
-        for (auto& s : mod.structs) {
-            if (s.name == t.name && s.visibility != Visibility::Public) {
-                s.visibility = Visibility::Public;
-                for (const auto& f : s.fields) {
-                    promote_signature_types_public(mod, f.type, depth + 1);
+// Transitively promote any Private local structs/enums/globals/functions exposed by
+// public signatures or public function contracts (requires/ensures).
+bool promote_public_closure(TelosModule& mod,
+                            SymbolKindTag root_kind,
+                            const std::string& root_key,
+                            std::string& err_out) {
+    std::vector<std::pair<SymbolKindTag, std::string>> worklist;
+    std::set<std::pair<SymbolKindTag, std::string>> seen;
+    auto enqueue = [&](SymbolKindTag k, const std::string& key) {
+        if (seen.insert({k, key}).second) {
+            worklist.emplace_back(k, key);
+        }
+    };
+    enqueue(root_kind, root_key);
+
+    while (!worklist.empty()) {
+        const auto [kind, key] = worklist.back();
+        worklist.pop_back();
+        DeclRefs exposed;
+
+        switch (kind) {
+            case SymbolKindTag::Struct: {
+                for (auto& s : mod.structs) {
+                    if (s.name != key) continue;
+                    s.visibility = Visibility::Public;
+                    for (const auto& f : s.fields) collect_refs_in_type(f.type, mod, exposed);
+                    break;
                 }
+                break;
+            }
+            case SymbolKindTag::Enum: {
+                for (auto& e : mod.enums) {
+                    if (e.name != key) continue;
+                    e.visibility = Visibility::Public;
+                    for (const auto& v : e.variants) {
+                        if (v.payload) collect_refs_in_type(*v.payload, mod, exposed);
+                    }
+                    break;
+                }
+                break;
+            }
+            case SymbolKindTag::Global: {
+                for (auto& g : mod.globals) {
+                    if (g.id != key) continue;
+                    g.visibility = Visibility::Public;
+                    collect_refs_in_type(g.type, mod, exposed);
+                    break;
+                }
+                break;
+            }
+            case SymbolKindTag::Func: {
+                for (auto& f : mod.functions) {
+                    if (f.id != key) continue;
+                    f.visibility = Visibility::Public;
+                    f.visibility_explicit = true;
+                    ShadowStack shadows(1);
+                    for (const auto& p : f.params) {
+                        collect_refs_in_type(p.type, mod, exposed);
+                        shadows[0].insert(p.name);
+                    }
+                    collect_refs_in_type(f.ret_type, mod, exposed);
+                    for (const auto& r : f.requires_exprs) collect_refs_in_expr(r, mod, shadows, exposed);
+                    ShadowStack es = shadows;
+                    es[0].insert("result");
+                    for (const auto& e : f.ensures_exprs) collect_refs_in_expr(e, mod, es, exposed);
+                    break;
+                }
+                break;
             }
         }
-    } else if (t.kind == TypeKind::Enum && t.name.find("::") == std::string::npos) {
-        for (auto& e : mod.enums) {
-            if (e.name == t.name && e.visibility != Visibility::Public) {
-                e.visibility = Visibility::Public;
-                for (const auto& v : e.variants) {
-                    if (v.payload) promote_signature_types_public(mod, *v.payload, depth + 1);
-                }
-            }
+
+        if (!exposed.local_externs.empty()) {
+            err_out = "Cannot promote '" + key + "' to Public because its contract references local extern '" +
+                      *exposed.local_externs.begin() + "'";
+            return false;
         }
+        for (const auto& sn : exposed.local_structs) enqueue(SymbolKindTag::Struct, sn);
+        for (const auto& en : exposed.local_enums) enqueue(SymbolKindTag::Enum, en);
+        for (const auto& gi : exposed.local_globals) enqueue(SymbolKindTag::Global, gi);
+        for (const auto& fi : exposed.local_funcs) enqueue(SymbolKindTag::Func, fi);
     }
-    if (t.elem) promote_signature_types_public(mod, *t.elem, depth + 1);
-    if (t.err_type) promote_signature_types_public(mod, *t.err_type, depth + 1);
+    return true;
 }
 
 std::string canonical_import_symbol_entry(SymbolKindTag kind,
@@ -1982,7 +2142,9 @@ RefactorResult TelosRefactorEngine::move_symbol(const std::vector<TelosModule>& 
         moved_deps.local_enums.erase(resolved->name);
     }
 
-    // Handle local extern dependencies: copy identical extern into to_mod or fail on conflict
+    // Collect dependencies of any referenced local externs too (so their signature/contract types
+    // and upstream imports are promoted/rewritten when copied into to_mod!).
+    std::vector<ExternFuncDecl> externs_to_copy;
     for (const auto& ext_id : moved_deps.local_externs) {
         const ExternFuncDecl* src_ext = nullptr;
         for (const auto& e : from_orig->externs) {
@@ -1992,28 +2154,45 @@ RefactorResult TelosRefactorEngine::move_symbol(const std::vector<TelosModule>& 
             }
         }
         if (src_ext == nullptr) continue;
-        bool exists = false;
-        for (const auto& te : to_mod.externs) {
-            if (te.id == src_ext->id || te.c_name == src_ext->c_name) {
-                if (te == *src_ext) {
-                    exists = true;
-                    break;
-                }
+
+        // Check collisions with existing functions/globals in to_mod!
+        for (const auto& tf : to_mod.functions) {
+            if (tf.id == src_ext->id || tf.name == src_ext->c_name) {
                 res.diagnostics.push_back(make_diag(
                     dendron::ErrorCode::DuplicateDefinition,
                     "SymbolCollision",
                     "$.symbol_id_or_name",
                     "Moved symbol depends on extern '" + src_ext->id +
-                        "' which conflicts with an incompatible extern in '" + to_mod.module_name + "'",
-                    "compatible extern declaration",
+                        "' which collides with function '" + tf.id + "' in '" +
+                        to_mod.module_name + "'",
+                    "non-colliding extern declaration",
                     src_ext->id));
                 return res;
             }
         }
-        if (!exists) {
-            to_mod.externs.push_back(*src_ext);
+        for (const auto& tg : to_mod.globals) {
+            if (tg.id == src_ext->id || tg.name == src_ext->c_name) {
+                res.diagnostics.push_back(make_diag(
+                    dendron::ErrorCode::DuplicateDefinition,
+                    "SymbolCollision",
+                    "$.symbol_id_or_name",
+                    "Moved symbol depends on extern '" + src_ext->id +
+                        "' which collides with global '" + tg.id + "' in '" +
+                        to_mod.module_name + "'",
+                    "non-colliding extern declaration",
+                    src_ext->id));
+                return res;
+            }
         }
+        externs_to_copy.push_back(*src_ext);
     }
+    for (const auto& src_ext : externs_to_copy) {
+        collect_refs_in_extern(src_ext, *from_orig, moved_deps);
+    }
+    if (resolved->kind == SymbolKindTag::Func) moved_deps.local_funcs.erase(resolved->id);
+    if (resolved->kind == SymbolKindTag::Global) moved_deps.local_globals.erase(resolved->id);
+    if (resolved->kind == SymbolKindTag::Struct) moved_deps.local_structs.erase(resolved->name);
+    if (resolved->kind == SymbolKindTag::Enum) moved_deps.local_enums.erase(resolved->name);
 
     // Build alias -> module_name map for from_orig
     std::unordered_map<std::string, std::string> from_alias_to_mod;
@@ -2031,14 +2210,33 @@ RefactorResult TelosRefactorEngine::move_symbol(const std::vector<TelosModule>& 
         if (upstream_mod == to_mod.module_name) {
             moved_alias_remap[old_alias] = std::nullopt;
         } else {
-            std::vector<std::string> req_syms(syms.begin(), syms.end());
+            const TelosModule* up_ptr = find_module(mods, upstream_mod);
+            std::vector<std::string> req_syms;
+            for (const auto& raw_sym : syms) {
+                // Canonicalize "global:<name_or_id>" to exact upstream g.id when available
+                if (raw_sym.starts_with("global:") && up_ptr != nullptr) {
+                    const std::string_view local = std::string_view(raw_sym).substr(7);
+                    bool found_g = false;
+                    for (const auto& ug : up_ptr->globals) {
+                        if (ug.name == local || ug.id == local) {
+                            req_syms.push_back(ug.id);
+                            found_g = true;
+                            break;
+                        }
+                    }
+                    if (!found_g) req_syms.push_back(raw_sym);
+                } else {
+                    req_syms.push_back(raw_sym);
+                }
+            }
             const std::string new_alias =
                 ensure_import_for_module(to_mod, upstream_mod, old_alias, req_syms);
             moved_alias_remap[old_alias] = new_alias;
         }
     }
 
-    // Handle local dependencies in from_mod: promote them to Public and import from_mod in to_mod
+    // Handle local dependencies in from_mod: promote them (plus public signature/contract closure!)
+    // to Public and import from_mod in to_mod
     std::string from_alias_in_to;
     const bool has_local_deps = !moved_deps.local_funcs.empty() ||
                                 !moved_deps.local_globals.empty() ||
@@ -2047,53 +2245,70 @@ RefactorResult TelosRefactorEngine::move_symbol(const std::vector<TelosModule>& 
     std::unordered_set<std::string> local_dep_global_names;
     if (has_local_deps) {
         std::vector<std::string> req_syms;
+        std::string prom_err;
         for (const auto& fid : moved_deps.local_funcs) {
             req_syms.push_back(fid);
-            for (auto& f : from_mod.functions) {
-                if (f.id == fid) {
-                    f.visibility = Visibility::Public;
-                    f.visibility_explicit = true;
-                    for (const auto& p : f.params) promote_signature_types_public(from_mod, p.type);
-                    promote_signature_types_public(from_mod, f.ret_type);
-                }
+            if (!promote_public_closure(from_mod, SymbolKindTag::Func, fid, prom_err)) {
+                res.diagnostics.push_back(make_diag(
+                    dendron::ErrorCode::DomainValidationFailed,
+                    "RefactorPreconditionFailed",
+                    "$.symbol_id_or_name",
+                    prom_err,
+                    "promotable local dependency",
+                    fid));
+                return res;
             }
         }
         for (const auto& gid : moved_deps.local_globals) {
             req_syms.push_back(gid);
-            for (auto& g : from_mod.globals) {
+            if (!promote_public_closure(from_mod, SymbolKindTag::Global, gid, prom_err)) {
+                res.diagnostics.push_back(make_diag(
+                    dendron::ErrorCode::DomainValidationFailed,
+                    "RefactorPreconditionFailed",
+                    "$.symbol_id_or_name",
+                    prom_err,
+                    "promotable local dependency",
+                    gid));
+                return res;
+            }
+            for (const auto& g : from_mod.globals) {
                 if (g.id == gid) {
-                    g.visibility = Visibility::Public;
                     local_dep_global_names.insert(g.name);
                     local_dep_global_names.insert(g.id);
-                    promote_signature_types_public(from_mod, g.type);
                 }
             }
         }
         for (const auto& sname : moved_deps.local_structs) {
             req_syms.push_back("struct:" + sname);
-            for (auto& s : from_mod.structs) {
-                if (s.name == sname) {
-                    s.visibility = Visibility::Public;
-                    for (const auto& fl : s.fields) promote_signature_types_public(from_mod, fl.type);
-                }
+            if (!promote_public_closure(from_mod, SymbolKindTag::Struct, sname, prom_err)) {
+                res.diagnostics.push_back(make_diag(
+                    dendron::ErrorCode::DomainValidationFailed,
+                    "RefactorPreconditionFailed",
+                    "$.symbol_id_or_name",
+                    prom_err,
+                    "promotable local dependency",
+                    sname));
+                return res;
             }
         }
         for (const auto& ename : moved_deps.local_enums) {
             req_syms.push_back("enum:" + ename);
-            for (auto& e : from_mod.enums) {
-                if (e.name == ename) {
-                    e.visibility = Visibility::Public;
-                    for (const auto& v : e.variants) {
-                        if (v.payload) promote_signature_types_public(from_mod, *v.payload);
-                    }
-                }
+            if (!promote_public_closure(from_mod, SymbolKindTag::Enum, ename, prom_err)) {
+                res.diagnostics.push_back(make_diag(
+                    dendron::ErrorCode::DomainValidationFailed,
+                    "RefactorPreconditionFailed",
+                    "$.symbol_id_or_name",
+                    prom_err,
+                    "promotable local dependency",
+                    ename));
+                return res;
             }
         }
         from_alias_in_to =
             ensure_import_for_module(to_mod, from_mod.module_name, from_mod.module_name, req_syms);
     }
 
-    // Build rewrite rules for the moved declaration itself
+    // Build rewrite rules for the moved declaration (and any copied externs)
     AstRewriteRules moved_rules;
     moved_rules.rewrite_struct_type = [&](std::string_view n) -> std::optional<std::string> {
         if (const auto q = split_qualified_name(n); q.has_value()) {
@@ -2127,7 +2342,12 @@ RefactorResult TelosRefactorEngine::move_symbol(const std::vector<TelosModule>& 
         if (const auto q = split_qualified_name(cid); q.has_value()) {
             if (auto it = moved_alias_remap.find(std::string(q->alias));
                 it != moved_alias_remap.end()) {
-                if (!it->second.has_value()) return std::string(q->local);
+                if (!it->second.has_value()) {
+                    for (const auto& tf : to_mod.functions) {
+                        if (tf.id == q->local || tf.name == q->local) return tf.id;
+                    }
+                    return std::string(q->local);
+                }
                 return *it->second + "::" + std::string(q->local);
             }
             return std::nullopt;
@@ -2141,7 +2361,13 @@ RefactorResult TelosRefactorEngine::move_symbol(const std::vector<TelosModule>& 
         if (const auto q = split_qualified_name(v); q.has_value()) {
             if (auto it = moved_alias_remap.find(std::string(q->alias));
                 it != moved_alias_remap.end()) {
-                if (!it->second.has_value()) return std::string(q->local);
+                if (!it->second.has_value()) {
+                    // Resolve against to_mod.globals so `alias::g:foo` unqualifies to `g.name`!
+                    for (const auto& tg : to_mod.globals) {
+                        if (tg.name == q->local || tg.id == q->local) return tg.name;
+                    }
+                    return std::string(q->local);
+                }
                 return *it->second + "::" + std::string(q->local);
             }
             return std::nullopt;
@@ -2152,11 +2378,77 @@ RefactorResult TelosRefactorEngine::move_symbol(const std::vector<TelosModule>& 
         return std::nullopt;
     };
 
-    // 2. Extract declaration from from_mod, rewrite it, and insert into to_mod
+    // Rewrite and insert copied externs into to_mod (verifying compatibility against existing externs!)
+    for (auto ext_copy : externs_to_copy) {
+        // Check capture when unqualifying globals in extern contracts
+        for (const auto& [old_alias, remapped] : moved_alias_remap) {
+            if (remapped.has_value()) continue;
+            for (const auto& tg : to_mod.globals) {
+                if (would_var_be_captured_in_extern(ext_copy, old_alias + "::" + tg.name, tg.name) ||
+                    (tg.id != tg.name &&
+                     would_var_be_captured_in_extern(ext_copy, old_alias + "::" + tg.id, tg.name))) {
+                    res.diagnostics.push_back(make_diag(
+                        dendron::ErrorCode::DuplicateDefinition,
+                        "SymbolCollision",
+                        "$.symbol_id_or_name",
+                        "Unqualifying global '" + tg.name + "' in copied extern '" + ext_copy.id +
+                            "' would be captured by parameter '" + tg.name + "'",
+                        "non-shadowed global name",
+                        tg.name));
+                    return res;
+                }
+            }
+        }
+        rewrite_extern_decl(ext_copy, moved_rules);
+        bool exists = false;
+        for (const auto& te : to_mod.externs) {
+            if (te.id == ext_copy.id || te.c_name == ext_copy.c_name) {
+                if (te == ext_copy) {
+                    exists = true;
+                    break;
+                }
+                res.diagnostics.push_back(make_diag(
+                    dendron::ErrorCode::DuplicateDefinition,
+                    "SymbolCollision",
+                    "$.symbol_id_or_name",
+                    "Moved symbol depends on extern '" + ext_copy.id +
+                        "' which conflicts with an incompatible extern in '" +
+                        to_mod.module_name + "'",
+                    "compatible extern declaration",
+                    ext_copy.id));
+                return res;
+            }
+        }
+        if (!exists) {
+            to_mod.externs.push_back(std::move(ext_copy));
+        }
+    }
+
+    // 2. Extract declaration from from_mod, guard against global capture on unqualification,
+    //    rewrite it, and insert into to_mod
     bool moved_needs_public = false;
     switch (resolved->kind) {
         case SymbolKindTag::Func: {
             FuncDecl moved = from_mod.functions[resolved->index];
+            for (const auto& [old_alias, remapped] : moved_alias_remap) {
+                if (remapped.has_value()) continue;
+                for (const auto& tg : to_mod.globals) {
+                    if (would_var_be_captured_in_func(moved, old_alias + "::" + tg.name, tg.name) ||
+                        (tg.id != tg.name &&
+                         would_var_be_captured_in_func(moved, old_alias + "::" + tg.id, tg.name))) {
+                        res.diagnostics.push_back(make_diag(
+                            dendron::ErrorCode::DuplicateDefinition,
+                            "SymbolCollision",
+                            "$.symbol_id_or_name",
+                            "Moving '" + moved.id + "' into '" + to_mod.module_name +
+                                "' would unqualify global '" + tg.name +
+                                "' into a scope shadowed by local variable '" + tg.name + "'",
+                            "non-shadowed global name",
+                            tg.name));
+                        return res;
+                    }
+                }
+            }
             from_mod.functions.erase(from_mod.functions.begin() +
                                      static_cast<std::ptrdiff_t>(resolved->index));
             rewrite_func_decl(moved, moved_rules);
@@ -2198,6 +2490,26 @@ RefactorResult TelosRefactorEngine::move_symbol(const std::vector<TelosModule>& 
             }
         }
         if (!from_aliases_in_to.empty()) {
+            if (resolved->kind == SymbolKindTag::Global) {
+                for (const auto& fa : from_aliases_in_to) {
+                    if (would_global_rename_be_captured(to_mod, fa + "::" + resolved->name,
+                                                        resolved->name) ||
+                        (resolved->id != resolved->name &&
+                         would_global_rename_be_captured(to_mod, fa + "::" + resolved->id,
+                                                         resolved->name))) {
+                        res.diagnostics.push_back(make_diag(
+                            dendron::ErrorCode::DuplicateDefinition,
+                            "SymbolCollision",
+                            "$.symbol_id_or_name",
+                            "Moving global '" + resolved->id + "' into '" + to_mod.module_name +
+                                "' would unqualify '" + fa + "::" + resolved->name +
+                                "' into a scope shadowed by local variable '" + resolved->name + "'",
+                            "non-shadowed global name in destination module",
+                            resolved->name));
+                        return res;
+                    }
+                }
+            }
             AstRewriteRules unqual_rules;
             switch (resolved->kind) {
                 case SymbolKindTag::Func:
@@ -2520,37 +2832,22 @@ RefactorResult TelosRefactorEngine::move_symbol(const std::vector<TelosModule>& 
         }
     }
 
-    // 6. Promote moved symbol in to_mod to Public if referenced externally
+    // 6. Promote moved symbol (plus its signature/contract closure) in to_mod to Public if referenced externally
     if (moved_needs_public) {
-        switch (resolved->kind) {
-            case SymbolKindTag::Func: {
-                auto& f = to_mod.functions.back();
-                f.visibility = Visibility::Public;
-                f.visibility_explicit = true;
-                for (const auto& p : f.params) promote_signature_types_public(to_mod, p.type);
-                promote_signature_types_public(to_mod, f.ret_type);
-                break;
-            }
-            case SymbolKindTag::Global: {
-                auto& g = to_mod.globals.back();
-                g.visibility = Visibility::Public;
-                promote_signature_types_public(to_mod, g.type);
-                break;
-            }
-            case SymbolKindTag::Struct: {
-                auto& s = to_mod.structs.back();
-                s.visibility = Visibility::Public;
-                for (const auto& fl : s.fields) promote_signature_types_public(to_mod, fl.type);
-                break;
-            }
-            case SymbolKindTag::Enum: {
-                auto& e = to_mod.enums.back();
-                e.visibility = Visibility::Public;
-                for (const auto& v : e.variants) {
-                    if (v.payload) promote_signature_types_public(to_mod, *v.payload);
-                }
-                break;
-            }
+        std::string prom_err;
+        const std::string root_key =
+            (resolved->kind == SymbolKindTag::Struct || resolved->kind == SymbolKindTag::Enum)
+                ? resolved->name
+                : resolved->id;
+        if (!promote_public_closure(to_mod, resolved->kind, root_key, prom_err)) {
+            res.diagnostics.push_back(make_diag(
+                dendron::ErrorCode::DomainValidationFailed,
+                "RefactorPreconditionFailed",
+                "$.symbol_id_or_name",
+                prom_err,
+                "promotable public symbol",
+                root_key));
+            return res;
         }
     }
 
