@@ -103,6 +103,89 @@ inline std::unordered_map<std::string, CalleeContract> build_callee_table(const 
     return callees;
 }
 
+inline void collect_mut_borrowed_outer_vars_expr(
+    const Expr& expr,
+    const std::unordered_set<std::string>& outer_names,
+    const std::vector<std::unordered_set<std::string>>& local_scopes,
+    std::set<std::string>& modified) {
+    auto is_shadowed = [&](const std::string& name) {
+        for (const auto& sc : local_scopes) {
+            if (sc.contains(name)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    std::visit(
+        [&](const auto& node) {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, Expr::BorrowMut>) {
+                if (!is_shadowed(node.var_name) && outer_names.contains(node.var_name)) {
+                    modified.insert(node.var_name);
+                }
+            } else if constexpr (std::is_same_v<T, Expr::Unary>) {
+                if (node.operand) {
+                    collect_mut_borrowed_outer_vars_expr(
+                        *node.operand, outer_names, local_scopes, modified);
+                }
+            } else if constexpr (std::is_same_v<T, Expr::Binary>) {
+                if (node.lhs) {
+                    collect_mut_borrowed_outer_vars_expr(
+                        *node.lhs, outer_names, local_scopes, modified);
+                }
+                if (node.rhs) {
+                    collect_mut_borrowed_outer_vars_expr(
+                        *node.rhs, outer_names, local_scopes, modified);
+                }
+            } else if constexpr (std::is_same_v<T, Expr::Call>) {
+                for (const auto& arg : node.args) {
+                    collect_mut_borrowed_outer_vars_expr(arg, outer_names, local_scopes, modified);
+                }
+            } else if constexpr (std::is_same_v<T, Expr::StructInit>) {
+                for (const auto& fv : node.field_values) {
+                    collect_mut_borrowed_outer_vars_expr(fv, outer_names, local_scopes, modified);
+                }
+            } else if constexpr (std::is_same_v<T, Expr::FieldGet>) {
+                if (node.base) {
+                    collect_mut_borrowed_outer_vars_expr(
+                        *node.base, outer_names, local_scopes, modified);
+                }
+            } else if constexpr (std::is_same_v<T, Expr::EnumInit>) {
+                if (node.payload) {
+                    collect_mut_borrowed_outer_vars_expr(
+                        *node.payload, outer_names, local_scopes, modified);
+                }
+            } else if constexpr (std::is_same_v<T, Expr::OkExpr> ||
+                                 std::is_same_v<T, Expr::ErrExpr>) {
+                if (node.value) {
+                    collect_mut_borrowed_outer_vars_expr(
+                        *node.value, outer_names, local_scopes, modified);
+                }
+            } else if constexpr (std::is_same_v<T, Expr::SliceLen>) {
+                if (node.slice) {
+                    collect_mut_borrowed_outer_vars_expr(
+                        *node.slice, outer_names, local_scopes, modified);
+                }
+            } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
+                if (node.slice) {
+                    collect_mut_borrowed_outer_vars_expr(
+                        *node.slice, outer_names, local_scopes, modified);
+                }
+                if (node.index) {
+                    collect_mut_borrowed_outer_vars_expr(
+                        *node.index, outer_names, local_scopes, modified);
+                }
+            } else if constexpr (std::is_same_v<T, Expr::Deref>) {
+                if (node.operand) {
+                    collect_mut_borrowed_outer_vars_expr(
+                        *node.operand, outer_names, local_scopes, modified);
+                }
+            }
+        },
+        expr.node);
+}
+
 inline void collect_modified_outer_vars_block(
     const std::vector<Stmt>& stmts,
     const std::unordered_set<std::string>& outer_names,
@@ -123,25 +206,47 @@ inline void collect_modified_outer_vars_block(
             [&](const auto& node) {
                 using T = std::decay_t<decltype(node)>;
                 if constexpr (std::is_same_v<T, Stmt::Let>) {
+                    if (node.init.has_value()) {
+                        collect_mut_borrowed_outer_vars_expr(
+                            *node.init, outer_names, local_scopes, modified);
+                    }
                     local_scopes.back().insert(node.name);
                 } else if constexpr (std::is_same_v<T, Stmt::Assign>) {
+                    collect_mut_borrowed_outer_vars_expr(
+                        node.value, outer_names, local_scopes, modified);
                     if (!is_shadowed(node.name) && outer_names.contains(node.name)) {
                         modified.insert(node.name);
                     }
                 } else if constexpr (std::is_same_v<T, Stmt::FieldSet> ||
                                      std::is_same_v<T, Stmt::DerefAssign>) {
+                    collect_mut_borrowed_outer_vars_expr(
+                        node.value, outer_names, local_scopes, modified);
                     if (!is_shadowed(node.var_name) && outer_names.contains(node.var_name)) {
                         modified.insert(node.var_name);
                     }
+                } else if constexpr (std::is_same_v<T, Stmt::Return>) {
+                    if (node.value.has_value()) {
+                        collect_mut_borrowed_outer_vars_expr(
+                            *node.value, outer_names, local_scopes, modified);
+                    }
+                } else if constexpr (std::is_same_v<T, Stmt::ExprStmt>) {
+                    collect_mut_borrowed_outer_vars_expr(
+                        node.expr, outer_names, local_scopes, modified);
                 } else if constexpr (std::is_same_v<T, Stmt::If>) {
+                    collect_mut_borrowed_outer_vars_expr(
+                        node.cond, outer_names, local_scopes, modified);
                     collect_modified_outer_vars_block(
                         node.then_body, outer_names, local_scopes, modified);
                     collect_modified_outer_vars_block(
                         node.else_body, outer_names, local_scopes, modified);
                 } else if constexpr (std::is_same_v<T, Stmt::While>) {
+                    collect_mut_borrowed_outer_vars_expr(
+                        node.cond, outer_names, local_scopes, modified);
                     collect_modified_outer_vars_block(
                         node.body, outer_names, local_scopes, modified);
                 } else if constexpr (std::is_same_v<T, Stmt::Match>) {
+                    collect_mut_borrowed_outer_vars_expr(
+                        node.scrutinee, outer_names, local_scopes, modified);
                     for (const auto& arm : node.arms) {
                         local_scopes.emplace_back();
                         if (arm.bind_name.has_value()) {

@@ -293,11 +293,11 @@ void test_slice_bounds_valid_and_off_by_one() {
         }
     }
 
-    // 1e. Guarded i32 index with requires 0 <= idx && idx < slice_len(s) + array select consistency
+    // 1e. Guarded i64 index with requires 0 <= idx && idx < slice_len(s) + array select consistency
     {
         TelosModule mod;
         mod.ir_version = 3;
-        mod.module_name = "slice_guarded_i32";
+        mod.module_name = "slice_guarded_i64";
 
         FuncDecl fn;
         fn.id = "fn:get_checked";
@@ -319,6 +319,48 @@ void test_slice_bounds_valid_and_off_by_one() {
             Expr::make_slice_index(Expr::make_var("s"), Expr::make_var("idx"))));
         fn.body.push_back(
             Stmt::Return{Expr::make_slice_index(Expr::make_var("s"), Expr::make_var("idx"))});
+        mod.functions.push_back(std::move(fn));
+
+        const TelosVerifyOutcome res = TelosVerifier::verify(mod);
+        CHECK(res.ok);
+        CHECK(res.verified.has_value());
+        CHECK(res.report.slice_bounds_proved >= 1);
+    }
+
+    // 1f. Genuine i32 index (exercises z3::sext(idx, 32)) + SliceIndex under If and Match arms
+    {
+        TelosModule mod;
+        mod.ir_version = 3;
+        mod.module_name = "slice_i32_and_match";
+
+        FuncDecl fn;
+        fn.id = "fn:head_or_fallback";
+        fn.name = "head_or_fallback";
+        fn.export_c = true;
+        fn.params = {
+            ParamDecl{"s", TelosType::make_slice(TelosType{TypeKind::I32})},
+            ParamDecl{"r", TelosType::make_result(TelosType{TypeKind::I32}, TelosType{TypeKind::I32})},
+        };
+        fn.ret_type = TelosType{TypeKind::I32};
+
+        Stmt::If has_elem;
+        has_elem.cond =
+            Expr::make_binary(BinaryOp::Gt, Expr::make_slice_len(Expr::make_var("s")), Expr::make_i64(0));
+        {
+            std::vector<MatchArm> arms;
+            arms.emplace_back(
+                "Ok",
+                std::string("v"),
+                std::vector<Stmt>{Stmt::Return{
+                    Expr::make_slice_index(Expr::make_var("s"), Expr::make_i32(0))}});
+            arms.emplace_back(
+                "Err",
+                std::string("e"),
+                std::vector<Stmt>{Stmt::Return{Expr::make_var("e")}});
+            has_elem.then_body.push_back(Stmt::make_match(Expr::make_var("r"), std::move(arms)));
+        }
+        has_elem.else_body.push_back(Stmt::Return{Expr::make_i32(0)});
+        fn.body.push_back(std::move(has_elem));
         mod.functions.push_back(std::move(fn));
 
         const TelosVerifyOutcome res = TelosVerifier::verify(mod);
@@ -1170,6 +1212,804 @@ void test_enum_match_deref_and_fieldset_while_havoc() {
     }
 }
 
+// ============================================================================
+// Test 6: Review Soundness & Correctness Regression Suite (All 10 Findings)
+// ============================================================================
+
+void test_review_regressions() {
+    using namespace telos;
+
+    // 6a. Distinct FieldGet (p.x > 0 then p.y < 0) & SliceLen (s1 vs s2) must NOT collide into
+    //     a false DeadBranch in SMTPathVerifier!
+    {
+        TelosModule mod;
+        mod.ir_version = 3;
+        mod.module_name = "smt_distinct_fields_slices";
+        mod.structs.push_back(StructDecl{
+            "Point",
+            {
+                FieldDecl{"x", TelosType{TypeKind::I32}},
+                FieldDecl{"y", TelosType{TypeKind::I32}},
+            },
+        });
+
+        FuncDecl fn;
+        fn.id = "fn:check_distinct";
+        fn.name = "check_distinct";
+        fn.export_c = true;
+        fn.params = {
+            ParamDecl{"p", TelosType::make_struct("Point")},
+            ParamDecl{"s1", TelosType::make_slice(TelosType{TypeKind::I32})},
+            ParamDecl{"s2", TelosType::make_slice(TelosType{TypeKind::I32})},
+        };
+        fn.ret_type = TelosType{TypeKind::I32};
+
+        Stmt::If if_s2;
+        if_s2.cond = Expr::make_binary(
+            BinaryOp::Eq, Expr::make_slice_len(Expr::make_var("s2")), Expr::make_i64(0));
+        if_s2.then_body.push_back(Stmt::Return{Expr::make_i32(1)});
+        if_s2.else_body.push_back(Stmt::Return{Expr::make_i32(2)});
+
+        Stmt::If if_s1;
+        if_s1.cond = Expr::make_binary(
+            BinaryOp::Gt, Expr::make_slice_len(Expr::make_var("s1")), Expr::make_i64(5));
+        if_s1.then_body.push_back(std::move(if_s2));
+        if_s1.else_body.push_back(Stmt::Return{Expr::make_i32(3)});
+
+        Stmt::If if_py;
+        if_py.cond = Expr::make_binary(
+            BinaryOp::Lt, Expr::make_field_get(Expr::make_var("p"), "y"), Expr::make_i32(0));
+        if_py.then_body.push_back(std::move(if_s1));
+        if_py.else_body.push_back(Stmt::Return{Expr::make_i32(4)});
+
+        Stmt::If if_px;
+        if_px.cond = Expr::make_binary(
+            BinaryOp::Gt, Expr::make_field_get(Expr::make_var("p"), "x"), Expr::make_i32(0));
+        if_px.then_body.push_back(std::move(if_py));
+        if_px.else_body.push_back(Stmt::Return{Expr::make_i32(5)});
+
+        fn.body.push_back(std::move(if_px));
+        mod.functions.push_back(std::move(fn));
+
+        const TelosVerifyOutcome res = TelosVerifier::verify(mod);
+        CHECK(res.ok);
+        CHECK(res.report.dead_branches == 0);
+    }
+
+    // 6b. BorrowMut SSA bump: if (x > 0) { reset(borrow_mut x); if (x == 0) ... } -> NO false DeadBranch
+    {
+        TelosModule mod;
+        mod.ir_version = 3;
+        mod.module_name = "borrow_mut_ssa_bump";
+
+        FuncDecl reset_fn;
+        reset_fn.id = "fn:reset";
+        reset_fn.name = "reset";
+        reset_fn.export_c = false;
+        reset_fn.effects = EffectBits::WriteMem;
+        reset_fn.params = {ParamDecl{"v", TelosType::make_mut_ref(TelosType{TypeKind::I32})}};
+        reset_fn.ret_type = TelosType{TypeKind::Void};
+        reset_fn.body.push_back(Stmt::make_deref_assign("v", Expr::make_i32(0)));
+        mod.functions.push_back(std::move(reset_fn));
+
+        FuncDecl fn;
+        fn.id = "fn:check_reset";
+        fn.name = "check_reset";
+        fn.export_c = true;
+        fn.effects = EffectBits::WriteMem;
+        fn.params = {ParamDecl{"x", TelosType{TypeKind::I32}}};
+        fn.ret_type = TelosType{TypeKind::I32};
+
+        Stmt::If inner;
+        inner.cond = Expr::make_binary(BinaryOp::Eq, Expr::make_var("x"), Expr::make_i32(0));
+        inner.then_body.push_back(Stmt::Return{Expr::make_i32(1)});
+        inner.else_body.push_back(Stmt::Return{Expr::make_i32(2)});
+
+        Stmt::If outer;
+        outer.cond = Expr::make_binary(BinaryOp::Gt, Expr::make_var("x"), Expr::make_i32(0));
+        outer.then_body.push_back(
+            Stmt::ExprStmt{Expr::make_call("fn:reset", {Expr::make_borrow_mut("x")})});
+        outer.then_body.push_back(std::move(inner));
+        outer.else_body.push_back(Stmt::Return{Expr::make_i32(0)});
+        fn.body.push_back(std::move(outer));
+        mod.functions.push_back(std::move(fn));
+
+        const TelosVerifyOutcome res = TelosVerifier::verify(mod);
+        CHECK(res.ok);
+        CHECK(res.report.dead_branches == 0);
+    }
+
+    // 6c. Sanitizer bypass & self-overwrite & FuncDecl sanitizer
+    {
+        auto make_taint_env = []() {
+            TelosModule mod;
+            mod.ir_version = 3;
+            mod.module_name = "sanitizer_soundness";
+
+            ExternFuncDecl src;
+            src.id = "extern:read_untrusted";
+            src.c_name = "read_untrusted";
+            src.ret_type = TelosType{TypeKind::StrZ};
+            src.effects = EffectBits::Ffi | EffectBits::Io;
+            src.taint_role = TaintRole::Source;
+            mod.externs.push_back(std::move(src));
+
+            ExternFuncDecl san;
+            san.id = "extern:sanitize_sql";
+            san.c_name = "sanitize_sql";
+            san.params = {ParamDecl{"raw", TelosType{TypeKind::StrZ}}};
+            san.ret_type = TelosType{TypeKind::StrZ};
+            san.effects = EffectBits::Ffi;
+            san.taint_role = TaintRole::Sanitizer;
+            mod.externs.push_back(std::move(san));
+
+            ExternFuncDecl sink;
+            sink.id = "extern:exec_sql";
+            sink.c_name = "exec_sql";
+            sink.params = {ParamDecl{"q", TelosType{TypeKind::StrZ}}};
+            sink.ret_type = TelosType{TypeKind::I32};
+            sink.effects = EffectBits::Ffi | EffectBits::Io;
+            sink.taint_role = TaintRole::Sink;
+            mod.externs.push_back(std::move(sink));
+
+            return mod;
+        };
+
+        // 6c-i: let clean = sanitize_sql(raw); exec_sql(raw); -> MUST FAIL (raw still tainted!)
+        {
+            TelosModule mod = make_taint_env();
+            FuncDecl fn;
+            fn.id = "fn:bypass_raw";
+            fn.name = "bypass_raw";
+            fn.export_c = true;
+            fn.ret_type = TelosType{TypeKind::I32};
+            fn.effects = EffectBits::Ffi | EffectBits::Io;
+            fn.body.push_back(Stmt::Let{
+                "raw", TelosType{TypeKind::StrZ}, Expr::make_call("extern:read_untrusted", {})});
+            fn.body.push_back(Stmt::Let{
+                "clean",
+                TelosType{TypeKind::StrZ},
+                Expr::make_call("extern:sanitize_sql", {Expr::make_var("raw")}),
+            });
+            fn.body.push_back(Stmt::Return{
+                Expr::make_call("extern:exec_sql", {Expr::make_var("raw")})});
+            mod.functions.push_back(std::move(fn));
+
+            const TelosVerifyOutcome res = TelosVerifier::verify(mod);
+            CHECK(!res.ok);
+            CHECK(res.report.taint_violations == 1);
+            CHECK(find_diag(res.diagnostics, "TaintViolation") != nullptr);
+        }
+
+        // 6c-ii: raw = sanitize_sql(raw); exec_sql(raw); -> PASSES (raw overwritten with clean!)
+        {
+            TelosModule mod = make_taint_env();
+            FuncDecl fn;
+            fn.id = "fn:overwrite_raw";
+            fn.name = "overwrite_raw";
+            fn.export_c = true;
+            fn.ret_type = TelosType{TypeKind::I32};
+            fn.effects = EffectBits::Ffi | EffectBits::Io;
+            fn.body.push_back(Stmt::Let{
+                "raw", TelosType{TypeKind::StrZ}, Expr::make_call("extern:read_untrusted", {})});
+            fn.body.push_back(Stmt::Assign{
+                "raw", Expr::make_call("extern:sanitize_sql", {Expr::make_var("raw")})});
+            fn.body.push_back(Stmt::Return{
+                Expr::make_call("extern:exec_sql", {Expr::make_var("raw")})});
+            mod.functions.push_back(std::move(fn));
+
+            const TelosVerifyOutcome res = TelosVerifier::verify(mod);
+            CHECK(res.ok);
+            CHECK(res.report.taint_violations == 0);
+        }
+
+        // 6c-iii: Telos FuncDecl sanitizer with body -> clean passes, raw bypass fails!
+        {
+            TelosModule mod = make_taint_env();
+            FuncDecl san_fn;
+            san_fn.id = "fn:local_sanitize";
+            san_fn.name = "local_sanitize";
+            san_fn.export_c = false;
+            san_fn.taint_role = TaintRole::Sanitizer;
+            san_fn.params = {ParamDecl{"s", TelosType{TypeKind::StrZ}}};
+            san_fn.ret_type = TelosType{TypeKind::StrZ};
+            san_fn.body.push_back(Stmt::Return{Expr::make_var("s")});
+            mod.functions.push_back(std::move(san_fn));
+
+            FuncDecl ok_fn;
+            ok_fn.id = "fn:use_local_san";
+            ok_fn.name = "use_local_san";
+            ok_fn.export_c = true;
+            ok_fn.ret_type = TelosType{TypeKind::I32};
+            ok_fn.effects = EffectBits::Ffi | EffectBits::Io;
+            ok_fn.body.push_back(Stmt::Let{
+                "raw", TelosType{TypeKind::StrZ}, Expr::make_call("extern:read_untrusted", {})});
+            ok_fn.body.push_back(Stmt::Let{
+                "clean",
+                TelosType{TypeKind::StrZ},
+                Expr::make_call("fn:local_sanitize", {Expr::make_var("raw")}),
+            });
+            ok_fn.body.push_back(Stmt::Return{
+                Expr::make_call("extern:exec_sql", {Expr::make_var("clean")})});
+            mod.functions.push_back(std::move(ok_fn));
+
+            const TelosVerifyOutcome res = TelosVerifier::verify(mod);
+            CHECK(res.ok);
+            CHECK(res.report.taint_violations == 0);
+        }
+    }
+
+    // 6d. ANF nested calls, binary expr args, struct FieldSet taint, and direct `return open_file()`
+    {
+        auto make_anf_taint = []() {
+            TelosModule mod;
+            mod.ir_version = 3;
+            mod.module_name = "anf_taint";
+
+            ExternFuncDecl src;
+            src.id = "extern:read_untrusted";
+            src.c_name = "read_untrusted";
+            src.ret_type = TelosType{TypeKind::I32};
+            src.effects = EffectBits::Ffi | EffectBits::Io;
+            src.taint_role = TaintRole::Source;
+            mod.externs.push_back(std::move(src));
+
+            ExternFuncDecl san;
+            san.id = "extern:sanitize_id";
+            san.c_name = "sanitize_id";
+            san.params = {ParamDecl{"v", TelosType{TypeKind::I32}}};
+            san.ret_type = TelosType{TypeKind::I32};
+            san.effects = EffectBits::Ffi;
+            san.taint_role = TaintRole::Sanitizer;
+            mod.externs.push_back(std::move(san));
+
+            ExternFuncDecl sink1;
+            sink1.id = "extern:exec_one";
+            sink1.c_name = "exec_one";
+            sink1.params = {ParamDecl{"v", TelosType{TypeKind::I32}}};
+            sink1.ret_type = TelosType{TypeKind::I32};
+            sink1.effects = EffectBits::Ffi | EffectBits::Io;
+            sink1.taint_role = TaintRole::Sink;
+            mod.externs.push_back(std::move(sink1));
+
+            ExternFuncDecl sink2;
+            sink2.id = "extern:exec_two";
+            sink2.c_name = "exec_two";
+            sink2.params = {
+                ParamDecl{"a", TelosType{TypeKind::I32}},
+                ParamDecl{"b", TelosType{TypeKind::I32}},
+            };
+            sink2.ret_type = TelosType{TypeKind::I32};
+            sink2.effects = EffectBits::Ffi | EffectBits::Io;
+            sink2.taint_role = TaintRole::Sink;
+            mod.externs.push_back(std::move(sink2));
+
+            return mod;
+        };
+
+        // 6d-i: exec_one(read_untrusted()) -> CAUGHT
+        {
+            TelosModule mod = make_anf_taint();
+            FuncDecl fn;
+            fn.id = "fn:nested_src_sink";
+            fn.name = "nested_src_sink";
+            fn.export_c = true;
+            fn.ret_type = TelosType{TypeKind::I32};
+            fn.effects = EffectBits::Ffi | EffectBits::Io;
+            fn.body.push_back(Stmt::Return{Expr::make_call(
+                "extern:exec_one", {Expr::make_call("extern:read_untrusted", {})})});
+            mod.functions.push_back(std::move(fn));
+
+            const TelosVerifyOutcome res = TelosVerifier::verify(mod);
+            CHECK(!res.ok);
+            CHECK(res.report.taint_violations == 1);
+        }
+
+        // 6d-ii: exec_one(pass_through(raw)) -> CAUGHT
+        {
+            TelosModule mod = make_anf_taint();
+            FuncDecl pt;
+            pt.id = "fn:pass_through";
+            pt.name = "pass_through";
+            pt.export_c = false;
+            pt.params = {ParamDecl{"x", TelosType{TypeKind::I32}}};
+            pt.ret_type = TelosType{TypeKind::I32};
+            pt.body.push_back(Stmt::Return{Expr::make_var("x")});
+            mod.functions.push_back(std::move(pt));
+
+            FuncDecl fn;
+            fn.id = "fn:nested_pt";
+            fn.name = "nested_pt";
+            fn.export_c = true;
+            fn.ret_type = TelosType{TypeKind::I32};
+            fn.effects = EffectBits::Ffi | EffectBits::Io;
+            fn.body.push_back(Stmt::Let{
+                "raw", TelosType{TypeKind::I32}, Expr::make_call("extern:read_untrusted", {})});
+            fn.body.push_back(Stmt::Return{Expr::make_call(
+                "extern:exec_one", {Expr::make_call("fn:pass_through", {Expr::make_var("raw")})})});
+            mod.functions.push_back(std::move(fn));
+
+            const TelosVerifyOutcome res = TelosVerifier::verify(mod);
+            CHECK(!res.ok);
+            CHECK(res.report.taint_violations == 1);
+        }
+
+        // 6d-iii: exec_one(sanitize_id(raw)) -> PASSES (0 violations)
+        {
+            TelosModule mod = make_anf_taint();
+            FuncDecl fn;
+            fn.id = "fn:nested_san";
+            fn.name = "nested_san";
+            fn.export_c = true;
+            fn.ret_type = TelosType{TypeKind::I32};
+            fn.effects = EffectBits::Ffi | EffectBits::Io;
+            fn.body.push_back(Stmt::Let{
+                "raw", TelosType{TypeKind::I32}, Expr::make_call("extern:read_untrusted", {})});
+            fn.body.push_back(Stmt::Return{Expr::make_call(
+                "extern:exec_one",
+                {Expr::make_call("extern:sanitize_id", {Expr::make_var("raw")})})});
+            mod.functions.push_back(std::move(fn));
+
+            const TelosVerifyOutcome res = TelosVerifier::verify(mod);
+            CHECK(res.ok);
+            CHECK(res.report.taint_violations == 0);
+        }
+
+        // 6d-iv: exec_two(clean_var, raw + 1) -> CAUGHT
+        {
+            TelosModule mod = make_anf_taint();
+            FuncDecl fn;
+            fn.id = "fn:bin_arg_taint";
+            fn.name = "bin_arg_taint";
+            fn.export_c = true;
+            fn.ret_type = TelosType{TypeKind::I32};
+            fn.effects = EffectBits::Ffi | EffectBits::Io;
+            fn.body.push_back(Stmt::Let{"clean_var", TelosType{TypeKind::I32}, Expr::make_i32(7)});
+            fn.body.push_back(Stmt::Let{
+                "raw", TelosType{TypeKind::I32}, Expr::make_call("extern:read_untrusted", {})});
+            fn.body.push_back(Stmt::Return{Expr::make_call(
+                "extern:exec_two",
+                {
+                    Expr::make_var("clean_var"),
+                    Expr::make_binary(BinaryOp::Add, Expr::make_var("raw"), Expr::make_i32(1)),
+                })});
+            mod.functions.push_back(std::move(fn));
+
+            const TelosVerifyOutcome res = TelosVerifier::verify(mod);
+            CHECK(!res.ok);
+            CHECK(res.report.taint_violations == 1);
+        }
+
+        // 6d-v: s.q = read_untrusted(); exec_one(s.q); -> CAUGHT
+        {
+            TelosModule mod = make_anf_taint();
+            mod.structs.push_back(StructDecl{
+                "Query", {FieldDecl{"q", TelosType{TypeKind::I32}}}});
+            FuncDecl fn;
+            fn.id = "fn:struct_fieldset_taint";
+            fn.name = "struct_fieldset_taint";
+            fn.export_c = true;
+            fn.ret_type = TelosType{TypeKind::I32};
+            fn.effects = EffectBits::Ffi | EffectBits::Io;
+            fn.body.push_back(Stmt::Let{
+                "s",
+                TelosType::make_struct("Query"),
+                Expr::make_struct_init("Query", {Expr::make_i32(0)}),
+            });
+            fn.body.push_back(
+                Stmt::make_field_set("s", "q", Expr::make_call("extern:read_untrusted", {})));
+            fn.body.push_back(Stmt::Return{Expr::make_call(
+                "extern:exec_one", {Expr::make_field_get(Expr::make_var("s"), "q")})});
+            mod.functions.push_back(std::move(fn));
+
+            const TelosVerifyOutcome res = TelosVerifier::verify(mod);
+            CHECK(!res.ok);
+            CHECK(res.report.taint_violations == 1);
+        }
+
+        // 6d-vi: fn make() -> handle<File> { return open_file(); } + caller leaking -> CAUGHT
+        {
+            TelosModule mod;
+            mod.ir_version = 3;
+            mod.module_name = "direct_ret_open";
+
+            ExternFuncDecl open_f;
+            open_f.id = "extern:open_file";
+            open_f.c_name = "open_file";
+            open_f.ret_type = TelosType::make_handle("File");
+            open_f.effects = EffectBits::Ffi | EffectBits::Io;
+            open_f.typestate_op = TypestateOp::Open;
+            mod.externs.push_back(std::move(open_f));
+
+            FuncDecl mk;
+            mk.id = "fn:make";
+            mk.name = "make";
+            mk.export_c = false;
+            mk.ret_type = TelosType::make_handle("File");
+            mk.effects = EffectBits::Ffi | EffectBits::Io;
+            mk.body.push_back(Stmt::Return{Expr::make_call("extern:open_file", {})});
+            mod.functions.push_back(std::move(mk));
+
+            FuncDecl caller;
+            caller.id = "fn:caller";
+            caller.name = "caller";
+            caller.export_c = true;
+            caller.ret_type = TelosType{TypeKind::I32};
+            caller.effects = EffectBits::Ffi | EffectBits::Io;
+            caller.body.push_back(Stmt::Let{
+                "h", TelosType::make_handle("File"), Expr::make_call("fn:make", {})});
+            caller.body.push_back(Stmt::Return{Expr::make_i32(0)});
+            mod.functions.push_back(std::move(caller));
+
+            const TelosVerifyOutcome res = TelosVerifier::verify(mod);
+            CHECK(!res.ok);
+            CHECK(res.report.typestate_violations == 1);
+            CHECK(has_diag_containing(res.diagnostics, "TypestateViolation", "RESOURCE_LEAK"));
+        }
+    }
+
+    // 6e. Conditional Typestate (ResourceState::Bottom): leak, use-after-close, double-close;
+    //     plus handle move, copy alias UAC, and handle overwrite leak!
+    {
+        auto make_ts_base = []() {
+            TelosModule mod;
+            mod.ir_version = 3;
+            mod.module_name = "ts_soundness";
+
+            ExternFuncDecl open_f;
+            open_f.id = "extern:open_file";
+            open_f.c_name = "open_file";
+            open_f.ret_type = TelosType::make_handle("File");
+            open_f.effects = EffectBits::Ffi | EffectBits::Io;
+            open_f.typestate_op = TypestateOp::Open;
+            mod.externs.push_back(std::move(open_f));
+
+            ExternFuncDecl close_f;
+            close_f.id = "extern:close_file";
+            close_f.c_name = "close_file";
+            close_f.params = {ParamDecl{"f", TelosType::make_handle("File")}};
+            close_f.ret_type = TelosType{TypeKind::Void};
+            close_f.effects = EffectBits::Ffi | EffectBits::Io;
+            close_f.typestate_op = TypestateOp::Close;
+            mod.externs.push_back(std::move(close_f));
+
+            ExternFuncDecl open_fd;
+            open_fd.id = "extern:open_fd";
+            open_fd.c_name = "open_fd";
+            open_fd.ret_type = TelosType{TypeKind::I32};
+            open_fd.effects = EffectBits::Ffi | EffectBits::Io;
+            open_fd.typestate_op = TypestateOp::Open;
+            mod.externs.push_back(std::move(open_fd));
+
+            ExternFuncDecl read_fd;
+            read_fd.id = "extern:read_fd";
+            read_fd.c_name = "read_fd";
+            read_fd.params = {ParamDecl{"fd", TelosType{TypeKind::I32}}};
+            read_fd.ret_type = TelosType{TypeKind::I32};
+            read_fd.effects = EffectBits::Ffi | EffectBits::Io;
+            read_fd.typestate_op = TypestateOp::Use;
+            mod.externs.push_back(std::move(read_fd));
+
+            ExternFuncDecl close_fd;
+            close_fd.id = "extern:close_fd";
+            close_fd.c_name = "close_fd";
+            close_fd.params = {ParamDecl{"fd", TelosType{TypeKind::I32}}};
+            close_fd.ret_type = TelosType{TypeKind::Void};
+            close_fd.effects = EffectBits::Ffi | EffectBits::Io;
+            close_fd.typestate_op = TypestateOp::Close;
+            mod.externs.push_back(std::move(close_fd));
+
+            return mod;
+        };
+
+        // 6e-i: if (c) close_file(f); return 0; -> RESOURCE_LEAK (Bottom at exit!)
+        {
+            TelosModule mod = make_ts_base();
+            FuncDecl fn;
+            fn.id = "fn:cond_leak";
+            fn.name = "cond_leak";
+            fn.export_c = true;
+            fn.params = {ParamDecl{"c", TelosType{TypeKind::Bool}}};
+            fn.ret_type = TelosType{TypeKind::I32};
+            fn.effects = EffectBits::Ffi | EffectBits::Io;
+            fn.body.push_back(Stmt::Let{
+                "f", TelosType::make_handle("File"), Expr::make_call("extern:open_file", {})});
+            Stmt::If cond;
+            cond.cond = Expr::make_var("c");
+            cond.then_body.push_back(
+                Stmt::ExprStmt{Expr::make_call("extern:close_file", {Expr::make_var("f")})});
+            fn.body.push_back(std::move(cond));
+            fn.body.push_back(Stmt::Return{Expr::make_i32(0)});
+            mod.functions.push_back(std::move(fn));
+
+            const TelosVerifyOutcome res = TelosVerifier::verify(mod);
+            CHECK(!res.ok);
+            CHECK(res.report.typestate_violations == 1);
+            CHECK(has_diag_containing(res.diagnostics, "TypestateViolation", "RESOURCE_LEAK"));
+        }
+
+        // 6e-ii: if (c) close_fd(fd); return read_fd(fd); -> USE_AFTER_CLOSE (Bottom at use!)
+        {
+            TelosModule mod = make_ts_base();
+            FuncDecl fn;
+            fn.id = "fn:cond_uac";
+            fn.name = "cond_uac";
+            fn.export_c = true;
+            fn.params = {ParamDecl{"c", TelosType{TypeKind::Bool}}};
+            fn.ret_type = TelosType{TypeKind::I32};
+            fn.effects = EffectBits::Ffi | EffectBits::Io;
+            fn.body.push_back(Stmt::Let{
+                "fd", TelosType{TypeKind::I32}, Expr::make_call("extern:open_fd", {})});
+            Stmt::If cond;
+            cond.cond = Expr::make_var("c");
+            cond.then_body.push_back(
+                Stmt::ExprStmt{Expr::make_call("extern:close_fd", {Expr::make_var("fd")})});
+            fn.body.push_back(std::move(cond));
+            fn.body.push_back(Stmt::Return{
+                Expr::make_call("extern:read_fd", {Expr::make_var("fd")})});
+            mod.functions.push_back(std::move(fn));
+
+            const TelosVerifyOutcome res = TelosVerifier::verify(mod);
+            CHECK(!res.ok);
+            CHECK(has_diag_containing(res.diagnostics, "TypestateViolation", "USE_AFTER_CLOSE"));
+        }
+
+        // 6e-iii: if (c) close_fd(fd); close_fd(fd); -> DOUBLE_CLOSE (Bottom at close!)
+        {
+            TelosModule mod = make_ts_base();
+            FuncDecl fn;
+            fn.id = "fn:cond_dc";
+            fn.name = "cond_dc";
+            fn.export_c = true;
+            fn.params = {ParamDecl{"c", TelosType{TypeKind::Bool}}};
+            fn.ret_type = TelosType{TypeKind::I32};
+            fn.effects = EffectBits::Ffi | EffectBits::Io;
+            fn.body.push_back(Stmt::Let{
+                "fd", TelosType{TypeKind::I32}, Expr::make_call("extern:open_fd", {})});
+            Stmt::If cond;
+            cond.cond = Expr::make_var("c");
+            cond.then_body.push_back(
+                Stmt::ExprStmt{Expr::make_call("extern:close_fd", {Expr::make_var("fd")})});
+            fn.body.push_back(std::move(cond));
+            fn.body.push_back(
+                Stmt::ExprStmt{Expr::make_call("extern:close_fd", {Expr::make_var("fd")})});
+            fn.body.push_back(Stmt::Return{Expr::make_i32(0)});
+            mod.functions.push_back(std::move(fn));
+
+            const TelosVerifyOutcome res = TelosVerifier::verify(mod);
+            CHECK(!res.ok);
+            CHECK(has_diag_containing(res.diagnostics, "TypestateViolation", "DOUBLE_CLOSE"));
+        }
+
+        // 6e-iv: Valid affine move: let f = open_file(); let g = f; close_file(g); -> PASSES!
+        {
+            TelosModule mod = make_ts_base();
+            FuncDecl fn;
+            fn.id = "fn:move_close";
+            fn.name = "move_close";
+            fn.export_c = true;
+            fn.ret_type = TelosType{TypeKind::I32};
+            fn.effects = EffectBits::Ffi | EffectBits::Io;
+            fn.body.push_back(Stmt::Let{
+                "f", TelosType::make_handle("File"), Expr::make_call("extern:open_file", {})});
+            fn.body.push_back(Stmt::Let{
+                "g", TelosType::make_handle("File"), Expr::make_var("f")});
+            fn.body.push_back(
+                Stmt::ExprStmt{Expr::make_call("extern:close_file", {Expr::make_var("g")})});
+            fn.body.push_back(Stmt::Return{Expr::make_i32(0)});
+            mod.functions.push_back(std::move(fn));
+
+            const TelosVerifyOutcome res = TelosVerifier::verify(mod);
+            CHECK(res.ok);
+            CHECK(res.report.typestate_violations == 0);
+        }
+
+        // 6e-v: Copy alias UAC: let fd = open_fd(); let fd2 = fd; close_fd(fd); return read_fd(fd2);
+        {
+            TelosModule mod = make_ts_base();
+            FuncDecl fn;
+            fn.id = "fn:alias_uac";
+            fn.name = "alias_uac";
+            fn.export_c = true;
+            fn.ret_type = TelosType{TypeKind::I32};
+            fn.effects = EffectBits::Ffi | EffectBits::Io;
+            fn.body.push_back(Stmt::Let{
+                "fd", TelosType{TypeKind::I32}, Expr::make_call("extern:open_fd", {})});
+            fn.body.push_back(Stmt::Let{"fd2", TelosType{TypeKind::I32}, Expr::make_var("fd")});
+            fn.body.push_back(
+                Stmt::ExprStmt{Expr::make_call("extern:close_fd", {Expr::make_var("fd")})});
+            fn.body.push_back(Stmt::Return{
+                Expr::make_call("extern:read_fd", {Expr::make_var("fd2")})});
+            mod.functions.push_back(std::move(fn));
+
+            const TelosVerifyOutcome res = TelosVerifier::verify(mod);
+            CHECK(!res.ok);
+            CHECK(res.report.typestate_violations == 1);
+            CHECK(has_diag_containing(res.diagnostics, "TypestateViolation", "USE_AFTER_CLOSE"));
+        }
+
+        // 6e-vi: Handle overwrite leak: let f = open_file(); f = open_file(); close_file(f);
+        {
+            TelosModule mod = make_ts_base();
+            FuncDecl fn;
+            fn.id = "fn:overwrite_leak";
+            fn.name = "overwrite_leak";
+            fn.export_c = true;
+            fn.ret_type = TelosType{TypeKind::I32};
+            fn.effects = EffectBits::Ffi | EffectBits::Io;
+            fn.body.push_back(Stmt::Let{
+                "f", TelosType::make_handle("File"), Expr::make_call("extern:open_file", {})});
+            fn.body.push_back(Stmt::Assign{"f", Expr::make_call("extern:open_file", {})});
+            fn.body.push_back(
+                Stmt::ExprStmt{Expr::make_call("extern:close_file", {Expr::make_var("f")})});
+            fn.body.push_back(Stmt::Return{Expr::make_i32(0)});
+            mod.functions.push_back(std::move(fn));
+
+            const TelosVerifyOutcome res = TelosVerifier::verify(mod);
+            CHECK(!res.ok);
+            CHECK(res.report.typestate_violations == 1);
+            CHECK(has_diag_containing(res.diagnostics, "TypestateViolation", "RESOURCE_LEAK"));
+        }
+    }
+
+    // 6f. Unannotated internal `fn open()` / `fn sanitize()` does NOT trigger false POSIX collision!
+    {
+        TelosModule mod;
+        mod.ir_version = 3;
+        mod.module_name = "internal_posix_names";
+
+        FuncDecl fn_open;
+        fn_open.id = "fn:open";
+        fn_open.name = "open";
+        fn_open.export_c = false;
+        fn_open.ret_type = TelosType{TypeKind::I32};
+        fn_open.body.push_back(Stmt::Return{Expr::make_i32(42)});
+        mod.functions.push_back(std::move(fn_open));
+
+        FuncDecl fn_san;
+        fn_san.id = "fn:sanitize";
+        fn_san.name = "sanitize";
+        fn_san.export_c = false;
+        fn_san.params = {ParamDecl{"v", TelosType{TypeKind::I32}}};
+        fn_san.ret_type = TelosType{TypeKind::I32};
+        fn_san.body.push_back(Stmt::Return{Expr::make_var("v")});
+        mod.functions.push_back(std::move(fn_san));
+
+        FuncDecl fn_main;
+        fn_main.id = "fn:main";
+        fn_main.name = "main";
+        fn_main.export_c = true;
+        fn_main.ret_type = TelosType{TypeKind::I32};
+        fn_main.body.push_back(Stmt::Let{
+            "x", TelosType{TypeKind::I32}, Expr::make_call("fn:open", {})});
+        fn_main.body.push_back(Stmt::Let{
+            "y", TelosType{TypeKind::I32}, Expr::make_call("fn:sanitize", {Expr::make_var("x")})});
+        fn_main.body.push_back(Stmt::Return{Expr::make_var("y")});
+        mod.functions.push_back(std::move(fn_main));
+
+        const TelosVerifyOutcome res = TelosVerifier::verify(mod);
+        CHECK(res.ok);
+        CHECK(res.report.typestate_violations == 0);
+        CHECK(res.report.taint_violations == 0);
+    }
+
+    // 6g. Immediate BorrowMut havoc in compound expr (`inc_and_get(borrow_mut c) + c.n`) AND
+    //     BorrowMut inside While loop!
+    {
+        TelosModule mod;
+        mod.ir_version = 3;
+        mod.module_name = "borrow_mut_immediate_havoc";
+        mod.structs.push_back(StructDecl{
+            "Counter", {FieldDecl{"n", TelosType{TypeKind::I32}}}});
+
+        FuncDecl inc;
+        inc.id = "fn:inc_and_get";
+        inc.name = "inc_and_get";
+        inc.export_c = false;
+        inc.effects = EffectBits::WriteMem;
+        inc.params = {ParamDecl{"c", TelosType::make_mut_ref(TelosType::make_struct("Counter"))}};
+        inc.ret_type = TelosType{TypeKind::I32};
+        inc.ensures_exprs.push_back(Expr::make_binary(BinaryOp::Eq, Expr::make_var("result"), Expr::make_i32(0)));
+        inc.body.push_back(Stmt::make_field_set("c", "n", Expr::make_i32(1)));
+        inc.body.push_back(Stmt::Return{Expr::make_i32(0)});
+        mod.functions.push_back(std::move(inc));
+
+        // 6g-i: Compound expr: inc_and_get(borrow_mut c) + c.n MUST NOT falsely prove result == 0!
+        {
+            TelosModule m1 = mod;
+            FuncDecl fn;
+            fn.id = "fn:compound_havoc";
+            fn.name = "compound_havoc";
+            fn.export_c = true;
+            fn.effects = EffectBits::WriteMem;
+            fn.ret_type = TelosType{TypeKind::I32};
+            fn.ensures_exprs.push_back(
+                Expr::make_binary(BinaryOp::Eq, Expr::make_var("result"), Expr::make_i32(0)));
+            fn.body.push_back(Stmt::Let{
+                "c",
+                TelosType::make_struct("Counter"),
+                Expr::make_struct_init("Counter", {Expr::make_i32(0)}),
+            });
+            fn.body.push_back(Stmt::Return{Expr::make_binary(
+                BinaryOp::Add,
+                Expr::make_call("fn:inc_and_get", {Expr::make_borrow_mut("c")}),
+                Expr::make_field_get(Expr::make_var("c"), "n"))});
+            m1.functions.push_back(std::move(fn));
+
+            const TelosVerifyOutcome res = TelosVerifier::verify(m1);
+            CHECK(!res.ok);
+            CHECK(find_diag(res.diagnostics, "PostconditionNotMet") != nullptr);
+        }
+
+        // 6g-ii: BorrowMut inside While loop: `while (i < 3) { inc_and_get(borrow_mut c); i = i + 1; }`
+        //        MUST havoc `c` so `ensures result == 0` (stale c.n) FAILS!
+        {
+            TelosModule m2 = mod;
+            FuncDecl fn;
+            fn.id = "fn:while_mut_havoc";
+            fn.name = "while_mut_havoc";
+            fn.export_c = true;
+            fn.effects = EffectBits::WriteMem;
+            fn.ret_type = TelosType{TypeKind::I32};
+            fn.ensures_exprs.push_back(
+                Expr::make_binary(BinaryOp::Eq, Expr::make_var("result"), Expr::make_i32(0)));
+            fn.body.push_back(Stmt::Let{"i", TelosType{TypeKind::I32}, Expr::make_i32(0)});
+            fn.body.push_back(Stmt::Let{
+                "c",
+                TelosType::make_struct("Counter"),
+                Expr::make_struct_init("Counter", {Expr::make_i32(0)}),
+            });
+            std::vector<Expr> invs = {Expr::make_binary(
+                BinaryOp::And,
+                Expr::make_binary(BinaryOp::Lte, Expr::make_i32(0), Expr::make_var("i")),
+                Expr::make_binary(BinaryOp::Lte, Expr::make_var("i"), Expr::make_i32(3)))};
+            std::vector<Stmt> wbody = {
+                Stmt::ExprStmt{Expr::make_call("fn:inc_and_get", {Expr::make_borrow_mut("c")})},
+                Stmt::Assign{
+                    "i", Expr::make_binary(BinaryOp::Add, Expr::make_var("i"), Expr::make_i32(1))},
+            };
+            fn.body.push_back(Stmt::make_while(
+                Expr::make_binary(BinaryOp::Lt, Expr::make_var("i"), Expr::make_i32(3)),
+                std::move(invs),
+                Expr::make_binary(BinaryOp::Sub, Expr::make_i32(3), Expr::make_var("i")),
+                std::move(wbody)));
+            fn.body.push_back(Stmt::Return{Expr::make_field_get(Expr::make_var("c"), "n")});
+            m2.functions.push_back(std::move(fn));
+
+            const TelosVerifyOutcome res = TelosVerifier::verify(m2);
+            CHECK(!res.ok);
+            CHECK(find_diag(res.diagnostics, "PostconditionNotMet") != nullptr);
+        }
+    }
+
+    // 6h. overflow_proved_fn_ids MUST exclude a function with missing/failed loop invariant!
+    {
+        TelosModule mod;
+        mod.ir_version = 3;
+        mod.module_name = "overflow_fn_id_guard";
+
+        FuncDecl fn;
+        fn.id = "fn:bad_loop";
+        fn.name = "bad_loop";
+        fn.export_c = true;
+        fn.params = {ParamDecl{"n", TelosType{TypeKind::I32}}};
+        fn.ret_type = TelosType{TypeKind::I32};
+        fn.body.push_back(Stmt::Let{"i", TelosType{TypeKind::I32}, Expr::make_i32(0)});
+        fn.body.push_back(Stmt::make_while(
+            Expr::make_binary(BinaryOp::Lt, Expr::make_var("i"), Expr::make_var("n")),
+            {},
+            std::nullopt,
+            {Stmt::Assign{"i", Expr::make_binary(BinaryOp::Add, Expr::make_var("i"), Expr::make_i32(1))}}));
+        fn.body.push_back(Stmt::Return{Expr::make_var("i")});
+        mod.functions.push_back(std::move(fn));
+
+        const VcProofSummary vc = TelosVcProver::verify_module(mod);
+        CHECK(vc.checks_failed >= 2);
+        CHECK(!vc.overflow_proved);
+        CHECK(vc.overflow_proved_fn_ids.empty());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1178,6 +2018,7 @@ int main() {
     test_ifds_taint_analysis();
     test_ide_typestate_analysis();
     test_enum_match_deref_and_fieldset_while_havoc();
+    test_review_regressions();
 
     std::cout << "test_telos_security: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

@@ -17,6 +17,7 @@
 #include "insight/analysis/uninit_analysis.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <functional>
 #include <queue>
@@ -336,9 +337,26 @@ TelosVerifyOutcome TelosVerifier::verify(const TelosModule& mod, TelosVerifyOpti
             return it != lowered.node_id_to_json_path.end() ? it->second : std::string("$");
         };
 
-        // 3b-i: IFDS Taint Analysis
+        auto matches_default_exact = [](std::string_view name,
+                                        const std::vector<std::string>& defaults) -> bool {
+            return std::find(defaults.begin(), defaults.end(), name) != defaults.end();
+        };
+        auto parse_node_id = [](std::string_view s) -> std::optional<insight::NodeId> {
+            if (s.empty()) {
+                return std::nullopt;
+            }
+            insight::NodeId val = 0;
+            const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), val);
+            if (ec == std::errc{} && ptr == s.data() + s.size()) {
+                return val;
+            }
+            return std::nullopt;
+        };
+
+        // 3b-i: IFDS Taint Analysis (scoped default POSIX patterns to unannotated externs only)
         {
-            insight::TaintAnalysisConfig taint_cfg = insight::default_taint_config();
+            const insight::TaintAnalysisConfig default_taint = insight::default_taint_config();
+            insight::TaintAnalysisConfig taint_cfg{};
             auto register_taint_role = [&](const std::string& name, TaintRole role) {
                 if (name.empty()) {
                     return;
@@ -352,10 +370,24 @@ TelosVerifyOutcome TelosVerifier::verify(const TelosModule& mod, TelosVerifyOpti
                 }
             };
             for (const auto& ext : mod.externs) {
-                register_taint_role(ext.c_name, ext.taint_role);
+                if (ext.taint_role != TaintRole::None) {
+                    register_taint_role(ext.c_name, ext.taint_role);
+                } else if (ext.typestate_op == TypestateOp::None) {
+                    if (matches_default_exact(ext.c_name, default_taint.source_patterns)) {
+                        taint_cfg.source_patterns.push_back(ext.c_name);
+                    }
+                    if (matches_default_exact(ext.c_name, default_taint.sink_patterns)) {
+                        taint_cfg.sink_patterns.push_back(ext.c_name);
+                    }
+                    if (matches_default_exact(ext.c_name, default_taint.sanitizer_patterns)) {
+                        taint_cfg.sanitizer_patterns.push_back(ext.c_name);
+                    }
+                }
             }
             for (const auto& fn : mod.functions) {
-                register_taint_role(fn.name, fn.taint_role);
+                if (fn.taint_role != TaintRole::None) {
+                    register_taint_role(fn.name, fn.taint_role);
+                }
             }
 
             insight::TaintAnalysisProblem taint_problem(lowered.graph, icfg, std::move(taint_cfg));
@@ -393,9 +425,10 @@ TelosVerifyOutcome TelosVerifier::verify(const TelosModule& mod, TelosVerifyOpti
             }
         }
 
-        // 3b-ii: IDE Typestate Analysis
+        // 3b-ii: IDE Typestate Analysis (including Bottom join states, POINTS_TO aliases & overwrite leaks)
         {
-            insight::TypestateConfig ts_cfg{};
+            const insight::TypestateConfig default_ts{};
+            insight::TypestateConfig ts_cfg{{}, {}, {}};
             auto register_typestate_op = [&](const std::string& name, TypestateOp op) {
                 if (name.empty()) {
                     return;
@@ -409,10 +442,24 @@ TelosVerifyOutcome TelosVerifier::verify(const TelosModule& mod, TelosVerifyOpti
                 }
             };
             for (const auto& ext : mod.externs) {
-                register_typestate_op(ext.c_name, ext.typestate_op);
+                if (ext.typestate_op != TypestateOp::None) {
+                    register_typestate_op(ext.c_name, ext.typestate_op);
+                } else if (ext.taint_role == TaintRole::None) {
+                    if (matches_default_exact(ext.c_name, default_ts.open_patterns)) {
+                        ts_cfg.open_patterns.push_back(ext.c_name);
+                    }
+                    if (matches_default_exact(ext.c_name, default_ts.use_patterns)) {
+                        ts_cfg.use_patterns.push_back(ext.c_name);
+                    }
+                    if (matches_default_exact(ext.c_name, default_ts.close_patterns)) {
+                        ts_cfg.close_patterns.push_back(ext.c_name);
+                    }
+                }
             }
             for (const auto& fn : mod.functions) {
-                register_typestate_op(fn.name, fn.typestate_op);
+                if (fn.typestate_op != TypestateOp::None) {
+                    register_typestate_op(fn.name, fn.typestate_op);
+                }
             }
 
             insight::TypestateProblem ts_problem(lowered.graph, icfg, std::move(ts_cfg));
@@ -421,6 +468,193 @@ TelosVerifyOutcome TelosVerifier::verify(const TelosModule& mod, TelosVerifyOpti
             ts_solver.solve();
 
             auto raw_violations = ts_problem.collect_violations(ts_solver);
+            std::unordered_set<std::string> seen_vkeys;
+            for (const auto& v : raw_violations) {
+                seen_vkeys.insert(std::to_string(v.site_node) + ":" +
+                                  std::to_string(v.resource_node) + ":" + v.violation_type);
+            }
+            auto add_extra_violation = [&](insight::NodeId site_node,
+                                           insight::NodeId res_node,
+                                           const std::string& vtype) {
+                const std::string key =
+                    std::to_string(site_node) + ":" + std::to_string(res_node) + ":" + vtype;
+                if (!seen_vkeys.insert(key).second) {
+                    return;
+                }
+                insight::TypestateViolation v;
+                v.site_node = site_node;
+                v.resource_node = res_node;
+                v.violation_type = vtype;
+                v.resource_name = ts_problem.get_variable_name(res_node);
+                raw_violations.push_back(std::move(v));
+            };
+
+            // Supplement 1: Inspect call sites for Bottom join states, POINTS_TO aliases, and
+            // open-call overwrites of already-opened resources.
+            for (const auto& [nid, node] : lowered.graph.nodes()) {
+                if (node.category != insight::NodeCategory::Control) {
+                    continue;
+                }
+                if (ts_problem.is_close_call(nid) || ts_problem.is_use_call(nid)) {
+                    const std::string vtype =
+                        ts_problem.is_close_call(nid) ? "DOUBLE_CLOSE" : "USE_AFTER_CLOSE";
+                    const auto args = ts_problem.get_call_args(nid);
+                    const auto ret_sites = icfg.get_return_sites(nid);
+                    for (const auto& [_, arg_var] : args) {
+                        std::vector<insight::NodeId> candidates = {arg_var};
+                        for (const auto& pt_e :
+                             lowered.graph.get_outgoing_edges(arg_var, insight::EdgeKind::POINTS_TO)) {
+                            candidates.push_back(pt_e.target);
+                        }
+                        for (insight::NodeId res_id : candidates) {
+                            const insight::TypestateFact fact{res_id, false};
+                            const insight::ResourceState in_state = ts_solver.get_result_at(nid, fact);
+                            bool ret_is_error = false;
+                            for (insight::NodeId r : ret_sites) {
+                                if (ts_solver.get_result_at(r, fact) == insight::ResourceState::Error) {
+                                    ret_is_error = true;
+                                    break;
+                                }
+                            }
+                            if (in_state == insight::ResourceState::Closed ||
+                                in_state == insight::ResourceState::Error ||
+                                in_state == insight::ResourceState::Bottom ||
+                                ret_is_error) {
+                                add_extra_violation(nid, res_id, vtype);
+                            }
+                        }
+                    }
+                }
+                if (ts_problem.is_open_call(nid)) {
+                    const insight::NodeId lhs = ts_problem.get_call_lhs(nid);
+                    if (lhs != 0) {
+                        const insight::ResourceState in_state =
+                            ts_solver.get_result_at(nid, insight::TypestateFact{lhs, false});
+                        if (in_state == insight::ResourceState::Opened ||
+                            in_state == insight::ResourceState::Bottom) {
+                            add_extra_violation(nid, lhs, "RESOURCE_LEAK");
+                        }
+                    }
+                }
+            }
+
+            // Supplement 2: Inspect exit nodes where a non-param, non-returned resource reached
+            // ResourceState::Bottom (e.g. closed on only one branch of an if/match -> leak on other).
+            std::unordered_set<insight::NodeId> checked_exits;
+            std::unordered_map<insight::NodeId, insight::NodeId> exit_to_fn_entry;
+            for (const auto& [nid, node] : lowered.graph.nodes()) {
+                if (node.category != insight::NodeCategory::Control) {
+                    continue;
+                }
+                const auto ck = static_cast<insight::ControlKind>(node.subkind);
+                if (ck == insight::ControlKind::FunctionEntry) {
+                    for (insight::NodeId ex : icfg.get_exit_nodes(nid)) {
+                        checked_exits.insert(ex);
+                        exit_to_fn_entry[ex] = nid;
+                    }
+                } else if ((ck == insight::ControlKind::FunctionExit ||
+                            ck == insight::ControlKind::ScopeExit) &&
+                           icfg.is_exit_node(nid)) {
+                    checked_exits.insert(nid);
+                }
+            }
+
+            auto is_aliased_to = [&](insight::NodeId a, insight::NodeId b) -> bool {
+                if (a == 0 || b == 0) {
+                    return false;
+                }
+                if (a == b) {
+                    return true;
+                }
+                for (const auto& e : lowered.graph.get_outgoing_edges(a, insight::EdgeKind::POINTS_TO)) {
+                    if (e.target == b) return true;
+                }
+                for (const auto& e : lowered.graph.get_outgoing_edges(b, insight::EdgeKind::POINTS_TO)) {
+                    if (e.target == a) return true;
+                }
+                return false;
+            };
+
+            for (insight::NodeId exit_node : checked_exits) {
+                insight::NodeId func_entry = 0;
+                const insight::NodeId enclosing_fn = icfg.get_enclosing_function(exit_node);
+                if (enclosing_fn != 0) {
+                    const insight::Node* fn_node = lowered.graph.get_node(enclosing_fn);
+                    if (fn_node != nullptr && fn_node->category == insight::NodeCategory::Control &&
+                        fn_node->subkind == static_cast<uint32_t>(insight::ControlKind::FunctionEntry)) {
+                        func_entry = enclosing_fn;
+                    } else {
+                        for (const auto& e :
+                             lowered.graph.get_outgoing_edges(enclosing_fn, insight::EdgeKind::CONTAINS)) {
+                            const insight::Node* dest = lowered.graph.get_node(e.target);
+                            if (dest != nullptr && dest->category == insight::NodeCategory::Control &&
+                                dest->subkind ==
+                                    static_cast<uint32_t>(insight::ControlKind::FunctionEntry)) {
+                                func_entry = e.target;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (func_entry == 0) {
+                    if (auto it = exit_to_fn_entry.find(exit_node); it != exit_to_fn_entry.end()) {
+                        func_entry = it->second;
+                    }
+                }
+
+                std::vector<std::pair<unsigned, insight::NodeId>> fn_params;
+                if (func_entry != 0) {
+                    fn_params = ts_problem.get_callee_params(func_entry);
+                } else if (enclosing_fn != 0) {
+                    fn_params = ts_problem.get_callee_params(enclosing_fn);
+                }
+
+                std::vector<insight::NodeId> ret_vars;
+                auto collect_ret_vars = [&](insight::NodeId n) {
+                    if (const insight::Node* pn = lowered.graph.get_node(n)) {
+                        if (auto parsed = parse_node_id(pn->get_attribute("return_var"));
+                            parsed.has_value()) {
+                            ret_vars.push_back(*parsed);
+                        }
+                    }
+                    for (const auto& e :
+                         lowered.graph.get_outgoing_edges(n, insight::EdgeKind::RET_FLOW)) {
+                        ret_vars.push_back(e.target);
+                    }
+                };
+                collect_ret_vars(exit_node);
+                for (insight::NodeId pred : icfg.get_intra_predecessors(exit_node)) {
+                    collect_ret_vars(pred);
+                }
+
+                const auto& results = ts_solver.get_results_at(exit_node);
+                for (const auto& [fact, state] : results) {
+                    if (fact.is_zero || state != insight::ResourceState::Bottom) {
+                        continue;
+                    }
+                    bool is_param = false;
+                    for (const auto& [_, p_node] : fn_params) {
+                        if (is_aliased_to(p_node, fact.resource_node)) {
+                            is_param = true;
+                            break;
+                        }
+                    }
+                    if (is_param) {
+                        continue;
+                    }
+                    bool is_returned = false;
+                    for (insight::NodeId rv : ret_vars) {
+                        if (is_aliased_to(rv, fact.resource_node)) {
+                            is_returned = true;
+                            break;
+                        }
+                    }
+                    if (is_returned) {
+                        continue;
+                    }
+                    add_extra_violation(exit_node, fact.resource_node, "RESOURCE_LEAK");
+                }
+            }
 
             // Deduplicate FunctionExit RESOURCE_LEAK when a more specific ScopeExit (explicit
             // return statement) already reports RESOURCE_LEAK for the same resource.

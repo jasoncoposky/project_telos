@@ -29,6 +29,7 @@ using dendron::synth::ProofCheckStatus;
 using detail::CalleeContract;
 using detail::build_callee_table;
 using detail::collect_modified_outer_vars_block;
+using detail::collect_mut_borrowed_outer_vars_expr;
 using detail::elapsed_ms_since;
 using detail::is_signed_int;
 using detail::make_formal_diag;
@@ -618,9 +619,21 @@ public:
         for (size_t k = 0; k < fn_.requires_exprs.size(); ++k) {
             const std::string r_path = fn_path_ + ".requires[" + std::to_string(k) + "]";
             const SymVal rv = eval_expr(
-                fn_.requires_exprs[k], entry_env_, req_pc, req_extra, r_path, /*check_safety=*/true);
+                fn_.requires_exprs[k],
+                entry_env_,
+                req_pc,
+                req_extra,
+                r_path,
+                /*check_safety=*/true,
+                /*havoc_mut_borrows=*/false);
             if (rv.expr.has_value()) {
                 req_pc = req_pc && *rv.expr;
+            } else {
+                fail_incomplete(
+                    "ProofIncomplete",
+                    r_path,
+                    "Failed to construct symbolic boolean formula for requires[" +
+                        std::to_string(k) + "]");
             }
         }
 
@@ -697,9 +710,21 @@ public:
             for (size_t k = 0; k < fn_.ensures_exprs.size(); ++k) {
                 const std::string e_path = fn_path_ + ".ensures[" + std::to_string(k) + "]";
                 const SymVal ev = eval_expr(
-                    fn_.ensures_exprs[k], taut_env, taut_pc, taut_extra, e_path, /*check_safety=*/false);
+                    fn_.ensures_exprs[k],
+                    taut_env,
+                    taut_pc,
+                    taut_extra,
+                    e_path,
+                    /*check_safety=*/false,
+                    /*havoc_mut_borrows=*/false);
                 if (ev.expr.has_value()) {
                     ens_conj = ens_conj && *ev.expr;
+                } else {
+                    fail_incomplete(
+                        "ProofIncomplete",
+                        e_path,
+                        "Failed to construct symbolic boolean formula for ensures[" +
+                            std::to_string(k) + "]");
                 }
             }
 
@@ -770,10 +795,11 @@ public:
             verify_postconditions(std::nullopt, pc, fn_path_ + ".body");
         }
 
-        if (summary_.checks_failed == failed_before) {
+        const bool fn_clean = (summary_.checks_failed == failed_before);
+        if (fn_clean) {
             ++summary_.functions_proved;
         }
-        if (opts_.check_overflow && !fn_overflow_failed_ &&
+        if (opts_.check_overflow && fn_clean && !fn_overflow_failed_ &&
             (check_fn_overflow_ || !fn_contains_signed_arith(fn_))) {
             fn_overflow_proved_ = true;
             summary_.overflow_proved_fn_ids.push_back(fn_.id);
@@ -781,6 +807,25 @@ public:
     }
 
 private:
+    void fail_incomplete(const std::string& code,
+                         const std::string& json_path,
+                         const std::string& message) {
+        fn_overflow_failed_ = true;
+        ++summary_.checks_failed;
+        summary_.proof_checks.push_back(ProofCheckResult{
+            json_path + ":" + code,
+            ProofCheckStatus::Unknown,
+            0,
+            message,
+            "",
+        });
+        summary_.diagnostics.push_back(make_formal_diag(
+            code,
+            json_path,
+            message,
+            "complete symbolic verification condition",
+            code));
+    }
     const StructDecl* find_struct(const std::string& name) const {
         auto it = structs_.find(name);
         return it != structs_.end() ? it->second : nullptr;
@@ -820,6 +865,11 @@ private:
                           z3::expr* assumptions = nullptr,
                           uint32_t depth = 0) {
         if (depth > kMaxTypeDepth) {
+            fail_incomplete(
+                "DepthLimitExceeded",
+                fn_path_,
+                "Symbolic type nesting depth exceeded kMaxTypeDepth (" +
+                    std::to_string(kMaxTypeDepth) + ") while verifying '" + fn_.name + "'");
             return SymVal{};
         }
         const std::string sym_name =
@@ -1007,12 +1057,15 @@ private:
         if (depth > kMaxTypeDepth) {
             return nullptr;
         }
-        TypeKind effective_kind = sv.type.kind;
-        if ((effective_kind == TypeKind::Own || effective_kind == TypeKind::Ref ||
-             effective_kind == TypeKind::MutRef) &&
-            sv.type.elem) {
-            effective_kind = sv.type.elem->kind;
+        const TelosType* eff = &sv.type;
+        uint32_t hops = 0;
+        while ((eff->kind == TypeKind::Own || eff->kind == TypeKind::Ref ||
+                eff->kind == TypeKind::MutRef) &&
+               eff->elem != nullptr && hops < kMaxTypeDepth) {
+            eff = eff->elem.get();
+            ++hops;
         }
+        const TypeKind effective_kind = eff->kind;
 
         if (sv.expr.has_value()) {
             const z3::expr val = m.eval(*sv.expr, /*model_completion=*/true);
@@ -1138,12 +1191,30 @@ private:
         return false;
     }
 
+    static void merge_env_ite(const z3::expr& cond,
+                              SymEnv& target,
+                              const SymEnv& then_env,
+                              const SymEnv& else_env) {
+        const size_t n_scopes =
+            std::min({target.scopes.size(), then_env.scopes.size(), else_env.scopes.size()});
+        for (size_t s = 0; s < n_scopes; ++s) {
+            for (auto& [name, val] : target.scopes[s]) {
+                auto tit = then_env.scopes[s].find(name);
+                auto eit = else_env.scopes[s].find(name);
+                if (tit != then_env.scopes[s].end() && eit != else_env.scopes[s].end()) {
+                    val = ite_symval(cond, tit->second, eit->second);
+                }
+            }
+        }
+    }
+
     SymVal eval_expr(const Expr& expr,
-                     const SymEnv& env,
+                     SymEnv& env,
                      z3::expr& pc,
                      z3::expr& extra_pc,
                      const std::string& path,
-                     bool check_safety) {
+                     bool check_safety,
+                     bool havoc_mut_borrows = true) {
         return std::visit(
             [&](const auto& node) -> SymVal {
                 using T = std::decay_t<decltype(node)>;
@@ -1167,8 +1238,14 @@ private:
                     if (node.operand == nullptr) {
                         return SymVal{TelosType{TypeKind::Void}, std::nullopt};
                     }
-                    const SymVal op =
-                        eval_expr(*node.operand, env, pc, extra_pc, path + ".operand", check_safety);
+                    const SymVal op = eval_expr(
+                        *node.operand,
+                        env,
+                        pc,
+                        extra_pc,
+                        path + ".operand",
+                        check_safety,
+                        havoc_mut_borrows);
                     if (!op.expr.has_value()) {
                         return SymVal{TelosType{TypeKind::Void}, std::nullopt};
                     }
@@ -1193,19 +1270,30 @@ private:
                         return SymVal{TelosType{TypeKind::Void}, std::nullopt};
                     }
 
-                    // Short-circuit boolean operators
+                    // Short-circuit boolean operators (merge any BorrowMut side-effects via ite)
                     if (node.op == BinaryOp::And) {
-                        const SymVal lhs =
-                            eval_expr(*node.lhs, env, pc, extra_pc, path + ".lhs", check_safety);
+                        const SymVal lhs = eval_expr(
+                            *node.lhs, env, pc, extra_pc, path + ".lhs", check_safety, havoc_mut_borrows);
                         if (!lhs.expr.has_value()) {
                             return SymVal{TelosType{TypeKind::Void}, std::nullopt};
                         }
+                        SymEnv rhs_env = env;
                         z3::expr rhs_pc = pc && *lhs.expr;
                         z3::expr rhs_extra = ctx_.bool_val(true);
                         const SymVal rhs = eval_expr(
-                            *node.rhs, env, rhs_pc, rhs_extra, path + ".rhs", check_safety);
+                            *node.rhs,
+                            rhs_env,
+                            rhs_pc,
+                            rhs_extra,
+                            path + ".rhs",
+                            check_safety,
+                            havoc_mut_borrows);
                         if (!rhs.expr.has_value()) {
                             return SymVal{TelosType{TypeKind::Void}, std::nullopt};
+                        }
+                        if (havoc_mut_borrows) {
+                            const SymEnv pre_rhs_env = env;
+                            merge_env_ite(*lhs.expr, env, rhs_env, pre_rhs_env);
                         }
                         if (!rhs_extra.is_true()) {
                             z3::expr guarded = z3::implies(*lhs.expr, rhs_extra);
@@ -1216,17 +1304,28 @@ private:
                     }
 
                     if (node.op == BinaryOp::Or) {
-                        const SymVal lhs =
-                            eval_expr(*node.lhs, env, pc, extra_pc, path + ".lhs", check_safety);
+                        const SymVal lhs = eval_expr(
+                            *node.lhs, env, pc, extra_pc, path + ".lhs", check_safety, havoc_mut_borrows);
                         if (!lhs.expr.has_value()) {
                             return SymVal{TelosType{TypeKind::Void}, std::nullopt};
                         }
+                        SymEnv rhs_env = env;
                         z3::expr rhs_pc = pc && !(*lhs.expr);
                         z3::expr rhs_extra = ctx_.bool_val(true);
                         const SymVal rhs = eval_expr(
-                            *node.rhs, env, rhs_pc, rhs_extra, path + ".rhs", check_safety);
+                            *node.rhs,
+                            rhs_env,
+                            rhs_pc,
+                            rhs_extra,
+                            path + ".rhs",
+                            check_safety,
+                            havoc_mut_borrows);
                         if (!rhs.expr.has_value()) {
                             return SymVal{TelosType{TypeKind::Void}, std::nullopt};
+                        }
+                        if (havoc_mut_borrows) {
+                            const SymEnv pre_rhs_env = env;
+                            merge_env_ite(*lhs.expr, env, pre_rhs_env, rhs_env);
                         }
                         if (!rhs_extra.is_true()) {
                             z3::expr guarded = z3::implies(!(*lhs.expr), rhs_extra);
@@ -1236,10 +1335,10 @@ private:
                         return SymVal{TelosType{TypeKind::Bool}, (*lhs.expr) || (*rhs.expr)};
                     }
 
-                    const SymVal lhs =
-                        eval_expr(*node.lhs, env, pc, extra_pc, path + ".lhs", check_safety);
-                    const SymVal rhs =
-                        eval_expr(*node.rhs, env, pc, extra_pc, path + ".rhs", check_safety);
+                    const SymVal lhs = eval_expr(
+                        *node.lhs, env, pc, extra_pc, path + ".lhs", check_safety, havoc_mut_borrows);
+                    const SymVal rhs = eval_expr(
+                        *node.rhs, env, pc, extra_pc, path + ".rhs", check_safety, havoc_mut_borrows);
                     if (!lhs.expr.has_value() || !rhs.expr.has_value()) {
                         return SymVal{TelosType{TypeKind::Void}, std::nullopt};
                     }
@@ -1361,11 +1460,33 @@ private:
                             pc,
                             extra_pc,
                             path + ".args[" + std::to_string(i) + "]",
-                            check_safety));
+                            check_safety,
+                            havoc_mut_borrows));
                     }
+
+                    auto havoc_call_mut_args = [&]() {
+                        if (!havoc_mut_borrows) {
+                            return;
+                        }
+                        for (const auto& arg : node.args) {
+                            if (const auto* bm = std::get_if<Expr::BorrowMut>(&arg.node)) {
+                                if (const SymVal* cur = env.lookup(bm->var_name)) {
+                                    z3::expr assump = ctx_.bool_val(true);
+                                    SymVal fresh = make_fresh_sym(
+                                        "mutcall_" + sanitize_ident(bm->var_name), cur->type, &assump);
+                                    if (!assump.is_true()) {
+                                        pc = pc && assump;
+                                        extra_pc = extra_pc && assump;
+                                    }
+                                    env.assign(bm->var_name, std::move(fresh));
+                                }
+                            }
+                        }
+                    };
 
                     const auto it = callees_.find(node.callee_id);
                     if (it == callees_.end()) {
+                        havoc_call_mut_args();
                         return SymVal{TelosType{TypeKind::Void}, std::nullopt};
                     }
                     const CalleeContract& callee = it->second;
@@ -1393,6 +1514,7 @@ private:
                                 "acyclic contract call graph",
                                 callee.id));
                         }
+                        havoc_call_mut_args();
                         return make_fresh_sym("ret_" + sanitize_ident(callee.id), callee.ret_type);
                     }
 
@@ -1421,7 +1543,8 @@ private:
                                 req_eval_pc,
                                 req_eval_extra,
                                 path + ".callee_requires[" + std::to_string(k) + "]",
-                                /*check_safety=*/false);
+                                /*check_safety=*/false,
+                                /*havoc_mut_borrows=*/false);
                             if (req_v.expr.has_value()) {
                                 prove_obligation(
                                     req_eval_pc,
@@ -1433,9 +1556,20 @@ private:
                                         callee.name + "' (" + callee.id + ") is not guaranteed at call site",
                                     "callee precondition[" + std::to_string(k) + "] holds",
                                     callee.id);
+                            } else {
+                                fail_incomplete(
+                                    "ProofIncomplete",
+                                    path,
+                                    "Failed to evaluate callee precondition[" + std::to_string(k) +
+                                        "] for '" + callee.name + "'");
                             }
                         }
                     }
+
+                    // Havoc mutably borrowed caller variables IMMEDIATELY at the call site so
+                    // subsequent sibling subexpressions (e.g. f(borrow_mut x) + x.n) observe
+                    // post-call state rather than stale pre-call values!
+                    havoc_call_mut_args();
 
                     z3::expr ret_assump = ctx_.bool_val(true);
                     SymVal ret_sym = make_fresh_sym(
@@ -1457,7 +1591,8 @@ private:
                             ens_eval_pc,
                             ens_eval_extra,
                             path + ".callee_ensures[" + std::to_string(k) + "]",
-                            /*check_safety=*/false);
+                            /*check_safety=*/false,
+                            /*havoc_mut_borrows=*/false);
                         if (!ens_eval_extra.is_true()) {
                             pc = pc && ens_eval_extra;
                             extra_pc = extra_pc && ens_eval_extra;
@@ -1480,7 +1615,8 @@ private:
                             pc,
                             extra_pc,
                             path + ".field_values[" + std::to_string(i) + "]",
-                            check_safety);
+                            check_safety,
+                            havoc_mut_borrows);
                         if (decl != nullptr && i < decl->fields.size()) {
                             sv.fields.emplace(decl->fields[i].name, std::move(fv));
                         }
@@ -1491,7 +1627,7 @@ private:
                         return SymVal{};
                     }
                     const SymVal base_v = eval_expr(
-                        *node.base, env, pc, extra_pc, path + ".base", check_safety);
+                        *node.base, env, pc, extra_pc, path + ".base", check_safety, havoc_mut_borrows);
                     if (auto it = base_v.fields.find(node.field_name); it != base_v.fields.end()) {
                         return it->second;
                     }
@@ -1512,7 +1648,14 @@ private:
                     if (node.payload != nullptr) {
                         sv.payloads.emplace(
                             v_idx,
-                            eval_expr(*node.payload, env, pc, extra_pc, path + ".payload", check_safety));
+                            eval_expr(
+                                *node.payload,
+                                env,
+                                pc,
+                                extra_pc,
+                                path + ".payload",
+                                check_safety,
+                                havoc_mut_borrows));
                     }
                     return sv;
                 } else if constexpr (std::is_same_v<T, Expr::OkExpr>) {
@@ -1522,7 +1665,14 @@ private:
                     if (node.value != nullptr) {
                         sv.payloads.emplace(
                             0,
-                            eval_expr(*node.value, env, pc, extra_pc, path + ".value", check_safety));
+                            eval_expr(
+                                *node.value,
+                                env,
+                                pc,
+                                extra_pc,
+                                path + ".value",
+                                check_safety,
+                                havoc_mut_borrows));
                     }
                     return sv;
                 } else if constexpr (std::is_same_v<T, Expr::ErrExpr>) {
@@ -1532,7 +1682,14 @@ private:
                     if (node.value != nullptr) {
                         sv.payloads.emplace(
                             1,
-                            eval_expr(*node.value, env, pc, extra_pc, path + ".value", check_safety));
+                            eval_expr(
+                                *node.value,
+                                env,
+                                pc,
+                                extra_pc,
+                                path + ".value",
+                                check_safety,
+                                havoc_mut_borrows));
                     }
                     return sv;
                 } else if constexpr (std::is_same_v<T, Expr::SliceLen>) {
@@ -1540,7 +1697,7 @@ private:
                         return SymVal{};
                     }
                     const SymVal sv = eval_expr(
-                        *node.slice, env, pc, extra_pc, path + ".slice", check_safety);
+                        *node.slice, env, pc, extra_pc, path + ".slice", check_safety, havoc_mut_borrows);
                     if (sv.slice_len.has_value()) {
                         SymVal out;
                         out.type = TelosType{TypeKind::I64};
@@ -1557,12 +1714,18 @@ private:
                     return fresh_len;
                 } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
                     if (node.slice == nullptr || node.index == nullptr) {
+                        if (check_safety) {
+                            fail_incomplete(
+                                "ProofIncomplete",
+                                path,
+                                "Malformed SliceIndex expression missing slice or index operand");
+                        }
                         return SymVal{};
                     }
                     const SymVal sv = eval_expr(
-                        *node.slice, env, pc, extra_pc, path + ".slice", check_safety);
+                        *node.slice, env, pc, extra_pc, path + ".slice", check_safety, havoc_mut_borrows);
                     const SymVal iv = eval_expr(
-                        *node.index, env, pc, extra_pc, path + ".index", check_safety);
+                        *node.index, env, pc, extra_pc, path + ".index", check_safety, havoc_mut_borrows);
 
                     const TelosType* slice_ty = &sv.type;
                     while ((slice_ty->kind == TypeKind::Own || slice_ty->kind == TypeKind::Ref ||
@@ -1574,6 +1737,13 @@ private:
                         (slice_ty->kind == TypeKind::Slice && slice_ty->elem != nullptr)
                             ? *slice_ty->elem
                             : TelosType{TypeKind::Void};
+
+                    if (check_safety && (!sv.slice_len.has_value() || !iv.expr.has_value())) {
+                        fail_incomplete(
+                            "ProofIncomplete",
+                            path,
+                            "Cannot prove SliceIndex bounds because symbolic slice length or index is unavailable");
+                    }
 
                     if (iv.expr.has_value()) {
                         const z3::expr idx_64 =
@@ -1644,7 +1814,13 @@ private:
                         return SymVal{};
                     }
                     SymVal out = eval_expr(
-                        *node.operand, env, pc, extra_pc, path + ".operand", check_safety);
+                        *node.operand,
+                        env,
+                        pc,
+                        extra_pc,
+                        path + ".operand",
+                        check_safety,
+                        havoc_mut_borrows);
                     if ((out.type.kind == TypeKind::Ref || out.type.kind == TypeKind::MutRef) &&
                         out.type.elem != nullptr) {
                         out.type = *out.type.elem;
@@ -1675,7 +1851,13 @@ private:
             z3::expr ens_extra = ctx_.bool_val(true);
             const std::string e_path = fn_path_ + ".ensures[" + std::to_string(k) + "]";
             const SymVal ev = eval_expr(
-                fn_.ensures_exprs[k], ens_env, ens_pc, ens_extra, e_path, /*check_safety=*/true);
+                fn_.ensures_exprs[k],
+                ens_env,
+                ens_pc,
+                ens_extra,
+                e_path,
+                /*check_safety=*/true,
+                /*havoc_mut_borrows=*/false);
             if (ev.expr.has_value()) {
                 prove_obligation(
                     ens_pc,
@@ -1687,59 +1869,14 @@ private:
                         "' is not satisfied at return statement",
                     "ensures[" + std::to_string(k) + "] holds",
                     return_path);
+            } else {
+                fail_incomplete(
+                    "ProofIncomplete",
+                    e_path,
+                    "Failed to construct symbolic postcondition formula for ensures[" +
+                        std::to_string(k) + "]");
             }
         }
-    }
-
-    void havoc_mut_borrows_in_expr(const Expr& expr,
-                                   SymEnv& env,
-                                   z3::expr& pc,
-                                   z3::expr& extra_pc) {
-        std::visit(
-            [&](const auto& node) {
-                using T = std::decay_t<decltype(node)>;
-                if constexpr (std::is_same_v<T, Expr::Call>) {
-                    for (const auto& arg : node.args) {
-                        havoc_mut_borrows_in_expr(arg, env, pc, extra_pc);
-                        if (const auto* bm = std::get_if<Expr::BorrowMut>(&arg.node)) {
-                            if (const SymVal* cur = env.lookup(bm->var_name)) {
-                                z3::expr assump = ctx_.bool_val(true);
-                                SymVal fresh = make_fresh_sym(
-                                    "mutcall_" + sanitize_ident(bm->var_name), cur->type, &assump);
-                                if (!assump.is_true()) {
-                                    pc = pc && assump;
-                                    extra_pc = extra_pc && assump;
-                                }
-                                env.assign(bm->var_name, std::move(fresh));
-                            }
-                        }
-                    }
-                } else if constexpr (std::is_same_v<T, Expr::Unary>) {
-                    if (node.operand) havoc_mut_borrows_in_expr(*node.operand, env, pc, extra_pc);
-                } else if constexpr (std::is_same_v<T, Expr::Binary>) {
-                    if (node.lhs) havoc_mut_borrows_in_expr(*node.lhs, env, pc, extra_pc);
-                    if (node.rhs) havoc_mut_borrows_in_expr(*node.rhs, env, pc, extra_pc);
-                } else if constexpr (std::is_same_v<T, Expr::StructInit>) {
-                    for (const auto& fv : node.field_values) {
-                        havoc_mut_borrows_in_expr(fv, env, pc, extra_pc);
-                    }
-                } else if constexpr (std::is_same_v<T, Expr::FieldGet>) {
-                    if (node.base) havoc_mut_borrows_in_expr(*node.base, env, pc, extra_pc);
-                } else if constexpr (std::is_same_v<T, Expr::EnumInit>) {
-                    if (node.payload) havoc_mut_borrows_in_expr(*node.payload, env, pc, extra_pc);
-                } else if constexpr (std::is_same_v<T, Expr::OkExpr> ||
-                                     std::is_same_v<T, Expr::ErrExpr>) {
-                    if (node.value) havoc_mut_borrows_in_expr(*node.value, env, pc, extra_pc);
-                } else if constexpr (std::is_same_v<T, Expr::SliceLen>) {
-                    if (node.slice) havoc_mut_borrows_in_expr(*node.slice, env, pc, extra_pc);
-                } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
-                    if (node.slice) havoc_mut_borrows_in_expr(*node.slice, env, pc, extra_pc);
-                    if (node.index) havoc_mut_borrows_in_expr(*node.index, env, pc, extra_pc);
-                } else if constexpr (std::is_same_v<T, Expr::Deref>) {
-                    if (node.operand) havoc_mut_borrows_in_expr(*node.operand, env, pc, extra_pc);
-                }
-            },
-            expr.node);
     }
 
     bool exec_block(const std::vector<Stmt>& stmts,
@@ -1769,7 +1906,6 @@ private:
                     if (node.init.has_value()) {
                         val = eval_expr(
                             *node.init, env, pc, extra_pc, stmt_path + ".init", /*check_safety=*/true);
-                        havoc_mut_borrows_in_expr(*node.init, env, pc, extra_pc);
                     } else {
                         z3::expr assump = ctx_.bool_val(true);
                         val = make_fresh_sym("uninit_" + sanitize_ident(node.name), node.type, &assump);
@@ -1783,13 +1919,11 @@ private:
                 } else if constexpr (std::is_same_v<T, Stmt::Assign>) {
                     SymVal val =
                         eval_expr(node.value, env, pc, extra_pc, stmt_path + ".value", /*check_safety=*/true);
-                    havoc_mut_borrows_in_expr(node.value, env, pc, extra_pc);
                     env.assign(node.name, std::move(val));
                     return false;
                 } else if constexpr (std::is_same_v<T, Stmt::FieldSet>) {
                     SymVal val =
                         eval_expr(node.value, env, pc, extra_pc, stmt_path + ".value", /*check_safety=*/true);
-                    havoc_mut_borrows_in_expr(node.value, env, pc, extra_pc);
                     if (SymVal* target = env.lookup_mut(node.var_name)) {
                         target->fields.insert_or_assign(node.field_name, std::move(val));
                     }
@@ -1797,7 +1931,6 @@ private:
                 } else if constexpr (std::is_same_v<T, Stmt::DerefAssign>) {
                     SymVal val =
                         eval_expr(node.value, env, pc, extra_pc, stmt_path + ".value", /*check_safety=*/true);
-                    havoc_mut_borrows_in_expr(node.value, env, pc, extra_pc);
                     if (SymVal* target = env.lookup_mut(node.var_name)) {
                         const TelosType keep_type = target->type;
                         *target = std::move(val);
@@ -1807,22 +1940,23 @@ private:
                 } else if constexpr (std::is_same_v<T, Stmt::ExprStmt>) {
                     (void)eval_expr(
                         node.expr, env, pc, extra_pc, stmt_path + ".expr", /*check_safety=*/true);
-                    havoc_mut_borrows_in_expr(node.expr, env, pc, extra_pc);
                     return false;
                 } else if constexpr (std::is_same_v<T, Stmt::Return>) {
                     std::optional<SymVal> ret_val;
                     if (node.value.has_value()) {
                         ret_val = eval_expr(
                             *node.value, env, pc, extra_pc, stmt_path + ".value", /*check_safety=*/true);
-                        havoc_mut_borrows_in_expr(*node.value, env, pc, extra_pc);
                     }
                     verify_postconditions(ret_val, pc, stmt_path);
                     return true;
                 } else if constexpr (std::is_same_v<T, Stmt::If>) {
                     const SymVal cond_v =
                         eval_expr(node.cond, env, pc, extra_pc, stmt_path + ".cond", /*check_safety=*/true);
-                    havoc_mut_borrows_in_expr(node.cond, env, pc, extra_pc);
                     if (!cond_v.expr.has_value()) {
+                        fail_incomplete(
+                            "ProofIncomplete",
+                            stmt_path + ".cond",
+                            "Failed to construct symbolic boolean condition for 'if' statement");
                         return false;
                     }
                     const z3::expr c = *cond_v.expr;
@@ -1883,7 +2017,13 @@ private:
                 } else if constexpr (std::is_same_v<T, Stmt::Match>) {
                     const SymVal scrut = eval_expr(
                         node.scrutinee, env, pc, extra_pc, stmt_path + ".scrutinee", /*check_safety=*/true);
-                    havoc_mut_borrows_in_expr(node.scrutinee, env, pc, extra_pc);
+                    if (!scrut.tag.has_value()) {
+                        fail_incomplete(
+                            "ProofIncomplete",
+                            stmt_path + ".scrutinee",
+                            "Failed to construct symbolic discriminant tag for 'match' scrutinee");
+                        return false;
+                    }
 
                     const TelosType* scrut_ty = &scrut.type;
                     while ((scrut_ty->kind == TypeKind::Own || scrut_ty->kind == TypeKind::Ref ||
@@ -1925,10 +2065,7 @@ private:
                             }
                         }
 
-                        const z3::expr arm_cond =
-                            scrut.tag.has_value()
-                                ? (*scrut.tag == ctx_.bv_val(v_idx, 32))
-                                : ctx_.bool_val(true);
+                        const z3::expr arm_cond = (*scrut.tag == ctx_.bv_val(v_idx, 32));
 
                         SymEnv arm_env = env;
                         arm_env.push_scope();
@@ -2055,6 +2192,7 @@ private:
         const std::unordered_set<std::string> outer_names = env.all_names();
         std::vector<std::unordered_set<std::string>> local_scopes;
         std::set<std::string> modified_vars;
+        collect_mut_borrowed_outer_vars_expr(w.cond, outer_names, local_scopes, modified_vars);
         collect_modified_outer_vars_block(w.body, outer_names, local_scopes, modified_vars);
 
         if (missing_spec) {
@@ -2083,7 +2221,13 @@ private:
             for (size_t k = 0; k < w.invariants.size(); ++k) {
                 const std::string inv_path = stmt_path + ".invariants[" + std::to_string(k) + "]";
                 const SymVal iv = eval_expr(
-                    w.invariants[k], env, base_pc, base_extra, inv_path, /*check_safety=*/true);
+                    w.invariants[k],
+                    env,
+                    base_pc,
+                    base_extra,
+                    inv_path,
+                    /*check_safety=*/true,
+                    /*havoc_mut_borrows=*/false);
                 if (iv.expr.has_value()) {
                     if (prove_obligation(
                             base_pc,
@@ -2096,6 +2240,12 @@ private:
                             inv_path)) {
                         base_pc = base_pc && *iv.expr;
                     }
+                } else {
+                    fail_incomplete(
+                        "ProofIncomplete",
+                        inv_path,
+                        "Failed to construct symbolic formula for loop invariant[" +
+                            std::to_string(k) + "] on entry");
                 }
             }
         }
@@ -2117,25 +2267,56 @@ private:
             for (size_t k = 0; k < w.invariants.size(); ++k) {
                 const std::string inv_path = stmt_path + ".invariants[" + std::to_string(k) + "]";
                 const SymVal iv = eval_expr(
-                    w.invariants[k], loop_env, loop_pc, loop_extra, inv_path, /*check_safety=*/false);
+                    w.invariants[k],
+                    loop_env,
+                    loop_pc,
+                    loop_extra,
+                    inv_path,
+                    /*check_safety=*/false,
+                    /*havoc_mut_borrows=*/false);
                 if (iv.expr.has_value()) {
                     loop_pc = loop_pc && *iv.expr;
+                } else {
+                    fail_incomplete(
+                        "ProofIncomplete",
+                        inv_path,
+                        "Failed to construct symbolic formula for loop invariant[" +
+                            std::to_string(k) + "] at loop header");
                 }
             }
 
-            // Evaluate loop condition under invariant assumptions (checking safety VCs!)
+            // Evaluate loop condition under invariant assumptions (checking safety VCs and
+            // applying any BorrowMut havoc in w.cond!)
             const SymVal cond_loop = eval_expr(
-                w.cond, loop_env, loop_pc, loop_extra, stmt_path + ".cond", /*check_safety=*/true);
+                w.cond,
+                loop_env,
+                loop_pc,
+                loop_extra,
+                stmt_path + ".cond",
+                /*check_safety=*/true,
+                /*havoc_mut_borrows=*/true);
 
             z3::expr loop_body_pc =
                 cond_loop.expr.has_value() ? (loop_pc && *cond_loop.expr) : loop_pc;
+            if (!cond_loop.expr.has_value()) {
+                fail_incomplete(
+                    "ProofIncomplete",
+                    stmt_path + ".cond",
+                    "Failed to construct symbolic boolean formula for while condition");
+            }
             z3::expr loop_body_extra = ctx_.bool_val(true);
             const std::map<std::string, SymVal> loop_head_tracked = loop_env.snapshot_visible();
 
             // Evaluate decreases variant before body & prove d_before >= 0
             const std::string dec_path = stmt_path + ".decreases";
             const SymVal d_before = eval_expr(
-                *w.decreases, loop_env, loop_body_pc, loop_body_extra, dec_path, /*check_safety=*/true);
+                *w.decreases,
+                loop_env,
+                loop_body_pc,
+                loop_body_extra,
+                dec_path,
+                /*check_safety=*/true,
+                /*havoc_mut_borrows=*/false);
             if (d_before.expr.has_value()) {
                 const unsigned width = (d_before.type.kind == TypeKind::I64) ? 64u : 32u;
                 const z3::expr zero = ctx_.bv_val(0, width);
@@ -2148,6 +2329,11 @@ private:
                     "Loop decreases expression may be negative when entering loop body",
                     "decreases >= 0",
                     dec_path);
+            } else {
+                fail_incomplete(
+                    "ProofIncomplete",
+                    dec_path,
+                    "Failed to construct symbolic decreases expression before loop body");
             }
 
             // Execute loop body in a fresh inner lexical scope
@@ -2170,7 +2356,8 @@ private:
                         after_pc,
                         after_extra,
                         inv_path,
-                        /*check_safety=*/true);
+                        /*check_safety=*/true,
+                        /*havoc_mut_borrows=*/false);
                     if (iv_after.expr.has_value()) {
                         if (prove_obligation(
                                 after_pc,
@@ -2184,11 +2371,23 @@ private:
                                 inv_path)) {
                             after_pc = after_pc && *iv_after.expr;
                         }
+                    } else {
+                        fail_incomplete(
+                            "ProofIncomplete",
+                            inv_path,
+                            "Failed to construct symbolic formula for loop invariant[" +
+                                std::to_string(k) + "] after iteration");
                     }
                 }
 
                 const SymVal d_after = eval_expr(
-                    *w.decreases, loop_env, after_pc, after_extra, dec_path, /*check_safety=*/true);
+                    *w.decreases,
+                    loop_env,
+                    after_pc,
+                    after_extra,
+                    dec_path,
+                    /*check_safety=*/true,
+                    /*havoc_mut_borrows=*/false);
                 if (d_before.expr.has_value() && d_after.expr.has_value()) {
                     prove_obligation(
                         after_pc,
@@ -2199,6 +2398,11 @@ private:
                         "Loop decreases expression does not strictly decrease across iteration",
                         "decreases' < decreases",
                         dec_path);
+                } else if (!d_after.expr.has_value()) {
+                    fail_incomplete(
+                        "ProofIncomplete",
+                        dec_path,
+                        "Failed to construct symbolic decreases expression after loop body");
                 }
             }
         }
@@ -2221,15 +2425,27 @@ private:
         }
         for (size_t k = 0; k < w.invariants.size(); ++k) {
             const std::string inv_path = stmt_path + ".invariants[" + std::to_string(k) + "]";
-            const SymVal iv =
-                eval_expr(w.invariants[k], env, pc, extra_pc, inv_path, /*check_safety=*/false);
+            const SymVal iv = eval_expr(
+                w.invariants[k],
+                env,
+                pc,
+                extra_pc,
+                inv_path,
+                /*check_safety=*/false,
+                /*havoc_mut_borrows=*/false);
             if (iv.expr.has_value()) {
                 pc = pc && *iv.expr;
                 extra_pc = extra_pc && *iv.expr;
             }
         }
-        const SymVal cond_exit =
-            eval_expr(w.cond, env, pc, extra_pc, stmt_path + ".cond", /*check_safety=*/false);
+        const SymVal cond_exit = eval_expr(
+            w.cond,
+            env,
+            pc,
+            extra_pc,
+            stmt_path + ".cond",
+            /*check_safety=*/false,
+            /*havoc_mut_borrows=*/true);
         if (cond_exit.expr.has_value()) {
             pc = pc && !(*cond_exit.expr);
             extra_pc = extra_pc && !(*cond_exit.expr);
