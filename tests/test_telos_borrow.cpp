@@ -1888,6 +1888,102 @@ void test_v4_soundness_review_regressions() {
         CHECK(has_diag_code(bc.diagnostics, "SpawnedBorrowConflict"));
         CHECK(has_diag_code(bc.diagnostics, "UseAfterMove"));
     }
+
+    // 7. Indirect Slice<T> callee-smuggling escape channels:
+    //    (a) return smuggling: fn leak(s: slice<i32>) -> slice<i32>
+    //    (b) global-mutex smuggling: global mutex<result<slice<i32>, i32>>
+    //    (c) out-param smuggling: fn stash(s: slice<i32>, out: mut_ref<result<slice<i32>, i32>>)
+    {
+        // 7a. Return smuggling (direct slice & struct-wrapped slice)
+        {
+            TelosModule mod;
+            mod.ir_version = 4;
+            mod.module_name = "slice_return_smuggle";
+            mod.structs.push_back(StructDecl{
+                "Holder", {FieldDecl{"s", TelosType::make_slice(TelosType{TypeKind::I32})}}});
+
+            FuncDecl leak1;
+            leak1.id = "fn:leak1";
+            leak1.name = "leak1";
+            leak1.params = {ParamDecl{"s", TelosType::make_slice(TelosType{TypeKind::I32})}};
+            leak1.ret_type = TelosType::make_slice(TelosType{TypeKind::I32});
+            leak1.body.push_back(Stmt::Return{Expr::make_var("s")});
+            mod.functions.push_back(std::move(leak1));
+
+            FuncDecl leak2;
+            leak2.id = "fn:leak2";
+            leak2.name = "leak2";
+            leak2.params = {ParamDecl{"h", TelosType::make_struct("Holder")}};
+            leak2.ret_type = TelosType::make_struct("Holder");
+            leak2.body.push_back(Stmt::Return{Expr::make_var("h")});
+            mod.functions.push_back(std::move(leak2));
+
+            const auto tc = TelosTypeChecker{}.check(mod);
+            CHECK(!tc.ok);
+            CHECK(has_diag_code(tc.diagnostics, "EscapingBorrow"));
+            const auto bc = TelosBorrowChecker{}.check(mod);
+            CHECK(!bc.ok);
+            CHECK(has_diag_code(bc.diagnostics, "EscapingBorrow"));
+        }
+
+        // 7b. Global-mutex smuggling: global mutex<result<slice<i32>, i32>>
+        {
+            TelosModule mod;
+            mod.ir_version = 4;
+            mod.module_name = "slice_global_mutex_smuggle";
+            const TelosType res_slice =
+                TelosType::make_result(TelosType::make_slice(TelosType{TypeKind::I32}),
+                                       TelosType{TypeKind::I32});
+            mod.globals.push_back(GlobalDecl{
+                "global:smuggle", "g_slice", TelosType::make_mutex(res_slice),
+                Expr::make_err(TelosType::make_slice(TelosType{TypeKind::I32}),
+                               TelosType{TypeKind::I32}, Expr::make_i32(0))});
+            FuncDecl fn;
+            fn.id = "fn:noop";
+            fn.name = "noop";
+            fn.ret_type = TelosType{TypeKind::Void};
+            fn.body.push_back(Stmt::Return{std::nullopt});
+            mod.functions.push_back(std::move(fn));
+
+            const auto tc = TelosTypeChecker{}.check(mod);
+            CHECK(!tc.ok);
+            CHECK(has_diag_code(tc.diagnostics, "EscapingBorrow"));
+            const auto bc = TelosBorrowChecker{}.check(mod);
+            CHECK(!bc.ok);
+            CHECK(has_diag_code(bc.diagnostics, "EscapingBorrow"));
+        }
+
+        // 7c. Out-param smuggling: mut_ref<result<slice<i32>, i32>>
+        {
+            TelosModule mod;
+            mod.ir_version = 4;
+            mod.module_name = "slice_out_param_smuggle";
+            const TelosType res_slice =
+                TelosType::make_result(TelosType::make_slice(TelosType{TypeKind::I32}),
+                                       TelosType{TypeKind::I32});
+            FuncDecl stash;
+            stash.id = "fn:stash";
+            stash.name = "stash";
+            stash.params = {
+                ParamDecl{"s", TelosType::make_slice(TelosType{TypeKind::I32})},
+                ParamDecl{"out", TelosType::make_mut_ref(res_slice)},
+            };
+            stash.ret_type = TelosType{TypeKind::Void};
+            stash.effects = EffectBits::WriteMem;
+            stash.body.push_back(Stmt::make_deref_assign(
+                "out", Expr::make_ok(TelosType::make_slice(TelosType{TypeKind::I32}),
+                                     TelosType{TypeKind::I32}, Expr::make_var("s"))));
+            stash.body.push_back(Stmt::Return{std::nullopt});
+            mod.functions.push_back(std::move(stash));
+
+            const auto tc = TelosTypeChecker{}.check(mod);
+            CHECK(!tc.ok);
+            CHECK(has_diag_code(tc.diagnostics, "EscapingBorrow"));
+            const auto bc = TelosBorrowChecker{}.check(mod);
+            CHECK(!bc.ok);
+            CHECK(has_diag_code(bc.diagnostics, "EscapingBorrow"));
+        }
+    }
 }
 
 }  // namespace

@@ -1441,7 +1441,7 @@ bool decode_expr_json(const Json& j,
                 "UnknownUnaryOp",
                 path + ".op",
                 "Unknown unary operator '" + op_str + "'",
-                "neg | not",
+                "neg | not | bit_not",
                 op_str,
                 kUnaryOpVocab));
             return false;
@@ -4658,7 +4658,7 @@ bool decode_expr_l3(Lite3DecodeCtx& ctx,
         if (!op.has_value()) {
             diags.push_back(make_diag(
                 ErrorCode::UnknownOp, "UnknownUnaryOp", path + ".op",
-                "Unknown unary operator '" + op_str + "'", "neg | not", op_str, kUnaryOpVocab));
+                "Unknown unary operator '" + op_str + "'", "neg | not | bit_not", op_str, kUnaryOpVocab));
             return false;
         }
         const auto op_ofs = view.try_get_obj(obj_ofs, kL3Operand);

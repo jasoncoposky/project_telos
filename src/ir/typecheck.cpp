@@ -323,6 +323,80 @@ private:
         return t.kind != TypeKind::Void && is_type_well_formed(t, false);
     }
 
+    bool contains_slice_type_impl(const TelosType& t,
+                                  std::unordered_set<std::string>& visited,
+                                  uint32_t depth) const {
+        if (depth > kMaxTypeDepth) {
+            return false;
+        }
+        switch (t.kind) {
+            case TypeKind::Slice:
+                return true;
+            case TypeKind::Void:
+            case TypeKind::Bool:
+            case TypeKind::I32:
+            case TypeKind::I64:
+            case TypeKind::U8:
+            case TypeKind::U32:
+            case TypeKind::U64:
+            case TypeKind::F32:
+            case TypeKind::F64:
+            case TypeKind::StrZ:
+            case TypeKind::Handle:
+            case TypeKind::Atomic:
+                return false;
+            case TypeKind::Own:
+            case TypeKind::Ref:
+            case TypeKind::MutRef:
+            case TypeKind::MutSlice:
+            case TypeKind::Box:
+            case TypeKind::Buf:
+            case TypeKind::Mutex:
+            case TypeKind::ThreadHandle:
+                return t.elem && contains_slice_type_impl(*t.elem, visited, depth + 1);
+            case TypeKind::Result:
+                return (t.elem && contains_slice_type_impl(*t.elem, visited, depth + 1)) ||
+                       (t.err_type && contains_slice_type_impl(*t.err_type, visited, depth + 1));
+            case TypeKind::Struct: {
+                if (!visited.insert("struct:" + t.name).second) {
+                    return false;
+                }
+                const auto it = structs_.find(t.name);
+                if (it == structs_.end()) {
+                    return false;
+                }
+                for (const auto& f : it->second->fields) {
+                    if (contains_slice_type_impl(f.type, visited, depth + 1)) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            case TypeKind::Enum: {
+                if (!visited.insert("enum:" + t.name).second) {
+                    return false;
+                }
+                const auto it = enums_.find(t.name);
+                if (it == enums_.end()) {
+                    return false;
+                }
+                for (const auto& v : it->second->variants) {
+                    if (v.payload.has_value() &&
+                        contains_slice_type_impl(*v.payload, visited, depth + 1)) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
+        return false;
+    }
+
+    bool contains_slice_type(const TelosType& t) const {
+        std::unordered_set<std::string> visited;
+        return contains_slice_type_impl(t, visited, 0);
+    }
+
     bool validate_type(const TelosType& t,
                        const std::string& path,
                        bool allow_void,
@@ -422,9 +496,6 @@ private:
                 return ok;
             }
             case TypeKind::Slice:
-            case TypeKind::Box:
-            case TypeKind::Buf:
-            case TypeKind::Mutex:
             case TypeKind::Own:
                 if (!t.elem) {
                     diags_.push_back(make_diag(
@@ -432,6 +503,27 @@ private:
                         "Compound type '" + std::string(primitive_type_to_string(t.kind)) +
                             "' missing inner type",
                         "non-void TelosType", "null"));
+                    return false;
+                }
+                return validate_type(*t.elem, path + ".elem", false, true, depth + 1, "BorrowInAggregate", true);
+            case TypeKind::Box:
+            case TypeKind::Buf:
+            case TypeKind::Mutex:
+                if (!t.elem) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::DomainValidationFailed, "InvalidType", path + ".elem",
+                        "Compound type '" + std::string(primitive_type_to_string(t.kind)) +
+                            "' missing inner type",
+                        "non-void TelosType", "null"));
+                    return false;
+                }
+                if (contains_slice_type(*t.elem)) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::DomainValidationFailed, "EscapingBorrow", path + ".elem",
+                        "Container type '" + std::string(primitive_type_to_string(t.kind)) +
+                            "' cannot store borrowed slice type '" + type_to_string(*t.elem) + "'",
+                        "owned or copy element type without slice",
+                        type_to_string(*t.elem)));
                     return false;
                 }
                 return validate_type(*t.elem, path + ".elem", false, true, depth + 1, "BorrowInAggregate", true);
@@ -469,6 +561,15 @@ private:
                         "MutSlice type missing element type", "non-void TelosType", "null"));
                     return false;
                 }
+                if (contains_slice_type(*t.elem)) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::DomainValidationFailed, "EscapingBorrow", path + ".elem",
+                        "mut_slice cannot hold borrowed slice type '" + type_to_string(*t.elem) +
+                            "' (prevents out-param slice smuggling)",
+                        "owned or copy element type without slice",
+                        type_to_string(*t.elem)));
+                    return false;
+                }
                 return validate_type(*t.elem, path + ".elem", false, true, depth + 1, "BorrowInAggregate", true);
             case TypeKind::Ref:
             case TypeKind::MutRef:
@@ -487,6 +588,15 @@ private:
                     diags_.push_back(make_diag(
                         ErrorCode::DomainValidationFailed, "InvalidType", path + ".elem",
                         "Borrow type missing target type", "non-void TelosType", "null"));
+                    return false;
+                }
+                if (t.kind == TypeKind::MutRef && contains_slice_type(*t.elem)) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::DomainValidationFailed, "EscapingBorrow", path + ".elem",
+                        "mut_ref cannot target type '" + type_to_string(*t.elem) +
+                            "' containing borrowed slice (prevents out-param slice smuggling)",
+                        "owned or copy target type without slice",
+                        type_to_string(*t.elem)));
                     return false;
                 }
                 return validate_type(*t.elem, path + ".elem", false, true, depth + 1, "NestedBorrow", true);
@@ -971,14 +1081,14 @@ private:
             }
 
             validate_params(ext.params, path);
-            if (is_borrow_kind(ext.ret_type.kind)) {
+            if (is_borrow_kind(ext.ret_type.kind) || contains_slice_type(ext.ret_type)) {
                 diags_.push_back(make_diag(
                     ErrorCode::DomainValidationFailed,
                     "EscapingBorrow",
                     path + ".ret_type",
-                    "Extern function '" + ext.c_name + "' cannot return borrowed type '" +
+                    "Extern function '" + ext.c_name + "' cannot return borrowed/slice type '" +
                         type_to_string(ext.ret_type) + "'",
-                    "owned or copy return type",
+                    "owned or copy return type without slice",
                     type_to_string(ext.ret_type)));
             } else {
                 (void)validate_type(ext.ret_type, path + ".ret_type", /*allow_void=*/true,
@@ -1057,14 +1167,14 @@ private:
             }
 
             validate_params(fn.params, path);
-            if (is_borrow_kind(fn.ret_type.kind)) {
+            if (is_borrow_kind(fn.ret_type.kind) || contains_slice_type(fn.ret_type)) {
                 diags_.push_back(make_diag(
                     ErrorCode::DomainValidationFailed,
                     "EscapingBorrow",
                     path + ".ret_type",
-                    "Function '" + fn.name + "' cannot return borrowed type '" +
+                    "Function '" + fn.name + "' cannot return borrowed/slice type '" +
                         type_to_string(fn.ret_type) + "'",
-                    "owned or copy return type",
+                    "owned or copy return type without slice",
                     type_to_string(fn.ret_type)));
             } else {
                 (void)validate_type(fn.ret_type, path + ".ret_type", /*allow_void=*/true,
@@ -1476,10 +1586,22 @@ private:
             [&](const auto& node) {
                 using T = std::decay_t<decltype(node)>;
                 if constexpr (std::is_same_v<T, Stmt::Let>) {
-                    const bool valid_var_type =
+                    bool valid_var_type =
                         validate_type(node.type, path + ".type", /*allow_void=*/false,
                                       /*forbid_borrow=*/true, 0, "EscapingBorrow",
                                       /*forbid_thread_handle=*/false);
+                    if (valid_var_type && contains_slice_type(node.type)) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed,
+                            "EscapingBorrow",
+                            path + ".type",
+                            "Local variable '" + node.name +
+                                "' cannot store borrowed slice type '" +
+                                type_to_string(node.type) + "'",
+                            "owned or copy local variable type without slice",
+                            type_to_string(node.type)));
+                        valid_var_type = false;
+                    }
 
                     // Type-check init BEFORE binding `name` so `let x = x` cannot self-resolve.
                     if (node.init.has_value()) {
@@ -1539,13 +1661,13 @@ private:
                             "declared variable",
                             node.name,
                             rank_visible_var_candidates(node.name)));
-                    } else if (is_borrow_kind(var_ty->kind)) {
+                    } else if (is_borrow_kind(var_ty->kind) || contains_slice_type(*var_ty)) {
                         diags_.push_back(make_diag(
                             ErrorCode::DomainValidationFailed,
                             "EscapingBorrow",
                             path + ".name",
-                            "Cannot rebind scoped borrow parameter '" + node.name +
-                                "' via assignment; mutate through mut_ref/mut_slice via field_set, deref_assign, or slice_set",
+                            "Cannot rebind scoped borrow/slice variable '" + node.name +
+                                "' via assignment",
                             "non-borrow assignable variable",
                             std::string(type_to_string(*var_ty))));
                     } else if (is_global_binding(node.name)) {
@@ -2897,9 +3019,18 @@ private:
                             "box_new requires effect 'alloc'",
                             "alloc", format_effects(allowed_effects)));
                     }
-                    const bool elem_ok = validate_type(
+                    bool elem_ok = validate_type(
                         node.elem_type, path + ".elem_type", /*allow_void=*/false,
                         /*forbid_borrow=*/true, /*depth=*/2, "BorrowInAggregate", true);
+                    if (elem_ok && contains_slice_type(node.elem_type)) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "EscapingBorrow", path + ".elem_type",
+                            "box_new cannot store borrowed slice type '" +
+                                type_to_string(node.elem_type) + "'",
+                            "owned or copy element type without slice",
+                            type_to_string(node.elem_type)));
+                        elem_ok = false;
+                    }
                     if (!node.value) {
                         diags_.push_back(make_diag(
                             ErrorCode::DomainValidationFailed, "NullOperand", path + ".value",
@@ -2923,9 +3054,18 @@ private:
                             "buf_alloc requires effect 'alloc'",
                             "alloc", format_effects(allowed_effects)));
                     }
-                    const bool elem_ok = validate_type(
+                    bool elem_ok = validate_type(
                         node.elem_type, path + ".elem_type", /*allow_void=*/false,
                         /*forbid_borrow=*/true, /*depth=*/2, "BorrowInAggregate", true);
+                    if (elem_ok && contains_slice_type(node.elem_type)) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "EscapingBorrow", path + ".elem_type",
+                            "buf_alloc cannot store borrowed slice type '" +
+                                type_to_string(node.elem_type) + "'",
+                            "owned or copy element type without slice",
+                            type_to_string(node.elem_type)));
+                        elem_ok = false;
+                    }
                     if (!node.len) {
                         diags_.push_back(make_diag(
                             ErrorCode::DomainValidationFailed, "NullOperand", path + ".len",
@@ -3019,9 +3159,18 @@ private:
                     }
                     return TelosType::make_mut_slice(*unwrapped->elem);
                 } else if constexpr (std::is_same_v<T, Expr::MutexNew>) {
-                    const bool elem_ok = validate_type(
+                    bool elem_ok = validate_type(
                         node.elem_type, path + ".elem_type", /*allow_void=*/false,
                         /*forbid_borrow=*/true, /*depth=*/1, "BorrowInAggregate", true);
+                    if (elem_ok && contains_slice_type(node.elem_type)) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "EscapingBorrow", path + ".elem_type",
+                            "mutex_new cannot store borrowed slice type '" +
+                                type_to_string(node.elem_type) + "'",
+                            "owned or copy element type without slice",
+                            type_to_string(node.elem_type)));
+                        elem_ok = false;
+                    }
                     if (!node.init) {
                         diags_.push_back(make_diag(
                             ErrorCode::DomainValidationFailed, "NullOperand", path + ".init",

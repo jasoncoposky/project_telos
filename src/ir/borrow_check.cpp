@@ -201,16 +201,39 @@ public:
     }
 
     BorrowCheckResult run() {
+        for (size_t i = 0; i < mod_.globals.size(); ++i) {
+            const auto& g = mod_.globals[i];
+            if (contains_slice_type(g.type)) {
+                diags_.push_back(make_diag(
+                    "EscapingBorrow",
+                    "$.globals[" + std::to_string(i) + "].type",
+                    "Global '" + g.name + "' cannot contain borrowed slice type '" +
+                        type_to_string(g.type) + "'",
+                    "owned or copy global type without slice",
+                    type_to_string(g.type)));
+            }
+        }
         for (size_t i = 0; i < mod_.externs.size(); ++i) {
             const auto& ext = mod_.externs[i];
-            if (is_borrow_kind(ext.ret_type.kind)) {
+            if (is_borrow_kind(ext.ret_type.kind) || contains_slice_type(ext.ret_type)) {
                 diags_.push_back(make_diag(
                     "EscapingBorrow",
                     "$.externs[" + std::to_string(i) + "].ret_type",
-                    "Extern function '" + ext.c_name + "' cannot return borrowed type '" +
+                    "Extern function '" + ext.c_name + "' cannot return borrowed/slice type '" +
                         type_to_string(ext.ret_type) + "'",
-                    "owned or copy return type",
+                    "owned or copy return type without slice",
                     type_to_string(ext.ret_type)));
+            }
+            for (size_t k = 0; k < ext.params.size(); ++k) {
+                if (has_forbidden_slice_container(ext.params[k].type)) {
+                    diags_.push_back(make_diag(
+                        "EscapingBorrow",
+                        "$.externs[" + std::to_string(i) + "].params[" + std::to_string(k) + "].type",
+                        "Extern parameter '" + ext.params[k].name +
+                            "' cannot wrap borrowed slice inside box/buf/mutex/mut_ref/mut_slice",
+                        "type without slice inside mutable/heap/mutex container",
+                        type_to_string(ext.params[k].type)));
+                }
             }
         }
         for (size_t i = 0; i < mod_.functions.size(); ++i) {
@@ -223,6 +246,143 @@ public:
     }
 
 private:
+    bool contains_slice_type_impl(const TelosType& t,
+                                  std::unordered_set<std::string>& visited,
+                                  uint32_t depth) const {
+        if (depth > kMaxTypeDepth) {
+            return false;
+        }
+        switch (t.kind) {
+            case TypeKind::Slice:
+                return true;
+            case TypeKind::Void:
+            case TypeKind::Bool:
+            case TypeKind::I32:
+            case TypeKind::I64:
+            case TypeKind::U8:
+            case TypeKind::U32:
+            case TypeKind::U64:
+            case TypeKind::F32:
+            case TypeKind::F64:
+            case TypeKind::StrZ:
+            case TypeKind::Handle:
+            case TypeKind::Atomic:
+                return false;
+            case TypeKind::Own:
+            case TypeKind::Ref:
+            case TypeKind::MutRef:
+            case TypeKind::MutSlice:
+            case TypeKind::Box:
+            case TypeKind::Buf:
+            case TypeKind::Mutex:
+            case TypeKind::ThreadHandle:
+                return t.elem && contains_slice_type_impl(*t.elem, visited, depth + 1);
+            case TypeKind::Result:
+                return (t.elem && contains_slice_type_impl(*t.elem, visited, depth + 1)) ||
+                       (t.err_type && contains_slice_type_impl(*t.err_type, visited, depth + 1));
+            case TypeKind::Struct: {
+                if (!visited.insert("struct:" + t.name).second) {
+                    return false;
+                }
+                const auto it = structs_.find(t.name);
+                if (it == structs_.end()) {
+                    return false;
+                }
+                for (const auto& f : it->second->fields) {
+                    if (contains_slice_type_impl(f.type, visited, depth + 1)) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            case TypeKind::Enum: {
+                if (!visited.insert("enum:" + t.name).second) {
+                    return false;
+                }
+                const auto it = enums_.find(t.name);
+                if (it == enums_.end()) {
+                    return false;
+                }
+                for (const auto& v : it->second->variants) {
+                    if (v.payload.has_value() &&
+                        contains_slice_type_impl(*v.payload, visited, depth + 1)) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
+        return false;
+    }
+
+    bool contains_slice_type(const TelosType& t) const {
+        std::unordered_set<std::string> visited;
+        return contains_slice_type_impl(t, visited, 0);
+    }
+
+    bool has_forbidden_slice_container_impl(const TelosType& t,
+                                            std::unordered_set<std::string>& visited,
+                                            uint32_t depth) const {
+        if (depth > kMaxTypeDepth) {
+            return false;
+        }
+        switch (t.kind) {
+            case TypeKind::Box:
+            case TypeKind::Buf:
+            case TypeKind::Mutex:
+            case TypeKind::MutRef:
+            case TypeKind::MutSlice:
+                return t.elem && (contains_slice_type(*t.elem) ||
+                                  has_forbidden_slice_container_impl(*t.elem, visited, depth + 1));
+            case TypeKind::Own:
+            case TypeKind::Ref:
+            case TypeKind::Slice:
+            case TypeKind::ThreadHandle:
+                return t.elem && has_forbidden_slice_container_impl(*t.elem, visited, depth + 1);
+            case TypeKind::Result:
+                return (t.elem && has_forbidden_slice_container_impl(*t.elem, visited, depth + 1)) ||
+                       (t.err_type && has_forbidden_slice_container_impl(*t.err_type, visited, depth + 1));
+            case TypeKind::Struct: {
+                if (!visited.insert("struct:" + t.name).second) {
+                    return false;
+                }
+                const auto it = structs_.find(t.name);
+                if (it == structs_.end()) {
+                    return false;
+                }
+                for (const auto& f : it->second->fields) {
+                    if (has_forbidden_slice_container_impl(f.type, visited, depth + 1)) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            case TypeKind::Enum: {
+                if (!visited.insert("enum:" + t.name).second) {
+                    return false;
+                }
+                const auto it = enums_.find(t.name);
+                if (it == enums_.end()) {
+                    return false;
+                }
+                for (const auto& v : it->second->variants) {
+                    if (v.payload.has_value() &&
+                        has_forbidden_slice_container_impl(*v.payload, visited, depth + 1)) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            default:
+                return false;
+        }
+    }
+
+    bool has_forbidden_slice_container(const TelosType& t) const {
+        std::unordered_set<std::string> visited;
+        return has_forbidden_slice_container_impl(t, visited, 0);
+    }
+
     bool is_copy(const TelosType& t) const {
         std::unordered_set<std::string> visited;
         return is_copy_type_impl(t, structs_, enums_, visited, 0);
@@ -774,14 +934,25 @@ private:
     }
 
     void check_function(const FuncDecl& fn, const std::string& fn_path) {
-        if (is_borrow_kind(fn.ret_type.kind)) {
+        if (is_borrow_kind(fn.ret_type.kind) || contains_slice_type(fn.ret_type)) {
             diags_.push_back(make_diag(
                 "EscapingBorrow",
                 fn_path + ".ret_type",
-                "Function '" + fn.name + "' cannot return borrowed type '" +
+                "Function '" + fn.name + "' cannot return borrowed/slice type '" +
                     type_to_string(fn.ret_type) + "'",
-                "owned or copy return type",
+                "owned or copy return type without slice",
                 type_to_string(fn.ret_type)));
+        }
+        for (size_t k = 0; k < fn.params.size(); ++k) {
+            if (has_forbidden_slice_container(fn.params[k].type)) {
+                diags_.push_back(make_diag(
+                    "EscapingBorrow",
+                    fn_path + ".params[" + std::to_string(k) + "].type",
+                    "Function parameter '" + fn.params[k].name +
+                        "' cannot wrap borrowed slice inside box/buf/mutex/mut_ref/mut_slice",
+                    "type without slice inside mutable/heap/mutex container",
+                    type_to_string(fn.params[k].type)));
+            }
         }
 
         ScopeStack scopes;
@@ -844,14 +1015,15 @@ private:
             [&](const auto& node) -> bool {
                 using T = std::decay_t<decltype(node)>;
                 if constexpr (std::is_same_v<T, Stmt::Let>) {
-                    if (is_borrow_kind(node.type.kind)) {
+                    if (is_borrow_kind(node.type.kind) || contains_slice_type(node.type) ||
+                        has_forbidden_slice_container(node.type)) {
                         diags_.push_back(make_diag(
                             "EscapingBorrow",
                             path + ".type",
-                            "Local variable '" + node.name + "' cannot store borrowed type '" +
+                            "Local variable '" + node.name + "' cannot store borrowed/slice type '" +
                                 type_to_string(node.type) +
-                                "' (borrows are second-class: parameters and call arguments only)",
-                            "owned or copy local variable type",
+                                "' (borrows and slices are second-class)",
+                            "owned or copy local variable type without slice",
                             type_to_string(node.type)));
                     }
                     ExprCheckInfo init_info;
@@ -889,12 +1061,12 @@ private:
                     if (auto found = lookup_var_scoped(scopes, node.name)) {
                         const size_t sidx = found->first;
                         VarSlot* slot = found->second;
-                        if (is_borrow_kind(slot->type.kind)) {
+                        if (is_borrow_kind(slot->type.kind) || contains_slice_type(slot->type)) {
                             diags_.push_back(make_diag(
                                 "EscapingBorrow",
                                 path + ".name",
-                                "Cannot rebind scoped borrow parameter '" + node.name +
-                                    "' via assignment; mutate through mut_ref/mut_slice via field_set, deref_assign, or slice_set",
+                                "Cannot rebind scoped borrow/slice variable '" + node.name +
+                                    "' via assignment",
                                 "non-borrow assignable variable",
                                 type_to_string(slot->type)));
                         } else if (slot->is_global) {
@@ -1674,6 +1846,15 @@ private:
                     }
                     return {node.target_type, false, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::BoxNew>) {
+                    if (contains_slice_type(node.elem_type)) {
+                        diags_.push_back(make_diag(
+                            "EscapingBorrow",
+                            path + ".elem_type",
+                            "box_new cannot store borrowed slice type '" +
+                                type_to_string(node.elem_type) + "'",
+                            "owned or copy element type without slice",
+                            type_to_string(node.elem_type)));
+                    }
                     if (node.value) {
                         (void)check_expr(*node.value, path + ".value", scopes, /*allow_move=*/true, depth + 1);
                     }
@@ -1681,6 +1862,15 @@ private:
                                                    TelosType{TypeKind::I32}),
                             false, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::BufAlloc>) {
+                    if (contains_slice_type(node.elem_type)) {
+                        diags_.push_back(make_diag(
+                            "EscapingBorrow",
+                            path + ".elem_type",
+                            "buf_alloc cannot store borrowed slice type '" +
+                                type_to_string(node.elem_type) + "'",
+                            "owned or copy element type without slice",
+                            type_to_string(node.elem_type)));
+                    }
                     if (node.len) {
                         (void)check_expr(*node.len, path + ".len", scopes, /*allow_move=*/true, depth + 1);
                     }
@@ -1752,6 +1942,15 @@ private:
                     }
                     return {};
                 } else if constexpr (std::is_same_v<T, Expr::MutexNew>) {
+                    if (contains_slice_type(node.elem_type)) {
+                        diags_.push_back(make_diag(
+                            "EscapingBorrow",
+                            path + ".elem_type",
+                            "mutex_new cannot store borrowed slice type '" +
+                                type_to_string(node.elem_type) + "'",
+                            "owned or copy element type without slice",
+                            type_to_string(node.elem_type)));
+                    }
                     if (node.init) {
                         (void)check_expr(*node.init, path + ".init", scopes, /*allow_move=*/true, depth + 1);
                     }
