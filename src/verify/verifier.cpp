@@ -300,10 +300,24 @@ void prefix_module_diags(const std::string& mod_name,
                          std::vector<RepairDiagnostic>& dst,
                          std::vector<RepairDiagnostic> src) {
     for (auto& d : src) {
-        if (!d.json_path.empty() && d.json_path.find(':') == std::string::npos) {
+        if (d.json_path.starts_with("$")) {
             d.json_path = mod_name + ":" + d.json_path;
         }
         dst.push_back(std::move(d));
+    }
+}
+
+void merge_z3_status(ProofCheckStatus& dst, ProofCheckStatus incoming) {
+    if (incoming == ProofCheckStatus::Counterexample) {
+        dst = ProofCheckStatus::Counterexample;
+    } else if (incoming == ProofCheckStatus::Unknown) {
+        if (dst != ProofCheckStatus::Counterexample) {
+            dst = ProofCheckStatus::Unknown;
+        }
+    } else if (incoming == ProofCheckStatus::Proven) {
+        if (dst == ProofCheckStatus::Skipped) {
+            dst = ProofCheckStatus::Proven;
+        }
     }
 }
 
@@ -341,17 +355,19 @@ void populate_taint_config_for_module(const TelosModule& mod,
         }
     };
     for (const auto& ext : mod.externs) {
+        const std::string ext_label =
+            qualify_fn_names ? (mod.module_name + "::extern::" + ext.c_name) : ext.c_name;
         if (ext.taint_role != TaintRole::None) {
-            register_taint_role(ext.c_name, ext.taint_role);
+            register_taint_role(ext_label, ext.taint_role);
         } else if (ext.typestate_op == TypestateOp::None) {
             if (matches_default_exact(ext.c_name, default_taint.source_patterns)) {
-                taint_cfg.source_patterns.push_back(ext.c_name);
+                taint_cfg.source_patterns.push_back(ext_label);
             }
             if (matches_default_exact(ext.c_name, default_taint.sink_patterns)) {
-                taint_cfg.sink_patterns.push_back(ext.c_name);
+                taint_cfg.sink_patterns.push_back(ext_label);
             }
             if (matches_default_exact(ext.c_name, default_taint.sanitizer_patterns)) {
-                taint_cfg.sanitizer_patterns.push_back(ext.c_name);
+                taint_cfg.sanitizer_patterns.push_back(ext_label);
             }
         }
     }
@@ -391,17 +407,19 @@ void populate_typestate_config_for_module(const TelosModule& mod,
         }
     };
     for (const auto& ext : mod.externs) {
+        const std::string ext_label =
+            qualify_fn_names ? (mod.module_name + "::extern::" + ext.c_name) : ext.c_name;
         if (ext.typestate_op != TypestateOp::None) {
-            register_typestate_op(ext.c_name, ext.typestate_op);
+            register_typestate_op(ext_label, ext.typestate_op);
         } else if (ext.taint_role == TaintRole::None) {
             if (matches_default_exact(ext.c_name, default_ts.open_patterns)) {
-                ts_cfg.open_patterns.push_back(ext.c_name);
+                ts_cfg.open_patterns.push_back(ext_label);
             }
             if (matches_default_exact(ext.c_name, default_ts.use_patterns)) {
-                ts_cfg.use_patterns.push_back(ext.c_name);
+                ts_cfg.use_patterns.push_back(ext_label);
             }
             if (matches_default_exact(ext.c_name, default_ts.close_patterns)) {
-                ts_cfg.close_patterns.push_back(ext.c_name);
+                ts_cfg.close_patterns.push_back(ext_label);
             }
         }
     }
@@ -846,7 +864,7 @@ void run_smt_branch_pass(
         chk.elapsed_ms = 0;
         chk.detail = "0 branches checked; vacuously feasible";
         cert.checks.push_back(std::move(chk));
-        cert.z3_status = ProofCheckStatus::Proven;
+        merge_z3_status(cert.z3_status, ProofCheckStatus::Proven);
         return;
     }
 
@@ -972,11 +990,11 @@ void run_smt_branch_pass(
     }
 
     if (saw_cex) {
-        cert.z3_status = ProofCheckStatus::Counterexample;
+        merge_z3_status(cert.z3_status, ProofCheckStatus::Counterexample);
     } else if (saw_unknown) {
-        cert.z3_status = ProofCheckStatus::Unknown;
+        merge_z3_status(cert.z3_status, ProofCheckStatus::Unknown);
     } else {
-        cert.z3_status = ProofCheckStatus::Proven;
+        merge_z3_status(cert.z3_status, ProofCheckStatus::Proven);
     }
 }
 
@@ -1389,17 +1407,31 @@ WorkspaceVerifyOutcome TelosVerifier::verify_workspace(const std::vector<TelosMo
         ws_lowered.graph, icfg, ws_lowered.node_id_to_json_path, opts, outcome.report,
         outcome.diagnostics);
 
-    // 9. Stage 4: Whole-workspace Z3 SMT Branch Feasibility Gate
+    // 9. Stage 4: Per-Module Z3 SMT Branch Feasibility Gate (over stitched workspace graph)
     {
-        std::vector<BranchRecord> flat_branches;
-        flat_branches.reserve(ws_lowered.branches.size());
-        for (const auto& wb : ws_lowered.branches) {
-            flat_branches.push_back(wb.branch);
+        std::unordered_map<std::string, size_t> mod_idx_by_name;
+        mod_idx_by_name.reserve(ordered_mods.size());
+        for (size_t i = 0; i < ordered_mods.size(); ++i) {
+            mod_idx_by_name.emplace(ordered_mods[i].module_name, i);
         }
-        VerificationCertificate ws_branch_cert;
-        run_smt_branch_pass(
-            ws_lowered.graph, icfg, flat_branches, opts, outcome.report, ws_branch_cert,
-            outcome.diagnostics);
+
+        std::vector<std::vector<BranchRecord>> branches_by_mod(ordered_mods.size());
+        for (const auto& wb : ws_lowered.branches) {
+            if (const auto it = mod_idx_by_name.find(wb.module_name);
+                it != mod_idx_by_name.end()) {
+                branches_by_mod[it->second].push_back(wb.branch);
+            }
+        }
+
+        for (size_t i = 0; i < ordered_mods.size(); ++i) {
+            run_smt_branch_pass(
+                ws_lowered.graph, icfg, branches_by_mod[i], opts, per_mod_reports[i],
+                per_mod_certs[i], outcome.diagnostics);
+            outcome.report.dead_branches += per_mod_reports[i].dead_branches;
+            for (const auto& cb : per_mod_reports[i].checked_branches) {
+                outcome.report.checked_branches.push_back(cb);
+            }
+        }
     }
 
     // 10. Stage 4c: Test-to-Contract Soundness (T |= S) & Path-Completeness across workspace modules
@@ -1445,12 +1477,25 @@ WorkspaceVerifyOutcome TelosVerifier::verify_workspace(const std::vector<TelosMo
             prefix_module_diags(
                 mod.module_name, outcome.diagnostics, std::move(test_audit.diagnostics));
 
+            if (!test_saw_cex && !test_saw_unknown) {
+                ProofCheckResult chk;
+                chk.name = "test_soundness_and_coverage";
+                chk.status = ProofCheckStatus::Proven;
+                chk.elapsed_ms = elapsed;
+                chk.detail = "Audited " + std::to_string(test_audit.tests_audited) +
+                             " test(s); path coverage " +
+                             std::to_string(test_audit.coverage.covered_paths) + "/" +
+                             std::to_string(test_audit.coverage.total_feasible_paths) +
+                             (test_audit.coverage.truncated ? " (truncated)" : "");
+                mcert.checks.push_back(std::move(chk));
+            }
+
             if (test_saw_cex) {
-                mcert.z3_status = ProofCheckStatus::Counterexample;
-            } else if (test_saw_unknown && mcert.z3_status != ProofCheckStatus::Counterexample) {
-                mcert.z3_status = ProofCheckStatus::Unknown;
-            } else if (mcert.z3_status == ProofCheckStatus::Skipped) {
-                mcert.z3_status = ProofCheckStatus::Proven;
+                merge_z3_status(mcert.z3_status, ProofCheckStatus::Counterexample);
+            } else if (test_saw_unknown) {
+                merge_z3_status(mcert.z3_status, ProofCheckStatus::Unknown);
+            } else {
+                merge_z3_status(mcert.z3_status, ProofCheckStatus::Proven);
             }
         }
     }
@@ -1553,9 +1598,6 @@ WorkspaceVerifyOutcome TelosVerifier::verify_workspace(const std::vector<TelosMo
         mcert.validated = true;
         mcert.dry_run_passed = true;
         mcert.dry_run_count = 0;
-        if (mcert.z3_status == ProofCheckStatus::Skipped) {
-            mcert.z3_status = ProofCheckStatus::Proven;
-        }
 
         verified_mods.push_back(VerifiedTelosModule(
             mod,

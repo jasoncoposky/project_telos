@@ -92,8 +92,12 @@ struct SymEnv {
 class Z3EvalContext {
 public:
     Z3EvalContext(const std::unordered_map<std::string, CalleeContract>& callees,
-                  unsigned timeout_ms)
-        : callees_(callees), ctx_(), solver_(ctx_) {
+                  unsigned timeout_ms,
+                  std::string initial_import_alias = {})
+        : callees_(callees),
+          active_import_alias_(std::move(initial_import_alias)),
+          ctx_(),
+          solver_(ctx_) {
         z3::params p(ctx_);
         p.set("timeout", timeout_ms);
         solver_.set(p);
@@ -101,6 +105,25 @@ public:
 
     z3::context& ctx() noexcept { return ctx_; }
     z3::solver& solver() noexcept { return solver_; }
+
+    const CalleeContract* lookup_callee(const std::string& callee_id) const {
+        if (!active_import_alias_.empty()) {
+            // Fail-closed imported contract scoping: never fall through to caller locals
+            // or caller alias bindings.
+            if (callee_id.find("::") != std::string::npos) {
+                return nullptr;
+            }
+            if (auto it = callees_.find(active_import_alias_ + "::" + callee_id);
+                it != callees_.end()) {
+                return &it->second;
+            }
+            return nullptr;
+        }
+        if (auto it = callees_.find(callee_id); it != callees_.end()) {
+            return &it->second;
+        }
+        return nullptr;
+    }
 
     SymVal make_fresh_sym(const std::string& prefix, TelosType type) {
         const std::string sym_name = prefix + "_" + std::to_string(++fresh_counter_);
@@ -241,11 +264,11 @@ public:
                         arg_vals.push_back(eval_expr(arg, env, extra_pc));
                     }
 
-                    const auto it = callees_.find(node.callee_id);
-                    if (it == callees_.end()) {
+                    const CalleeContract* callee_ptr = lookup_callee(node.callee_id);
+                    if (callee_ptr == nullptr) {
                         return SymVal{TelosType{TypeKind::Void}, std::nullopt};
                     }
-                    const CalleeContract& callee = it->second;
+                    const CalleeContract& callee = *callee_ptr;
                     SymVal ret_sym =
                         make_fresh_sym("ret_" + sanitize_ident(callee.id), callee.ret_type);
 
@@ -260,6 +283,17 @@ public:
                     };
                     active_callees_.insert(callee.id);
                     ActiveGuard guard{active_callees_, callee.id};
+
+                    struct AliasGuard {
+                        std::string& alias_ref;
+                        std::string saved;
+                        AliasGuard(std::string& ref, std::string next)
+                            : alias_ref(ref), saved(std::move(ref)) {
+                            alias_ref = std::move(next);
+                        }
+                        ~AliasGuard() { alias_ref = std::move(saved); }
+                    };
+                    AliasGuard alias_guard(active_import_alias_, callee.import_alias);
 
                     SymEnv callee_env;
                     callee_env.push_scope();
@@ -301,6 +335,7 @@ public:
 
 private:
     const std::unordered_map<std::string, CalleeContract>& callees_;
+    std::string active_import_alias_;
     z3::context ctx_;
     z3::solver solver_;
     std::unordered_set<std::string> active_callees_;
@@ -334,7 +369,7 @@ void audit_tests_against_contracts(
             continue;
         }
 
-        Z3EvalContext z3ctx(callees, timeout_ms);
+        Z3EvalContext z3ctx(callees, timeout_ms, target_fn.import_alias);
         SymEnv concrete_env;
         concrete_env.push_scope();
 
@@ -1020,7 +1055,7 @@ bool TelosTestEngine::check_ensures_for_concrete_io(
         }
     }
 
-    Z3EvalContext z3ctx(callees, timeout_ms);
+    Z3EvalContext z3ctx(callees, timeout_ms, target_fn.import_alias);
 
     SymEnv env;
     env.push_scope();

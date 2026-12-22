@@ -953,18 +953,32 @@ private:
                     WorkspaceSymbolInfo{mod.module_name, g.id, "global", g_path};
                 var_ssa_version_[gid] = 0;
                 var_next_version_[gid] = 1;
+
+                // Paired DataKind::Variable storage shadow node so insight's TaintAnalysisProblem
+                // (which propagates DFG strictly through NodeCategory::Data nodes) tracks taint
+                // across GlobalDecl atomic_store/atomic_load and with_lock accesses without
+                // disturbing SymbolKind::GlobalVar for ConcurrencyAnalyzer/SDGSlicer/ModRefClusterer.
+                const insight::NodeId g_data_id =
+                    add_data_node(insight::DataKind::Variable, g_label + "__data");
+                ws_out_.graph.set_node_property(g_data_id, "var_name", g_label + "__data");
+                ws_out_.graph.set_node_property(g_data_id, "has_init", "true");
+                ws_out_.graph.set_node_property(g_data_id, "type", "std::atomic");
+                ws_out_.node_id_to_json_path[g_data_id] = format_node_json_path(g_path);
+                global_data_shadow_[gid] = g_data_id;
             }
 
             for (size_t i = 0; i < mod.externs.size(); ++i) {
                 const auto& ext = mod.externs[i];
                 const std::string ext_path = "$.externs[" + std::to_string(i) + "]";
+                const std::string ext_sym_name =
+                    workspace_mode_ ? (mod.module_name + "::extern::" + ext.c_name) : ext.c_name;
                 const insight::NodeId sym =
-                    add_symbol_node(insight::SymbolKind::Function, ext.c_name);
+                    add_symbol_node(insight::SymbolKind::Function, ext_sym_name);
                 ws_out_.graph.set_node_property(sym, "telos.symbol_id", ext.id);
                 ws_out_.graph.set_node_property(sym, "telos.module_name", mod.module_name);
                 ws_out_.graph.set_node_property(sym, "telos.is_extern", "true");
                 ws_out_.graph.set_node_property(sym, "telos.effects", format_effects_attr(ext.effects));
-                ws_out_.graph.set_node_property(sym, "simple_name", ext.c_name);
+                ws_out_.graph.set_node_property(sym, "simple_name", ext_sym_name);
                 ws_out_.graph.set_node_property(sym, "ret_type", std::string(type_to_string(ext.ret_type)));
                 if (ext.taint_role != TaintRole::None) {
                     ws_out_.graph.set_node_property(
@@ -977,7 +991,7 @@ private:
 
                 mc.callee_taint_role[ext.id] = ext.taint_role;
                 mc.callee_typestate_op[ext.id] = ext.typestate_op;
-                mc.callee_name[ext.id] = ext.c_name;
+                mc.callee_name[ext.id] = ext_sym_name;
                 mc.sym_nodes[ext.id] = sym;
 
                 ws_out_.symbol_id_to_node_id[format_symbol_key(ext.id)] = sym;
@@ -1148,6 +1162,13 @@ private:
                         }
                         var_ssa_version_[gid] = 0;
                         var_next_version_[gid] = 1;
+
+                        const insight::NodeId g_data_id =
+                            add_data_node(insight::DataKind::Variable, qlabel + "__data");
+                        ws_out_.graph.set_node_property(g_data_id, "var_name", qlabel + "__data");
+                        ws_out_.graph.set_node_property(g_data_id, "has_init", "true");
+                        ws_out_.graph.set_node_property(g_data_id, "type", "std::atomic");
+                        global_data_shadow_[gid] = g_data_id;
                     }
                     for (const auto& ifn : view.functions) {
                         const std::string qid = alias + "::" + ifn.id;
@@ -1384,21 +1405,43 @@ private:
                     }
                     LoweredExpr sub =
                         lower_expr_anf(*node.target, pred_bb, fn_sym, stmt_path, scopes, depth + 1);
+                    if (sub.value_node != 0) {
+                        if (auto sit = global_data_shadow_.find(sub.value_node);
+                            sit != global_data_shadow_.end()) {
+                            return LoweredExpr{
+                                sub.tail_bb, sit->second, {sit->second}, false, false, false};
+                        }
+                    }
                     return LoweredExpr{sub.tail_bb, sub.value_node, std::move(sub.deps), false, false, false};
                 } else if constexpr (std::is_same_v<T, Expr::AtomicFetchAdd>) {
                     insight::NodeId cur_bb = pred_bb;
                     std::vector<insight::NodeId> deps;
+                    insight::NodeId shadow_target = 0;
                     if (node.target) {
                         LoweredExpr t =
                             lower_expr_anf(*node.target, cur_bb, fn_sym, stmt_path, scopes, depth + 1);
                         cur_bb = t.tail_bb;
-                        if (t.value_node != 0) deps.push_back(t.value_node);
+                        if (t.value_node != 0) {
+                            if (auto sit = global_data_shadow_.find(t.value_node);
+                                sit != global_data_shadow_.end()) {
+                                shadow_target = sit->second;
+                                deps.push_back(shadow_target);
+                            } else {
+                                deps.push_back(t.value_node);
+                            }
+                        }
                     }
                     if (node.delta) {
                         LoweredExpr d =
                             lower_expr_anf(*node.delta, cur_bb, fn_sym, stmt_path, scopes, depth + 1);
                         cur_bb = d.tail_bb;
-                        if (d.value_node != 0) deps.push_back(d.value_node);
+                        if (d.value_node != 0) {
+                            deps.push_back(d.value_node);
+                            if (shadow_target != 0 && !d.is_sanitizer_call) {
+                                ws_out_.graph.add_edge(
+                                    d.value_node, shadow_target, insight::EdgeKind::DFG);
+                            }
+                        }
                     }
                     std::sort(deps.begin(), deps.end());
                     deps.erase(std::unique(deps.begin(), deps.end()), deps.end());
@@ -1965,9 +2008,15 @@ private:
                         if (target_var_id.has_value()) {
                             add_bb_use(mut_bb, *target_var_id);
                             if (!rhs_res.is_sanitizer_call) {
+                                const auto g_it = guard_to_global_shadow_.find(*target_var_id);
                                 for (insight::NodeId u : rhs_res.deps) {
                                     if (u != 0 && u != *target_var_id) {
                                         ws_out_.graph.add_edge(u, *target_var_id, insight::EdgeKind::DFG);
+                                        if (g_it != guard_to_global_shadow_.end() &&
+                                            u != g_it->second) {
+                                            ws_out_.graph.add_edge(
+                                                u, g_it->second, insight::EdgeKind::DFG);
+                                        }
                                     }
                                 }
                             }
@@ -2545,9 +2594,13 @@ private:
                         const LoweredExpr val_res = lower_expr_anf(
                             node.value, tgt_res.tail_bb, fn_sym, stmt_path, scopes, depth + 1);
                         if (tgt_res.value_node != 0 && !val_res.is_sanitizer_call) {
+                            const auto sit = global_data_shadow_.find(tgt_res.value_node);
                             for (insight::NodeId u : val_res.deps) {
                                 if (u != 0 && u != tgt_res.value_node) {
                                     ws_out_.graph.add_edge(u, tgt_res.value_node, insight::EdgeKind::DFG);
+                                    if (sit != global_data_shadow_.end() && u != sit->second) {
+                                        ws_out_.graph.add_edge(u, sit->second, insight::EdgeKind::DFG);
+                                    }
                                 }
                             }
                         }
@@ -2600,6 +2653,12 @@ private:
                         ws_out_.graph.add_edge(lock_bb, guard_id, insight::EdgeKind::DEFINES);
                         if (mutex_node != 0) {
                             ws_out_.graph.add_edge(mutex_node, guard_id, insight::EdgeKind::DFG);
+                            const insight::NodeId mtx_root = resolve_canonical_lock_root(mutex_node);
+                            if (const auto sit = global_data_shadow_.find(mtx_root);
+                                sit != global_data_shadow_.end()) {
+                                ws_out_.graph.add_edge(sit->second, guard_id, insight::EdgeKind::DFG);
+                                guard_to_global_shadow_[guard_id] = sit->second;
+                            }
                         }
                         ws_out_.node_id_to_json_path[guard_id] = format_node_json_path(stmt_path);
                         var_ssa_version_[guard_id] = 0;
@@ -2709,6 +2768,8 @@ private:
         ws_out_.graph.set_node_property(sym, "simple_name", spec_name);
         ws_out_.graph.set_node_property(sym, "ret_type", std::string(type_to_string(fn.ret_type)));
         ws_out_.node_id_to_json_path[sym] = format_node_json_path(fn_path);
+        ws_out_.node_id_to_symbol_info[sym] =
+            WorkspaceSymbolInfo{target_mod.module_name, fn.id, "fn", fn_path};
 
         const insight::NodeId fn_entry =
             add_control_node(insight::ControlKind::FunctionEntry, spec_name + "_entry");
@@ -2833,6 +2894,8 @@ private:
     std::unordered_map<std::string, size_t> mod_index_by_name_;
     LoweredWorkspaceGraph ws_out_;
 
+    std::unordered_map<insight::NodeId, insight::NodeId> global_data_shadow_;
+    std::unordered_map<insight::NodeId, insight::NodeId> guard_to_global_shadow_;
     std::unordered_map<insight::NodeId, TelosType> var_node_types_;
     std::unordered_set<insight::NodeId> concrete_mutex_nodes_;
     std::unordered_map<insight::NodeId, insight::NodeId> canonical_lock_target_;

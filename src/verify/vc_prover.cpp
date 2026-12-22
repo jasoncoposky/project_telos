@@ -676,28 +676,30 @@ public:
         p.set("timeout", opts_.timeout_ms);
         solver_.set(p);
 
-        structs_.reserve(mod_.structs.size() * 2 +
-                         (imports_ != nullptr ? imports_->canonical_structs.size() * 2 : 0));
+        local_and_alias_structs_.reserve(mod_.structs.size() * 2 +
+                                         (imports_ != nullptr ? imports_->modules_by_alias.size() * 4 : 0));
         for (const auto& s : mod_.structs) {
-            structs_.emplace(s.name, &s);
+            local_and_alias_structs_.emplace(s.name, &s);
             if (!mod_.module_name.empty()) {
-                structs_.emplace(mod_.module_name + "::" + s.name, &s);
+                local_and_alias_structs_.emplace(mod_.module_name + "::" + s.name, &s);
             }
         }
-        enums_.reserve(mod_.enums.size() * 2 +
-                       (imports_ != nullptr ? imports_->canonical_enums.size() * 2 : 0));
+        local_and_alias_enums_.reserve(mod_.enums.size() * 2 +
+                                       (imports_ != nullptr ? imports_->modules_by_alias.size() * 4 : 0));
         for (const auto& e : mod_.enums) {
-            enums_.emplace(e.name, &e);
+            local_and_alias_enums_.emplace(e.name, &e);
             if (!mod_.module_name.empty()) {
-                enums_.emplace(mod_.module_name + "::" + e.name, &e);
+                local_and_alias_enums_.emplace(mod_.module_name + "::" + e.name, &e);
             }
         }
         if (imports_ != nullptr) {
+            canonical_structs_.reserve(imports_->canonical_structs.size() * 2);
             for (const auto& [ckey, sd] : imports_->canonical_structs) {
-                structs_.emplace(ckey, &sd);
+                canonical_structs_.emplace(ckey, &sd);
             }
+            canonical_enums_.reserve(imports_->canonical_enums.size() * 2);
             for (const auto& [ckey, ed] : imports_->canonical_enums) {
-                enums_.emplace(ckey, &ed);
+                canonical_enums_.emplace(ckey, &ed);
             }
             for (const auto& [alias, view] : imports_->modules_by_alias) {
                 for (const auto& s : view.structs) {
@@ -707,8 +709,8 @@ public:
                         it != imports_->canonical_structs.end()) {
                         ptr = &it->second;
                     }
-                    structs_.insert_or_assign(alias + "::" + s.name, ptr);
-                    structs_.try_emplace(ckey, ptr);
+                    local_and_alias_structs_.insert_or_assign(alias + "::" + s.name, ptr);
+                    canonical_structs_.try_emplace(ckey, ptr);
                 }
                 for (const auto& e : view.enums) {
                     const std::string ckey = view.module_name + "::" + e.name;
@@ -717,8 +719,8 @@ public:
                         it != imports_->canonical_enums.end()) {
                         ptr = &it->second;
                     }
-                    enums_.insert_or_assign(alias + "::" + e.name, ptr);
-                    enums_.try_emplace(ckey, ptr);
+                    local_and_alias_enums_.insert_or_assign(alias + "::" + e.name, ptr);
+                    canonical_enums_.try_emplace(ckey, ptr);
                 }
             }
         }
@@ -997,33 +999,68 @@ private:
             code));
     }
     const StructDecl* find_struct(const std::string& name) const {
-        if (!active_type_namespace_.empty() && name.find("::") == std::string::npos) {
-            if (auto it = structs_.find(active_type_namespace_ + "::" + name);
-                it != structs_.end()) {
+        if (!active_type_namespace_.empty()) {
+            // Strict fail-closed namespace isolation inside an imported callee's contract:
+            // NEVER fall through to caller-local structs or caller alias bindings.
+            if (name.find("::") == std::string::npos) {
+                if (auto it = canonical_structs_.find(active_type_namespace_ + "::" + name);
+                    it != canonical_structs_.end()) {
+                    return it->second;
+                }
+                return nullptr;
+            }
+            if (auto it = canonical_structs_.find(name); it != canonical_structs_.end()) {
                 return it->second;
             }
+            return nullptr;
         }
-        auto it = structs_.find(name);
-        return it != structs_.end() ? it->second : nullptr;
+        if (auto it = local_and_alias_structs_.find(name); it != local_and_alias_structs_.end()) {
+            return it->second;
+        }
+        if (auto it = canonical_structs_.find(name); it != canonical_structs_.end()) {
+            return it->second;
+        }
+        return nullptr;
     }
 
     const EnumDecl* find_enum(const std::string& name) const {
-        if (!active_type_namespace_.empty() && name.find("::") == std::string::npos) {
-            if (auto it = enums_.find(active_type_namespace_ + "::" + name);
-                it != enums_.end()) {
+        if (!active_type_namespace_.empty()) {
+            // Strict fail-closed namespace isolation inside an imported callee's contract:
+            // NEVER fall through to caller-local enums or caller alias bindings.
+            if (name.find("::") == std::string::npos) {
+                if (auto it = canonical_enums_.find(active_type_namespace_ + "::" + name);
+                    it != canonical_enums_.end()) {
+                    return it->second;
+                }
+                return nullptr;
+            }
+            if (auto it = canonical_enums_.find(name); it != canonical_enums_.end()) {
                 return it->second;
             }
+            return nullptr;
         }
-        auto it = enums_.find(name);
-        return it != enums_.end() ? it->second : nullptr;
+        if (auto it = local_and_alias_enums_.find(name); it != local_and_alias_enums_.end()) {
+            return it->second;
+        }
+        if (auto it = canonical_enums_.find(name); it != canonical_enums_.end()) {
+            return it->second;
+        }
+        return nullptr;
     }
 
     const CalleeContract* lookup_callee(const std::string& callee_id) const {
-        if (!active_import_alias_.empty() && callee_id.find("::") == std::string::npos) {
+        if (!active_import_alias_.empty()) {
+            // Strict fail-closed namespace isolation inside an imported callee's contract:
+            // unqualified IDs resolve ONLY within the callee's own imported module view;
+            // qualified IDs inside an imported contract fail closed (never resolved in caller's alias map).
+            if (callee_id.find("::") != std::string::npos) {
+                return nullptr;
+            }
             if (auto it = callees_.find(active_import_alias_ + "::" + callee_id);
                 it != callees_.end()) {
                 return &it->second;
             }
+            return nullptr;
         }
         if (auto it = callees_.find(callee_id); it != callees_.end()) {
             return &it->second;
@@ -2100,9 +2137,12 @@ private:
 
                     return ret_sym;
                 } else if constexpr (std::is_same_v<T, Expr::StructInit>) {
+                    const StructDecl* decl = find_struct(node.type_name);
+                    if (decl == nullptr) {
+                        return SymVal{};
+                    }
                     SymVal sv;
                     sv.type = TelosType::make_struct(node.type_name);
-                    const StructDecl* decl = find_struct(node.type_name);
                     for (size_t i = 0; i < node.field_values.size(); ++i) {
                         SymVal fv = eval_expr(
                             node.field_values[i],
@@ -2112,7 +2152,7 @@ private:
                             path + ".field_values[" + std::to_string(i) + "]",
                             check_safety,
                             havoc_mut_borrows);
-                        if (decl != nullptr && i < decl->fields.size()) {
+                        if (i < decl->fields.size()) {
                             sv.fields.emplace(decl->fields[i].name, std::move(fv));
                         }
                     }
@@ -2128,17 +2168,22 @@ private:
                     }
                     return SymVal{};
                 } else if constexpr (std::is_same_v<T, Expr::EnumInit>) {
-                    SymVal sv;
-                    sv.type = TelosType::make_enum(node.enum_name);
-                    int32_t v_idx = 0;
-                    if (const EnumDecl* decl = find_enum(node.enum_name)) {
-                        for (size_t i = 0; i < decl->variants.size(); ++i) {
-                            if (decl->variants[i].name == node.variant_name) {
-                                v_idx = static_cast<int32_t>(i);
-                                break;
-                            }
+                    const EnumDecl* decl = find_enum(node.enum_name);
+                    if (decl == nullptr) {
+                        return SymVal{};
+                    }
+                    int32_t v_idx = -1;
+                    for (size_t i = 0; i < decl->variants.size(); ++i) {
+                        if (decl->variants[i].name == node.variant_name) {
+                            v_idx = static_cast<int32_t>(i);
+                            break;
                         }
                     }
+                    if (v_idx < 0) {
+                        return SymVal{};
+                    }
+                    SymVal sv;
+                    sv.type = TelosType::make_enum(node.enum_name);
                     sv.tag = ctx_.bv_val(v_idx, 32);
                     if (node.payload != nullptr) {
                         sv.payloads.emplace(
@@ -3682,8 +3727,10 @@ private:
     VcProofSummary& summary_;
     const ImportedSymbolTable* imports_ = nullptr;
 
-    std::unordered_map<std::string, const StructDecl*> structs_;
-    std::unordered_map<std::string, const EnumDecl*> enums_;
+    std::unordered_map<std::string, const StructDecl*> local_and_alias_structs_;
+    std::unordered_map<std::string, const EnumDecl*> local_and_alias_enums_;
+    std::unordered_map<std::string, const StructDecl*> canonical_structs_;
+    std::unordered_map<std::string, const EnumDecl*> canonical_enums_;
     std::string active_type_namespace_;
     std::string active_import_alias_;
 
@@ -3810,7 +3857,7 @@ std::string compute_fn_proof_key(const TelosModule& mod,
     // Canonical Lite3 bytes of the target function + local context projection
     append_len_prefixed(payload, serialize_module_canonical_bytes(proj));
 
-    // Imported module interfaces + transitive canonical type definitions (sorted, fail-closed)
+    // Imported module interfaces + transitive canonical type definitions (sorted, framed, fail-closed)
     if (imports != nullptr) {
         append_len_prefixed(payload, "has_imports");
         std::vector<std::tuple<std::string, std::string, std::string>> imp_pairs;
@@ -3819,6 +3866,8 @@ std::string compute_fn_proof_key(const TelosModule& mod,
             imp_pairs.emplace_back(alias, view.module_name, view.interface_sha256);
         }
         std::sort(imp_pairs.begin(), imp_pairs.end());
+        append_len_prefixed(payload, "imp_interfaces");
+        append_len_prefixed(payload, std::to_string(imp_pairs.size()));
         for (const auto& [alias, mod_name, iface_sha] : imp_pairs) {
             append_len_prefixed(payload, alias);
             append_len_prefixed(payload, mod_name);
@@ -3827,6 +3876,11 @@ std::string compute_fn_proof_key(const TelosModule& mod,
 
         // Also hash transitive canonical structs/enums so indirect upstream type field changes
         // invalidate downstream proofs fail-closed.
+        append_len_prefixed(payload, "canon_types");
+        append_len_prefixed(
+            payload,
+            std::to_string(imports->canonical_structs.size()) + "," +
+                std::to_string(imports->canonical_enums.size()));
         if (!imports->canonical_structs.empty() || !imports->canonical_enums.empty()) {
             TelosModule canon_types_mod;
             canon_types_mod.ir_version = 5;

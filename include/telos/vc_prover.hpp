@@ -30,6 +30,10 @@ struct FnProofCacheEntry {
     bool loop_proved = false;
 };
 
+// Per-function modular Z3 proof cache interface.
+// On a cache hit (entry.proved == true), TelosVcProver replays the cached counts and
+// overflow/loop flags and emits a single summary ProofCheckResult (`$.functions[i]:CachedProof`)
+// rather than reproducing individual per-VC check entries.
 class IVcProofCache {
 public:
     virtual ~IVcProofCache() = default;
