@@ -2173,6 +2173,121 @@ void test_review_regressions() {
             CHECK(!r.error.empty());
         }
     }
+
+    // 8i. Rvalue nested projections & Box rvalue place_ptr ordering:
+    //     `make_outer().inner.a`, `(*make_box_point()).x`, and `with_lock(*make_box_mutex(), g)`!
+    {
+        TelosModule mod;
+        mod.ir_version = 4;
+        mod.module_name = "rvalue_nested_and_box_place";
+        mod.structs.push_back(StructDecl{
+            "Inner",
+            {FieldDecl{"a", TelosType{TypeKind::I64}}, FieldDecl{"b", TelosType{TypeKind::I64}}},
+        });
+        mod.structs.push_back(StructDecl{
+            "Outer",
+            {FieldDecl{"inner", TelosType::make_struct("Inner")}},
+        });
+
+        FuncDecl mk_outer;
+        mk_outer.id = "fn:make_outer";
+        mk_outer.name = "make_outer";
+        mk_outer.ret_type = TelosType::make_struct("Outer");
+        mk_outer.body.push_back(Stmt::Return{Expr::make_struct_init(
+            "Outer",
+            {Expr::make_struct_init("Inner", {Expr::make_i64(17), Expr::make_i64(3)})})});
+        mod.functions.push_back(std::move(mk_outer));
+
+        FuncDecl id_box_pt;
+        id_box_pt.id = "fn:id_box_pt";
+        id_box_pt.name = "id_box_pt";
+        id_box_pt.params = {ParamDecl{"b", TelosType::make_box(TelosType::make_struct("Inner"))}};
+        id_box_pt.ret_type = TelosType::make_box(TelosType::make_struct("Inner"));
+        id_box_pt.body.push_back(Stmt::Return{Expr::make_var("b")});
+        mod.functions.push_back(std::move(id_box_pt));
+
+        FuncDecl id_box_mtx;
+        id_box_mtx.id = "fn:id_box_mtx";
+        id_box_mtx.name = "id_box_mtx";
+        id_box_mtx.params = {
+            ParamDecl{"bm", TelosType::make_box(TelosType::make_mutex(TelosType{TypeKind::I64}))}};
+        id_box_mtx.ret_type = TelosType::make_box(TelosType::make_mutex(TelosType{TypeKind::I64}));
+        id_box_mtx.body.push_back(Stmt::Return{Expr::make_var("bm")});
+        mod.functions.push_back(std::move(id_box_mtx));
+
+        // fn run_rvalue_places() -> i64: 17 + 25 + 58 = 100!
+        FuncDecl run_fn;
+        run_fn.id = "fn:run_rvalue_places";
+        run_fn.name = "run_rvalue_places";
+        run_fn.export_c = true;
+        run_fn.effects = EffectBits::Alloc | EffectBits::Lock;
+        run_fn.ret_type = TelosType{TypeKind::I64};
+
+        // 1) make_outer().inner.a == 17
+        run_fn.body.push_back(Stmt::Let{
+            "v1",
+            TelosType{TypeKind::I64},
+            Expr::make_field_get(
+                Expr::make_field_get(Expr::make_call("fn:make_outer"), "inner"), "a")});
+
+        // 2) (*id_box_pt(b)).a == 25, 3) with_lock(*id_box_mtx(bm), g) { return 100; }
+        Stmt::If ok_if;
+        ok_if.cond = Expr::make_binary(
+            BinaryOp::And,
+            Expr::make_binary(
+                BinaryOp::And,
+                Expr::make_binary(BinaryOp::Eq, Expr::make_var("v1"), Expr::make_i64(17)),
+                Expr::make_binary(BinaryOp::Eq, Expr::make_var("v2"), Expr::make_i64(25))),
+            Expr::make_binary(BinaryOp::Eq, Expr::make_deref(Expr::make_var("g")), Expr::make_i64(58)));
+        ok_if.then_body.push_back(Stmt::Return{Expr::make_i64(100)});
+
+        std::vector<Stmt> ok_bm;
+        ok_bm.push_back(Stmt::make_with_lock(
+            Expr::make_deref(Expr::make_call("fn:id_box_mtx", {Expr::make_var("bm")})),
+            "g",
+            {std::move(ok_if)}));
+        ok_bm.push_back(Stmt::Return{Expr::make_i64(-1)});
+
+        std::vector<Stmt> ok_b;
+        ok_b.push_back(Stmt::Let{
+            "v2",
+            TelosType{TypeKind::I64},
+            Expr::make_field_get(
+                Expr::make_deref(Expr::make_call("fn:id_box_pt", {Expr::make_var("b")})), "a")});
+        ok_b.push_back(Stmt::make_match(
+            Expr::make_box_new(
+                TelosType::make_mutex(TelosType{TypeKind::I64}),
+                Expr::make_mutex_new(TelosType{TypeKind::I64}, Expr::make_i64(58))),
+            {MatchArm{"Ok", "bm", std::move(ok_bm)},
+             MatchArm{"Err", "e2", {Stmt::Return{Expr::make_i64(-2)}}}}));
+
+        run_fn.body.push_back(Stmt::make_match(
+            Expr::make_box_new(
+                TelosType::make_struct("Inner"),
+                Expr::make_struct_init("Inner", {Expr::make_i64(25), Expr::make_i64(9)})),
+            {MatchArm{"Ok", "b", std::move(ok_b)},
+             MatchArm{"Err", "e1", {Stmt::Return{Expr::make_i64(-3)}}}}));
+        mod.functions.push_back(std::move(run_fn));
+
+        const TelosVerifyOutcome ver = TelosVerifier::verify(mod);
+        dump_verify_diagnostics(ver, "test_review_regressions 8i");
+        CHECK(ver.ok);
+        if (ver.verified.has_value()) {
+            const CodegenResult ir_o0 = TelosLlvmBackend::emit_ir(
+                *ver.verified, CodegenOptions{.opt_level = OptLevel::O0});
+            CHECK(ir_o0.ok);
+            const std::string fn_ir = extract_llvm_fn_ir(ir_o0.llvm_ir, "@run_rvalue_places(");
+            CHECK(!fn_ir.empty());
+            CHECK(fn_ir.find("@pthread_mutex_unlock") != std::string::npos);
+            CHECK(fn_ir.find("@pthread_mutex_destroy") != std::string::npos);
+            CHECK(fn_ir.find("@free") != std::string::npos);
+
+            const JitRunResult jit = TelosLlvmBackend::run_jit(
+                *ver.verified, "run_rvalue_places", CodegenOptions{.opt_level = OptLevel::O2});
+            CHECK(jit.ok);
+            CHECK(jit.exit_value == 100);
+        }
+    }
 }
 
 }  // namespace

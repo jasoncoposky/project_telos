@@ -3414,13 +3414,23 @@ private:
         return sv.val;
     }
 
-    static bool is_addressable_place_expr(const Expr& e) noexcept {
-        return std::holds_alternative<Expr::Var>(e.node) ||
-               std::holds_alternative<Expr::FieldGet>(e.node) ||
-               std::holds_alternative<Expr::Deref>(e.node) ||
-               std::holds_alternative<Expr::SliceIndex>(e.node) ||
-               std::holds_alternative<Expr::Borrow>(e.node) ||
-               std::holds_alternative<Expr::BorrowMut>(e.node);
+    static bool is_addressable_place_expr(const Expr& e, uint32_t depth = 0) noexcept {
+        if (depth > kMaxIrDepth) {
+            return false;
+        }
+        if (std::holds_alternative<Expr::Var>(e.node) ||
+            std::holds_alternative<Expr::Borrow>(e.node) ||
+            std::holds_alternative<Expr::BorrowMut>(e.node) ||
+            std::holds_alternative<Expr::SliceIndex>(e.node)) {
+            return true;
+        }
+        if (const auto* fg = std::get_if<Expr::FieldGet>(&e.node)) {
+            return fg->base != nullptr && is_addressable_place_expr(*fg->base, depth + 1);
+        }
+        if (const auto* dr = std::get_if<Expr::Deref>(&e.node)) {
+            return dr->operand != nullptr && is_addressable_place_expr(*dr->operand, depth + 1);
+        }
+        return false;
     }
 
     PlacePtr lower_place_ptr(const Expr& expr,
@@ -3603,23 +3613,11 @@ private:
             return PlacePtr{
                 elem_ptr, *elem_ty, nullptr, nullptr, TelosType{}, /*rooted_in_borrow=*/true};
         }
-        // Fallback for rvalue expressions yielding a Ref/MutRef/Box or temp-backed owned value
+        // Fallback for rvalue expressions: check `tv.place_ptr` FIRST so temp-backed rvalues
+        // (such as Box<T> materialized by finalize_rvalue) preserve `pointee_type == typeof(expr)`.
         TypedValue tv = lower_expr(expr, cur_fn, scopes, depth + 1, /*allow_move=*/false);
         if (tv.val == nullptr) {
             return {};
-        }
-        const TelosType& u = unwrap_own(tv.type);
-        if ((u.kind == TypeKind::Ref || u.kind == TypeKind::MutRef || u.kind == TypeKind::Box) &&
-            u.elem) {
-            const bool is_ref =
-                tv.rooted_in_borrow || u.kind == TypeKind::Ref || u.kind == TypeKind::MutRef;
-            return PlacePtr{
-                tv.val,
-                *u.elem,
-                is_ref ? nullptr : tv.owner_alloca,
-                is_ref ? nullptr : tv.owner_live_flag,
-                is_ref ? TelosType{} : tv.owner_type,
-                is_ref};
         }
         if (tv.place_ptr != nullptr) {
             return PlacePtr{
@@ -3629,6 +3627,10 @@ private:
                 tv.owner_live_flag,
                 tv.owner_type,
                 tv.rooted_in_borrow};
+        }
+        const TelosType& u = unwrap_own(tv.type);
+        if ((u.kind == TypeKind::Ref || u.kind == TypeKind::MutRef) && u.elem) {
+            return PlacePtr{tv.val, *u.elem, nullptr, nullptr, TelosType{}, true};
         }
         set_error("Expression does not produce an addressable place: " + type_to_string(tv.type));
         return {};
