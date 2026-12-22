@@ -643,6 +643,9 @@ void register_telos_synth_profile(
         }
 
         TelosVerifyOutcome verify_res = TelosVerifier::verify(decode_res.value, default_opts);
+        if (on_verified_report) {
+            on_verified_report(verify_res.report);
+        }
         if (!verify_res.ok || !verify_res.verified.has_value()) {
             return CustomEnvelopeDecodeResult{
                 false,
@@ -650,10 +653,6 @@ void register_telos_synth_profile(
                 nullptr,
                 std::move(verify_res.diagnostics),
             };
-        }
-
-        if (on_verified_report) {
-            on_verified_report(verify_res.report);
         }
 
         CodecResult<lite3cpp::Buffer> enc_res = encode_lite3(decode_res.value);

@@ -34,22 +34,24 @@ void print_usage(std::ostream& os) {
        << "               [--require-path-complete] [--require-zero-spec-ambiguity]\n"
        << "               [--max-mutants <1..128>] [-O0|-O2|-O3] [--cpu <name>]\n"
        << "               [--strict-overflow-all] [--no-strict-tautological-ensures]\n"
-       << "               [--no-strict-taint] [--no-strict-typestate]\n"
+       << "               [--no-strict-taint] [--no-strict-typestate] [--no-strict-concurrency]\n"
        << "               [--no-strict-dead-branches] [--no-strict-dead-code]\n"
        << "  telos patch --base <file> --patch <file> [--to json|sexpr] [--out <file>]\n"
-       << "              [--no-strict-taint] [--no-strict-typestate]\n"
+       << "              [--no-strict-taint] [--no-strict-typestate] [--no-strict-concurrency]\n"
        << "              [--no-strict-dead-branches] [--no-strict-dead-code]\n"
        << "  telos run --input <file|bundle.l3b> [--fn main] [--key-file <path> | --allow-unkeyed]\n"
-       << "            [--key-id <id>] [-O0|-O2|-O3] [--cpu <name>]\n"
-       << "  telos build --input <file|bundle.l3b> [--out <bin>] [--emit-ir <out.ll>]\n"
+       << "            [--key-id <id>] [-O0|-O2|-O3] [--cpu <name>] [--no-strict-concurrency]\n"
+       << "  telos build --input <file|bundle.l3b> [--out|--emit-exe <bin>] [--emit-ir <out.ll>]\n"
        << "              [--emit-obj <out.o>] [--emit-header|--header <out.h>] [--target <triple>]\n"
-       << "              [-O0|-O2|-O3] [--cpu <name>] [--key-file <path> | --allow-unkeyed] [--key-id <id>]\n"
+       << "              [-O0|-O2|-O3] [--cpu <name>] [--no-strict-concurrency]\n"
+       << "              [--key-file <path> | --allow-unkeyed] [--key-id <id>]\n"
        << "  telos test --input <file|bundle.l3b> [--require-path-complete] [--strict-overflow-all]\n"
-       << "             [--key-file <path> | --allow-unkeyed] [--key-id <id>] [-O0|-O2|-O3] [--cpu <name>]\n"
+       << "             [--no-strict-concurrency] [--key-file <path> | --allow-unkeyed]\n"
+       << "             [--key-id <id>] [-O0|-O2|-O3] [--cpu <name>]\n"
        << "  telos synth-tests --input <file> [--fn <symbol_id>] [--out <file>]\n"
-       << "                    [--to sexpr|json] [-O0|-O2|-O3] [--cpu <name>]\n"
+       << "                    [--to sexpr|json] [-O0|-O2|-O3] [--cpu <name>] [--no-strict-concurrency]\n"
        << "  telos mutate --input <file|bundle.l3b> [--fn <symbol_id>] [--max-mutants <1..128>]\n"
-       << "               [--fail-on-ambiguity] [-O0|-O2|-O3] [--cpu <name>]\n"
+       << "               [--fail-on-ambiguity] [-O0|-O2|-O3] [--cpu <name>] [--no-strict-concurrency]\n"
        << "               [--key-file <path> | --allow-unkeyed] [--key-id <id>]\n"
        << "  telos [mcp] --stdio [--key-file <path> | --allow-unkeyed] [--key-id <id>]\n";
 }
@@ -284,6 +286,8 @@ int cmd_verify(int argc, char** argv) {
             verify_opts.strict_taint = false;
         } else if (arg == "--no-strict-typestate") {
             verify_opts.strict_typestate = false;
+        } else if (arg == "--no-strict-concurrency") {
+            verify_opts.strict_concurrency = false;
         } else if (arg == "--no-strict-dead-branches") {
             verify_opts.strict_dead_branches = false;
         } else if (arg == "--no-strict-dead-code") {
@@ -346,6 +350,7 @@ int cmd_verify(int argc, char** argv) {
     if (!synth_res.ok) {
         OrderedJson out = OrderedJson::object();
         out["ok"] = false;
+        out["report"] = report_to_json(report);
         out["diagnostics"] = diagnostics_to_json(synth_res.diagnostics);
         std::cout << out.dump(2) << "\n";
         return 2;
@@ -452,6 +457,8 @@ int cmd_patch(int argc, char** argv) {
             verify_opts.strict_taint = false;
         } else if (arg == "--no-strict-typestate") {
             verify_opts.strict_typestate = false;
+        } else if (arg == "--no-strict-concurrency") {
+            verify_opts.strict_concurrency = false;
         } else if (arg == "--no-strict-dead-branches") {
             verify_opts.strict_dead_branches = false;
         } else if (arg == "--no-strict-dead-code") {
@@ -600,6 +607,8 @@ int cmd_run(int argc, char** argv) {
             verify_opts.strict_taint = false;
         } else if (arg == "--no-strict-typestate") {
             verify_opts.strict_typestate = false;
+        } else if (arg == "--no-strict-concurrency") {
+            verify_opts.strict_concurrency = false;
         } else if (arg == "--no-strict-dead-branches") {
             verify_opts.strict_dead_branches = false;
         } else if (arg == "--no-strict-dead-code") {
@@ -661,9 +670,9 @@ int cmd_build(int argc, char** argv) {
                 return 1;
             }
             input = argv[++i];
-        } else if (arg == "--out" || arg == "-o") {
+        } else if (arg == "--out" || arg == "-o" || arg == "--emit-exe") {
             if (i + 1 >= argc) {
-                std::cerr << "Error: --out requires an executable path\n";
+                std::cerr << "Error: " << arg << " requires an executable path\n";
                 return 1;
             }
             out_bin = argv[++i];
@@ -722,6 +731,8 @@ int cmd_build(int argc, char** argv) {
             verify_opts.strict_taint = false;
         } else if (arg == "--no-strict-typestate") {
             verify_opts.strict_typestate = false;
+        } else if (arg == "--no-strict-concurrency") {
+            verify_opts.strict_concurrency = false;
         } else if (arg == "--no-strict-dead-branches") {
             verify_opts.strict_dead_branches = false;
         } else if (arg == "--no-strict-dead-code") {
@@ -881,6 +892,8 @@ int cmd_test(int argc, char** argv) {
             verify_opts.strict_taint = false;
         } else if (arg == "--no-strict-typestate") {
             verify_opts.strict_typestate = false;
+        } else if (arg == "--no-strict-concurrency") {
+            verify_opts.strict_concurrency = false;
         } else {
             std::cerr << "Error: unknown argument '" << arg << "' for 'test'\n";
             return 1;
@@ -992,6 +1005,8 @@ int cmd_synth_tests(int argc, char** argv) {
             verify_opts.strict_taint = false;
         } else if (arg == "--no-strict-typestate") {
             verify_opts.strict_typestate = false;
+        } else if (arg == "--no-strict-concurrency") {
+            verify_opts.strict_concurrency = false;
         } else if (arg == "--no-strict-dead-branches") {
             verify_opts.strict_dead_branches = false;
         } else if (arg == "--no-strict-dead-code") {
@@ -1175,6 +1190,8 @@ int cmd_mutate(int argc, char** argv) {
             verify_opts.strict_taint = false;
         } else if (arg == "--no-strict-typestate") {
             verify_opts.strict_typestate = false;
+        } else if (arg == "--no-strict-concurrency") {
+            verify_opts.strict_concurrency = false;
         } else if (arg == "--no-strict-dead-branches") {
             verify_opts.strict_dead_branches = false;
         } else if (arg == "--no-strict-dead-code") {

@@ -839,7 +839,7 @@ void test_mcp_stdio_agent_self_repair_loop() {
             CHECK((*resp)["id"] == 1);
             CHECK((*resp)["result"]["protocolVersion"] == "2024-11-05");
             CHECK((*resp)["result"]["serverInfo"]["name"] == "telos");
-            CHECK((*resp)["result"]["serverInfo"]["version"] == "0.3.0");
+            CHECK((*resp)["result"]["serverInfo"]["version"] == "0.4.0");
             CHECK((*resp)["result"]["capabilities"].contains("tools"));
             CHECK((*resp)["result"]["capabilities"].contains("resources"));
         }
@@ -1961,12 +1961,12 @@ const std::string kStrongAbsM3Sexpr = R"sexpr((module "strong_abs_m3"
 void test_cli_mutate_and_verify_ambiguity_gate() {
     TempDirGuard tmp("telos_e2e_m3_mutate");
 
-    // 8a. telos --version reports 0.3.0
+    // 8a. telos --version reports 0.4.0
     {
         const ProcResult r = run_telos({"--version"});
         CHECK(r.spawned);
         CHECK(r.exit_code == 0);
-        CHECK(r.stdout_data == "telos 0.3.0\n");
+        CHECK(r.stdout_data == "telos 0.4.0\n");
     }
 
     const auto weak_path = tmp.dir / "weak_abs.telos";
@@ -2323,7 +2323,7 @@ void test_mcp_ten_tools_and_mutate_audit_loop() {
     McpSession mcp;
     CHECK(mcp.start({"--allow-unkeyed"}, /*use_mcp_subcommand=*/true));
 
-    // 10a. initialize -> version 0.3.0
+    // 10a. initialize -> version 0.4.0
     {
         const auto resp = mcp.rpc_call({
             {"jsonrpc", "2.0"},
@@ -2333,7 +2333,7 @@ void test_mcp_ten_tools_and_mutate_audit_loop() {
         });
         CHECK(resp.has_value());
         if (resp.has_value()) {
-            CHECK((*resp)["result"]["serverInfo"]["version"] == "0.3.0");
+            CHECK((*resp)["result"]["serverInfo"]["version"] == "0.4.0");
         }
     }
 
@@ -2783,6 +2783,570 @@ void test_m4_task0_housekeeping_cli_and_mcp() {
     }
 }
 
+// ============================================================================
+// Test 12: Milestone 4 CLI — DeadlockCycle, --no-strict-concurrency, Patch &
+//          4-Thread Native ELF Build + ORC JIT Run
+// ============================================================================
+
+const std::string kDeadlockAbBaM4Sexpr = R"sexpr((module "deadlock_ab_ba_e2e"
+  (ir_version 4)
+  (global "g:m_a" "m_a" (mutex i64) (i64 0))
+  (global "g:m_b" "m_b" (mutex i64) (i64 0))
+  (fn "fn:worker_ab" (name "worker_ab") (export_c true) (params) (ret void) (effects lock)
+    (body
+      (with_lock (var m_a) ga
+        (with_lock (var m_b) gb
+          (deref_set ga (i64 1))
+          (deref_set gb (i64 2))))))
+  (fn "fn:worker_ba" (name "worker_ba") (export_c true) (params) (ret void) (effects lock)
+    (body
+      (with_lock (var m_b) gb
+        (with_lock (var m_a) ga
+          (deref_set gb (i64 3))
+          (deref_set ga (i64 4)))))))
+)sexpr";
+
+const std::string kSafeLockOrderBaseM4Sexpr = R"sexpr((module "safe_lock_order_e2e"
+  (ir_version 4)
+  (global "g:m_a" "m_a" (mutex i64) (i64 0))
+  (global "g:m_b" "m_b" (mutex i64) (i64 0))
+  (fn "fn:worker_ab" (name "worker_ab") (export_c true) (params) (ret void) (effects lock)
+    (body
+      (with_lock (var m_a) ga
+        (with_lock (var m_b) gb
+          (deref_set ga (i64 1))
+          (deref_set gb (i64 2))))))
+  (fn "fn:worker_ba" (name "worker_ba") (export_c true) (params) (ret void) (effects lock)
+    (body
+      (with_lock (var m_a) ga
+        (with_lock (var m_b) gb
+          (deref_set ga (i64 3))
+          (deref_set gb (i64 4)))))))
+)sexpr";
+
+const std::string kParallelCounterM4Sexpr = R"sexpr((module "parallel_counter_e2e"
+  (ir_version 4)
+  (global "g:mtx" "g_mtx" (mutex i64) (i64 0))
+  (global "g:atm" "g_atm" (atomic i64) (i64 0))
+  (extern "extern:puts" (c_name "puts") (params (s str_z)) (ret i32) (effects ffi io))
+  (fn "fn:worker" (name "worker") (export_c false) (params (iters i64)) (ret void) (effects lock)
+    (requires (and (gte (var iters) (i64 0)) (lte (var iters) (i64 100000))))
+    (body
+      (let i i64 (i64 0))
+      (while (lt (var i) (var iters))
+        (invariant (and (lte (i64 0) (var i)) (lte (var i) (var iters))))
+        (decreases (sub (var iters) (var i)))
+        (body
+          (with_lock (var g_mtx) g
+            (if (lt (deref (var g)) (i64 1000000000))
+              (then (deref_set g (add (deref (var g)) (i64 1))))))
+          (expr (atomic_fetch_add acq_rel (var g_atm) (i64 1)))
+          (set i (add (var i) (i64 1)))))))
+  (fn "fn:main" (name "main") (export_c true) (params) (ret i32) (effects ffi io lock thread)
+    (body
+      (let t1 (thread_handle void) (spawn "fn:worker" (i64 25000)))
+      (let t2 (thread_handle void) (spawn "fn:worker" (i64 25000)))
+      (let t3 (thread_handle void) (spawn "fn:worker" (i64 25000)))
+      (let t4 (thread_handle void) (spawn "fn:worker" (i64 25000)))
+      (expr (join t1))
+      (expr (join t2))
+      (expr (join t3))
+      (expr (join t4))
+      (let mv i64 (i64 0))
+      (with_lock (var g_mtx) g
+        (set mv (deref (var g))))
+      (let av i64 (atomic_load acquire (var g_atm)))
+      (if (and (eq (var mv) (i64 100000)) (eq (var av) (i64 100000)))
+        (then
+          (expr (call "extern:puts" (str_z "100000 100000")))
+          (ret (i32 0)))
+        (else
+          (ret (i32 1)))))))
+)sexpr";
+
+const std::string kForkJoinSumM4Sexpr = R"sexpr((module "fork_join_sum_mcp"
+  (ir_version 4)
+  (fn "fn:sum_range" (name "sum_range") (export_c false)
+    (params (s (slice i32)) (lo i64) (hi i64)) (ret i64) (effects pure)
+    (requires
+      (and
+        (and (lte (i64 0) (var lo)) (lte (var lo) (var hi)))
+        (and (lte (var hi) (slice_len (var s)))
+             (lte (sub (var hi) (var lo)) (i64 10000)))))
+    (ensures
+      (and (gte (var result) (i64 0)) (lte (var result) (i64 1000010000))))
+    (body
+      (let acc i64 (i64 0))
+      (let i i64 (var lo))
+      (while (lt (var i) (var hi))
+        (invariant
+          (and
+            (and (lte (var lo) (var i)) (lte (var i) (var hi)))
+            (and (gte (var acc) (i64 0)) (lte (var acc) (i64 1000010000)))))
+        (decreases (sub (var hi) (var i)))
+        (body
+          (let v i32 (slice_index (var s) (var i)))
+          (if (and (and (gte (var v) (i32 0)) (lte (var v) (i32 10000)))
+                   (lte (var acc) (i64 1000000000)))
+            (then (set acc (add (var acc) (cast i64 (var v))))))
+          (set i (add (var i) (i64 1)))))
+      (ret (var acc))))
+  (fn "fn:parallel_sum_slice" (name "parallel_sum_slice") (export_c true)
+    (params (s (slice i32))) (ret i64) (effects thread)
+    (requires (eq (slice_len (var s)) (i64 1000)))
+    (body
+      (let t1 (thread_handle i64) (spawn "fn:sum_range" (var s) (i64 0) (i64 500)))
+      (let t2 (thread_handle i64) (spawn "fn:sum_range" (var s) (i64 500) (i64 1000)))
+      (let r1 i64 (join t1))
+      (let r2 i64 (join t2))
+      (if (and (and (gte (var r1) (i64 0)) (lte (var r1) (i64 100000000)))
+               (and (gte (var r2) (i64 0)) (lte (var r2) (i64 100000000))))
+        (then (ret (add (var r1) (var r2)))))
+      (ret (i64 -1))))
+  (fn "fn:run_parallel_sum" (name "run_parallel_sum") (export_c true)
+    (params) (ret i64) (effects alloc thread)
+    (body
+      (match (buf_alloc i32 (i64 1000))
+        (arm "Ok" b
+          (let i i64 (i64 0))
+          (while (lt (var i) (buf_len (var b)))
+            (invariant (and (lte (i64 0) (var i)) (lte (var i) (buf_len (var b)))))
+            (decreases (sub (buf_len (var b)) (var i)))
+            (body
+              (slice_set b (var i) (cast i32 (add (var i) (i64 1))))
+              (set i (add (var i) (i64 1)))))
+          (ret (call "fn:parallel_sum_slice" (buf_as_slice b))))
+        (arm "Err" e
+          (ret (i64 -2)))))))
+)sexpr";
+
+void test_cli_m4_concurrency_and_multithreaded_build() {
+    TempDirGuard tmp("telos_e2e_m4_concurrency");
+
+    const auto deadlock_path = tmp.dir / "deadlock.telos";
+    const auto safe_base_path = tmp.dir / "safe_base.telos";
+    const auto deadlock_patch_path = tmp.dir / "deadlock_patch.json";
+    const auto counter_path = tmp.dir / "parallel_counter.telos";
+    const auto counter_exe = tmp.dir / "parallel_counter";
+
+    CHECK(write_text_file(deadlock_path, kDeadlockAbBaM4Sexpr));
+    CHECK(write_text_file(safe_base_path, kSafeLockOrderBaseM4Sexpr));
+    CHECK(write_text_file(counter_path, kParallelCounterM4Sexpr));
+
+    // 12a. telos verify rejects AB/BA DeadlockCycle by default (exit 2, ConcurrencyViolation,
+    //      report.concurrency_violations >= 1)
+    {
+        const ProcResult r = run_telos({
+            "verify",
+            "--input",
+            deadlock_path.string(),
+            "--allow-unkeyed",
+        });
+        CHECK(r.spawned);
+        CHECK(r.exit_code == 2);
+        const auto j = nlohmann::json::parse(r.stdout_data, nullptr, false);
+        CHECK(!j.is_discarded());
+        if (!j.is_discarded()) {
+            CHECK(j["ok"] == false);
+            CHECK(j.contains("report") && j["report"].is_object());
+            if (j.contains("report") && j["report"].contains("concurrency_violations")) {
+                CHECK(j["report"]["concurrency_violations"].get<size_t>() >= 1);
+            } else {
+                CHECK(false);
+            }
+            bool saw_conc = false;
+            for (const auto& d : j["diagnostics"]) {
+                if (d.contains("code") && d["code"] == "ConcurrencyViolation") {
+                    saw_conc = true;
+                }
+            }
+            CHECK(saw_conc);
+        }
+    }
+
+    // 12b. telos verify --no-strict-concurrency exits 0 while still reporting
+    //      report.concurrency_violations >= 1
+    {
+        const ProcResult r = run_telos({
+            "verify",
+            "--input",
+            deadlock_path.string(),
+            "--allow-unkeyed",
+            "--no-strict-concurrency",
+        });
+        CHECK(r.spawned);
+        CHECK(r.exit_code == 0);
+        const auto j = nlohmann::json::parse(r.stdout_data, nullptr, false);
+        CHECK(!j.is_discarded());
+        if (!j.is_discarded()) {
+            CHECK(j["ok"] == true);
+            CHECK(j.contains("report") && j["report"].contains("concurrency_violations"));
+            CHECK(j["report"]["concurrency_violations"].get<size_t>() >= 1);
+        }
+    }
+
+    // 12c. 4-thread parallel counter (mutex<i64> + atomic<i64>):
+    //      telos build --emit-exe <exe> -O2 -> execute <exe> -> exit 0 & "100000 100000\n"
+    //      AND telos run -O2 (ORC JIT) -> exit 0 & "100000 100000\n"
+    {
+        const ProcResult b = run_telos({
+            "build",
+            "--input",
+            counter_path.string(),
+            "--emit-exe",
+            counter_exe.string(),
+            "-O2",
+        });
+        if (b.exit_code != 0) {
+            std::cerr << "parallel_counter build stderr: " << b.stderr_data
+                      << "\nstdout: " << b.stdout_data << "\n";
+        }
+        CHECK(b.spawned);
+        CHECK(b.exit_code == 0);
+        CHECK(std::filesystem::exists(counter_exe));
+
+        const ProcResult exec_res = run_exec({counter_exe.string()});
+        CHECK(exec_res.spawned);
+        CHECK(exec_res.exit_code == 0);
+        CHECK(exec_res.stdout_data == "100000 100000\n");
+
+        const ProcResult jit_res = run_telos({
+            "run",
+            "--input",
+            counter_path.string(),
+            "-O2",
+        });
+        if (jit_res.exit_code != 0) {
+            std::cerr << "parallel_counter run stderr: " << jit_res.stderr_data
+                      << "\nstdout: " << jit_res.stdout_data << "\n";
+        }
+        CHECK(jit_res.spawned);
+        CHECK(jit_res.exit_code == 0);
+        CHECK(jit_res.stdout_data == "100000 100000\n");
+    }
+
+    // 12d. telos patch rejects deadlock-introducing patch by default (exit 2, ConcurrencyViolation)
+    //      and accepts it with --no-strict-concurrency (exit 0)
+    {
+        telos::TelosPatch dl_patch;
+        telos::FuncDecl fba;
+        fba.id = "fn:worker_ba";
+        fba.name = "worker_ba";
+        fba.export_c = true;
+        fba.effects = telos::EffectBits::Lock;
+        fba.ret_type = telos::TelosType{telos::TypeKind::Void};
+        fba.body.push_back(telos::Stmt::make_with_lock(
+            telos::Expr::make_var("m_b"), "gb",
+            {telos::Stmt::make_with_lock(
+                telos::Expr::make_var("m_a"), "ga",
+                {telos::Stmt::make_deref_assign("gb", telos::Expr::make_i64(3)),
+                 telos::Stmt::make_deref_assign("ga", telos::Expr::make_i64(4))})}));
+        dl_patch.upsert_functions.push_back(std::move(fba));
+        CHECK(write_text_file(deadlock_patch_path, telos::encode_patch_json(dl_patch)));
+
+        const ProcResult fail_r = run_telos({
+            "patch",
+            "--base",
+            safe_base_path.string(),
+            "--patch",
+            deadlock_patch_path.string(),
+        });
+        CHECK(fail_r.spawned);
+        CHECK(fail_r.exit_code == 2);
+        const auto fj = nlohmann::json::parse(fail_r.stdout_data, nullptr, false);
+        CHECK(!fj.is_discarded() && fj["ok"] == false);
+        bool saw_conc = false;
+        for (const auto& d : fj["diagnostics"]) {
+            if (d.contains("code") && d["code"] == "ConcurrencyViolation") {
+                saw_conc = true;
+            }
+        }
+        CHECK(saw_conc);
+
+        const ProcResult ok_r = run_telos({
+            "patch",
+            "--base",
+            safe_base_path.string(),
+            "--patch",
+            deadlock_patch_path.string(),
+            "--no-strict-concurrency",
+        });
+        CHECK(ok_r.spawned);
+        CHECK(ok_r.exit_code == 0);
+        const auto oj = nlohmann::json::parse(ok_r.stdout_data, nullptr, false);
+        CHECK(!oj.is_discarded() && oj["ok"] == true);
+    }
+}
+
+// ============================================================================
+// Test 13: Milestone 4 MCP — v0.4.0, strict_concurrency, Deadlock Reject &
+//          2-Thread Fork-Join Parallel Slice Sum via ORC JIT
+// ============================================================================
+
+void test_mcp_m4_concurrency_verify_and_jit() {
+    McpSession mcp;
+    CHECK(mcp.start({"--allow-unkeyed"}, /*use_mcp_subcommand=*/true));
+
+    // 13a. initialize -> serverInfo.version == "0.4.0"
+    {
+        const auto resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 1},
+            {"method", "initialize"},
+            {"params", {{"protocolVersion", "2024-11-05"}, {"clientInfo", {{"name", "m4-e2e"}}}}},
+        });
+        CHECK(resp.has_value());
+        if (resp.has_value()) {
+            CHECK((*resp)["result"]["serverInfo"]["version"] == "0.4.0");
+        }
+    }
+
+    // 13b. tools/list -> 10 tools & strict_concurrency on telos_verify, telos_patch_and_verify,
+    //      telos_mutate_audit; resources/list -> v1/v2/v3/v4 schema display name
+    {
+        const auto resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 2},
+            {"method", "tools/list"},
+        });
+        CHECK(resp.has_value());
+        if (resp.has_value()) {
+            const auto& tools = (*resp)["result"]["tools"];
+            CHECK(tools.is_array() && tools.size() == 10);
+            bool verify_has_sc = false;
+            bool patch_has_sc = false;
+            bool mutate_has_sc = false;
+            for (const auto& t : tools) {
+                const auto name = t["name"].get<std::string>();
+                const auto& props = t["inputSchema"]["properties"];
+                if (name == "telos_verify") {
+                    verify_has_sc = props.contains("strict_concurrency");
+                } else if (name == "telos_patch_and_verify") {
+                    patch_has_sc = props.contains("strict_concurrency");
+                } else if (name == "telos_mutate_audit") {
+                    mutate_has_sc = props.contains("strict_concurrency");
+                }
+            }
+            CHECK(verify_has_sc);
+            CHECK(patch_has_sc);
+            CHECK(mutate_has_sc);
+        }
+
+        const auto rlist = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 3},
+            {"method", "resources/list"},
+        });
+        CHECK(rlist.has_value());
+        if (rlist.has_value()) {
+            bool found_v4_schema = false;
+            for (const auto& res : (*rlist)["result"]["resources"]) {
+                if (res["uri"] == "telos://schema" &&
+                    res["name"] == "Telos IR v1/v2/v3/v4 JSON Schema (telos.ir.v1)") {
+                    found_v4_schema = true;
+                }
+            }
+            CHECK(found_v4_schema);
+        }
+    }
+
+    // 13c. telos_verify on inline AB/BA DeadlockCycle -> ok: false, ConcurrencyViolation,
+    //      report.concurrency_violations >= 1
+    {
+        const auto resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 4},
+            {"method", "tools/call"},
+            {"params",
+             {
+                 {"name", "telos_verify"},
+                 {"arguments", {{"input", kDeadlockAbBaM4Sexpr}}},
+             }},
+        });
+        CHECK(resp.has_value());
+        if (resp.has_value()) {
+            const auto inner = nlohmann::json::parse(
+                (*resp)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+            CHECK(!inner.is_discarded());
+            if (!inner.is_discarded()) {
+                CHECK(inner["ok"] == false);
+                CHECK(inner.contains("report") && inner["report"].contains("concurrency_violations"));
+                if (inner.contains("report") && inner["report"].contains("concurrency_violations")) {
+                    CHECK(inner["report"]["concurrency_violations"].get<size_t>() >= 1);
+                }
+                bool saw_conc = false;
+                for (const auto& d : inner["diagnostics"]) {
+                    if (d.contains("code") && d["code"] == "ConcurrencyViolation") {
+                        saw_conc = true;
+                    }
+                }
+                CHECK(saw_conc);
+            }
+        }
+    }
+
+    // 13d. telos_verify on same module with strict_concurrency: false -> ok: true,
+    //      report.concurrency_violations >= 1
+    {
+        const auto resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 5},
+            {"method", "tools/call"},
+            {"params",
+             {
+                 {"name", "telos_verify"},
+                 {"arguments", {{"input", kDeadlockAbBaM4Sexpr}, {"strict_concurrency", false}}},
+             }},
+        });
+        CHECK(resp.has_value());
+        if (resp.has_value()) {
+            CHECK((*resp)["result"]["isError"] == false);
+            const auto inner = nlohmann::json::parse(
+                (*resp)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+            CHECK(!inner.is_discarded());
+            if (!inner.is_discarded()) {
+                CHECK(inner["ok"] == true);
+                CHECK(inner.contains("report") && inner["report"].contains("concurrency_violations"));
+                if (inner.contains("report") && inner["report"].contains("concurrency_violations")) {
+                    CHECK(inner["report"]["concurrency_violations"].get<size_t>() >= 1);
+                }
+            }
+        }
+    }
+
+    // 13d-2. telos_patch_and_verify rejects deadlock-introducing patch by default
+    //        and accepts it with strict_concurrency: false
+    {
+        telos::TelosPatch dl_patch;
+        telos::FuncDecl fba;
+        fba.id = "fn:worker_ba";
+        fba.name = "worker_ba";
+        fba.export_c = true;
+        fba.effects = telos::EffectBits::Lock;
+        fba.ret_type = telos::TelosType{telos::TypeKind::Void};
+        fba.body.push_back(telos::Stmt::make_with_lock(
+            telos::Expr::make_var("m_b"), "gb",
+            {telos::Stmt::make_with_lock(
+                telos::Expr::make_var("m_a"), "ga",
+                {telos::Stmt::make_deref_assign("gb", telos::Expr::make_i64(3)),
+                 telos::Stmt::make_deref_assign("ga", telos::Expr::make_i64(4))})}));
+        dl_patch.upsert_functions.push_back(std::move(fba));
+        const auto dl_patch_obj = nlohmann::json::parse(telos::encode_patch_json(dl_patch));
+
+        const auto fail_resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 51},
+            {"method", "tools/call"},
+            {"params",
+             {
+                 {"name", "telos_patch_and_verify"},
+                 {"arguments", {{"base", kSafeLockOrderBaseM4Sexpr}, {"patch", dl_patch_obj}}},
+             }},
+        });
+        CHECK(fail_resp.has_value());
+        if (fail_resp.has_value()) {
+            const auto inner = nlohmann::json::parse(
+                (*fail_resp)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+            CHECK(!inner.is_discarded());
+            if (!inner.is_discarded()) {
+                CHECK(inner["ok"] == false);
+                bool saw_conc = false;
+                for (const auto& d : inner["diagnostics"]) {
+                    if (d.contains("code") && d["code"] == "ConcurrencyViolation") {
+                        saw_conc = true;
+                    }
+                }
+                CHECK(saw_conc);
+            }
+        }
+
+        const auto ok_resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 52},
+            {"method", "tools/call"},
+            {"params",
+             {
+                 {"name", "telos_patch_and_verify"},
+                 {"arguments",
+                  {{"base", kSafeLockOrderBaseM4Sexpr},
+                   {"patch", dl_patch_obj},
+                   {"strict_concurrency", false}}},
+             }},
+        });
+        CHECK(ok_resp.has_value());
+        if (ok_resp.has_value()) {
+            CHECK((*ok_resp)["result"]["isError"] == false);
+            const auto inner = nlohmann::json::parse(
+                (*ok_resp)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+            CHECK(!inner.is_discarded());
+            if (!inner.is_discarded()) {
+                CHECK(inner["ok"] == true);
+            }
+        }
+    }
+
+    // 13e. telos_verify + telos_run_jit on 2-thread fork-join parallel slice<i32> sum
+    //      (buf_alloc + 2 spawn + join returning 500500) -> ok: true, exit_value == 500500
+    {
+        const auto vresp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 6},
+            {"method", "tools/call"},
+            {"params",
+             {
+                 {"name", "telos_verify"},
+                 {"arguments", {{"input", kForkJoinSumM4Sexpr}}},
+             }},
+        });
+        CHECK(vresp.has_value());
+        if (vresp.has_value()) {
+            CHECK((*vresp)["result"]["isError"] == false);
+            const auto inner = nlohmann::json::parse(
+                (*vresp)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+            CHECK(!inner.is_discarded());
+            if (!inner.is_discarded()) {
+                if (inner["ok"] != true) {
+                    std::cerr << "MCP fork_join verify failed: " << inner.dump(2) << "\n";
+                }
+                CHECK(inner["ok"] == true);
+                CHECK(inner["report"]["concurrency_violations"] == 0);
+            }
+        }
+
+        const auto jresp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 7},
+            {"method", "tools/call"},
+            {"params",
+             {
+                 {"name", "telos_run_jit"},
+                 {"arguments", {{"input", kForkJoinSumM4Sexpr}, {"fn", "run_parallel_sum"}}},
+             }},
+        });
+        CHECK(jresp.has_value());
+        if (jresp.has_value()) {
+            CHECK((*jresp)["result"]["isError"] == false);
+            const auto inner = nlohmann::json::parse(
+                (*jresp)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+            CHECK(!inner.is_discarded());
+            if (!inner.is_discarded()) {
+                CHECK(inner["ok"] == true);
+                CHECK(inner["exit_value"] == 500500);
+            }
+        }
+
+        // Framing health check confirming zero MCP --stdio corruption after multi-threaded JIT
+        const auto ping = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 8},
+            {"method", "ping"},
+        });
+        CHECK(ping.has_value() && (*ping)["id"] == 8 && (*ping).contains("result"));
+    }
+
+    CHECK(mcp.close_session() == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -2800,6 +3364,8 @@ int main() {
     test_cli_verify_v3_security_and_slice_build();
     test_mcp_ten_tools_and_mutate_audit_loop();
     test_m4_task0_housekeeping_cli_and_mcp();
+    test_cli_m4_concurrency_and_multithreaded_build();
+    test_mcp_m4_concurrency_verify_and_jit();
 
     std::cout << "test_telos_e2e: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

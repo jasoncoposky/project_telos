@@ -127,7 +127,7 @@ OrderedJson build_tools_list() {
     tools.push_back(OrderedJson{
         {"name", "telos_get_schema"},
         {"description",
-         "Return the canonical Telos IR v1/v2/v3 JSON Schema (telos.ir.v1) or lossless S-expression grammar specification."},
+         "Return the canonical Telos IR v1/v2/v3/v4 JSON Schema (telos.ir.v1) or lossless S-expression grammar specification."},
         {"inputSchema",
          {
              {"type", "object"},
@@ -165,8 +165,9 @@ OrderedJson build_tools_list() {
         {"name", "telos_verify"},
         {"description",
          "Type-check, borrow-check, lower to InsightGraph, run IFDS uninit/taint + IDE typestate + "
-         "Z3 SMT contracts/loops/overflow/slice-bounds + test soundness + optional zero-SpecAmbiguity "
-         "mutation gate, and seal a cryptographically verifiable ExecutableBundle (telos.ir.v1)."},
+         "ConcurrencyAnalyzer (deadlock/double-lock/data-race) + Z3 SMT contracts/loops/overflow/slice-bounds + "
+         "test soundness + optional zero-SpecAmbiguity mutation gate, and seal a cryptographically "
+         "verifiable ExecutableBundle (telos.ir.v1)."},
         {"inputSchema",
          {
              {"type", "object"},
@@ -181,6 +182,7 @@ OrderedJson build_tools_list() {
                   {"strict_tautological_ensures", {{"type", "boolean"}, {"default", true}}},
                   {"strict_taint", {{"type", "boolean"}, {"default", true}}},
                   {"strict_typestate", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_concurrency", {{"type", "boolean"}, {"default", true}}},
                   {"require_zero_spec_ambiguity", {{"type", "boolean"}, {"default", false}}},
                   {"max_mutants",
                    {{"type", "integer"}, {"minimum", 1}, {"maximum", 128}, {"default", 32}}},
@@ -213,6 +215,7 @@ OrderedJson build_tools_list() {
                    {{"type", "string"}, {"enum", OrderedJson::array({"sexpr", "json"})}}},
                   {"strict_taint", {{"type", "boolean"}, {"default", true}}},
                   {"strict_typestate", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_concurrency", {{"type", "boolean"}, {"default", true}}},
                   {"strict_dead_branches", {{"type", "boolean"}, {"default", true}}},
                   {"strict_dead_code", {{"type", "boolean"}, {"default", true}}},
               }},
@@ -370,6 +373,7 @@ OrderedJson build_tools_list() {
                   {"cpu", {{"type", "string"}, {"description", "Optional target CPU name"}}},
                   {"strict_taint", {{"type", "boolean"}, {"default", true}}},
                   {"strict_typestate", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_concurrency", {{"type", "boolean"}, {"default", true}}},
               }},
              {"required", OrderedJson::array({"input"})},
              {"additionalProperties", false},
@@ -383,13 +387,13 @@ OrderedJson build_resources_list() {
     OrderedJson resources = OrderedJson::array({
         OrderedJson{
             {"uri", "telos://schema"},
-            {"name", "Telos IR v1/v2/v3 JSON Schema (telos.ir.v1)"},
+            {"name", "Telos IR v1/v2/v3/v4 JSON Schema (telos.ir.v1)"},
             {"description", "Draft-2020-12 JSON Schema for canonical TelosModule (telos.ir.v1)"},
             {"mimeType", "application/schema+json"},
         },
         OrderedJson{
             {"uri", "telos://sexpr-grammar"},
-            {"name", "Telos IR v0.3 S-Expression Grammar"},
+            {"name", "Telos IR v0.4 S-Expression Grammar"},
             {"description", "Canonical lossless bijective S-expression syntax specification"},
             {"mimeType", "text/plain"},
         },
@@ -570,6 +574,7 @@ OrderedJson tool_verify(const Json& args,
             args, "strict_tautological_ensures", verify_opts.strict_tautological_ensures, err) ||
         !parse_optional_bool(args, "strict_taint", verify_opts.strict_taint, err) ||
         !parse_optional_bool(args, "strict_typestate", verify_opts.strict_typestate, err) ||
+        !parse_optional_bool(args, "strict_concurrency", verify_opts.strict_concurrency, err) ||
         !parse_optional_bool(
             args, "require_zero_spec_ambiguity", verify_opts.require_zero_spec_ambiguity, err) ||
         !parse_optional_max_mutants(args, max_mutants, err) ||
@@ -601,6 +606,7 @@ OrderedJson tool_verify(const Json& args,
     if (!synth_res.ok) {
         OrderedJson out = OrderedJson::object();
         out["ok"] = false;
+        out["report"] = report_to_json(report);
         out["diagnostics"] = diagnostics_to_json(synth_res.diagnostics);
         return make_tool_result(out, false);
     }
@@ -682,6 +688,7 @@ OrderedJson tool_patch_and_verify(const Json& args) {
     std::string err;
     if (!parse_optional_bool(args, "strict_taint", verify_opts.strict_taint, err) ||
         !parse_optional_bool(args, "strict_typestate", verify_opts.strict_typestate, err) ||
+        !parse_optional_bool(args, "strict_concurrency", verify_opts.strict_concurrency, err) ||
         !parse_optional_bool(args, "strict_dead_branches", verify_opts.strict_dead_branches, err) ||
         !parse_optional_bool(args, "strict_dead_code", verify_opts.strict_dead_code, err)) {
         return make_tool_error(err);
@@ -1229,7 +1236,8 @@ OrderedJson tool_mutate_audit(const Json& args, const SealerConfig& server_seale
         !parse_mcp_opt_level(args, cg_opts.opt_level, err) ||
         !parse_optional_cpu(args, cg_opts.cpu, err) ||
         !parse_optional_bool(args, "strict_taint", verify_opts.strict_taint, err) ||
-        !parse_optional_bool(args, "strict_typestate", verify_opts.strict_typestate, err)) {
+        !parse_optional_bool(args, "strict_typestate", verify_opts.strict_typestate, err) ||
+        !parse_optional_bool(args, "strict_concurrency", verify_opts.strict_concurrency, err)) {
         return make_tool_error(err);
     }
 
