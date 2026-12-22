@@ -5,8 +5,10 @@
 #include "telos/ir.hpp"
 #include "telos/llvm_codegen.hpp"
 #include "telos/mutator.hpp"
+#include "telos/refactor.hpp"
 #include "telos/synth_profile.hpp"
 #include "telos/verifier.hpp"
+#include "telos/workspace.hpp"
 
 #include "dendron/synth.hpp"
 
@@ -14,12 +16,15 @@
 #include <csignal>
 #include <cstring>
 #include <exception>
+#include <filesystem>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <unistd.h>
+#include <unordered_map>
 #include <utility>
 
 namespace telos::cli {
@@ -127,7 +132,7 @@ OrderedJson build_tools_list() {
     tools.push_back(OrderedJson{
         {"name", "telos_get_schema"},
         {"description",
-         "Return the canonical Telos IR v1/v2/v3/v4 JSON Schema (telos.ir.v1) or lossless S-expression grammar specification."},
+         "Return the canonical Telos IR v1/v2/v3/v4/v5 JSON Schema (telos.ir.v1) or lossless S-expression grammar specification."},
         {"inputSchema",
          {
              {"type", "object"},
@@ -380,6 +385,172 @@ OrderedJson build_tools_list() {
          }},
     });
 
+    // 11. telos_ws_status
+    tools.push_back(OrderedJson{
+        {"name", "telos_ws_status"},
+        {"description",
+         "Inspect persistent multi-module Telos workspace status (topological module DAG, stored "
+         "symbols, dirty modules, l3kvg epoch, Z3 proof cache & .o cache counts). Auto-syncs external Git edits."},
+        {"inputSchema",
+         {
+             {"type", "object"},
+             {"properties",
+              {
+                  {"workspace_dir",
+                   {{"type", "string"}, {"description", "Workspace directory or path inside workspace"}}},
+                  {"rebuild", {{"type", "boolean"}, {"default", false}}},
+              }},
+             {"required", OrderedJson::array({"workspace_dir"})},
+             {"additionalProperties", false},
+         }},
+    });
+
+    // 12. telos_ws_verify
+    tools.push_back(OrderedJson{
+        {"name", "telos_ws_verify"},
+        {"description",
+         "Run incremental whole-workspace verification (cross-module imports, visibility, Z3 proof-cached "
+         "contracts/loops/bounds, IFDS taint, IDE typestate, Stage 3c ConcurrencyAnalyzer)."},
+        {"inputSchema",
+         {
+             {"type", "object"},
+             {"properties",
+              {
+                  {"workspace_dir",
+                   {{"type", "string"}, {"description", "Workspace directory or path inside workspace"}}},
+                  {"strict_dead_branches", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_dead_code", {{"type", "boolean"}, {"default", true}}},
+                  {"require_path_complete", {{"type", "boolean"}, {"default", false}}},
+                  {"strict_overflow_all", {{"type", "boolean"}, {"default", false}}},
+                  {"strict_tautological_ensures", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_taint", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_typestate", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_concurrency", {{"type", "boolean"}, {"default", true}}},
+              }},
+             {"required", OrderedJson::array({"workspace_dir"})},
+             {"additionalProperties", false},
+         }},
+    });
+
+    // 13. telos_ws_patch
+    tools.push_back(OrderedJson{
+        {"name", "telos_ws_patch"},
+        {"description",
+         "Speculatively apply a transactional multi-module WorkspacePatch (module_patches, add_modules, "
+         "remove_modules, add_module_paths), verify across the workspace with SDGSlicer blast radius, "
+         "and atomically commit to disk + l3kvg (or roll back with zero mutations on failure)."},
+        {"inputSchema",
+         {
+             {"type", "object"},
+             {"properties",
+              {
+                  {"workspace_dir",
+                   {{"type", "string"}, {"description", "Workspace directory or path inside workspace"}}},
+                  {"patch", {{"description", "WorkspacePatch as a JSON object or JSON string"}}},
+                  {"dry_run", {{"type", "boolean"}, {"default", false}}},
+                  {"strict_dead_branches", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_dead_code", {{"type", "boolean"}, {"default", true}}},
+                  {"require_path_complete", {{"type", "boolean"}, {"default", false}}},
+                  {"strict_overflow_all", {{"type", "boolean"}, {"default", false}}},
+                  {"strict_tautological_ensures", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_taint", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_typestate", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_concurrency", {{"type", "boolean"}, {"default", true}}},
+              }},
+             {"required", OrderedJson::array({"workspace_dir", "patch"})},
+             {"additionalProperties", false},
+         }},
+    });
+
+    // 14. telos_ws_build
+    tools.push_back(OrderedJson{
+        {"name", "telos_ws_build"},
+        {"description",
+         "Verify workspace, incrementally compile per-module LLVM 18 .o objects via content-addressed "
+         "l3kvg cache, emit native ELF executable / static .a archive / unified C ABI .h header, and "
+         "optionally run multi-module ORC LLJIT tests with captured stdout."},
+        {"inputSchema",
+         {
+             {"type", "object"},
+             {"properties",
+              {
+                  {"workspace_dir",
+                   {{"type", "string"}, {"description", "Workspace directory or path inside workspace"}}},
+                  {"opt_level",
+                   {{"type", "string"},
+                    {"enum", OrderedJson::array({"O0", "O2", "O3"})},
+                    {"default", "O2"}}},
+                  {"cpu", {{"type", "string"}, {"description", "Optional target CPU name"}}},
+                  {"target_triple", {{"type", "string"}}},
+                  {"emit_exe", {{"type", "string"}}},
+                  {"emit_lib", {{"type", "string"}}},
+                  {"emit_header", {{"type", "string"}}},
+                  {"run_tests", {{"type", "boolean"}, {"default", false}}},
+                  {"require_path_complete", {{"type", "boolean"}, {"default", false}}},
+                  {"strict_overflow_all", {{"type", "boolean"}, {"default", false}}},
+                  {"strict_tautological_ensures", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_taint", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_typestate", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_concurrency", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_dead_branches", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_dead_code", {{"type", "boolean"}, {"default", true}}},
+              }},
+             {"required", OrderedJson::array({"workspace_dir"})},
+             {"additionalProperties", false},
+         }},
+    });
+
+    // 15. telos_ws_refactor
+    tools.push_back(OrderedJson{
+        {"name", "telos_ws_refactor"},
+        {"description",
+         "Run graph-native transactional refactoring across the workspace (rename_symbol, move_symbol, "
+         "extract_function, inline_function, dead_code_elimination, or advisory modref_cluster) with "
+         "pre-commit Z3/borrow/concurrency verification and optional dry_run."},
+        {"inputSchema",
+         {
+             {"type", "object"},
+             {"properties",
+              {
+                  {"workspace_dir",
+                   {{"type", "string"}, {"description", "Workspace directory or path inside workspace"}}},
+                  {"op",
+                   {{"type", "string"},
+                    {"enum", OrderedJson::array({"rename_symbol", "move_symbol", "extract_function",
+                                                 "inline_function", "dead_code_elimination",
+                                                 "modref_cluster"})}}},
+                  {"dry_run", {{"type", "boolean"}, {"default", false}}},
+                  {"module_name", {{"type", "string"}}},
+                  {"symbol_id_or_name", {{"type", "string"}}},
+                  {"new_id", {{"type", "string"}}},
+                  {"new_name", {{"type", "string"}}},
+                  {"allow_export_c_rename", {{"type", "boolean"}, {"default", false}}},
+                  {"from_module", {{"type", "string"}}},
+                  {"to_module", {{"type", "string"}}},
+                  {"fn_id", {{"type", "string"}}},
+                  {"stmt_start", {{"type", "integer"}, {"minimum", 0}}},
+                  {"stmt_end", {{"type", "integer"}, {"minimum", 0}}},
+                  {"new_fn_id", {{"type", "string"}}},
+                  {"new_fn_name", {{"type", "string"}}},
+                  {"target_fn_id", {{"type", "string"}}},
+                  {"caller_fn_id", {{"type", "string"}}},
+                  {"call_site_index", {{"type", "integer"}, {"minimum", 0}}},
+                  {"remove_if_unused", {{"type", "boolean"}, {"default", true}}},
+                  {"min_cluster_size", {{"type", "integer"}, {"minimum", 1}, {"default", 2}}},
+                  {"strict_dead_branches", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_dead_code", {{"type", "boolean"}, {"default", true}}},
+                  {"require_path_complete", {{"type", "boolean"}, {"default", false}}},
+                  {"strict_overflow_all", {{"type", "boolean"}, {"default", false}}},
+                  {"strict_tautological_ensures", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_taint", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_typestate", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_concurrency", {{"type", "boolean"}, {"default", true}}},
+              }},
+             {"required", OrderedJson::array({"workspace_dir", "op"})},
+             {"additionalProperties", false},
+         }},
+    });
+
     return OrderedJson{{"tools", std::move(tools)}};
 }
 
@@ -387,13 +558,13 @@ OrderedJson build_resources_list() {
     OrderedJson resources = OrderedJson::array({
         OrderedJson{
             {"uri", "telos://schema"},
-            {"name", "Telos IR v1/v2/v3/v4 JSON Schema (telos.ir.v1)"},
-            {"description", "Draft-2020-12 JSON Schema for canonical TelosModule (telos.ir.v1)"},
+            {"name", "Telos IR v1/v2/v3/v4/v5 JSON Schema (telos.ir.v1)"},
+            {"description", "Draft-2020-12 JSON Schema for canonical TelosModule (telos.ir.v1, up to ir_version 5)"},
             {"mimeType", "application/schema+json"},
         },
         OrderedJson{
             {"uri", "telos://sexpr-grammar"},
-            {"name", "Telos IR v0.4 S-Expression Grammar"},
+            {"name", "Telos IR v0.5 S-Expression Grammar"},
             {"description", "Canonical lossless bijective S-expression syntax specification"},
             {"mimeType", "text/plain"},
         },
@@ -1302,11 +1473,418 @@ OrderedJson tool_mutate_audit(const Json& args, const SealerConfig& server_seale
     return make_tool_result(out, !cap.report.ok);
 }
 
+using WarmWorkspaceMap = std::unordered_map<std::string, std::unique_ptr<telos::TelosWorkspace>>;
+
+bool parse_ws_verify_opts(const Json& args, telos::TelosVerifyOptions& opts, std::string& err) {
+    return parse_optional_bool(args, "strict_dead_branches", opts.strict_dead_branches, err) &&
+           parse_optional_bool(args, "strict_dead_code", opts.strict_dead_code, err) &&
+           parse_optional_bool(args, "require_path_complete", opts.require_path_complete_tests, err) &&
+           parse_optional_bool(args, "strict_overflow_all", opts.verify_all_functions_overflow, err) &&
+           parse_optional_bool(
+               args, "strict_tautological_ensures", opts.strict_tautological_ensures, err) &&
+           parse_optional_bool(args, "strict_taint", opts.strict_taint, err) &&
+           parse_optional_bool(args, "strict_typestate", opts.strict_typestate, err) &&
+           parse_optional_bool(args, "strict_concurrency", opts.strict_concurrency, err);
+}
+
+bool parse_optional_size_t(const Json& args,
+                           const char* key,
+                           std::optional<size_t>& dst,
+                           std::string& err) {
+    if (!args.contains(key)) {
+        return true;
+    }
+    if (!args[key].is_number_integer()) {
+        err = std::string("'") + key + "' must be a non-negative integer";
+        return false;
+    }
+    if (args[key].is_number_unsigned()) {
+        dst = static_cast<size_t>(args[key].get<uint64_t>());
+        return true;
+    }
+    const int64_t v = args[key].get<int64_t>();
+    if (v < 0) {
+        err = std::string("'") + key + "' must be a non-negative integer";
+        return false;
+    }
+    dst = static_cast<size_t>(v);
+    return true;
+}
+
+bool parse_optional_string(const Json& args,
+                           const char* key,
+                           std::optional<std::string>& dst,
+                           std::string& err) {
+    if (!args.contains(key)) {
+        return true;
+    }
+    if (!args[key].is_string()) {
+        err = std::string("'") + key + "' must be a string";
+        return false;
+    }
+    dst = args[key].get<std::string>();
+    return true;
+}
+
+struct WarmWorkspaceLookup {
+    telos::TelosWorkspace* ws = nullptr;
+    std::string error;
+    std::vector<dendron::synth::RepairDiagnostic> diagnostics;
+};
+
+WarmWorkspaceLookup get_or_open_warm_workspace(const Json& args,
+                                               WarmWorkspaceMap& open_workspaces,
+                                               bool force_rebuild) {
+    WarmWorkspaceLookup out;
+    if (!args.contains("workspace_dir") || !args["workspace_dir"].is_string() ||
+        args["workspace_dir"].get<std::string>().empty()) {
+        out.error = "Missing required non-empty string 'workspace_dir'";
+        return out;
+    }
+
+    const std::filesystem::path start(args["workspace_dir"].get<std::string>());
+    const auto found_root = telos::find_workspace_root(start);
+    if (!found_root.has_value()) {
+        out.error = "Could not locate '" + std::string(telos::kWorkspaceManifestFilename) +
+                    "' from '" + start.string() + "'";
+        return out;
+    }
+
+    std::error_code ec;
+    const std::filesystem::path canon_root = std::filesystem::weakly_canonical(*found_root, ec);
+    const std::string key = ec ? found_root->string() : canon_root.string();
+
+    if (auto it = open_workspaces.find(key); it != open_workspaces.end()) {
+        // If .telos_ws/l3kvg was removed externally while server stayed warm, re-open cleanly!
+        const bool store_alive = std::filesystem::exists(
+            it->second->root_dir() / telos::kWorkspaceStateDirName / "l3kvg", ec);
+        if (!store_alive) {
+            open_workspaces.erase(it);
+        } else {
+            auto sr = it->second->sync(force_rebuild);
+            if (!sr.ok) {
+                out.diagnostics = std::move(sr.diagnostics);
+                out.error = out.diagnostics.empty() ? "Failed syncing workspace"
+                                                    : out.diagnostics.front().message;
+                return out;
+            }
+            out.ws = it->second.get();
+            return out;
+        }
+    }
+
+    auto open_res = telos::TelosWorkspace::open(*found_root);
+    if (!open_res.ok || !open_res.workspace) {
+        out.error = open_res.error.empty() ? "Failed opening workspace" : open_res.error;
+        out.diagnostics = std::move(open_res.diagnostics);
+        return out;
+    }
+    if (force_rebuild) {
+        auto sr = open_res.workspace->sync(/*force_rebuild=*/true);
+        if (!sr.ok) {
+            out.diagnostics = std::move(sr.diagnostics);
+            out.error = out.diagnostics.empty() ? "Failed rebuilding workspace store"
+                                                : out.diagnostics.front().message;
+            return out;
+        }
+    }
+    auto [ins_it, _] = open_workspaces.emplace(key, std::move(open_res.workspace));
+    out.ws = ins_it->second.get();
+    return out;
+}
+
+OrderedJson tool_ws_status(const Json& args, WarmWorkspaceMap& open_workspaces) {
+    bool rebuild = false;
+    std::string err;
+    if (!parse_optional_bool(args, "rebuild", rebuild, err)) {
+        return make_tool_error(err);
+    }
+
+    WarmWorkspaceLookup lk = get_or_open_warm_workspace(args, open_workspaces, rebuild);
+    if (!lk.ws) {
+        if (!lk.diagnostics.empty()) {
+            return make_tool_result(
+                OrderedJson{{"ok", false},
+                            {"error", lk.error},
+                            {"diagnostics", diagnostics_to_json(lk.diagnostics)}},
+                false);
+        }
+        return make_tool_error(lk.error);
+    }
+
+    return make_tool_result(
+        workspace_status_to_json(lk.ws->status(), lk.ws->stored_symbols()), false);
+}
+
+OrderedJson tool_ws_verify(const Json& args, WarmWorkspaceMap& open_workspaces) {
+    telos::TelosVerifyOptions verify_opts;
+    std::string err;
+    if (!parse_ws_verify_opts(args, verify_opts, err)) {
+        return make_tool_error(err);
+    }
+
+    WarmWorkspaceLookup lk = get_or_open_warm_workspace(args, open_workspaces, /*rebuild=*/false);
+    if (!lk.ws) {
+        if (!lk.diagnostics.empty()) {
+            return make_tool_result(
+                OrderedJson{{"ok", false},
+                            {"error", lk.error},
+                            {"diagnostics", diagnostics_to_json(lk.diagnostics)}},
+                false);
+        }
+        return make_tool_error(lk.error);
+    }
+
+    const auto vo = lk.ws->verify(verify_opts);
+    return make_tool_result(workspace_verify_outcome_to_json(vo), false);
+}
+
+OrderedJson tool_ws_patch(const Json& args, WarmWorkspaceMap& open_workspaces) {
+    if (!args.contains("patch")) {
+        return make_tool_error("telos_ws_patch requires 'patch'");
+    }
+    bool dry_run = false;
+    telos::TelosVerifyOptions verify_opts;
+    std::string err;
+    if (!parse_optional_bool(args, "dry_run", dry_run, err) ||
+        !parse_ws_verify_opts(args, verify_opts, err)) {
+        return make_tool_error(err);
+    }
+
+    WorkspacePatchDecodeResult dec;
+    if (args["patch"].is_object()) {
+        dec = decode_workspace_patch_json(args["patch"]);
+    } else if (args["patch"].is_string()) {
+        dec = decode_workspace_patch_text(args["patch"].get<std::string>());
+    } else {
+        return make_tool_error("'patch' must be a JSON object or JSON string");
+    }
+    if (!dec.ok) {
+        if (!dec.diagnostics.empty()) {
+            return make_tool_result(
+                OrderedJson{{"ok", false},
+                            {"committed", false},
+                            {"dry_run", dry_run},
+                            {"error", dec.error},
+                            {"diagnostics", diagnostics_to_json(dec.diagnostics)}},
+                false);
+        }
+        return make_tool_error(dec.error);
+    }
+
+    WarmWorkspaceLookup lk = get_or_open_warm_workspace(args, open_workspaces, /*rebuild=*/false);
+    if (!lk.ws) {
+        if (!lk.diagnostics.empty()) {
+            return make_tool_result(
+                OrderedJson{{"ok", false},
+                            {"committed", false},
+                            {"error", lk.error},
+                            {"diagnostics", diagnostics_to_json(lk.diagnostics)}},
+                false);
+        }
+        return make_tool_error(lk.error);
+    }
+
+    const auto po = lk.ws->apply_and_verify_patch(dec.patch, verify_opts, dry_run);
+    return make_tool_result(workspace_patch_outcome_to_json(po), false);
+}
+
+OrderedJson tool_ws_build(const Json& args, WarmWorkspaceMap& open_workspaces) {
+    WorkspaceBuildRequest req;
+    req.capture_test_stdout = true;  // Critical: NEVER corrupt JSON-RPC stdout framing!
+
+    std::string err;
+    if (!parse_ws_verify_opts(args, req.verify_opts, err) ||
+        !parse_optional_bool(args, "run_tests", req.run_tests, err) ||
+        !parse_optional_cpu(args, req.cpu, err)) {
+        return make_tool_error(err);
+    }
+
+    if (args.contains("opt_level")) {
+        telos::OptLevel ol = telos::OptLevel::O2;
+        if (!parse_mcp_opt_level(args, ol, err)) {
+            return make_tool_error(err);
+        }
+        req.opt_level = ol;
+    }
+
+    std::optional<std::string> target_triple_opt;
+    if (!parse_optional_string(args, "target_triple", target_triple_opt, err) ||
+        !parse_optional_string(args, "emit_exe", req.emit_exe, err) ||
+        !parse_optional_string(args, "emit_lib", req.emit_lib, err) ||
+        !parse_optional_string(args, "emit_header", req.emit_header, err)) {
+        return make_tool_error(err);
+    }
+    if (target_triple_opt.has_value()) {
+        req.target_triple = *target_triple_opt;
+    }
+
+    WarmWorkspaceLookup lk = get_or_open_warm_workspace(args, open_workspaces, /*rebuild=*/false);
+    if (!lk.ws) {
+        if (!lk.diagnostics.empty()) {
+            return make_tool_result(
+                OrderedJson{{"ok", false},
+                            {"error", lk.error},
+                            {"diagnostics", diagnostics_to_json(lk.diagnostics)}},
+                false);
+        }
+        return make_tool_error(lk.error);
+    }
+
+    const WorkspaceBuildResult bres = build_workspace_with_cache(*lk.ws, req);
+    if (!bres.ok && bres.exit_code == 1) {
+        return make_tool_error(bres.error);
+    }
+    return make_tool_result(workspace_build_result_to_json(bres), false);
+}
+
+OrderedJson tool_ws_refactor(const Json& args, WarmWorkspaceMap& open_workspaces) {
+    if (!args.contains("op") || !args["op"].is_string()) {
+        return make_tool_error("telos_ws_refactor requires string 'op'");
+    }
+    const std::string op = args["op"].get<std::string>();
+
+    bool dry_run = false;
+    telos::TelosVerifyOptions verify_opts;
+    std::string err;
+    if (!parse_optional_bool(args, "dry_run", dry_run, err) ||
+        !parse_ws_verify_opts(args, verify_opts, err)) {
+        return make_tool_error(err);
+    }
+
+    telos::RefactorRequest req;
+    if (op == "rename_symbol") {
+        std::optional<std::string> mod_name, sym, new_id, new_name;
+        bool allow_export_c = false;
+        if (!parse_optional_string(args, "module_name", mod_name, err) ||
+            !parse_optional_string(args, "symbol_id_or_name", sym, err) ||
+            !parse_optional_string(args, "new_id", new_id, err) ||
+            !parse_optional_string(args, "new_name", new_name, err) ||
+            !parse_optional_bool(args, "allow_export_c_rename", allow_export_c, err)) {
+            return make_tool_error(err);
+        }
+        if (!mod_name.has_value() || mod_name->empty() || !sym.has_value() || sym->empty() ||
+            ((!new_id.has_value() || new_id->empty()) &&
+             (!new_name.has_value() || new_name->empty()))) {
+            return make_tool_error(
+                "rename_symbol requires 'module_name', 'symbol_id_or_name', and 'new_id'/'new_name'");
+        }
+        telos::RenameSymbolRequest r;
+        r.module_name = *mod_name;
+        r.symbol_id_or_name = *sym;
+        r.new_id = new_id.value_or("");
+        r.new_name = new_name.value_or("");
+        r.allow_export_c_rename = allow_export_c;
+        req = telos::RefactorRequest::make_rename(std::move(r));
+    } else if (op == "move_symbol") {
+        std::optional<std::string> from_mod, to_mod, sym;
+        if (!parse_optional_string(args, "from_module", from_mod, err) ||
+            !parse_optional_string(args, "to_module", to_mod, err) ||
+            !parse_optional_string(args, "symbol_id_or_name", sym, err)) {
+            return make_tool_error(err);
+        }
+        if (!from_mod.has_value() || from_mod->empty() || !to_mod.has_value() || to_mod->empty() ||
+            !sym.has_value() || sym->empty()) {
+            return make_tool_error(
+                "move_symbol requires 'from_module', 'to_module', and 'symbol_id_or_name'");
+        }
+        telos::MoveSymbolRequest r;
+        r.from_module = *from_mod;
+        r.to_module = *to_mod;
+        r.symbol_id_or_name = *sym;
+        req = telos::RefactorRequest::make_move(std::move(r));
+    } else if (op == "extract_function") {
+        std::optional<std::string> mod_name, fn_id, new_fn_id, new_fn_name;
+        std::optional<size_t> stmt_start, stmt_end;
+        if (!parse_optional_string(args, "module_name", mod_name, err) ||
+            !parse_optional_string(args, "fn_id", fn_id, err) ||
+            !parse_optional_string(args, "new_fn_id", new_fn_id, err) ||
+            !parse_optional_string(args, "new_fn_name", new_fn_name, err) ||
+            !parse_optional_size_t(args, "stmt_start", stmt_start, err) ||
+            !parse_optional_size_t(args, "stmt_end", stmt_end, err)) {
+            return make_tool_error(err);
+        }
+        if (!mod_name.has_value() || mod_name->empty() || !fn_id.has_value() || fn_id->empty() ||
+            !stmt_start.has_value() || !stmt_end.has_value() || !new_fn_id.has_value() ||
+            new_fn_id->empty() || !new_fn_name.has_value() || new_fn_name->empty()) {
+            return make_tool_error(
+                "extract_function requires 'module_name', 'fn_id', 'stmt_start', 'stmt_end', "
+                "'new_fn_id', and 'new_fn_name'");
+        }
+        telos::ExtractFunctionRequest r;
+        r.module_name = *mod_name;
+        r.fn_id = *fn_id;
+        r.stmt_start = *stmt_start;
+        r.stmt_end = *stmt_end;
+        r.new_fn_id = *new_fn_id;
+        r.new_fn_name = *new_fn_name;
+        req = telos::RefactorRequest::make_extract(std::move(r));
+    } else if (op == "inline_function") {
+        std::optional<std::string> mod_name, target_fn_id, caller_fn_id;
+        std::optional<size_t> call_site_index;
+        bool remove_if_unused = true;
+        if (!parse_optional_string(args, "module_name", mod_name, err) ||
+            !parse_optional_string(args, "target_fn_id", target_fn_id, err) ||
+            !parse_optional_string(args, "caller_fn_id", caller_fn_id, err) ||
+            !parse_optional_size_t(args, "call_site_index", call_site_index, err) ||
+            !parse_optional_bool(args, "remove_if_unused", remove_if_unused, err)) {
+            return make_tool_error(err);
+        }
+        if (!mod_name.has_value() || mod_name->empty() || !target_fn_id.has_value() ||
+            target_fn_id->empty()) {
+            return make_tool_error("inline_function requires 'module_name' and 'target_fn_id'");
+        }
+        telos::InlineFunctionRequest r;
+        r.module_name = *mod_name;
+        r.target_fn_id = *target_fn_id;
+        r.caller_fn_id = caller_fn_id.value_or("");
+        r.call_site_index = call_site_index;
+        r.remove_if_unused = remove_if_unused;
+        req = telos::RefactorRequest::make_inline(std::move(r));
+    } else if (op == "dead_code_elimination") {
+        std::optional<std::string> mod_name;
+        if (!parse_optional_string(args, "module_name", mod_name, err)) {
+            return make_tool_error(err);
+        }
+        telos::DeadCodeElimRequest r;
+        r.module_name = mod_name.value_or("");
+        req = telos::RefactorRequest::make_dce(std::move(r));
+    } else if (op == "modref_cluster") {
+        std::optional<size_t> min_size;
+        if (!parse_optional_size_t(args, "min_cluster_size", min_size, err)) {
+            return make_tool_error(err);
+        }
+        if (min_size.has_value() && *min_size == 0) {
+            return make_tool_error("'min_cluster_size' must be >= 1");
+        }
+        req = telos::RefactorRequest::make_modref_cluster(min_size.value_or(2));
+    } else {
+        return make_tool_error("Unknown refactor op '" + op + "'");
+    }
+
+    WarmWorkspaceLookup lk = get_or_open_warm_workspace(args, open_workspaces, /*rebuild=*/false);
+    if (!lk.ws) {
+        if (!lk.diagnostics.empty()) {
+            return make_tool_result(
+                OrderedJson{{"ok", false},
+                            {"committed", false},
+                            {"error", lk.error},
+                            {"diagnostics", diagnostics_to_json(lk.diagnostics)}},
+                false);
+        }
+        return make_tool_error(lk.error);
+    }
+
+    const auto ro = lk.ws->run_refactor(req, verify_opts, dry_run);
+    return make_tool_result(workspace_refactor_outcome_to_json(ro), false);
+}
+
 OrderedJson handle_tool_call(const std::string& name,
                              const Json& args,
                              const dendron::synth::IBundleSealer* sealer,
                              const std::string& sealer_error,
                              const SealerConfig& server_sealer_cfg,
+                             WarmWorkspaceMap& open_workspaces,
                              bool& unknown_tool_out) {
     unknown_tool_out = false;
     if (!args.is_object()) {
@@ -1343,6 +1921,21 @@ OrderedJson handle_tool_call(const std::string& name,
     if (name == "telos_mutate_audit") {
         return tool_mutate_audit(args, server_sealer_cfg);
     }
+    if (name == "telos_ws_status") {
+        return tool_ws_status(args, open_workspaces);
+    }
+    if (name == "telos_ws_verify") {
+        return tool_ws_verify(args, open_workspaces);
+    }
+    if (name == "telos_ws_patch") {
+        return tool_ws_patch(args, open_workspaces);
+    }
+    if (name == "telos_ws_build") {
+        return tool_ws_build(args, open_workspaces);
+    }
+    if (name == "telos_ws_refactor") {
+        return tool_ws_refactor(args, open_workspaces);
+    }
 
     unknown_tool_out = true;
     return {};
@@ -1364,6 +1957,7 @@ int run_mcp_stdio(const SealerConfig& sealer_cfg) {
 
     BoundedLineReader reader(STDIN_FILENO, kMaxMcpLineBytes);
     std::string line;
+    WarmWorkspaceMap open_workspaces;
 
     for (;;) {
         const LineReadStatus st = reader.read_line(line);
@@ -1490,7 +2084,8 @@ int run_mcp_stdio(const SealerConfig& sealer_cfg) {
 
                     bool unknown_tool = false;
                     OrderedJson tool_res = handle_tool_call(
-                        tool_name, tool_args, sr.sealer.get(), sr.error, sealer_cfg, unknown_tool);
+                        tool_name, tool_args, sr.sealer.get(), sr.error, sealer_cfg,
+                        open_workspaces, unknown_tool);
                     if (unknown_tool) {
                         write_ok = send_rpc_error(id, -32602, "Unknown tool: " + tool_name);
                     } else {

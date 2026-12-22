@@ -832,6 +832,17 @@ CapturedTestSuiteResult run_tests_jit_capturing_stdout(const telos::VerifiedTelo
     return res;
 }
 
+CapturedTestSuiteResult run_workspace_tests_jit_capturing_stdout(
+    const telos::VerifiedWorkspace& ws,
+    const telos::CodegenOptions& opts) {
+    CapturedTestSuiteResult res;
+    res.capture_ok = capture_stdout_during(
+        [&]() { res.run = telos::TelosLlvmBackend::run_workspace_tests_jit(ws, opts); },
+        res.captured_stdout,
+        res.capture_error);
+    return res;
+}
+
 CapturedTestSynthResult synthesize_tests_jit_capturing_stdout(
     const telos::VerifiedTelosModule& verified,
     std::string_view fn_filter,

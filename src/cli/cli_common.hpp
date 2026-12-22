@@ -4,6 +4,7 @@
 #include "telos/llvm_codegen.hpp"
 #include "telos/mutator.hpp"
 #include "telos/verifier.hpp"
+#include "telos/workspace.hpp"
 
 #include "dendron/synth.hpp"
 
@@ -28,7 +29,7 @@ inline constexpr size_t kMaxMcpJsonNestingDepth =
     static_cast<size_t>(telos::kMaxIrDepth) * 4 + 64;
 inline constexpr size_t kMaxKeyFileBytes = 65536;
 inline constexpr size_t kMaxMutantsUpperBound = 128;
-inline constexpr const char* kTelosVersion = "0.4.0";
+inline constexpr const char* kTelosVersion = "0.5.0";
 
 bool check_mcp_json_nesting(std::string_view line, size_t max_depth) noexcept;
 int64_t current_time_ms();
@@ -129,6 +130,9 @@ struct CapturedTestSuiteResult {
 
 CapturedTestSuiteResult run_tests_jit_capturing_stdout(const telos::VerifiedTelosModule& verified,
                                                        const telos::CodegenOptions& opts);
+CapturedTestSuiteResult run_workspace_tests_jit_capturing_stdout(
+    const telos::VerifiedWorkspace& ws,
+    const telos::CodegenOptions& opts);
 
 struct CapturedTestSynthResult {
     telos::TestSynthesisResult synth;
@@ -153,5 +157,64 @@ CapturedMutationAuditResult audit_mutations_jit_capturing_stdout(
     const telos::VerifiedTelosModule& verified,
     const telos::MutationAuditOptions& mut_opts,
     const telos::CodegenOptions& cg_opts);
+
+// ============================================================================
+// Shared Workspace Helpers (used by both `telos ws` CLI & `telos_ws_*` MCP)
+// ============================================================================
+
+struct WorkspaceBuildRequest {
+    telos::TelosVerifyOptions verify_opts;
+    std::optional<telos::OptLevel> opt_level;
+    std::string cpu;
+    std::string target_triple;
+    std::optional<std::string> emit_exe;
+    std::optional<std::string> emit_lib;
+    std::optional<std::string> emit_header;
+    bool run_tests = false;
+    bool capture_test_stdout = false;
+};
+
+struct WorkspaceBuildResult {
+    bool ok = false;
+    int exit_code = 0;  // 0 = ok, 2 = verification/test diagnostic, 1 = toolchain/I/O error
+    size_t compiled_modules = 0;
+    size_t cached_modules = 0;
+    std::vector<std::string> compiled_module_names;
+    std::vector<std::string> cached_module_names;
+    std::vector<std::string> object_paths;
+    std::string emitted_exe;
+    std::string emitted_lib;
+    std::string emitted_header;
+    size_t proof_cache_hits = 0;
+    size_t proof_cache_misses = 0;
+    telos::TelosVerificationReport report;
+    std::optional<telos::TestSuiteRunResult> test_result;
+    std::string captured_stdout;
+    std::vector<dendron::synth::RepairDiagnostic> diagnostics;
+    std::string error;
+};
+
+struct WorkspacePatchDecodeResult {
+    bool ok = false;
+    telos::WorkspacePatch patch;
+    std::vector<dendron::synth::RepairDiagnostic> diagnostics;
+    std::string error;
+};
+
+WorkspacePatchDecodeResult decode_workspace_patch_json(const Json& j);
+WorkspacePatchDecodeResult decode_workspace_patch_text(std::string_view text);
+
+WorkspaceBuildResult build_workspace_with_cache(telos::TelosWorkspace& ws,
+                                                const WorkspaceBuildRequest& req);
+
+OrderedJson workspace_status_to_json(
+    const telos::WorkspaceStatus& st,
+    const std::vector<telos::StoredSymbolRecord>& symbols);
+OrderedJson workspace_sync_result_to_json(const telos::WorkspaceSyncResult& sr);
+OrderedJson workspace_blast_radius_to_json(const telos::WorkspaceBlastRadius& br);
+OrderedJson workspace_verify_outcome_to_json(const telos::WorkspaceVerifyOutcome& vo);
+OrderedJson workspace_patch_outcome_to_json(const telos::WorkspacePatchOutcome& po);
+OrderedJson workspace_refactor_outcome_to_json(const telos::WorkspaceRefactorOutcome& ro);
+OrderedJson workspace_build_result_to_json(const WorkspaceBuildResult& br);
 
 }  // namespace telos::cli

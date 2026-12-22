@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(project_telos VERSION 0.4.0 LANGUAGES C CXX)
+project(project_telos VERSION 0.5.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -275,14 +275,18 @@ add_executable(telos
     src/cli/main.cpp
     src/cli/cli_common.cpp
     src/cli/cli_commands.cpp
+    src/cli/cli_workspace.cpp
     src/cli/mcp_server.cpp
 )
-target_link_libraries(telos PRIVATE telos_llvm Threads::Threads)
+target_link_libraries(telos PRIVATE telos_llvm telos_workspace Threads::Threads)
 target_compile_options(telos PRIVATE -Wall -Wextra)
 
 add_executable(test_telos_e2e tests/test_telos_e2e.cpp)
 target_link_libraries(test_telos_e2e PRIVATE telos_llvm)
 target_compile_options(test_telos_e2e PRIVATE -Wall -Wextra)
-target_compile_definitions(test_telos_e2e PRIVATE TELOS_CLI_PATH="$<TARGET_FILE:telos>")
+target_compile_definitions(test_telos_e2e PRIVATE
+    TELOS_CLI_PATH="$<TARGET_FILE:telos>"
+    TELOS_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+)
 add_dependencies(test_telos_e2e telos)
 add_test(NAME test_telos_e2e COMMAND test_telos_e2e)

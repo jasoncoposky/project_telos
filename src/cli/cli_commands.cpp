@@ -53,6 +53,7 @@ void print_usage(std::ostream& os) {
        << "  telos mutate --input <file|bundle.l3b> [--fn <symbol_id>] [--max-mutants <1..128>]\n"
        << "               [--fail-on-ambiguity] [-O0|-O2|-O3] [--cpu <name>] [--no-strict-concurrency]\n"
        << "               [--key-file <path> | --allow-unkeyed] [--key-id <id>]\n"
+       << "  telos ws <init|sync|status|verify|build|test|patch|refactor> [--dir <path>] [options]\n"
        << "  telos [mcp] --stdio [--key-file <path> | --allow-unkeyed] [--key-id <id>]\n";
 }
 

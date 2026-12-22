@@ -3898,6 +3898,7 @@ effect    := "pure" | "read_mem" | "write_mem" | "alloc" | "lock" | "io" | "ffi"
 mem_order := "relaxed" | "acquire" | "release" | "acq_rel" | "seq_cst"
 binop     := "add" | "sub" | "mul" | "div" | "%" | "&" | "|" | "^" | "<<" | ">>"
            | "eq" | "neq" | "lt" | "lte" | "gt" | "gte" | "and" | "or"
+qualified := "alias::symbol_id_or_name" (cross-module references in call/spawn/var/struct/enum/struct_init/enum_init/test)
 comments  := ";" to end of line
 escapes   := \" \\ \n \t \r \0
 limits    := max IR depth kMaxIrDepth = 128, max type depth kMaxTypeDepth = 16

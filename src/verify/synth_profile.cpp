@@ -54,12 +54,15 @@ std::string build_telos_json_schema() {
     OrderedJson schema = OrderedJson::object();
     schema["$schema"] = "https://json-schema.org/draft/2020-12/schema";
     schema["title"] = "TelosModule";
-    schema["description"] = "Canonical Telos IR v1/v2/v3/v4 module specification (telos.ir.v1)";
+    schema["description"] =
+        "Canonical Telos IR v1/v2/v3/v4/v5 module specification (telos.ir.v1). "
+        "v5 adds multi-module imports, public/private visibility, and qualified alias::symbol references.";
     schema["type"] = "object";
 
     OrderedJson root_props = OrderedJson::object();
-    root_props["ir_version"] = OrderedJson{{"type", "integer"}, {"enum", OrderedJson::array({1, 2, 3, 4})}};
+    root_props["ir_version"] = OrderedJson{{"type", "integer"}, {"enum", OrderedJson::array({1, 2, 3, 4, 5})}};
     root_props["module_name"] = OrderedJson{{"type", "string"}, {"minLength", 1}};
+    root_props["imports"] = OrderedJson{{"type", "array"}, {"items", make_ref("ImportDecl")}};
     root_props["structs"] = OrderedJson{{"type", "array"}, {"items", make_ref("StructDecl")}};
     root_props["enums"] = OrderedJson{{"type", "array"}, {"items", make_ref("EnumDecl")}};
     root_props["globals"] = OrderedJson{{"type", "array"}, {"items", make_ref("GlobalDecl")}};
@@ -110,7 +113,7 @@ std::string build_telos_json_schema() {
         defs["TelosType"] = OrderedJson{{"oneOf", std::move(type_variants)}};
     }
 
-    // MemoryOrder, TaintRole & TypestateOp
+    // MemoryOrder, TaintRole, TypestateOp, Visibility & ImportDecl
     defs["MemoryOrder"] = OrderedJson{
         {"type", "string"},
         {"enum", OrderedJson::array({"relaxed", "acquire", "release", "acq_rel", "seq_cst"})},
@@ -123,6 +126,24 @@ std::string build_telos_json_schema() {
         {"type", "string"},
         {"enum", OrderedJson::array({"none", "open", "use", "close"})},
     };
+    defs["Visibility"] = OrderedJson{
+        {"type", "string"},
+        {"enum", OrderedJson::array({"private", "public"})},
+    };
+    {
+        OrderedJson imp = OrderedJson::object();
+        imp["type"] = "object";
+        imp["description"] =
+            "Cross-module import declaration; imported symbols are referenced via qualified 'alias::symbol' syntax.";
+        imp["properties"] = OrderedJson{
+            {"module_name", OrderedJson{{"type", "string"}, {"minLength", 1}}},
+            {"alias", OrderedJson{{"type", "string"}}},
+            {"symbols", OrderedJson{{"type", "array"}, {"items", OrderedJson{{"type", "string"}, {"minLength", 1}}}}},
+        };
+        imp["required"] = OrderedJson::array({"module_name"});
+        imp["additionalProperties"] = false;
+        defs["ImportDecl"] = std::move(imp);
+    }
 
     // StructDecl & EnumDecl
     {
@@ -140,6 +161,7 @@ std::string build_telos_json_schema() {
         s["type"] = "object";
         s["properties"] = OrderedJson{
             {"name", OrderedJson{{"type", "string"}, {"minLength", 1}}},
+            {"visibility", make_ref("Visibility")},
             {"fields", OrderedJson{{"type", "array"}, {"items", make_ref("FieldDecl")}}},
         };
         s["required"] = OrderedJson::array({"name", "fields"});
@@ -160,6 +182,7 @@ std::string build_telos_json_schema() {
         e["type"] = "object";
         e["properties"] = OrderedJson{
             {"name", OrderedJson{{"type", "string"}, {"minLength", 1}}},
+            {"visibility", make_ref("Visibility")},
             {"variants", OrderedJson{{"type", "array"}, {"items", make_ref("VariantDecl")}}},
         };
         e["required"] = OrderedJson::array({"name", "variants"});
@@ -171,6 +194,7 @@ std::string build_telos_json_schema() {
         g["properties"] = OrderedJson{
             {"id", OrderedJson{{"type", "string"}, {"minLength", 1}}},
             {"name", OrderedJson{{"type", "string"}, {"minLength", 1}}},
+            {"visibility", make_ref("Visibility")},
             {"type", make_ref("TelosType")},
             {"init", make_ref("Expr")},
         };
@@ -258,6 +282,7 @@ std::string build_telos_json_schema() {
             {"id", OrderedJson{{"type", "string"}, {"minLength", 1}}},
             {"name", OrderedJson{{"type", "string"}, {"minLength", 1}}},
             {"export_c", OrderedJson{{"type", "boolean"}}},
+            {"visibility", make_ref("Visibility")},
             {"params", OrderedJson{{"type", "array"}, {"items", make_ref("ParamDecl")}}},
             {"ret_type", make_ref("TelosType")},
             {"effects", OrderedJson{{"type", "array"}, {"items", make_ref("EffectName")}}},
@@ -582,6 +607,40 @@ std::string build_telos_json_schema() {
             {"handle_var"}));
 
         defs["Expr"] = OrderedJson{{"oneOf", std::move(expr_variants)}};
+    }
+
+    // SymbolRename & TelosPatch (including v5 import patch fields)
+    {
+        OrderedJson sr = OrderedJson::object();
+        sr["type"] = "object";
+        sr["properties"] = OrderedJson{
+            {"id", OrderedJson{{"type", "string"}, {"minLength", 1}}},
+            {"new_name", OrderedJson{{"type", "string"}, {"minLength", 1}}},
+        };
+        sr["required"] = OrderedJson::array({"id", "new_name"});
+        sr["additionalProperties"] = false;
+        defs["SymbolRename"] = std::move(sr);
+
+        OrderedJson tp = OrderedJson::object();
+        tp["type"] = "object";
+        tp["properties"] = OrderedJson{
+            {"upsert_externs", OrderedJson{{"type", "array"}, {"items", make_ref("ExternFuncDecl")}}},
+            {"upsert_functions", OrderedJson{{"type", "array"}, {"items", make_ref("FuncDecl")}}},
+            {"remove_symbol_ids", OrderedJson{{"type", "array"}, {"items", OrderedJson{{"type", "string"}, {"minLength", 1}}}}},
+            {"rename_symbols", OrderedJson{{"type", "array"}, {"items", make_ref("SymbolRename")}}},
+            {"upsert_tests", OrderedJson{{"type", "array"}, {"items", make_ref("TestDecl")}}},
+            {"remove_test_ids", OrderedJson{{"type", "array"}, {"items", OrderedJson{{"type", "string"}, {"minLength", 1}}}}},
+            {"upsert_structs", OrderedJson{{"type", "array"}, {"items", make_ref("StructDecl")}}},
+            {"remove_struct_names", OrderedJson{{"type", "array"}, {"items", OrderedJson{{"type", "string"}, {"minLength", 1}}}}},
+            {"upsert_enums", OrderedJson{{"type", "array"}, {"items", make_ref("EnumDecl")}}},
+            {"remove_enum_names", OrderedJson{{"type", "array"}, {"items", OrderedJson{{"type", "string"}, {"minLength", 1}}}}},
+            {"upsert_globals", OrderedJson{{"type", "array"}, {"items", make_ref("GlobalDecl")}}},
+            {"remove_global_ids", OrderedJson{{"type", "array"}, {"items", OrderedJson{{"type", "string"}, {"minLength", 1}}}}},
+            {"upsert_imports", OrderedJson{{"type", "array"}, {"items", make_ref("ImportDecl")}}},
+            {"remove_import_modules", OrderedJson{{"type", "array"}, {"items", OrderedJson{{"type", "string"}, {"minLength", 1}}}}},
+        };
+        tp["additionalProperties"] = false;
+        defs["TelosPatch"] = std::move(tp);
     }
 
     schema["$defs"] = std::move(defs);
