@@ -1365,6 +1365,67 @@ void test_path_coverage_truncated_flag() {
     }
 }
 
+void test_bitnot_postcondition_audit() {
+    using namespace telos;
+
+    auto make_bitnot_base = []() {
+        FuncDecl fn;
+        fn.id = "fn:bitnot_i32";
+        fn.name = "bitnot_i32";
+        fn.export_c = true;
+        fn.params = {ParamDecl{"x", TelosType{TypeKind::I32}}};
+        fn.ret_type = TelosType{TypeKind::I32};
+        fn.effects = EffectBits::Pure;
+        fn.ensures_exprs.push_back(Expr::make_binary(
+            BinaryOp::Eq,
+            Expr::make_var("result"),
+            Expr::make_unary(UnaryOp::BitNot, Expr::make_var("x"))));
+        fn.body.push_back(Stmt::Return{Expr::make_unary(UnaryOp::BitNot, Expr::make_var("x"))});
+        return make_mod_with_fn(std::move(fn));
+    };
+
+    // Valid test: ~5 == -6 -> TelosVerifier::verify PASSES and JIT execution PASSES
+    {
+        TelosModule mod = make_bitnot_base();
+        mod.tests.push_back(TestDecl{
+            "test:bitnot_valid",
+            "fn:bitnot_i32",
+            {Expr::make_i32(5)},
+            Expr::make_i32(-6),
+            false,
+        });
+        const TelosVerifyOutcome ver = TelosVerifier::verify(mod);
+        CHECK(ver.ok && ver.verified.has_value());
+        CHECK(find_diag(ver.diagnostics, "TestContradictsPostcondition") == nullptr);
+        CHECK(TelosTestEngine::check_ensures_for_concrete_io(
+            mod, "fn:bitnot_i32", {Expr::make_i32(5)}, Expr::make_i32(-6)));
+        CHECK(!TelosTestEngine::check_ensures_for_concrete_io(
+            mod, "fn:bitnot_i32", {Expr::make_i32(5)}, Expr::make_i32(-5)));
+        if (ver.verified.has_value()) {
+            const TestSuiteRunResult run = TelosLlvmBackend::run_tests_jit(*ver.verified);
+            CHECK(run.ok);
+            CHECK(run.passed_tests == 1);
+            CHECK(run.failed_tests == 0);
+        }
+    }
+
+    // Contradictory test: expected=-5 (-x instead of ~x) -> FAILS with TestContradictsPostcondition
+    {
+        TelosModule mod = make_bitnot_base();
+        mod.tests.push_back(TestDecl{
+            "test:bitnot_wrong_neg",
+            "fn:bitnot_i32",
+            {Expr::make_i32(5)},
+            Expr::make_i32(-5),
+            false,
+        });
+        const TelosVerifyOutcome ver = TelosVerifier::verify(mod);
+        CHECK(!ver.ok);
+        CHECK(!ver.verified.has_value());
+        CHECK(find_diag(ver.diagnostics, "TestContradictsPostcondition") != nullptr);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1374,6 +1435,7 @@ int main() {
     test_while_aot_c_abi_parity_with_clang();
     test_expanded_edge_cases();
     test_path_coverage_truncated_flag();
+    test_bitnot_postcondition_audit();
 
     std::cout << "test_telos_tests: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

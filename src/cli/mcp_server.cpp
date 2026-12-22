@@ -622,6 +622,9 @@ OrderedJson tool_verify(const Json& args,
         mut_opts.max_mutants_per_fn = max_mutants;
         mut_opts.smt_timeout_ms = verify_opts.smt_timeout_ms;
         mut_opts.fail_on_ambiguity = true;
+        mut_opts.strict_taint = verify_opts.strict_taint;
+        mut_opts.strict_typestate = verify_opts.strict_typestate;
+        mut_opts.strict_concurrency = verify_opts.strict_concurrency;
 
         const CapturedMutationAuditResult mut_cap =
             audit_mutations_jit_capturing_stdout(*verified_mod, mut_opts, cg_opts);
@@ -1284,6 +1287,9 @@ OrderedJson tool_mutate_audit(const Json& args, const SealerConfig& server_seale
     }
 
     mut_opts.smt_timeout_ms = verify_opts.smt_timeout_ms;
+    mut_opts.strict_taint = verify_opts.strict_taint;
+    mut_opts.strict_typestate = verify_opts.strict_typestate;
+    mut_opts.strict_concurrency = verify_opts.strict_concurrency;
     const CapturedMutationAuditResult cap =
         audit_mutations_jit_capturing_stdout(*verified, mut_opts, cg_opts);
     if (!cap.capture_ok) {

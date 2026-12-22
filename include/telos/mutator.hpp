@@ -27,6 +27,9 @@ struct MutationAuditOptions {
     size_t max_mutants_per_fn = kMaxMutantsPerFn;
     unsigned smt_timeout_ms = 5000;
     bool fail_on_ambiguity = false;
+    bool strict_taint = true;
+    bool strict_typestate = true;
+    bool strict_concurrency = true;
 };
 
 struct ContractWeaknessRecord {

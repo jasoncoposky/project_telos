@@ -1005,6 +1005,211 @@ void test_impure_io_not_executed_in_process() {
     }
 }
 
+// (i) UnaryOp::BitNot (~x) equivalence & distinguishing witness:
+//     - ~0 == -1 != 0 (NOT mis-evaluated as -0 == 0 -> NOT falsely marked Equivalent!)
+//     - ~(x + 0) vs ~(x - 0) over full i32 domain (including INT32_MIN) IS Equivalent
+//       (NO spurious bvneg_no_overflow obligation on BitNot!)
+void test_bitnot_equivalence_and_witness() {
+    // 1. requires (x == 0), body: return ~x;
+    //    RetZero mutates to `return 0;`. Under the old -x bug, -0 == 0 falsely classified as Equivalent!
+    {
+        TelosModule mod;
+        mod.ir_version = 4;
+        mod.module_name = "bitnot_zero_mut_mod";
+
+        FuncDecl fn;
+        fn.id = "fn_bitnot_zero";
+        fn.name = "bitnot_zero";
+        fn.export_c = true;
+        fn.params = {{"x", TelosType{TypeKind::I32}}};
+        fn.ret_type = TelosType{TypeKind::I32};
+        fn.effects = EffectBits::Pure;
+        fn.requires_exprs.push_back(
+            Expr::make_binary(BinaryOp::Eq, Expr::make_var("x"), Expr::make_i32(0)));
+        fn.body.push_back(Stmt::Return{Expr::make_unary(UnaryOp::BitNot, Expr::make_var("x"))});
+        mod.functions.push_back(std::move(fn));
+
+        const auto ver = TelosVerifier::verify(mod);
+        CHECK(ver.ok && ver.verified.has_value());
+        if (ver.verified.has_value()) {
+            MutationAuditOptions opts;
+            opts.fail_on_ambiguity = true;
+            const MutationAuditReport rep =
+                TelosLlvmBackend::audit_mutations_jit(*ver.verified, opts);
+            CHECK(!rep.ok);
+            CHECK(rep.total_mutants == 1);
+            CHECK(rep.equivalent_mutants == 0);
+            CHECK(rep.survived_ambiguities == 1);
+            CHECK(has_diag_code(rep.diagnostics, "SpecAmbiguity"));
+            if (!rep.spec_ambiguities.empty()) {
+                const auto& sa = rep.spec_ambiguities.front();
+                CHECK(sa.operator_name == "ret_zero");
+                CHECK(!sa.distinguishing_args_json.empty());
+                CHECK(sa.orig_output == "-1");
+                CHECK(sa.mutant_output == "0");
+            }
+        }
+    }
+
+    // 2. Unconstrained x: i32 (includes INT32_MIN), body: return ~(x + 0);
+    //    - ArithSwap (x + 0 -> x - 0) MUST be proven Equivalent (no bogus bvneg_no_overflow on ~)
+    //    - RetZero (return 0) MUST survive with a real distinguishing witness (orig != mutant)
+    {
+        TelosModule mod;
+        mod.ir_version = 4;
+        mod.module_name = "bitnot_equiv_mut_mod";
+
+        FuncDecl fn;
+        fn.id = "fn_bitnot_add0";
+        fn.name = "bitnot_add0";
+        fn.export_c = true;
+        fn.params = {{"x", TelosType{TypeKind::I32}}};
+        fn.ret_type = TelosType{TypeKind::I32};
+        fn.effects = EffectBits::Pure;
+        fn.body.push_back(Stmt::Return{Expr::make_unary(
+            UnaryOp::BitNot,
+            Expr::make_binary(BinaryOp::Add, Expr::make_var("x"), Expr::make_i32(0)))});
+        mod.functions.push_back(std::move(fn));
+
+        const auto ver = TelosVerifier::verify(mod);
+        CHECK(ver.ok && ver.verified.has_value());
+        if (ver.verified.has_value()) {
+            MutationAuditOptions opts;
+            opts.fail_on_ambiguity = true;
+            const MutationAuditReport rep =
+                TelosLlvmBackend::audit_mutations_jit(*ver.verified, opts);
+            CHECK(!rep.ok);
+            CHECK(rep.equivalent_mutants == 1);
+            CHECK(rep.survived_ambiguities >= 1);
+            bool saw_ret_zero = false;
+            for (const auto& sa : rep.spec_ambiguities) {
+                CHECK(!sa.distinguishing_args_json.empty());
+                CHECK(!sa.orig_output.empty());
+                CHECK(!sa.mutant_output.empty());
+                CHECK(sa.orig_output != sa.mutant_output);
+                if (sa.operator_name == "ret_zero") {
+                    saw_ret_zero = true;
+                }
+            }
+            CHECK(saw_ret_zero);
+        }
+    }
+}
+
+// (j) Forwarding strict_concurrency = false into MutationAuditOptions & Stage A mutator:
+//     A module with a waived AB/BA deadlock + weak scalar function must NOT falsely inflate
+//     killed_by_contract to 100% due to the waived deadlock; it must still surface SpecAmbiguity.
+void test_strict_concurrency_flag_forwarded_to_mutation_stage_a() {
+    TelosModule mod;
+    mod.ir_version = 4;
+    mod.module_name = "deadlock_plus_weak_fn_mut_mod";
+
+    mod.globals.push_back(GlobalDecl{
+        "g:m_a", "m_a", TelosType::make_mutex(TelosType{TypeKind::I64}), Expr::make_i64(0)});
+    mod.globals.push_back(GlobalDecl{
+        "g:m_b", "m_b", TelosType::make_mutex(TelosType{TypeKind::I64}), Expr::make_i64(0)});
+
+    FuncDecl fab;
+    fab.id = "fn_worker_ab";
+    fab.name = "worker_ab";
+    fab.export_c = true;
+    fab.effects = EffectBits::Lock;
+    fab.ret_type = TelosType{TypeKind::Void};
+    fab.body.push_back(Stmt::make_with_lock(
+        Expr::make_var("m_a"), "ga",
+        {Stmt::make_with_lock(
+            Expr::make_var("m_b"), "gb",
+            {Stmt::make_deref_assign("ga", Expr::make_i64(1)),
+             Stmt::make_deref_assign("gb", Expr::make_i64(2))})}));
+    mod.functions.push_back(std::move(fab));
+
+    FuncDecl fba;
+    fba.id = "fn_worker_ba";
+    fba.name = "worker_ba";
+    fba.export_c = true;
+    fba.effects = EffectBits::Lock;
+    fba.ret_type = TelosType{TypeKind::Void};
+    fba.body.push_back(Stmt::make_with_lock(
+        Expr::make_var("m_b"), "gb",
+        {Stmt::make_with_lock(
+            Expr::make_var("m_a"), "ga",
+            {Stmt::make_deref_assign("gb", Expr::make_i64(3)),
+             Stmt::make_deref_assign("ga", Expr::make_i64(4))})}));
+    mod.functions.push_back(std::move(fba));
+
+    // Weak scalar function: ensures result > -200 (far too weak to pin x + 1!)
+    FuncDecl fweak;
+    fweak.id = "fn_weak_inc";
+    fweak.name = "weak_inc";
+    fweak.export_c = true;
+    fweak.params = {{"x", TelosType{TypeKind::I32}}};
+    fweak.ret_type = TelosType{TypeKind::I32};
+    fweak.effects = EffectBits::Pure;
+    fweak.requires_exprs.push_back(Expr::make_binary(
+        BinaryOp::And,
+        Expr::make_binary(BinaryOp::Gt, Expr::make_var("x"), Expr::make_i32(-100)),
+        Expr::make_binary(BinaryOp::Lt, Expr::make_var("x"), Expr::make_i32(100))));
+    fweak.ensures_exprs.push_back(
+        Expr::make_binary(BinaryOp::Gt, Expr::make_var("result"), Expr::make_i32(-200)));
+    fweak.body.push_back(Stmt::Return{
+        Expr::make_binary(BinaryOp::Add, Expr::make_var("x"), Expr::make_i32(1))});
+    mod.functions.push_back(std::move(fweak));
+
+    // Default verification MUST reject the AB/BA deadlock
+    const auto strict_ver = TelosVerifier::verify(mod);
+    CHECK(!strict_ver.ok);
+    CHECK(has_diag_code(strict_ver.diagnostics, "ConcurrencyViolation"));
+
+    // Relaxed verification (strict_concurrency = false) succeeds
+    TelosVerifyOptions vopts;
+    vopts.strict_concurrency = false;
+    const auto ver = TelosVerifier::verify(mod, vopts);
+    CHECK(ver.ok && ver.verified.has_value());
+    if (!ver.verified.has_value()) {
+        return;
+    }
+
+    // Auditing fn_weak_inc with strict_concurrency = false must NOT falsely kill mutants via deadlock!
+    MutationAuditOptions mopts;
+    mopts.fn_filter = "fn_weak_inc";
+    mopts.strict_concurrency = false;
+    mopts.fail_on_ambiguity = true;
+    const MutationAuditReport rep = TelosLlvmBackend::audit_mutations_jit(*ver.verified, mopts);
+
+    CHECK(!rep.ok);
+    CHECK(rep.total_mutants >= 3);
+    CHECK(rep.killed_by_contract == 0);
+    CHECK(rep.survived_ambiguities == rep.total_mutants - rep.equivalent_mutants);
+    CHECK(rep.mutation_score_pct < 100.0);
+    CHECK(has_diag_code(rep.diagnostics, "SpecAmbiguity"));
+    for (const auto& sa : rep.spec_ambiguities) {
+        CHECK(sa.function_id == "fn_weak_inc");
+        CHECK(!sa.distinguishing_args_json.empty());
+        CHECK(!sa.orig_output.empty());
+        CHECK(!sa.mutant_output.empty());
+        CHECK(sa.orig_output != sa.mutant_output);
+    }
+
+    // Whole-module audit with strict_concurrency = false must also surface SpecAmbiguity on fn_weak_inc
+    MutationAuditOptions all_opts;
+    all_opts.strict_concurrency = false;
+    all_opts.fail_on_ambiguity = true;
+    const MutationAuditReport all_rep =
+        TelosLlvmBackend::audit_mutations_jit(*ver.verified, all_opts);
+    CHECK(!all_rep.ok);
+    CHECK(all_rep.survived_ambiguities >= 3);
+    CHECK(all_rep.mutation_score_pct < 100.0);
+    CHECK(has_diag_code(all_rep.diagnostics, "SpecAmbiguity"));
+    bool found_weak_ambiguity = false;
+    for (const auto& sa : all_rep.spec_ambiguities) {
+        if (sa.function_id == "fn_weak_inc") {
+            found_weak_ambiguity = true;
+            break;
+        }
+    }
+    CHECK(found_weak_ambiguity);
+}
+
 }  // namespace
 
 int main() {
@@ -1023,6 +1228,8 @@ int main() {
     test_non_scalar_struct_match_fails_closed();
     test_short_circuit_and_div_safety();
     test_impure_io_not_executed_in_process();
+    test_bitnot_equivalence_and_witness();
+    test_strict_concurrency_flag_forwarded_to_mutation_stage_a();
 
     std::cout << "test_telos_mutation: " << g_pass << " passed, " << g_fail << " failed\n";
     return g_fail == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

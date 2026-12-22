@@ -367,6 +367,9 @@ int cmd_verify(int argc, char** argv) {
         mut_opts.max_mutants_per_fn = max_mutants;
         mut_opts.smt_timeout_ms = verify_opts.smt_timeout_ms;
         mut_opts.fail_on_ambiguity = true;
+        mut_opts.strict_taint = verify_opts.strict_taint;
+        mut_opts.strict_typestate = verify_opts.strict_typestate;
+        mut_opts.strict_concurrency = verify_opts.strict_concurrency;
 
         const CapturedMutationAuditResult mut_cap =
             audit_mutations_jit_capturing_stdout(*verified_mod, mut_opts, codegen_opts);
@@ -1228,6 +1231,9 @@ int cmd_mutate(int argc, char** argv) {
     }
 
     mut_opts.smt_timeout_ms = verify_opts.smt_timeout_ms;
+    mut_opts.strict_taint = verify_opts.strict_taint;
+    mut_opts.strict_typestate = verify_opts.strict_typestate;
+    mut_opts.strict_concurrency = verify_opts.strict_concurrency;
     const CapturedMutationAuditResult cap =
         audit_mutations_jit_capturing_stdout(*loaded.verified, mut_opts, codegen_opts);
     if (!cap.capture_ok) {
