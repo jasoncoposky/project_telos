@@ -266,6 +266,40 @@ llvm::AtomicOrdering to_llvm_ordering(MemoryOrder ord) noexcept {
     return llvm::AtomicOrdering::SequentiallyConsistent;
 }
 
+std::string ModuleLowerer::canonical_struct_key(const std::string& name) const {
+    if (auto it = struct_alias_to_canon_.find(name); it != struct_alias_to_canon_.end()) {
+        return it->second;
+    }
+    return name;
+}
+
+std::string ModuleLowerer::canonical_enum_key(const std::string& name) const {
+    if (auto it = enum_alias_to_canon_.find(name); it != enum_alias_to_canon_.end()) {
+        return it->second;
+    }
+    return name;
+}
+
+TelosType ModuleLowerer::canonicalize_type(const TelosType& t, uint32_t depth) const {
+    if (depth > kMaxTypeDepth ||
+        (struct_alias_to_canon_.empty() && enum_alias_to_canon_.empty())) {
+        return t;
+    }
+    TelosType out = t;
+    if (out.kind == TypeKind::Struct) {
+        out.name = canonical_struct_key(out.name);
+    } else if (out.kind == TypeKind::Enum) {
+        out.name = canonical_enum_key(out.name);
+    }
+    if (out.elem) {
+        out.elem = std::make_unique<TelosType>(canonicalize_type(*out.elem, depth + 1));
+    }
+    if (out.err_type) {
+        out.err_type = std::make_unique<TelosType>(canonicalize_type(*out.err_type, depth + 1));
+    }
+    return out;
+}
+
 llvm::StructType* ModuleLowerer::build_tagged_union_type(const std::string& llvm_name,
                                           const std::vector<llvm::Type*>& payload_tys) {
     llvm::Type* i32_ty = llvm::Type::getInt32Ty(ctx_);
@@ -306,14 +340,18 @@ llvm::StructType* ModuleLowerer::build_tagged_union_type(const std::string& llvm
 }
 
 llvm::StructType* ModuleLowerer::lower_struct_type(const std::string& name, uint32_t depth) {
-    if (auto it = struct_types_.find(name); it != struct_types_.end()) {
+    const std::string key = canonical_struct_key(name);
+    if (auto it = struct_types_.find(key); it != struct_types_.end()) {
         return it->second;
     }
     if (depth > kMaxTypeDepth) {
         set_error("Struct type nesting exceeds kMaxTypeDepth: " + name);
         return nullptr;
     }
-    auto decl_it = struct_decls_.find(name);
+    auto decl_it = struct_decls_.find(key);
+    if (decl_it == struct_decls_.end()) {
+        decl_it = struct_decls_.find(name);
+    }
     if (decl_it == struct_decls_.end()) {
         set_error("Unknown struct type during LLVM lowering: " + name);
         return nullptr;
@@ -332,20 +370,24 @@ llvm::StructType* ModuleLowerer::lower_struct_type(const std::string& name, uint
             field_tys.push_back(fty);
         }
     }
-    auto* sty = llvm::StructType::create(ctx_, field_tys, "struct." + sd.name);
-    struct_types_.emplace(sd.name, sty);
+    auto* sty = llvm::StructType::create(ctx_, field_tys, "struct." + key);
+    struct_types_.emplace(key, sty);
     return sty;
 }
 
 llvm::StructType* ModuleLowerer::lower_enum_type(const std::string& name, uint32_t depth) {
-    if (auto it = enum_types_.find(name); it != enum_types_.end()) {
+    const std::string key = canonical_enum_key(name);
+    if (auto it = enum_types_.find(key); it != enum_types_.end()) {
         return it->second;
     }
     if (depth > kMaxTypeDepth) {
         set_error("Enum type nesting exceeds kMaxTypeDepth: " + name);
         return nullptr;
     }
-    auto decl_it = enum_decls_.find(name);
+    auto decl_it = enum_decls_.find(key);
+    if (decl_it == enum_decls_.end()) {
+        decl_it = enum_decls_.find(name);
+    }
     if (decl_it == enum_decls_.end()) {
         set_error("Unknown enum type during LLVM lowering: " + name);
         return nullptr;
@@ -361,16 +403,17 @@ llvm::StructType* ModuleLowerer::lower_enum_type(const std::string& name, uint32
             payload_tys.push_back(pty);
         }
     }
-    auto* ety = build_tagged_union_type("enum." + ed.name, payload_tys);
-    enum_types_.emplace(ed.name, ety);
+    auto* ety = build_tagged_union_type("enum." + key, payload_tys);
+    enum_types_.emplace(key, ety);
     return ety;
 }
 
 llvm::StructType* ModuleLowerer::lower_result_type(const TelosType& ok_t,
                                     const TelosType& err_t,
                                     uint32_t depth) {
-    const std::string key =
-        "telos.result." + mangle_type_injective(ok_t) + "_" + mangle_type_injective(err_t);
+    const std::string key = "telos.result." +
+                            mangle_type_injective(canonicalize_type(ok_t)) + "_" +
+                            mangle_type_injective(canonicalize_type(err_t));
     if (auto it = result_types_.find(key); it != result_types_.end()) {
         return it->second;
     }
@@ -392,7 +435,7 @@ llvm::StructType* ModuleLowerer::lower_result_type(const TelosType& ok_t,
 }
 
 llvm::StructType* ModuleLowerer::lower_slice_type(const TelosType& elem_t) {
-    const std::string key = "telos.slice." + mangle_type_injective(elem_t);
+    const std::string key = "telos.slice." + mangle_type_injective(canonicalize_type(elem_t));
     if (auto it = slice_types_.find(key); it != slice_types_.end()) {
         return it->second;
     }
@@ -406,7 +449,7 @@ llvm::StructType* ModuleLowerer::lower_slice_type(const TelosType& elem_t) {
 }
 
 llvm::StructType* ModuleLowerer::lower_mut_slice_type(const TelosType& elem_t) {
-    const std::string key = "telos.mut_slice." + mangle_type_injective(elem_t);
+    const std::string key = "telos.mut_slice." + mangle_type_injective(canonicalize_type(elem_t));
     if (auto it = slice_types_.find(key); it != slice_types_.end()) {
         return it->second;
     }
@@ -419,7 +462,7 @@ llvm::StructType* ModuleLowerer::lower_mut_slice_type(const TelosType& elem_t) {
 }
 
 llvm::StructType* ModuleLowerer::lower_buf_type(const TelosType& elem_t) {
-    const std::string key = "telos.buf." + mangle_type_injective(elem_t);
+    const std::string key = "telos.buf." + mangle_type_injective(canonicalize_type(elem_t));
     if (auto it = slice_types_.find(key); it != slice_types_.end()) {
         return it->second;
     }
@@ -435,7 +478,7 @@ llvm::StructType* ModuleLowerer::lower_mutex_type(const TelosType& elem_t, uint3
     if (!require_x86_64_linux("Mutex<T>")) {
         return nullptr;
     }
-    const std::string key = "telos.mutex." + mangle_type_injective(elem_t);
+    const std::string key = "telos.mutex." + mangle_type_injective(canonicalize_type(elem_t));
     if (auto it = mutex_types_.find(key); it != mutex_types_.end()) {
         return it->second;
     }
@@ -459,7 +502,8 @@ llvm::StructType* ModuleLowerer::lower_thread_handle_type(const TelosType& ret_t
     if (!require_x86_64_linux("ThreadHandle<R>")) {
         return nullptr;
     }
-    const std::string key = "telos.thread_handle." + mangle_type_injective(ret_t);
+    const std::string key =
+        "telos.thread_handle." + mangle_type_injective(canonicalize_type(ret_t));
     if (auto it = thread_handle_types_.find(key); it != thread_handle_types_.end()) {
         return it->second;
     }
@@ -585,6 +629,30 @@ llvm::Value* ModuleLowerer::from_mem_value(llvm::Value* mem_val, const TelosType
 }
 
 bool ModuleLowerer::lower_declared_types() {
+    if (imports_ != nullptr) {
+        std::vector<std::string> canon_struct_keys;
+        canon_struct_keys.reserve(imports_->canonical_structs.size());
+        for (const auto& [k, _] : imports_->canonical_structs) {
+            canon_struct_keys.push_back(k);
+        }
+        std::sort(canon_struct_keys.begin(), canon_struct_keys.end());
+        for (const auto& k : canon_struct_keys) {
+            if (lower_struct_type(k) == nullptr) {
+                return false;
+            }
+        }
+        std::vector<std::string> canon_enum_keys;
+        canon_enum_keys.reserve(imports_->canonical_enums.size());
+        for (const auto& [k, _] : imports_->canonical_enums) {
+            canon_enum_keys.push_back(k);
+        }
+        std::sort(canon_enum_keys.begin(), canon_enum_keys.end());
+        for (const auto& k : canon_enum_keys) {
+            if (lower_enum_type(k) == nullptr) {
+                return false;
+            }
+        }
+    }
     for (const auto& sd : mod_ir_.structs) {
         if (lower_struct_type(sd.name) == nullptr) {
             return false;

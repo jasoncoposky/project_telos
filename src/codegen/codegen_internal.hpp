@@ -1,6 +1,7 @@
 #pragma once
 
 #include "telos/ir.hpp"
+#include "telos/verifier.hpp"
 
 #include <cstdint>
 #include <string>
@@ -90,5 +91,6 @@ inline std::string mangle_type_injective(const TelosType& t, uint32_t depth = 0)
 }
 
 [[nodiscard]] std::string emit_c_header_for_module(const TelosModule& mod);
+[[nodiscard]] std::string emit_c_header_for_workspace(const VerifiedWorkspace& ws);
 
 }  // namespace telos::codegen_detail

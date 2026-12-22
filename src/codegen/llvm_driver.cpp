@@ -28,6 +28,7 @@
 #include <cerrno>
 #include <charconv>
 #include <cstdio>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -357,18 +358,240 @@ bool run_optimization_pipeline(llvm::Module& mod,
     return true;
 }
 
+std::optional<std::string> validate_link_path(const std::string& path, std::string_view label) {
+    if (path.empty()) {
+        return std::string(label) + " must not be empty";
+    }
+    if (path.find('\0') != std::string::npos) {
+        return std::string(label) + " must not contain embedded NUL bytes";
+    }
+    if (path.front() == '-' || path.front() == '@') {
+        return std::string(label) +
+               " must not start with '-' or '@' (disallowed linker flag or response file)";
+    }
+    return std::nullopt;
+}
+
+LinkResult run_linker_tool(const std::string& tool, const std::vector<std::string>& args) {
+    int err_pipe[2] = {-1, -1};
+    if (pipe(err_pipe) != 0) {
+        return LinkResult{false, "Failed to create pipe for linker output capture"};
+    }
+
+    const pid_t pid = fork();
+    if (pid < 0) {
+        close(err_pipe[0]);
+        close(err_pipe[1]);
+        return LinkResult{false, "fork() failed while invoking '" + tool + "'"};
+    }
+
+    if (pid == 0) {
+        close(err_pipe[0]);
+        while (dup2(err_pipe[1], STDOUT_FILENO) < 0 && errno == EINTR) {}
+        while (dup2(err_pipe[1], STDERR_FILENO) < 0 && errno == EINTR) {}
+        close(err_pipe[1]);
+
+        std::vector<char*> argv;
+        argv.reserve(args.size() + 1);
+        for (const auto& a : args) {
+            argv.push_back(const_cast<char*>(a.c_str()));
+        }
+        argv.push_back(nullptr);
+
+        execvp(tool.c_str(), argv.data());
+        _exit(127);
+    }
+
+    close(err_pipe[1]);
+    std::string err_buf;
+    char chunk[4096];
+    for (;;) {
+        const ssize_t n = read(err_pipe[0], chunk, sizeof(chunk));
+        if (n > 0) {
+            err_buf.append(chunk, static_cast<size_t>(n));
+        } else if (n == 0) {
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    close(err_pipe[0]);
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            return LinkResult{false, "waitpid() failed while waiting for '" + tool + "'"};
+        }
+    }
+
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        return LinkResult{true, {}};
+    }
+
+    std::string msg = "Linker '" + tool + "' failed";
+    if (WIFEXITED(status)) {
+        msg += " with exit code " + std::to_string(WEXITSTATUS(status));
+    } else if (WIFSIGNALED(status)) {
+        msg += " with signal " + std::to_string(WTERMSIG(status));
+    }
+    if (!err_buf.empty()) {
+        msg += ": " + err_buf;
+    }
+    return LinkResult{false, std::move(msg)};
+}
+
+std::unordered_map<std::string, ImportedModuleProofHints> build_workspace_proof_hints(
+    const VerifiedWorkspace& ws) {
+    std::unordered_map<std::string, ImportedModuleProofHints> hints;
+    hints.reserve(ws.ordered_modules().size());
+    for (const auto& vm : ws.ordered_modules()) {
+        ImportedModuleProofHints h;
+        const auto& rep = vm.report();
+        h.overflow_proved_fn_ids.reserve(rep.overflow_proved_fn_ids.size());
+        for (const auto& id : rep.overflow_proved_fn_ids) {
+            h.overflow_proved_fn_ids.insert(id);
+        }
+        h.loops_proved_fn_ids.reserve(rep.loops_proved_fn_ids.size());
+        for (const auto& id : rep.loops_proved_fn_ids) {
+            h.loops_proved_fn_ids.insert(id);
+        }
+        hints.emplace(vm.module().module_name, std::move(h));
+    }
+    return hints;
+}
+
+bool invoke_jit_entry_addr(llvm::orc::ExecutorAddr addr,
+                           TypeKind ret_kind,
+                           int64_t& exit_val_out,
+                           std::string& error_out) {
+    switch (ret_kind) {
+        case TypeKind::Void: {
+            auto fn_ptr = addr.toPtr<void (*)()>();
+            fn_ptr();
+            exit_val_out = 0;
+            return true;
+        }
+        case TypeKind::Bool: {
+            auto fn_ptr = addr.toPtr<bool (*)()>();
+            exit_val_out = fn_ptr() ? 1 : 0;
+            return true;
+        }
+        case TypeKind::I32: {
+            auto fn_ptr = addr.toPtr<int32_t (*)()>();
+            exit_val_out = static_cast<int64_t>(fn_ptr());
+            return true;
+        }
+        case TypeKind::I64: {
+            auto fn_ptr = addr.toPtr<int64_t (*)()>();
+            exit_val_out = fn_ptr();
+            return true;
+        }
+        case TypeKind::U8: {
+            auto fn_ptr = addr.toPtr<uint8_t (*)()>();
+            exit_val_out = static_cast<int64_t>(fn_ptr());
+            return true;
+        }
+        case TypeKind::U32: {
+            auto fn_ptr = addr.toPtr<uint32_t (*)()>();
+            exit_val_out = static_cast<int64_t>(fn_ptr());
+            return true;
+        }
+        case TypeKind::U64: {
+            auto fn_ptr = addr.toPtr<uint64_t (*)()>();
+            exit_val_out = static_cast<int64_t>(fn_ptr());
+            return true;
+        }
+        default:
+            error_out = "Unsupported JIT return type";
+            return false;
+    }
+}
+
+bool invoke_jit_thunk_addr(llvm::orc::ExecutorAddr addr,
+                           TypeKind ret_kind,
+                           ConcreteValue& val_out,
+                           std::string& error_out) {
+    val_out = ConcreteValue{};
+    val_out.kind = ret_kind;
+    if (ret_kind == TypeKind::StrZ) {
+        auto fn_ptr = addr.toPtr<const char* (*)()>();
+        const char* raw_ptr = fn_ptr();
+        if (raw_ptr == nullptr) {
+            val_out.str_is_null = true;
+        } else {
+            val_out.str_val = std::string(raw_ptr);
+        }
+        return true;
+    }
+    if (ret_kind == TypeKind::F32) {
+        auto fn_ptr = addr.toPtr<float (*)()>();
+        val_out.f32_val = fn_ptr();
+        return true;
+    }
+    if (ret_kind == TypeKind::F64) {
+        auto fn_ptr = addr.toPtr<double (*)()>();
+        val_out.f64_val = fn_ptr();
+        return true;
+    }
+    auto fn_ptr = addr.toPtr<int64_t (*)()>();
+    const int64_t raw = fn_ptr();
+    switch (ret_kind) {
+        case TypeKind::Void:
+            return true;
+        case TypeKind::Bool:
+            val_out.bool_val = (raw != 0);
+            return true;
+        case TypeKind::U8:
+            val_out.u8_val = static_cast<uint8_t>(static_cast<uint64_t>(raw) & 0xFFULL);
+            return true;
+        case TypeKind::U32:
+            val_out.u32_val = static_cast<uint32_t>(static_cast<uint64_t>(raw) & 0xFFFFFFFFULL);
+            return true;
+        case TypeKind::U64:
+            val_out.u64_val = static_cast<uint64_t>(raw);
+            return true;
+        case TypeKind::I32:
+            val_out.i32_val = static_cast<int32_t>(raw);
+            return true;
+        case TypeKind::I64:
+            val_out.i64_val = raw;
+            return true;
+        default:
+            error_out = "Unsupported return type in JIT test thunk execution";
+            return false;
+    }
+}
+
 }  // namespace
 
 CodegenResult TelosLlvmBackend::emit_ir(const VerifiedTelosModule& verified,
                                         const CodegenOptions& opts) {
+    return emit_module_ir(verified, nullptr, nullptr, opts);
+}
+
+CodegenResult TelosLlvmBackend::emit_module_ir(
+    const VerifiedTelosModule& verified,
+    const ImportedSymbolTable* imports,
+    const std::unordered_map<std::string, ImportedModuleProofHints>* import_hints,
+    const CodegenOptions& opts) {
     TargetSetup ts = create_target_machine(opts);
     if (!ts.ok) {
         return CodegenResult{false, {}, std::move(ts.error)};
     }
 
     llvm::LLVMContext ctx;
-    ModuleLowerer lowerer(
-        verified, ctx, ts.triple, ts.cpu, ts.tm->createDataLayout(), opts.emit_node_metadata);
+    ModuleLowerer lowerer(verified,
+                          ctx,
+                          ts.triple,
+                          ts.cpu,
+                          ts.tm->createDataLayout(),
+                          opts.emit_node_metadata,
+                          std::nullopt,
+                          {},
+                          imports,
+                          import_hints);
     auto lowered = lowerer.run();
     if (!lowered.ok) {
         return CodegenResult{false, {}, std::move(lowered.error)};
@@ -389,6 +612,15 @@ CodegenResult TelosLlvmBackend::emit_ir(const VerifiedTelosModule& verified,
 CodegenResult TelosLlvmBackend::emit_object(const VerifiedTelosModule& verified,
                                             const std::string& obj_path,
                                             const CodegenOptions& opts) {
+    return emit_module_object(verified, nullptr, nullptr, obj_path, opts);
+}
+
+CodegenResult TelosLlvmBackend::emit_module_object(
+    const VerifiedTelosModule& verified,
+    const ImportedSymbolTable* imports,
+    const std::unordered_map<std::string, ImportedModuleProofHints>* import_hints,
+    const std::string& obj_path,
+    const CodegenOptions& opts) {
     if (obj_path.empty()) {
         return CodegenResult{false, {}, "Object output path must not be empty"};
     }
@@ -399,8 +631,16 @@ CodegenResult TelosLlvmBackend::emit_object(const VerifiedTelosModule& verified,
     }
 
     llvm::LLVMContext ctx;
-    ModuleLowerer lowerer(
-        verified, ctx, ts.triple, ts.cpu, ts.tm->createDataLayout(), opts.emit_node_metadata);
+    ModuleLowerer lowerer(verified,
+                          ctx,
+                          ts.triple,
+                          ts.cpu,
+                          ts.tm->createDataLayout(),
+                          opts.emit_node_metadata,
+                          std::nullopt,
+                          {},
+                          imports,
+                          import_hints);
     auto lowered = lowerer.run();
     if (!lowered.ok) {
         return CodegenResult{false, {}, std::move(lowered.error)};
@@ -445,96 +685,66 @@ CodegenResult TelosLlvmBackend::emit_object(const VerifiedTelosModule& verified,
 
 LinkResult TelosLlvmBackend::link_executable(const std::string& obj_path,
                                              const std::string& exe_path) {
-    auto validate_link_path = [](const std::string& path,
-                                 std::string_view label) -> std::optional<std::string> {
-        if (path.empty()) {
-            return std::string(label) + " must not be empty";
-        }
-        if (path.find('\0') != std::string::npos) {
-            return std::string(label) + " must not contain embedded NUL bytes";
-        }
-        if (path.front() == '-' || path.front() == '@') {
-            return std::string(label) +
-                   " must not start with '-' or '@' (disallowed linker flag or response file)";
-        }
-        return std::nullopt;
-    };
+    return link_objects_to_executable({obj_path}, exe_path);
+}
 
-    if (auto err = validate_link_path(obj_path, "Object path"); err.has_value()) {
-        return LinkResult{false, std::move(*err)};
+LinkResult TelosLlvmBackend::link_objects_to_executable(const std::vector<std::string>& obj_paths,
+                                                        const std::string& exe_path) {
+    if (obj_paths.empty()) {
+        return LinkResult{false, "At least one object path is required"};
+    }
+    for (const auto& obj : obj_paths) {
+        if (auto err = validate_link_path(obj, "Object path"); err.has_value()) {
+            return LinkResult{false, std::move(*err)};
+        }
     }
     if (auto err = validate_link_path(exe_path, "Executable path"); err.has_value()) {
         return LinkResult{false, std::move(*err)};
     }
 
-    int err_pipe[2] = {-1, -1};
-    if (pipe(err_pipe) != 0) {
-        return LinkResult{false, "Failed to create pipe for linker output capture"};
+    std::vector<std::string> args;
+    args.reserve(obj_paths.size() + 4);
+    args.push_back("cc");
+    for (const auto& obj : obj_paths) {
+        args.push_back(obj);
     }
+    args.push_back("-pthread");
+    args.push_back("-o");
+    args.push_back(exe_path);
+    return run_linker_tool("cc", args);
+}
 
-    const pid_t pid = fork();
-    if (pid < 0) {
-        close(err_pipe[0]);
-        close(err_pipe[1]);
-        return LinkResult{false, "fork() failed while invoking linker"};
+LinkResult TelosLlvmBackend::link_objects_to_static_lib(const std::vector<std::string>& obj_paths,
+                                                        const std::string& lib_path) {
+    if (obj_paths.empty()) {
+        return LinkResult{false, "At least one object path is required"};
     }
-
-    if (pid == 0) {
-        close(err_pipe[0]);
-        while (dup2(err_pipe[1], STDOUT_FILENO) < 0 && errno == EINTR) {}
-        while (dup2(err_pipe[1], STDERR_FILENO) < 0 && errno == EINTR) {}
-        close(err_pipe[1]);
-
-        char* argv[] = {
-            const_cast<char*>("cc"),
-            const_cast<char*>(obj_path.c_str()),
-            const_cast<char*>("-pthread"),
-            const_cast<char*>("-o"),
-            const_cast<char*>(exe_path.c_str()),
-            nullptr,
-        };
-        execvp("cc", argv);
-        _exit(127);
-    }
-
-    close(err_pipe[1]);
-    std::string err_buf;
-    char chunk[4096];
-    for (;;) {
-        const ssize_t n = read(err_pipe[0], chunk, sizeof(chunk));
-        if (n > 0) {
-            err_buf.append(chunk, static_cast<size_t>(n));
-        } else if (n == 0) {
-            break;
-        } else if (errno == EINTR) {
-            continue;
-        } else {
-            break;
+    for (const auto& obj : obj_paths) {
+        if (auto err = validate_link_path(obj, "Object path"); err.has_value()) {
+            return LinkResult{false, std::move(*err)};
         }
     }
-    close(err_pipe[0]);
-
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) {
-            return LinkResult{false, "waitpid() failed while waiting for linker"};
-        }
+    if (auto err = validate_link_path(lib_path, "Static library path"); err.has_value()) {
+        return LinkResult{false, std::move(*err)};
     }
 
-    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
-        return LinkResult{true, {}};
+    // Remove stale archive if present so removed objects never linger inside lib_path
+    std::error_code rm_ec;
+    std::filesystem::remove(lib_path, rm_ec);
+    if (rm_ec && std::filesystem::exists(lib_path)) {
+        return LinkResult{
+            false, "Failed to remove stale static library '" + lib_path + "': " + rm_ec.message()};
     }
 
-    std::string msg = "Linker 'cc' failed";
-    if (WIFEXITED(status)) {
-        msg += " with exit code " + std::to_string(WEXITSTATUS(status));
-    } else if (WIFSIGNALED(status)) {
-        msg += " with signal " + std::to_string(WTERMSIG(status));
+    std::vector<std::string> args;
+    args.reserve(obj_paths.size() + 3);
+    args.push_back("ar");
+    args.push_back("rcs");
+    args.push_back(lib_path);
+    for (const auto& obj : obj_paths) {
+        args.push_back(obj);
     }
-    if (!err_buf.empty()) {
-        msg += ": " + err_buf;
-    }
-    return LinkResult{false, std::move(msg)};
+    return run_linker_tool("ar", args);
 }
 
 JitRunResult TelosLlvmBackend::run_jit(const VerifiedTelosModule& verified,
@@ -653,45 +863,166 @@ JitRunResult TelosLlvmBackend::run_jit(const VerifiedTelosModule& verified,
 
     const llvm::orc::ExecutorAddr addr = *sym_expected;
     int64_t exit_val = 0;
+    std::string invoke_err;
+    if (!invoke_jit_entry_addr(addr, target_fn->ret_type.kind, exit_val, invoke_err)) {
+        return JitRunResult{false, 0, std::move(invoke_err)};
+    }
+
+    std::fflush(stdout);
+    return JitRunResult{true, exit_val, {}};
+}
+
+JitRunResult TelosLlvmBackend::run_workspace_jit(const VerifiedWorkspace& ws,
+                                                 std::string_view entry_module,
+                                                 std::string_view entry_fn,
+                                                 const CodegenOptions& opts) {
+    init_llvm_targets_once();
+
+    const VerifiedTelosModule* entry_vm = ws.find_module(entry_module);
+    if (entry_vm == nullptr) {
+        return JitRunResult{false, 0,
+                            "Workspace JIT entry module '" + std::string(entry_module) +
+                                "' not found in verified workspace"};
+    }
+
+    const FuncDecl* target_fn = nullptr;
+    for (const auto& fn : entry_vm->module().functions) {
+        if (fn.name == entry_fn || fn.id == entry_fn) {
+            target_fn = &fn;
+            if (fn.export_c || fn.name == "main") {
+                break;
+            }
+        }
+    }
+    if (target_fn == nullptr) {
+        return JitRunResult{false, 0,
+                            "Workspace JIT entry function '" + std::string(entry_fn) +
+                                "' not found in module '" + std::string(entry_module) + "'"};
+    }
+    if (!target_fn->params.empty()) {
+        return JitRunResult{false, 0,
+                            "Workspace JIT entry function '" + std::string(entry_fn) +
+                                "' expects " + std::to_string(target_fn->params.size()) +
+                                " parameters (run_workspace_jit supports zero-arg functions only)"};
+    }
     switch (target_fn->ret_type.kind) {
-        case TypeKind::Void: {
-            auto fn_ptr = addr.toPtr<void (*)()>();
-            fn_ptr();
-            exit_val = 0;
+        case TypeKind::Void:
+        case TypeKind::Bool:
+        case TypeKind::I32:
+        case TypeKind::I64:
+        case TypeKind::U8:
+        case TypeKind::U32:
+        case TypeKind::U64:
             break;
-        }
-        case TypeKind::Bool: {
-            auto fn_ptr = addr.toPtr<bool (*)()>();
-            exit_val = fn_ptr() ? 1 : 0;
-            break;
-        }
-        case TypeKind::I32: {
-            auto fn_ptr = addr.toPtr<int32_t (*)()>();
-            exit_val = static_cast<int64_t>(fn_ptr());
-            break;
-        }
-        case TypeKind::I64: {
-            auto fn_ptr = addr.toPtr<int64_t (*)()>();
-            exit_val = fn_ptr();
-            break;
-        }
-        case TypeKind::U8: {
-            auto fn_ptr = addr.toPtr<uint8_t (*)()>();
-            exit_val = static_cast<int64_t>(fn_ptr());
-            break;
-        }
-        case TypeKind::U32: {
-            auto fn_ptr = addr.toPtr<uint32_t (*)()>();
-            exit_val = static_cast<int64_t>(fn_ptr());
-            break;
-        }
-        case TypeKind::U64: {
-            auto fn_ptr = addr.toPtr<uint64_t (*)()>();
-            exit_val = static_cast<int64_t>(fn_ptr());
-            break;
-        }
         default:
-            return JitRunResult{false, 0, "Unsupported JIT return type"};
+            return JitRunResult{
+                false,
+                0,
+                "Workspace JIT entry function '" + std::string(entry_fn) +
+                    "' has unsupported return type '" +
+                    std::string(type_to_string(target_fn->ret_type)) + "'"};
+    }
+
+    if (!opts.target_triple.empty()) {
+        const llvm::Triple requested(opts.target_triple);
+        const llvm::Triple host(llvm::sys::getDefaultTargetTriple());
+        if (requested.getArch() != host.getArch()) {
+            return JitRunResult{
+                false,
+                0,
+                "Cannot JIT-execute non-host target architecture '" + opts.target_triple + "'"};
+        }
+    }
+
+    auto jit_expected = llvm::orc::LLJITBuilder().create();
+    if (!jit_expected) {
+        return JitRunResult{false, 0,
+                            "Failed to initialize ORC LLJIT: " +
+                                llvm::toString(jit_expected.takeError())};
+    }
+    auto jit = std::move(*jit_expected);
+
+    auto gen_expected = llvm::orc::DynamicLibrarySearchGenerator::GetForCurrentProcess(
+        jit->getDataLayout().getGlobalPrefix());
+    if (!gen_expected) {
+        return JitRunResult{false, 0,
+                            "Failed to attach host process symbols to ORC JIT: " +
+                                llvm::toString(gen_expected.takeError())};
+    }
+    jit->getMainJITDylib().addGenerator(std::move(*gen_expected));
+
+    const std::string jit_triple = jit->getTargetTriple().str();
+    TargetSetup ts = create_target_machine(opts, jit_triple);
+    if (!ts.ok) {
+        return JitRunResult{false, 0, std::move(ts.error)};
+    }
+
+    const auto all_hints = build_workspace_proof_hints(ws);
+    std::string lookup_name;
+
+    for (const auto& vm : ws.ordered_modules()) {
+        const auto imp_it = ws.import_tables().find(vm.module().module_name);
+        const ImportedSymbolTable* imports =
+            (imp_it == ws.import_tables().end()) ? nullptr : &imp_it->second;
+        const bool is_entry_mod = (&vm == entry_vm);
+        const std::optional<std::string_view> force_ext =
+            is_entry_mod ? std::optional<std::string_view>(target_fn->id) : std::nullopt;
+
+        auto ts_ctx = std::make_unique<llvm::LLVMContext>();
+        ModuleLowerer::LowerResult lowered;
+        {
+            ModuleLowerer lowerer(vm,
+                                  *ts_ctx,
+                                  jit_triple,
+                                  ts.cpu,
+                                  jit->getDataLayout(),
+                                  opts.emit_node_metadata,
+                                  force_ext,
+                                  {},
+                                  imports,
+                                  &all_hints);
+            lowered = lowerer.run();
+        }
+        if (!lowered.ok) {
+            return JitRunResult{false, 0,
+                                "Failed lowering workspace module '" + vm.module().module_name +
+                                    "': " + lowered.error};
+        }
+
+        std::string opt_err;
+        if (!run_optimization_pipeline(*lowered.module, *ts.tm, opts.opt_level, opt_err)) {
+            return JitRunResult{false, 0, std::move(opt_err)};
+        }
+
+        if (is_entry_mod) {
+            const auto name_it = lowered.fn_id_to_llvm_name.find(target_fn->id);
+            if (name_it == lowered.fn_id_to_llvm_name.end()) {
+                return JitRunResult{
+                    false, 0,
+                    "Failed to resolve lowered LLVM symbol name for workspace entry function"};
+            }
+            lookup_name = name_it->second;
+        }
+
+        if (auto add_err = jit->addIRModule(
+                llvm::orc::ThreadSafeModule(std::move(lowered.module), std::move(ts_ctx)))) {
+            return JitRunResult{false, 0,
+                                "Failed to add workspace module '" + vm.module().module_name +
+                                    "' to ORC JIT: " + llvm::toString(std::move(add_err))};
+        }
+    }
+
+    auto sym_expected = jit->lookup(lookup_name);
+    if (!sym_expected) {
+        return JitRunResult{false, 0,
+                            "Failed to look up workspace JIT symbol '" + lookup_name + "': " +
+                                llvm::toString(sym_expected.takeError())};
+    }
+
+    int64_t exit_val = 0;
+    std::string invoke_err;
+    if (!invoke_jit_entry_addr(*sym_expected, target_fn->ret_type.kind, exit_val, invoke_err)) {
+        return JitRunResult{false, 0, std::move(invoke_err)};
     }
 
     std::fflush(stdout);
@@ -700,6 +1031,10 @@ JitRunResult TelosLlvmBackend::run_jit(const VerifiedTelosModule& verified,
 
 std::string TelosLlvmBackend::emit_c_header(const VerifiedTelosModule& verified) {
     return codegen_detail::emit_c_header_for_module(verified.module());
+}
+
+std::string TelosLlvmBackend::emit_workspace_c_header(const VerifiedWorkspace& ws) {
+    return codegen_detail::emit_c_header_for_workspace(ws);
 }
 
 namespace {
@@ -809,49 +1144,10 @@ ThunkBatchResult execute_thunks_jit(const VerifiedTelosModule& verified,
 
         const llvm::orc::ExecutorAddr addr = *sym_expected;
         ConcreteValue val;
-        val.kind = target_fn.ret_type.kind;
-        if (target_fn.ret_type.kind == TypeKind::StrZ) {
-            auto fn_ptr = addr.toPtr<const char* (*)()>();
-            const char* raw_ptr = fn_ptr();
-            if (raw_ptr == nullptr) {
-                val.str_is_null = true;
-            } else {
-                val.str_val = std::string(raw_ptr);
-            }
-        } else if (target_fn.ret_type.kind == TypeKind::F32) {
-            auto fn_ptr = addr.toPtr<float (*)()>();
-            val.f32_val = fn_ptr();
-        } else if (target_fn.ret_type.kind == TypeKind::F64) {
-            auto fn_ptr = addr.toPtr<double (*)()>();
-            val.f64_val = fn_ptr();
-        } else {
-            auto fn_ptr = addr.toPtr<int64_t (*)()>();
-            const int64_t raw = fn_ptr();
-            switch (target_fn.ret_type.kind) {
-                case TypeKind::Void:
-                    break;
-                case TypeKind::Bool:
-                    val.bool_val = (raw != 0);
-                    break;
-                case TypeKind::U8:
-                    val.u8_val = static_cast<uint8_t>(static_cast<uint64_t>(raw) & 0xFFULL);
-                    break;
-                case TypeKind::U32:
-                    val.u32_val = static_cast<uint32_t>(static_cast<uint64_t>(raw) & 0xFFFFFFFFULL);
-                    break;
-                case TypeKind::U64:
-                    val.u64_val = static_cast<uint64_t>(raw);
-                    break;
-                case TypeKind::I32:
-                    val.i32_val = static_cast<int32_t>(raw);
-                    break;
-                case TypeKind::I64:
-                    val.i64_val = raw;
-                    break;
-                default:
-                    out.error = "Unsupported return type in JIT test thunk execution";
-                    return out;
-            }
+        std::string invoke_err;
+        if (!invoke_jit_thunk_addr(addr, target_fn.ret_type.kind, val, invoke_err)) {
+            out.error = std::move(invoke_err);
+            return out;
         }
         out.values.push_back(std::move(val));
     }
@@ -948,6 +1244,243 @@ TestSuiteRunResult TelosLlvmBackend::run_tests_jit(const VerifiedTelosModule& ve
         res.results.push_back(std::move(tc));
     }
 
+    res.ok = (res.failed_tests == 0);
+    return res;
+}
+
+TestSuiteRunResult TelosLlvmBackend::run_workspace_tests_jit(const VerifiedWorkspace& ws,
+                                                             const CodegenOptions& opts) {
+    TestSuiteRunResult res;
+
+    // 1. Aggregate path coverage across all modules in topological order.
+    for (const auto& vm : ws.ordered_modules()) {
+        const auto imp_it = ws.import_tables().find(vm.module().module_name);
+        const ImportedSymbolTable* imports =
+            (imp_it == ws.import_tables().end()) ? nullptr : &imp_it->second;
+        const PathCoverageReport mcov =
+            TelosTestEngine::audit_and_measure_coverage(
+                vm.module(), /*require_path_complete=*/false, 5000, imports)
+                .coverage;
+        res.coverage.total_feasible_paths += mcov.total_feasible_paths;
+        res.coverage.covered_paths += mcov.covered_paths;
+        res.coverage.truncated = res.coverage.truncated || mcov.truncated;
+        res.coverage.paths.insert(
+            res.coverage.paths.end(), mcov.paths.begin(), mcov.paths.end());
+        res.coverage.uncovered_paths.insert(res.coverage.uncovered_paths.end(),
+                                            mcov.uncovered_paths.begin(),
+                                            mcov.uncovered_paths.end());
+    }
+    res.coverage.coverage_pct =
+        (res.coverage.total_feasible_paths == 0)
+            ? 100.0
+            : (100.0 * static_cast<double>(res.coverage.covered_paths) /
+               static_cast<double>(res.coverage.total_feasible_paths));
+
+    struct WsTestRecord {
+        const TestDecl* test = nullptr;
+        std::string thunk_name;
+        TelosType ret_type{TypeKind::Void};
+        bool target_found = false;
+    };
+
+    const auto& ordered = ws.ordered_modules();
+    std::vector<std::vector<ThunkSpec>> per_mod_thunks(ordered.size());
+    std::vector<WsTestRecord> flat_tests;
+
+    for (size_t m_idx = 0; m_idx < ordered.size(); ++m_idx) {
+        const TelosModule& mod = ordered[m_idx].module();
+        if (mod.tests.empty()) {
+            continue;
+        }
+        const auto imp_it = ws.import_tables().find(mod.module_name);
+        const ImportedSymbolTable* imports =
+            (imp_it == ws.import_tables().end()) ? nullptr : &imp_it->second;
+
+        std::unordered_map<std::string, const FuncDecl*> fn_by_id;
+        fn_by_id.reserve(mod.functions.size());
+        for (const auto& fn : mod.functions) {
+            fn_by_id.emplace(fn.id, &fn);
+        }
+
+        per_mod_thunks[m_idx].reserve(mod.tests.size());
+        for (size_t t_idx = 0; t_idx < mod.tests.size(); ++t_idx) {
+            const TestDecl& t = mod.tests[t_idx];
+            const std::string thunk_name =
+                "__telos_ws_test_thunk_" + std::to_string(m_idx) + "_" + std::to_string(t_idx);
+
+            WsTestRecord rec;
+            rec.test = &t;
+            rec.thunk_name = thunk_name;
+            if (const auto fit = fn_by_id.find(t.target_fn_id); fit != fn_by_id.end()) {
+                rec.ret_type = fit->second->ret_type;
+                rec.target_found = true;
+            } else if (imports != nullptr) {
+                if (const ImportedFuncView* imp_fn = imports->find_func(t.target_fn_id);
+                    imp_fn != nullptr) {
+                    rec.ret_type = imp_fn->ret_type;
+                    rec.target_found = true;
+                }
+            }
+            if (!rec.target_found) {
+                res.ok = false;
+                res.error = "Unknown target function '" + t.target_fn_id + "' in module '" +
+                            mod.module_name + "' for test '" + t.id + "'";
+                return res;
+            }
+
+            per_mod_thunks[m_idx].push_back(ThunkSpec{thunk_name, t.target_fn_id, t.args});
+            flat_tests.push_back(std::move(rec));
+        }
+    }
+
+    if (flat_tests.empty()) {
+        res.ok = true;
+        return res;
+    }
+
+    init_llvm_targets_once();
+    if (!opts.target_triple.empty()) {
+        const llvm::Triple requested(opts.target_triple);
+        const llvm::Triple host(llvm::sys::getDefaultTargetTriple());
+        if (requested.getArch() != host.getArch()) {
+            res.ok = false;
+            res.error =
+                "Cannot JIT-execute non-host target architecture '" + opts.target_triple + "'";
+            return res;
+        }
+    }
+
+    auto jit_expected = llvm::orc::LLJITBuilder().create();
+    if (!jit_expected) {
+        res.ok = false;
+        res.error =
+            "Failed to initialize ORC LLJIT: " + llvm::toString(jit_expected.takeError());
+        return res;
+    }
+    auto jit = std::move(*jit_expected);
+
+    auto gen_expected = llvm::orc::DynamicLibrarySearchGenerator::GetForCurrentProcess(
+        jit->getDataLayout().getGlobalPrefix());
+    if (!gen_expected) {
+        res.ok = false;
+        res.error = "Failed to attach host process symbols to ORC JIT: " +
+                    llvm::toString(gen_expected.takeError());
+        return res;
+    }
+    jit->getMainJITDylib().addGenerator(std::move(*gen_expected));
+
+    const std::string jit_triple = jit->getTargetTriple().str();
+    TargetSetup ts = create_target_machine(opts, jit_triple);
+    if (!ts.ok) {
+        res.ok = false;
+        res.error = std::move(ts.error);
+        return res;
+    }
+
+    const auto all_hints = build_workspace_proof_hints(ws);
+
+    for (size_t m_idx = 0; m_idx < ordered.size(); ++m_idx) {
+        const auto& vm = ordered[m_idx];
+        const auto imp_it = ws.import_tables().find(vm.module().module_name);
+        const ImportedSymbolTable* imports =
+            (imp_it == ws.import_tables().end()) ? nullptr : &imp_it->second;
+
+        auto ts_ctx = std::make_unique<llvm::LLVMContext>();
+        ModuleLowerer::LowerResult lowered;
+        {
+            ModuleLowerer lowerer(vm,
+                                  *ts_ctx,
+                                  jit_triple,
+                                  ts.cpu,
+                                  jit->getDataLayout(),
+                                  opts.emit_node_metadata,
+                                  std::nullopt,
+                                  std::span<const ThunkSpec>(per_mod_thunks[m_idx]),
+                                  imports,
+                                  &all_hints);
+            lowered = lowerer.run();
+        }
+        if (!lowered.ok) {
+            res.ok = false;
+            res.error = "Failed lowering workspace module '" + vm.module().module_name +
+                        "': " + lowered.error;
+            return res;
+        }
+
+        std::string opt_err;
+        if (!run_optimization_pipeline(*lowered.module, *ts.tm, opts.opt_level, opt_err)) {
+            res.ok = false;
+            res.error = std::move(opt_err);
+            return res;
+        }
+
+        if (auto add_err = jit->addIRModule(
+                llvm::orc::ThreadSafeModule(std::move(lowered.module), std::move(ts_ctx)))) {
+            res.ok = false;
+            res.error = "Failed to add workspace module '" + vm.module().module_name +
+                        "' to ORC JIT: " + llvm::toString(std::move(add_err));
+            return res;
+        }
+    }
+
+    res.results.reserve(flat_tests.size());
+    for (const auto& rec : flat_tests) {
+        auto sym_expected = jit->lookup(rec.thunk_name);
+        if (!sym_expected) {
+            res.ok = false;
+            res.error = "Failed to look up workspace JIT test thunk '" + rec.thunk_name + "': " +
+                        llvm::toString(sym_expected.takeError());
+            return res;
+        }
+
+        ConcreteValue actual;
+        std::string invoke_err;
+        if (!invoke_jit_thunk_addr(*sym_expected, rec.ret_type.kind, actual, invoke_err)) {
+            res.ok = false;
+            res.error = std::move(invoke_err);
+            return res;
+        }
+
+        const TestDecl& test = *rec.test;
+        TestCaseResult tc;
+        tc.test_id = test.id;
+        tc.target_fn_id = test.target_fn_id;
+        tc.actual_str = format_concrete_value(actual);
+
+        if (rec.ret_type.kind == TypeKind::Void) {
+            tc.expected_str = "void";
+            tc.passed = !test.expected_ret.has_value();
+            if (!tc.passed) {
+                tc.error = "Void function test unexpectedly specified expected_ret";
+            }
+        } else if (!test.expected_ret.has_value()) {
+            tc.expected_str = "<missing>";
+            tc.passed = false;
+            tc.error = "Missing expected_ret for non-void function";
+        } else {
+            const auto expected = eval_test_literal_concrete(*test.expected_ret, rec.ret_type);
+            if (!expected.has_value()) {
+                tc.expected_str = "<invalid>";
+                tc.passed = false;
+                tc.error = "Invalid expected_ret literal";
+            } else {
+                tc.expected_str = format_concrete_value(*expected);
+                tc.passed = concrete_values_equal(actual, *expected);
+                if (!tc.passed) {
+                    tc.error = "Expected " + tc.expected_str + ", got " + tc.actual_str;
+                }
+            }
+        }
+
+        if (tc.passed) {
+            ++res.passed_tests;
+        } else {
+            ++res.failed_tests;
+        }
+        res.results.push_back(std::move(tc));
+    }
+
+    std::fflush(stdout);
     res.ok = (res.failed_tests == 0);
     return res;
 }

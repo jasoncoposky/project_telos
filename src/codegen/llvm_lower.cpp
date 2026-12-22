@@ -337,19 +337,37 @@ bool stmts_touch_mutex(const std::vector<Stmt>& stmts,
     return false;
 }
 
-void compute_call_graph_facts(const TelosModule& mod,
-                              const std::unordered_map<std::string, const StructDecl*>& structs,
-                              const std::unordered_map<std::string, const EnumDecl*>& enums,
-                              const std::unordered_set<std::string>& loops_proved_fn_ids,
-                              std::unordered_set<std::string>& cyclic_fn_ids,
-                              std::unordered_set<std::string>& calls_extern_fn_ids,
-                              std::unordered_set<std::string>& reaches_unproved_while_fn_ids,
-                              std::unordered_set<std::string>& touches_mutex_fn_ids) {
+void compute_call_graph_facts(
+    const TelosModule& mod,
+    const std::unordered_map<std::string, const StructDecl*>& structs,
+    const std::unordered_map<std::string, const EnumDecl*>& enums,
+    const std::unordered_set<std::string>& loops_proved_fn_ids,
+    const ImportedSymbolTable* imports,
+    const std::unordered_map<std::string, ImportedModuleProofHints>* import_hints,
+    std::unordered_set<std::string>& cyclic_fn_ids,
+    std::unordered_set<std::string>& calls_extern_fn_ids,
+    std::unordered_set<std::string>& reaches_unproved_while_fn_ids,
+    std::unordered_set<std::string>& touches_mutex_fn_ids) {
     std::unordered_set<std::string> extern_ids;
     extern_ids.reserve(mod.externs.size());
     for (const auto& ext : mod.externs) {
         extern_ids.insert(ext.id);
     }
+
+    auto imported_loops_proved = [&](const std::string& owner_mod,
+                                     const std::string& alias,
+                                     const std::string& fn_id) -> bool {
+        if (import_hints == nullptr) {
+            return false;
+        }
+        if (auto it = import_hints->find(owner_mod); it != import_hints->end()) {
+            return it->second.loops_proved_fn_ids.contains(fn_id);
+        }
+        if (auto it = import_hints->find(alias); it != import_hints->end()) {
+            return it->second.loops_proved_fn_ids.contains(fn_id);
+        }
+        return false;
+    };
 
     std::unordered_set<std::string> local_while_fn_ids;
     std::unordered_set<std::string> local_mutex_fn_ids;
@@ -392,6 +410,36 @@ void compute_call_graph_facts(const TelosModule& mod,
                 reaches_extern = true;
                 return;
             }
+            if (cur.find("::") != std::string::npos) {
+                if (imports == nullptr) {
+                    reaches_extern = true;
+                    return;
+                }
+                const auto q = split_qualified_name(cur);
+                const ImportedFuncView* imp_fn = imports->find_func(cur);
+                if (!q.has_value() || imp_fn == nullptr) {
+                    reaches_extern = true;
+                    return;
+                }
+                if (imp_fn->effects != EffectBits::Pure) {
+                    reaches_extern = true;
+                }
+                if (type_contains_interior_mutability(imp_fn->ret_type, structs, enums) ||
+                    type_contains_mutex(imp_fn->ret_type, structs, enums)) {
+                    reaches_mutex = true;
+                }
+                for (const auto& p : imp_fn->params) {
+                    if (type_contains_interior_mutability(p.type, structs, enums) ||
+                        type_contains_mutex(p.type, structs, enums)) {
+                        reaches_mutex = true;
+                    }
+                }
+                if (!imported_loops_proved(
+                        imp_fn->owner_module, std::string(q->alias), imp_fn->id)) {
+                    reaches_unproved_while = true;
+                }
+                return;
+            }
             if (on_stack.contains(cur)) {
                 reaches_cycle = true;
                 return;
@@ -432,16 +480,36 @@ void compute_call_graph_facts(const TelosModule& mod,
 
 }  // namespace
 
-ModuleLowerer::ModuleLowerer(const VerifiedTelosModule& verified,
-              llvm::LLVMContext& ctx,
-              const std::string& target_triple,
-              const std::string& cpu,
-              const llvm::DataLayout& data_layout,
-              bool emit_node_metadata,
-              std::optional<std::string_view> force_external_fn_id,
-              std::span<const ThunkSpec> thunks)
+bool ModuleLowerer::is_imported_fn_loops_proved(const std::string& owner_module,
+                                                const std::string& alias,
+                                                const std::string& fn_id) const {
+    if (import_hints_ == nullptr) {
+        return false;
+    }
+    if (auto it = import_hints_->find(owner_module); it != import_hints_->end()) {
+        return it->second.loops_proved_fn_ids.contains(fn_id);
+    }
+    if (auto it = import_hints_->find(alias); it != import_hints_->end()) {
+        return it->second.loops_proved_fn_ids.contains(fn_id);
+    }
+    return false;
+}
+
+ModuleLowerer::ModuleLowerer(
+    const VerifiedTelosModule& verified,
+    llvm::LLVMContext& ctx,
+    const std::string& target_triple,
+    const std::string& cpu,
+    const llvm::DataLayout& data_layout,
+    bool emit_node_metadata,
+    std::optional<std::string_view> force_external_fn_id,
+    std::span<const ThunkSpec> thunks,
+    const ImportedSymbolTable* imports,
+    const std::unordered_map<std::string, ImportedModuleProofHints>* import_hints)
     : verified_(verified),
       mod_ir_(verified.module()),
+      imports_(imports),
+      import_hints_(import_hints),
       ctx_(ctx),
       builder_(ctx),
       cpu_(cpu),
@@ -460,13 +528,43 @@ ModuleLowerer::ModuleLowerer(const VerifiedTelosModule& verified,
     is_x86_64_linux_ =
         (parsed_triple.isArch64Bit() && parsed_triple.isX86() && parsed_triple.isOSLinux());
 
-    struct_decls_.reserve(mod_ir_.structs.size());
+    struct_decls_.reserve(mod_ir_.structs.size() +
+                          (imports_ != nullptr ? imports_->canonical_structs.size() * 2 : 0));
     for (const auto& sd : mod_ir_.structs) {
         struct_decls_.emplace(sd.name, &sd);
     }
-    enum_decls_.reserve(mod_ir_.enums.size());
+    enum_decls_.reserve(mod_ir_.enums.size() +
+                        (imports_ != nullptr ? imports_->canonical_enums.size() * 2 : 0));
     for (const auto& ed : mod_ir_.enums) {
         enum_decls_.emplace(ed.name, &ed);
+    }
+    if (imports_ != nullptr) {
+        for (const auto& [canon_key, sd] : imports_->canonical_structs) {
+            struct_decls_.emplace(canon_key, &sd);
+        }
+        for (const auto& [canon_key, ed] : imports_->canonical_enums) {
+            enum_decls_.emplace(canon_key, &ed);
+        }
+        for (const auto& [alias, view] : imports_->modules_by_alias) {
+            for (const auto& sd : view.structs) {
+                const std::string canon_key = view.module_name + "::" + sd.name;
+                const std::string alias_key = alias + "::" + sd.name;
+                const auto cit = imports_->canonical_structs.find(canon_key);
+                const StructDecl* decl_ptr =
+                    (cit != imports_->canonical_structs.end()) ? &cit->second : &sd;
+                struct_decls_.emplace(alias_key, decl_ptr);
+                struct_alias_to_canon_.emplace(alias_key, canon_key);
+            }
+            for (const auto& ed : view.enums) {
+                const std::string canon_key = view.module_name + "::" + ed.name;
+                const std::string alias_key = alias + "::" + ed.name;
+                const auto cit = imports_->canonical_enums.find(canon_key);
+                const EnumDecl* decl_ptr =
+                    (cit != imports_->canonical_enums.end()) ? &cit->second : &ed;
+                enum_decls_.emplace(alias_key, decl_ptr);
+                enum_alias_to_canon_.emplace(alias_key, canon_key);
+            }
+        }
     }
 
     const auto& rep = verified_.report();
@@ -484,6 +582,8 @@ ModuleLowerer::ModuleLowerer(const VerifiedTelosModule& verified,
         struct_decls_,
         enum_decls_,
         loops_proved_fn_ids_,
+        imports_,
+        import_hints_,
         cyclic_fn_ids_,
         calls_extern_fn_ids_,
         reaches_unproved_while_fn_ids_,
@@ -551,6 +651,7 @@ llvm::AllocaInst* ModuleLowerer::create_entry_alloca(llvm::Function* fn,
 
 bool ModuleLowerer::declare_globals() {
     const llvm::DataLayout& dl = llvm_mod_->getDataLayout();
+    const bool multi = is_multimodule_mode();
     for (const auto& g : mod_ir_.globals) {
         if (!g.type.elem) {
             set_error("Global '" + g.name + "' missing element type");
@@ -561,7 +662,12 @@ bool ModuleLowerer::declare_globals() {
         if (init_mem == nullptr) {
             return false;
         }
-        const std::string llvm_name = "__telos_global_" + g.name;
+        const std::string llvm_name =
+            multi ? mangle_module_global_name(mod_ir_.module_name, g.name)
+                  : ("__telos_global_" + g.name);
+        const auto linkage = (multi && g.visibility == Visibility::Public)
+                                 ? llvm::GlobalValue::ExternalLinkage
+                                 : llvm::GlobalValue::InternalLinkage;
         if (g.type.kind == TypeKind::Mutex) {
             llvm::StructType* mty = lower_mutex_type(inner_ty);
             if (mty == nullptr) {
@@ -574,7 +680,7 @@ bool ModuleLowerer::declare_globals() {
                 *llvm_mod_,
                 mty,
                 /*isConstant=*/false,
-                llvm::GlobalValue::InternalLinkage,
+                linkage,
                 gv_init,
                 llvm_name);
             const uint64_t align_bytes =
@@ -590,7 +696,7 @@ bool ModuleLowerer::declare_globals() {
                 *llvm_mod_,
                 aty,
                 /*isConstant=*/false,
-                llvm::GlobalValue::InternalLinkage,
+                linkage,
                 init_mem,
                 llvm_name);
             const uint64_t sz = std::max<uint64_t>(1u, dl.getTypeAllocSize(aty));
@@ -599,6 +705,74 @@ bool ModuleLowerer::declare_globals() {
         } else {
             set_error("Global '" + g.name + "' must have Mutex<T> or Atomic<T> type");
             return false;
+        }
+    }
+
+    if (imports_ != nullptr) {
+        std::vector<std::string> aliases;
+        aliases.reserve(imports_->modules_by_alias.size());
+        for (const auto& [alias, _] : imports_->modules_by_alias) {
+            aliases.push_back(alias);
+        }
+        std::sort(aliases.begin(), aliases.end());
+
+        for (const auto& alias : aliases) {
+            const ImportedModuleView& view = imports_->modules_by_alias.at(alias);
+            for (const auto& g : view.globals) {
+                if (g.visibility != Visibility::Public) {
+                    continue;
+                }
+                if (!g.type.elem) {
+                    set_error("Imported global '" + alias + "::" + g.name + "' missing element type");
+                    return false;
+                }
+                const TelosType& inner_ty = *g.type.elem;
+                const std::string llvm_name =
+                    !g.linkage_name.empty()
+                        ? g.linkage_name
+                        : mangle_module_global_name(view.module_name, g.name);
+
+                llvm::Type* gv_ty = nullptr;
+                uint64_t align_bytes = 8u;
+                if (g.type.kind == TypeKind::Mutex) {
+                    llvm::StructType* mty = lower_mutex_type(inner_ty);
+                    if (mty == nullptr) {
+                        return false;
+                    }
+                    gv_ty = mty;
+                    align_bytes = std::max<uint64_t>(8u, dl.getABITypeAlign(mty).value());
+                } else if (g.type.kind == TypeKind::Atomic) {
+                    llvm::Type* aty = lower_mem_type(inner_ty);
+                    if (aty == nullptr) {
+                        return false;
+                    }
+                    gv_ty = aty;
+                    align_bytes = std::max<uint64_t>(1u, dl.getTypeAllocSize(aty));
+                } else {
+                    set_error("Imported global '" + alias + "::" + g.name +
+                              "' must have Mutex<T> or Atomic<T> type");
+                    return false;
+                }
+
+                llvm::GlobalVariable* gv = llvm_mod_->getNamedGlobal(llvm_name);
+                if (gv == nullptr) {
+                    gv = new llvm::GlobalVariable(
+                        *llvm_mod_,
+                        gv_ty,
+                        /*isConstant=*/false,
+                        llvm::GlobalValue::ExternalLinkage,
+                        /*Initializer=*/nullptr,
+                        llvm_name);
+                    gv->setAlignment(llvm::Align(align_bytes));
+                }
+                const GlobalSlot slot{gv, gv_ty, g.type};
+                if (!g.name.empty()) {
+                    global_ptrs_.emplace(alias + "::" + g.name, slot);
+                }
+                if (!g.id.empty() && g.id != g.name) {
+                    global_ptrs_.emplace(alias + "::" + g.id, slot);
+                }
+            }
         }
     }
     return true;
@@ -627,6 +801,7 @@ bool ModuleLowerer::declare_externs() {
 }
 
 bool ModuleLowerer::declare_functions() {
+    const bool multi = is_multimodule_mode();
     llvm_functions_.resize(mod_ir_.functions.size(), nullptr);
     for (size_t i = 0; i < mod_ir_.functions.size(); ++i) {
         const auto& fn_decl = mod_ir_.functions[i];
@@ -638,13 +813,33 @@ bool ModuleLowerer::declare_functions() {
         }
         const FnAbi& abi = *abi_opt;
 
-        const bool is_external =
-            is_c_boundary ||
-            (force_external_fn_id_.has_value() && fn_decl.id == *force_external_fn_id_);
-        const auto linkage = is_external ? llvm::Function::ExternalLinkage
-                                         : llvm::Function::InternalLinkage;
-        const std::string llvm_sym_name =
-            is_external ? fn_decl.name : ("__telos_internal_" + fn_decl.id);
+        llvm::Function::LinkageTypes linkage = llvm::Function::InternalLinkage;
+        std::string llvm_sym_name;
+        if (!multi) {
+            // Preserve exact v1..v4 naming & linkage for M1 Clang-18 Hello World parity!
+            const bool is_external =
+                is_c_boundary ||
+                (force_external_fn_id_.has_value() && fn_decl.id == *force_external_fn_id_);
+            linkage = is_external ? llvm::Function::ExternalLinkage
+                                  : llvm::Function::InternalLinkage;
+            llvm_sym_name = is_external ? fn_decl.name : ("__telos_internal_" + fn_decl.id);
+        } else {
+            const bool forced_ext =
+                force_external_fn_id_.has_value() && fn_decl.id == *force_external_fn_id_;
+            if (is_c_boundary) {
+                linkage = llvm::Function::ExternalLinkage;
+                llvm_sym_name = fn_decl.name;
+            } else if (fn_decl.visibility == Visibility::Public) {
+                linkage = llvm::Function::ExternalLinkage;
+                llvm_sym_name =
+                    mangle_module_func_name(mod_ir_.module_name, fn_decl.name, /*export_c=*/false);
+            } else {
+                linkage = forced_ext ? llvm::Function::ExternalLinkage
+                                     : llvm::Function::InternalLinkage;
+                llvm_sym_name =
+                    mangle_module_func_name(mod_ir_.module_name, fn_decl.name, /*export_c=*/false);
+            }
+        }
 
         auto* fty = make_llvm_fn_type(abi);
         auto* fn = llvm::Function::Create(fty, linkage, llvm_sym_name, llvm_mod_.get());
@@ -709,6 +904,100 @@ bool ModuleLowerer::declare_functions() {
         callee_map_[fn_decl.id] = fn;
         callee_abi_.emplace(fn_decl.id, std::move(*abi_opt));
         fn_id_to_llvm_name_[fn_decl.id] = fn->getName().str();
+    }
+
+    // Declare external LLVM functions for imported Public FuncDecls with propagated proof attrs
+    if (imports_ != nullptr) {
+        std::vector<std::string> aliases;
+        aliases.reserve(imports_->modules_by_alias.size());
+        for (const auto& [alias, _] : imports_->modules_by_alias) {
+            aliases.push_back(alias);
+        }
+        std::sort(aliases.begin(), aliases.end());
+
+        for (const auto& alias : aliases) {
+            const ImportedModuleView& view = imports_->modules_by_alias.at(alias);
+            for (const auto& fn_view : view.functions) {
+                if (fn_view.visibility != Visibility::Public) {
+                    continue;
+                }
+                const bool is_c_boundary = fn_view.export_c || fn_view.name == "main";
+                auto abi_opt =
+                    compute_fn_abi(fn_view.params, fn_view.ret_type, is_c_boundary, fn_view.name);
+                if (!abi_opt.has_value()) {
+                    return false;
+                }
+                const FnAbi& abi = *abi_opt;
+                const std::string llvm_sym_name =
+                    is_c_boundary
+                        ? fn_view.name
+                        : (!fn_view.linkage_name.empty()
+                               ? fn_view.linkage_name
+                               : mangle_module_func_name(
+                                     view.module_name, fn_view.name, /*export_c=*/false));
+
+                llvm::Function* fn = llvm_mod_->getFunction(llvm_sym_name);
+                if (fn == nullptr) {
+                    auto* fty = make_llvm_fn_type(abi);
+                    fn = llvm::Function::Create(
+                        fty, llvm::Function::ExternalLinkage, llvm_sym_name, llvm_mod_.get());
+                    fn->addFnAttr(llvm::Attribute::NoUnwind);
+                    fn->addFnAttr("target-cpu", cpu_);
+                    attach_abi_param_ret_attrs(fn, abi, /*is_extern=*/false);
+
+                    bool has_interior_mut =
+                        type_contains_interior_mutability(
+                            fn_view.ret_type, struct_decls_, enum_decls_) ||
+                        type_contains_mutex(fn_view.ret_type, struct_decls_, enum_decls_);
+                    if (!has_interior_mut) {
+                        for (const auto& p : fn_view.params) {
+                            if (type_contains_interior_mutability(
+                                    p.type, struct_decls_, enum_decls_) ||
+                                type_contains_mutex(p.type, struct_decls_, enum_decls_)) {
+                                has_interior_mut = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    const bool is_pure_proved =
+                        (fn_view.effects == EffectBits::Pure) &&
+                        !has_interior_mut &&
+                        is_imported_fn_loops_proved(view.module_name, alias, fn_view.id);
+
+                    if (is_pure_proved) {
+                        fn->addFnAttr(llvm::Attribute::WillReturn);
+                        if (abi.ret.kind != AbiKind::SRet) {
+                            bool touches_arg_mem = false;
+                            bool has_mut_or_drop = false;
+                            for (size_t pi = 0; pi < fn_view.params.size(); ++pi) {
+                                if (type_contains_mutable_or_drop(
+                                        fn_view.params[pi].type, struct_decls_, enum_decls_)) {
+                                    has_mut_or_drop = true;
+                                    break;
+                                }
+                                if (abi.params[pi].kind == AbiKind::ByVal ||
+                                    type_contains_pointer(
+                                        fn_view.params[pi].type, struct_decls_, enum_decls_)) {
+                                    touches_arg_mem = true;
+                                }
+                            }
+                            if (!has_mut_or_drop) {
+                                if (!touches_arg_mem) {
+                                    fn->setDoesNotAccessMemory();
+                                } else {
+                                    fn->setOnlyReadsMemory();
+                                }
+                            }
+                        }
+                    }
+                }
+
+                const std::string qid = alias + "::" + fn_view.id;
+                callee_map_[qid] = fn;
+                callee_abi_.emplace(qid, std::move(*abi_opt));
+            }
+        }
     }
     return true;
 }
@@ -810,7 +1099,7 @@ bool ModuleLowerer::type_needs_drop(const TelosType& t) const {
 
 llvm::Function* ModuleLowerer::get_or_emit_drop_fn(const TelosType& ty) {
     const TelosType& u = unwrap_own(ty);
-    const std::string key = mangle_type_injective(u);
+    const std::string key = mangle_type_injective(canonicalize_type(u));
     if (auto it = drop_fns_.find(key); it != drop_fns_.end()) {
         return it->second;
     }
@@ -3846,22 +4135,36 @@ bool ModuleLowerer::emit_test_thunks() {
     }
 
     for (const auto& thunk : thunks_) {
-        const auto decl_it = fn_by_id.find(thunk.target_fn_id);
+        const std::vector<ParamDecl>* target_params = nullptr;
+        TelosType target_ret_type{TypeKind::Void};
+        std::string target_label = thunk.target_fn_id;
+
+        if (const auto decl_it = fn_by_id.find(thunk.target_fn_id); decl_it != fn_by_id.end()) {
+            target_params = &decl_it->second->params;
+            target_ret_type = decl_it->second->ret_type;
+            target_label = decl_it->second->id;
+        } else if (imports_ != nullptr) {
+            if (const ImportedFuncView* imp_fn = imports_->find_func(thunk.target_fn_id);
+                imp_fn != nullptr) {
+                target_params = &imp_fn->params;
+                target_ret_type = imp_fn->ret_type;
+            }
+        }
+
         const auto llvm_it = callee_map_.find(thunk.target_fn_id);
-        if (decl_it == fn_by_id.end() || llvm_it == callee_map_.end()) {
+        if (target_params == nullptr || llvm_it == callee_map_.end()) {
             set_error("Unknown target function '" + thunk.target_fn_id +
                       "' for JIT test thunk '" + thunk.thunk_name + "'");
             return false;
         }
-        const FuncDecl& target_decl = *decl_it->second;
         llvm::Function* target_fn = llvm_it->second;
-        if (thunk.args.size() != target_decl.params.size()) {
+        if (thunk.args.size() != target_params->size()) {
             set_error("Argument count mismatch in JIT test thunk '" + thunk.thunk_name + "'");
             return false;
         }
 
         llvm::Type* thunk_ret_ty = nullptr;
-        switch (target_decl.ret_type.kind) {
+        switch (target_ret_type.kind) {
             case TypeKind::Void:
             case TypeKind::Bool:
             case TypeKind::I32:
@@ -3882,8 +4185,8 @@ bool ModuleLowerer::emit_test_thunks() {
                 break;
             default:
                 set_error("Unsupported return type '" +
-                          std::string(type_to_string(target_decl.ret_type)) +
-                          "' in JIT test thunk for '" + target_decl.id + "'");
+                          std::string(type_to_string(target_ret_type)) +
+                          "' in JIT test thunk for '" + target_label + "'");
                 return false;
         }
 
@@ -3905,32 +4208,32 @@ bool ModuleLowerer::emit_test_thunks() {
         std::vector<llvm::Value*> arg_vals;
         arg_vals.reserve(thunk.args.size());
         for (size_t j = 0; j < thunk.args.size(); ++j) {
-            llvm::Value* v = lower_test_literal(thunk.args[j], target_decl.params[j].type);
+            llvm::Value* v = lower_test_literal(thunk.args[j], (*target_params)[j].type);
             if (v == nullptr) {
                 return false;
             }
             arg_vals.push_back(v);
         }
 
-        if (target_decl.ret_type.kind == TypeKind::Void) {
+        if (target_ret_type.kind == TypeKind::Void) {
             llvm::CallInst* call_val = builder_.CreateCall(target_fn, arg_vals);
-            for (unsigned j = 0; j < target_decl.params.size(); ++j) {
-                if (needs_zext_abi(unwrap_own(target_decl.params[j].type).kind)) {
+            for (unsigned j = 0; j < target_params->size(); ++j) {
+                if (needs_zext_abi(unwrap_own((*target_params)[j].type).kind)) {
                     call_val->addParamAttr(j, llvm::Attribute::ZExt);
                 }
             }
             builder_.CreateRet(llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx_), 0));
         } else {
             llvm::CallInst* call_val = builder_.CreateCall(target_fn, arg_vals, "res");
-            for (unsigned j = 0; j < target_decl.params.size(); ++j) {
-                if (needs_zext_abi(unwrap_own(target_decl.params[j].type).kind)) {
+            for (unsigned j = 0; j < target_params->size(); ++j) {
+                if (needs_zext_abi(unwrap_own((*target_params)[j].type).kind)) {
                     call_val->addParamAttr(j, llvm::Attribute::ZExt);
                 }
             }
-            if (needs_zext_abi(unwrap_own(target_decl.ret_type).kind)) {
+            if (needs_zext_abi(unwrap_own(target_ret_type).kind)) {
                 call_val->addRetAttr(llvm::Attribute::ZExt);
             }
-            switch (target_decl.ret_type.kind) {
+            switch (target_ret_type.kind) {
                 case TypeKind::Bool:
                 case TypeKind::U8:
                 case TypeKind::U32:

@@ -8,6 +8,8 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace telos {
@@ -64,11 +66,23 @@ struct TestSynthesisResult {
     std::string error;
 };
 
-// Type-enforced barrier: EVERY codegen entrypoint accepts ONLY const VerifiedTelosModule&!
+struct ImportedModuleProofHints {
+    std::unordered_set<std::string> overflow_proved_fn_ids;
+    std::unordered_set<std::string> loops_proved_fn_ids;
+};
+
+// Type-enforced barrier: EVERY codegen entrypoint accepts ONLY const VerifiedTelosModule&
+// or const VerifiedWorkspace&!
 class TelosLlvmBackend {
 public:
     [[nodiscard]] static CodegenResult emit_ir(
         const VerifiedTelosModule& verified,
+        const CodegenOptions& opts = {});
+
+    [[nodiscard]] static CodegenResult emit_module_ir(
+        const VerifiedTelosModule& verified,
+        const ImportedSymbolTable* imports,
+        const std::unordered_map<std::string, ImportedModuleProofHints>* import_hints = nullptr,
         const CodegenOptions& opts = {});
 
     [[nodiscard]] static CodegenResult emit_object(
@@ -76,20 +90,48 @@ public:
         const std::string& obj_path,
         const CodegenOptions& opts = {});
 
+    [[nodiscard]] static CodegenResult emit_module_object(
+        const VerifiedTelosModule& verified,
+        const ImportedSymbolTable* imports,
+        const std::unordered_map<std::string, ImportedModuleProofHints>* import_hints,
+        const std::string& obj_path,
+        const CodegenOptions& opts = {});
+
     [[nodiscard]] static LinkResult link_executable(
         const std::string& obj_path,
         const std::string& exe_path);
+
+    [[nodiscard]] static LinkResult link_objects_to_executable(
+        const std::vector<std::string>& obj_paths,
+        const std::string& exe_path);
+
+    [[nodiscard]] static LinkResult link_objects_to_static_lib(
+        const std::vector<std::string>& obj_paths,
+        const std::string& lib_path);
 
     [[nodiscard]] static JitRunResult run_jit(
         const VerifiedTelosModule& verified,
         std::string_view entry_fn = "main",
         const CodegenOptions& opts = {});
 
+    [[nodiscard]] static JitRunResult run_workspace_jit(
+        const VerifiedWorkspace& ws,
+        std::string_view entry_module,
+        std::string_view entry_fn = "main",
+        const CodegenOptions& opts = {});
+
     [[nodiscard]] static std::string emit_c_header(
         const VerifiedTelosModule& verified);
 
+    [[nodiscard]] static std::string emit_workspace_c_header(
+        const VerifiedWorkspace& ws);
+
     [[nodiscard]] static TestSuiteRunResult run_tests_jit(
         const VerifiedTelosModule& verified,
+        const CodegenOptions& opts = {});
+
+    [[nodiscard]] static TestSuiteRunResult run_workspace_tests_jit(
+        const VerifiedWorkspace& ws,
         const CodegenOptions& opts = {});
 
     [[nodiscard]] static TestSynthesisResult synthesize_tests_jit(

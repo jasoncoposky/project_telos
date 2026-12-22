@@ -114,7 +114,10 @@ public:
                   const llvm::DataLayout& data_layout,
                   bool emit_node_metadata,
                   std::optional<std::string_view> force_external_fn_id = std::nullopt,
-                  std::span<const ThunkSpec> thunks = {});
+                  std::span<const ThunkSpec> thunks = {},
+                  const ImportedSymbolTable* imports = nullptr,
+                  const std::unordered_map<std::string, ImportedModuleProofHints>* import_hints =
+                      nullptr);
 
     LowerResult run();
 
@@ -283,6 +286,15 @@ private:
     }
 
     // --- Type Lowering, System V ABI & Const Initializers (llvm_abi.cpp) ---
+    bool is_multimodule_mode() const noexcept {
+        return mod_ir_.ir_version >= 5 || imports_ != nullptr;
+    }
+    std::string canonical_struct_key(const std::string& name) const;
+    std::string canonical_enum_key(const std::string& name) const;
+    TelosType canonicalize_type(const TelosType& t, uint32_t depth = 0) const;
+    bool is_imported_fn_loops_proved(const std::string& owner_module,
+                                     const std::string& alias,
+                                     const std::string& fn_id) const;
     llvm::StructType* build_tagged_union_type(const std::string& llvm_name,
                                               const std::vector<llvm::Type*>& payload_tys);
     llvm::StructType* lower_struct_type(const std::string& name, uint32_t depth = 0);
@@ -430,6 +442,8 @@ private:
 
     const VerifiedTelosModule& verified_;
     const TelosModule& mod_ir_;
+    const ImportedSymbolTable* imports_ = nullptr;
+    const std::unordered_map<std::string, ImportedModuleProofHints>* import_hints_ = nullptr;
     llvm::LLVMContext& ctx_;
     llvm::IRBuilder<> builder_;
     std::string cpu_;
@@ -442,6 +456,8 @@ private:
 
     std::unordered_map<std::string, const StructDecl*> struct_decls_;
     std::unordered_map<std::string, const EnumDecl*> enum_decls_;
+    std::unordered_map<std::string, std::string> struct_alias_to_canon_;
+    std::unordered_map<std::string, std::string> enum_alias_to_canon_;
     std::unordered_map<std::string, llvm::StructType*> struct_types_;
     std::unordered_map<std::string, llvm::StructType*> enum_types_;
     std::unordered_map<std::string, llvm::StructType*> result_types_;

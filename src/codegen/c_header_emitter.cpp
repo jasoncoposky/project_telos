@@ -1,5 +1,7 @@
 #include "codegen_internal.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -40,7 +42,8 @@ std::string sanitize_ident_for_c(const std::string& name) {
 
 class CHeaderEmitter {
 public:
-    explicit CHeaderEmitter(const TelosModule& mod) : mod_(mod) {
+    explicit CHeaderEmitter(const TelosModule& mod, std::string include_guard = {})
+        : mod_(mod), include_guard_(std::move(include_guard)) {
         for (const auto& sd : mod_.structs) {
             struct_map_.emplace(sd.name, &sd);
             decl_names_.insert(sd.name);
@@ -75,8 +78,13 @@ public:
         }
 
         std::ostringstream oss;
-        oss << "#pragma once\n"
-            << "#include <stdbool.h>\n"
+        if (!include_guard_.empty()) {
+            oss << "#ifndef " << include_guard_ << "\n"
+                << "#define " << include_guard_ << "\n";
+        } else {
+            oss << "#pragma once\n";
+        }
+        oss << "#include <stdbool.h>\n"
             << "#include <stdint.h>\n"
             << "#include <stddef.h>\n"
             << "\n"
@@ -123,6 +131,9 @@ public:
             << "#ifdef __cplusplus\n"
             << "}\n"
             << "#endif\n";
+        if (!include_guard_.empty()) {
+            oss << "#endif /* " << include_guard_ << " */\n";
+        }
         return oss.str();
     }
 
@@ -618,6 +629,7 @@ private:
     }
 
     const TelosModule& mod_;
+    std::string include_guard_;
     std::unordered_map<std::string, const StructDecl*> struct_map_;
     std::unordered_map<std::string, const EnumDecl*> enum_map_;
     std::unordered_set<std::string> decl_names_;
@@ -634,10 +646,331 @@ private:
     std::ostringstream defs_;
 };
 
+std::string sanitize_c_ident_part(std::string_view s, bool uppercase) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        if (std::isalnum(c)) {
+            out.push_back(uppercase ? static_cast<char>(std::toupper(c)) : static_cast<char>(c));
+        } else {
+            out.push_back('_');
+        }
+    }
+    if (out.empty()) {
+        out = uppercase ? "WORKSPACE" : "mod";
+    }
+    return out;
+}
+
+std::string make_workspace_include_guard(const VerifiedWorkspace& ws) {
+    std::string guard = "TELOS_WS_";
+    const auto& mods = ws.ordered_modules();
+    if (mods.empty()) {
+        guard += "WORKSPACE";
+    } else {
+        for (size_t i = 0; i < mods.size(); ++i) {
+            if (i > 0) {
+                guard.push_back('_');
+            }
+            guard += sanitize_c_ident_part(mods[i].module().module_name, /*uppercase=*/true);
+            if (guard.size() > 72) {
+                guard.resize(72);
+                break;
+            }
+        }
+    }
+    guard += "_H";
+    return guard;
+}
+
+std::string resolve_to_canonical_type_key(const std::string& type_name,
+                                          const std::string& owner_mod_name,
+                                          const ImportedSymbolTable* imports) {
+    if (type_name.find("::") != std::string::npos) {
+        if (imports != nullptr) {
+            if (auto resolved = imports->resolve_canonical_type_key(type_name, owner_mod_name);
+                resolved.has_value()) {
+                return *resolved;
+            }
+        }
+        return type_name;
+    }
+    return owner_mod_name + "::" + type_name;
+}
+
+TelosType canonicalize_ws_type(const TelosType& t,
+                               const std::string& owner_mod_name,
+                               const ImportedSymbolTable* imports,
+                               uint32_t depth = 0) {
+    if (depth > kMaxTypeDepth) {
+        return t;
+    }
+    TelosType out = t;
+    if (out.kind == TypeKind::Struct || out.kind == TypeKind::Enum) {
+        out.name = resolve_to_canonical_type_key(out.name, owner_mod_name, imports);
+    }
+    if (out.elem) {
+        out.elem = std::make_unique<TelosType>(
+            canonicalize_ws_type(*out.elem, owner_mod_name, imports, depth + 1));
+    }
+    if (out.err_type) {
+        out.err_type = std::make_unique<TelosType>(
+            canonicalize_ws_type(*out.err_type, owner_mod_name, imports, depth + 1));
+    }
+    return out;
+}
+
+void collect_referenced_canonical_types(
+    const TelosType& t,
+    const std::unordered_map<std::string, StructDecl>& all_structs,
+    const std::unordered_map<std::string, EnumDecl>& all_enums,
+    std::unordered_set<std::string>& needed_structs,
+    std::unordered_set<std::string>& needed_enums,
+    uint32_t depth = 0) {
+    if (depth > kMaxTypeDepth) {
+        return;
+    }
+    if (t.kind == TypeKind::Struct) {
+        if (needed_structs.insert(t.name).second) {
+            if (auto it = all_structs.find(t.name); it != all_structs.end()) {
+                for (const auto& f : it->second.fields) {
+                    collect_referenced_canonical_types(
+                        f.type, all_structs, all_enums, needed_structs, needed_enums, depth + 1);
+                }
+            }
+        }
+    } else if (t.kind == TypeKind::Enum) {
+        if (needed_enums.insert(t.name).second) {
+            if (auto it = all_enums.find(t.name); it != all_enums.end()) {
+                for (const auto& v : it->second.variants) {
+                    if (v.payload.has_value()) {
+                        collect_referenced_canonical_types(
+                            *v.payload, all_structs, all_enums, needed_structs, needed_enums,
+                            depth + 1);
+                    }
+                }
+            }
+        }
+    }
+    if (t.elem) {
+        collect_referenced_canonical_types(
+            *t.elem, all_structs, all_enums, needed_structs, needed_enums, depth + 1);
+    }
+    if (t.err_type) {
+        collect_referenced_canonical_types(
+            *t.err_type, all_structs, all_enums, needed_structs, needed_enums, depth + 1);
+    }
+}
+
+TelosType rewrite_canonical_to_c_names(const TelosType& t,
+                                       const std::unordered_map<std::string, std::string>& c_names,
+                                       uint32_t depth = 0) {
+    if (depth > kMaxTypeDepth) {
+        return t;
+    }
+    TelosType out = t;
+    if (out.kind == TypeKind::Struct || out.kind == TypeKind::Enum) {
+        if (auto it = c_names.find(out.name); it != c_names.end()) {
+            out.name = it->second;
+        } else if (const auto q = split_qualified_name(out.name); q.has_value()) {
+            out.name = sanitize_c_ident_part(q->alias, false) + "_" +
+                       sanitize_c_ident_part(q->local, false);
+        }
+    }
+    if (out.elem) {
+        out.elem =
+            std::make_unique<TelosType>(rewrite_canonical_to_c_names(*out.elem, c_names, depth + 1));
+    }
+    if (out.err_type) {
+        out.err_type = std::make_unique<TelosType>(
+            rewrite_canonical_to_c_names(*out.err_type, c_names, depth + 1));
+    }
+    return out;
+}
+
 }  // namespace
 
 std::string emit_c_header_for_module(const TelosModule& mod) {
     CHeaderEmitter emitter(mod);
+    return emitter.emit();
+}
+
+std::string emit_c_header_for_workspace(const VerifiedWorkspace& ws) {
+    struct CanonStructItem {
+        std::string canon_key;
+        std::string owner_mod;
+        std::string local_name;
+    };
+    struct CanonEnumItem {
+        std::string canon_key;
+        std::string owner_mod;
+        std::string local_name;
+    };
+
+    std::vector<CanonStructItem> struct_order;
+    std::vector<CanonEnumItem> enum_order;
+    std::unordered_map<std::string, StructDecl> all_structs;
+    std::unordered_map<std::string, EnumDecl> all_enums;
+    std::unordered_set<std::string> needed_structs;
+    std::unordered_set<std::string> needed_enums;
+    std::vector<FuncDecl> exported_fns;
+
+    // 1. Gather all structs, enums, and export_c functions across modules in topological order
+    //    with canonical "owner_module::local_name" type keys.
+    for (const auto& vm : ws.ordered_modules()) {
+        const TelosModule& mod = vm.module();
+        const auto imp_it = ws.import_tables().find(mod.module_name);
+        const ImportedSymbolTable* imports =
+            (imp_it == ws.import_tables().end()) ? nullptr : &imp_it->second;
+
+        for (const auto& sd : mod.structs) {
+            const std::string key = mod.module_name + "::" + sd.name;
+            StructDecl canon = sd;
+            for (auto& f : canon.fields) {
+                f.type = canonicalize_ws_type(f.type, mod.module_name, imports);
+            }
+            if (all_structs.emplace(key, std::move(canon)).second) {
+                struct_order.push_back(CanonStructItem{key, mod.module_name, sd.name});
+            }
+        }
+        for (const auto& ed : mod.enums) {
+            const std::string key = mod.module_name + "::" + ed.name;
+            EnumDecl canon = ed;
+            for (auto& v : canon.variants) {
+                if (v.payload.has_value()) {
+                    v.payload = canonicalize_ws_type(*v.payload, mod.module_name, imports);
+                }
+            }
+            if (all_enums.emplace(key, std::move(canon)).second) {
+                enum_order.push_back(CanonEnumItem{key, mod.module_name, ed.name});
+            }
+        }
+        for (const auto& fn : mod.functions) {
+            if (!fn.export_c || fn.name == "main") {
+                continue;
+            }
+            FuncDecl canon_fn;
+            canon_fn.id = mod.module_name + "::" + fn.id;
+            canon_fn.name = fn.name;
+            canon_fn.export_c = true;
+            canon_fn.ret_type = canonicalize_ws_type(fn.ret_type, mod.module_name, imports);
+            canon_fn.params.reserve(fn.params.size());
+            for (const auto& p : fn.params) {
+                canon_fn.params.push_back(
+                    ParamDecl{p.name, canonicalize_ws_type(p.type, mod.module_name, imports)});
+            }
+            exported_fns.push_back(std::move(canon_fn));
+        }
+    }
+
+    // 2. Seed emitted types from all Public structs/enums and all export_c signatures.
+    for (const auto& item : struct_order) {
+        const auto& sd = all_structs.at(item.canon_key);
+        if (sd.visibility == Visibility::Public) {
+            collect_referenced_canonical_types(
+                TelosType::make_struct(item.canon_key),
+                all_structs,
+                all_enums,
+                needed_structs,
+                needed_enums);
+        }
+    }
+    for (const auto& item : enum_order) {
+        const auto& ed = all_enums.at(item.canon_key);
+        if (ed.visibility == Visibility::Public) {
+            collect_referenced_canonical_types(
+                TelosType::make_enum(item.canon_key),
+                all_structs,
+                all_enums,
+                needed_structs,
+                needed_enums);
+        }
+    }
+    for (const auto& fn : exported_fns) {
+        collect_referenced_canonical_types(
+            fn.ret_type, all_structs, all_enums, needed_structs, needed_enums);
+        for (const auto& p : fn.params) {
+            collect_referenced_canonical_types(
+                p.type, all_structs, all_enums, needed_structs, needed_enums);
+        }
+    }
+
+    // 3. Assign collision-free C typedef names (preserving clean local names when unique).
+    std::unordered_map<std::string, size_t> local_name_counts;
+    for (const auto& item : struct_order) {
+        if (needed_structs.contains(item.canon_key)) {
+            ++local_name_counts[item.local_name];
+        }
+    }
+    for (const auto& item : enum_order) {
+        if (needed_enums.contains(item.canon_key)) {
+            ++local_name_counts[item.local_name];
+        }
+    }
+
+    std::unordered_map<std::string, std::string> canon_to_c_name;
+    std::unordered_set<std::string> used_c_names;
+    auto assign_c_name = [&](const std::string& canon_key,
+                             const std::string& owner_mod,
+                             const std::string& local_name) {
+        std::string candidate = (local_name_counts[local_name] == 1)
+                                    ? sanitize_ident_for_c(local_name)
+                                    : (sanitize_c_ident_part(owner_mod, false) + "_" + local_name);
+        while (!used_c_names.insert(candidate).second) {
+            candidate.push_back('_');
+        }
+        canon_to_c_name.emplace(canon_key, std::move(candidate));
+    };
+
+    for (const auto& item : struct_order) {
+        if (needed_structs.contains(item.canon_key)) {
+            assign_c_name(item.canon_key, item.owner_mod, item.local_name);
+        }
+    }
+    for (const auto& item : enum_order) {
+        if (needed_enums.contains(item.canon_key)) {
+            assign_c_name(item.canon_key, item.owner_mod, item.local_name);
+        }
+    }
+
+    // 4. Construct deduplicated canonical TelosModule and emit with single include guard.
+    TelosModule merged;
+    merged.ir_version = 5;
+    merged.module_name = "workspace";
+
+    for (const auto& item : struct_order) {
+        if (!needed_structs.contains(item.canon_key)) {
+            continue;
+        }
+        StructDecl sd = all_structs.at(item.canon_key);
+        sd.name = canon_to_c_name.at(item.canon_key);
+        for (auto& f : sd.fields) {
+            f.type = rewrite_canonical_to_c_names(f.type, canon_to_c_name);
+        }
+        merged.structs.push_back(std::move(sd));
+    }
+    for (const auto& item : enum_order) {
+        if (!needed_enums.contains(item.canon_key)) {
+            continue;
+        }
+        EnumDecl ed = all_enums.at(item.canon_key);
+        ed.name = canon_to_c_name.at(item.canon_key);
+        for (auto& v : ed.variants) {
+            if (v.payload.has_value()) {
+                v.payload = rewrite_canonical_to_c_names(*v.payload, canon_to_c_name);
+            }
+        }
+        merged.enums.push_back(std::move(ed));
+    }
+    for (auto& fn : exported_fns) {
+        fn.ret_type = rewrite_canonical_to_c_names(fn.ret_type, canon_to_c_name);
+        for (auto& p : fn.params) {
+            p.type = rewrite_canonical_to_c_names(p.type, canon_to_c_name);
+        }
+        merged.functions.push_back(std::move(fn));
+    }
+
+    CHeaderEmitter emitter(merged, make_workspace_include_guard(ws));
     return emitter.emit();
 }
 

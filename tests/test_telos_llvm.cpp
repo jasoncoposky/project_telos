@@ -52,6 +52,19 @@ struct CanCallEmitIr<
 static_assert(CanCallEmitIr<telos::VerifiedTelosModule>::value);
 static_assert(!CanCallEmitIr<telos::TelosModule>::value);
 
+template <typename T, typename = void>
+struct CanCallEmitWorkspaceHeader : std::false_type {};
+
+template <typename T>
+struct CanCallEmitWorkspaceHeader<
+    T,
+    std::void_t<decltype(telos::TelosLlvmBackend::emit_workspace_c_header(
+        std::declval<const T&>()))>>
+    : std::true_type {};
+
+static_assert(CanCallEmitWorkspaceHeader<telos::VerifiedWorkspace>::value);
+static_assert(!CanCallEmitWorkspaceHeader<telos::TelosModule>::value);
+
 struct TempDirGuard {
     std::filesystem::path dir;
     explicit TempDirGuard(std::string prefix) {
@@ -5100,6 +5113,1017 @@ void test_v4_raii_allocation_balance_and_sse_abi() {
     CHECK(run_o0.stdout_data == run_cl.stdout_data);
 }
 
+// ============================================================================
+// Test 13: v0.5 3-Module Multi-Threaded Native ELF (-pthread) & Relinking
+// ============================================================================
+
+void test_v5_multimodule_pthread_elf_and_relink() {
+    using namespace telos;
+
+    TempDirGuard tmp("telos_v5_pthread_elf");
+
+    auto build_shared_state = []() {
+        TelosModule m;
+        m.ir_version = 5;
+        m.module_name = "shared_state";
+
+        GlobalDecl total;
+        total.id = "g:total";
+        total.name = "total";
+        total.type = TelosType::make_mutex(TelosType{TypeKind::I64});
+        total.init = Expr::make_i64(0);
+        total.visibility = Visibility::Public;
+        m.globals.push_back(std::move(total));
+
+        FuncDecl add_locked;
+        add_locked.id = "fn:add_locked";
+        add_locked.name = "add_locked";
+        add_locked.visibility = Visibility::Public;
+        add_locked.visibility_explicit = true;
+        add_locked.params = {ParamDecl{"delta", TelosType{TypeKind::I64}}};
+        add_locked.ret_type = TelosType{TypeKind::Void};
+        add_locked.effects = EffectBits::Lock;
+        add_locked.requires_exprs = {
+            Expr::make_binary(BinaryOp::Gte, Expr::make_var("delta"), Expr::make_i64(0)),
+            Expr::make_binary(BinaryOp::Lte, Expr::make_var("delta"), Expr::make_i64(100)),
+        };
+
+        Stmt::WithLock wl;
+        wl.mutex_expr = Expr::make_var("total");
+        wl.guard_name = "g";
+        wl.body.push_back(Stmt::Let{"cur", TelosType{TypeKind::I64},
+                                    Expr::make_deref(Expr::make_var("g"))});
+        Stmt::If guard_ov;
+        guard_ov.cond = Expr::make_binary(
+            BinaryOp::And,
+            Expr::make_binary(BinaryOp::Gte, Expr::make_var("cur"), Expr::make_i64(0)),
+            Expr::make_binary(BinaryOp::Lte, Expr::make_var("cur"), Expr::make_i64(1000000000)));
+        guard_ov.then_body.push_back(Stmt::DerefAssign{
+            "g",
+            Expr::make_binary(BinaryOp::Add, Expr::make_var("cur"), Expr::make_var("delta")),
+        });
+        wl.body.push_back(std::move(guard_ov));
+        add_locked.body.push_back(std::move(wl));
+        m.functions.push_back(std::move(add_locked));
+        return m;
+    };
+
+    auto build_workers = []() {
+        TelosModule m;
+        m.ir_version = 5;
+        m.module_name = "workers";
+        m.imports.push_back(ImportDecl{"shared_state", "", {}});
+
+        FuncDecl worker;
+        worker.id = "fn:worker_loop";
+        worker.name = "worker_loop";
+        worker.visibility = Visibility::Public;
+        worker.visibility_explicit = true;
+        worker.ret_type = TelosType{TypeKind::I64};
+        worker.effects = EffectBits::Lock;
+        worker.body.push_back(Stmt::Let{"i", TelosType{TypeKind::I64}, Expr::make_i64(0)});
+
+        Stmt::While loop;
+        loop.cond = Expr::make_binary(BinaryOp::Lt, Expr::make_var("i"), Expr::make_i64(25000));
+        loop.invariants = {
+            Expr::make_binary(BinaryOp::Gte, Expr::make_var("i"), Expr::make_i64(0)),
+            Expr::make_binary(BinaryOp::Lte, Expr::make_var("i"), Expr::make_i64(25000)),
+        };
+        loop.decreases =
+            Expr::make_binary(BinaryOp::Sub, Expr::make_i64(25000), Expr::make_var("i"));
+        loop.body.push_back(Stmt::ExprStmt{
+            Expr::make_call("shared_state::fn:add_locked", {Expr::make_i64(1)}),
+        });
+        loop.body.push_back(Stmt::Assign{
+            "i",
+            Expr::make_binary(BinaryOp::Add, Expr::make_var("i"), Expr::make_i64(1)),
+        });
+        worker.body.push_back(std::move(loop));
+        worker.body.push_back(Stmt::Return{Expr::make_var("i")});
+        m.functions.push_back(std::move(worker));
+
+        // Also test spawning an imported function that takes ref<mutex<i64>> across threads!
+        FuncDecl bump_ref;
+        bump_ref.id = "fn:bump_mutex_ref";
+        bump_ref.name = "bump_mutex_ref";
+        bump_ref.visibility = Visibility::Public;
+        bump_ref.visibility_explicit = true;
+        bump_ref.params = {
+            ParamDecl{"mtx", TelosType::make_ref(TelosType::make_mutex(TelosType{TypeKind::I64}))},
+        };
+        bump_ref.ret_type = TelosType{TypeKind::I64};
+        bump_ref.effects = EffectBits::Lock;
+        {
+            Stmt::WithLock wl;
+            wl.mutex_expr = Expr::make_var("mtx");
+            wl.guard_name = "g";
+            wl.body.push_back(Stmt::Let{"v", TelosType{TypeKind::I64},
+                                        Expr::make_deref(Expr::make_var("g"))});
+            wl.body.push_back(Stmt::DerefAssign{
+                "g", Expr::make_binary(BinaryOp::Add, Expr::make_var("v"), Expr::make_i64(0))});
+            bump_ref.body.push_back(std::move(wl));
+            bump_ref.body.push_back(Stmt::Return{Expr::make_i64(1)});
+        }
+        m.functions.push_back(std::move(bump_ref));
+        return m;
+    };
+
+    auto build_main_app = [](const std::string& ok_msg) {
+        TelosModule m;
+        m.ir_version = 5;
+        m.module_name = "main_app";
+        m.imports.push_back(ImportDecl{"shared_state", "", {}});
+        m.imports.push_back(ImportDecl{"workers", "", {}});
+
+        ExternFuncDecl ext_puts;
+        ext_puts.id = "extern:puts";
+        ext_puts.c_name = "puts";
+        ext_puts.params = {ParamDecl{"s", TelosType{TypeKind::StrZ}}};
+        ext_puts.ret_type = TelosType{TypeKind::I32};
+        ext_puts.effects = EffectBits::Io | EffectBits::Ffi;
+        m.externs.push_back(std::move(ext_puts));
+
+        FuncDecl main_fn;
+        main_fn.id = "fn:main";
+        main_fn.name = "main";
+        main_fn.export_c = true;
+        main_fn.visibility = Visibility::Public;
+        main_fn.visibility_explicit = true;
+        main_fn.ret_type = TelosType{TypeKind::I32};
+        main_fn.effects = EffectBits::Io | EffectBits::Ffi | EffectBits::Thread | EffectBits::Lock;
+
+        for (int k = 1; k <= 4; ++k) {
+            main_fn.body.push_back(Stmt::Let{
+                "t" + std::to_string(k),
+                TelosType::make_thread_handle(TelosType{TypeKind::I64}),
+                Expr::make_spawn("workers::fn:worker_loop", {}),
+            });
+        }
+        for (int k = 1; k <= 4; ++k) {
+            main_fn.body.push_back(Stmt::Let{
+                "r" + std::to_string(k),
+                TelosType{TypeKind::I64},
+                Expr::make_join("t" + std::to_string(k)),
+            });
+        }
+        // Spawn imported function receiving borrowed imported mutex global across threads
+        main_fn.body.push_back(Stmt::Let{
+            "t_ref",
+            TelosType::make_thread_handle(TelosType{TypeKind::I64}),
+            Expr::make_spawn("workers::fn:bump_mutex_ref",
+                             {Expr::make_borrow("shared_state::total")}),
+        });
+        main_fn.body.push_back(Stmt::Let{
+            "r_ref",
+            TelosType{TypeKind::I64},
+            Expr::make_join("t_ref"),
+        });
+        main_fn.body.push_back(Stmt::Let{"final_val", TelosType{TypeKind::I64}, Expr::make_i64(0)});
+        Stmt::WithLock wl;
+        wl.mutex_expr = Expr::make_var("shared_state::total");
+        wl.guard_name = "g";
+        wl.body.push_back(Stmt::Assign{"final_val", Expr::make_deref(Expr::make_var("g"))});
+        main_fn.body.push_back(std::move(wl));
+
+        Expr sum12 = Expr::make_binary(BinaryOp::Add, Expr::make_var("r1"), Expr::make_var("r2"));
+        Expr sum34 = Expr::make_binary(BinaryOp::Add, Expr::make_var("r3"), Expr::make_var("r4"));
+        Expr rsum = Expr::make_binary(
+            BinaryOp::Add,
+            Expr::make_binary(BinaryOp::Add, std::move(sum12), std::move(sum34)),
+            Expr::make_var("r_ref"));
+
+        Stmt::If check_if;
+        check_if.cond = Expr::make_binary(
+            BinaryOp::And,
+            Expr::make_binary(BinaryOp::Eq, Expr::make_var("final_val"), Expr::make_i64(100000)),
+            Expr::make_binary(BinaryOp::Eq, std::move(rsum), Expr::make_i64(100001)));
+        check_if.then_body.push_back(
+            Stmt::ExprStmt{Expr::make_call("extern:puts", {Expr::make_str_z(ok_msg)})});
+        check_if.then_body.push_back(Stmt::Return{Expr::make_i32(0)});
+        check_if.else_body.push_back(
+            Stmt::ExprStmt{Expr::make_call("extern:puts", {Expr::make_str_z("BAD")})});
+        check_if.else_body.push_back(Stmt::Return{Expr::make_i32(1)});
+        main_fn.body.push_back(std::move(check_if));
+
+        m.functions.push_back(std::move(main_fn));
+        return m;
+    };
+
+    const TelosModule mod_state = build_shared_state();
+    const TelosModule mod_workers = build_workers();
+    const TelosModule mod_app = build_main_app("OK 100000");
+
+    TelosVerifyOptions vopts;
+    vopts.strict_dead_code = false;
+    const auto ws = TelosVerifier::verify_workspace({mod_app, mod_workers, mod_state}, vopts);
+    if (!ws.ok) {
+        for (const auto& d : ws.diagnostics) {
+            std::cerr << "v5 pthread verify diag: " << d.code << " @ " << d.json_path << ": "
+                      << d.message << "\n";
+        }
+    }
+    CHECK(ws.ok && ws.verified.has_value());
+    if (!ws.verified.has_value()) {
+        return;
+    }
+
+    const VerifiedTelosModule* vm_state = ws.verified->find_module("shared_state");
+    const VerifiedTelosModule* vm_workers = ws.verified->find_module("workers");
+    const VerifiedTelosModule* vm_app = ws.verified->find_module("main_app");
+    CHECK(vm_state != nullptr && vm_workers != nullptr && vm_app != nullptr);
+    if (!vm_state || !vm_workers || !vm_app) {
+        return;
+    }
+
+    std::unordered_map<std::string, ImportedModuleProofHints> hints;
+    for (const auto& vm : ws.verified->ordered_modules()) {
+        ImportedModuleProofHints h;
+        for (const auto& id : vm.report().overflow_proved_fn_ids) {
+            h.overflow_proved_fn_ids.insert(id);
+        }
+        for (const auto& id : vm.report().loops_proved_fn_ids) {
+            h.loops_proved_fn_ids.insert(id);
+        }
+        hints.emplace(vm.module().module_name, std::move(h));
+    }
+
+    const auto lookup_imports = [&](const std::string& mod_name) -> const ImportedSymbolTable* {
+        const auto it = ws.verified->import_tables().find(mod_name);
+        return (it == ws.verified->import_tables().end()) ? nullptr : &it->second;
+    };
+
+    // Inspect emitted LLVM IR for deterministic injective mangling & external decls
+    const CodegenResult ir_state = TelosLlvmBackend::emit_module_ir(
+        *vm_state, lookup_imports("shared_state"), &hints, CodegenOptions{.opt_level = OptLevel::O0});
+    CHECK(ir_state.ok);
+    CHECK(ir_state.llvm_ir.find("@__telos_g_12_shared_state_total = global") != std::string::npos);
+    CHECK(ir_state.llvm_ir.find("define void @__telos_m_12_shared_state_add_locked") !=
+          std::string::npos);
+
+    const CodegenResult ir_workers = TelosLlvmBackend::emit_module_ir(
+        *vm_workers, lookup_imports("workers"), &hints, CodegenOptions{.opt_level = OptLevel::O0});
+    CHECK(ir_workers.ok);
+    CHECK(ir_workers.llvm_ir.find("declare void @__telos_m_12_shared_state_add_locked") !=
+          std::string::npos);
+    CHECK(ir_workers.llvm_ir.find("define i64 @__telos_m_7_workers_worker_loop") !=
+          std::string::npos);
+
+    const CodegenResult ir_app = TelosLlvmBackend::emit_module_ir(
+        *vm_app, lookup_imports("main_app"), &hints, CodegenOptions{.opt_level = OptLevel::O0});
+    CHECK(ir_app.ok);
+    CHECK(ir_app.llvm_ir.find("@__telos_g_12_shared_state_total = external global") !=
+          std::string::npos);
+    CHECK(ir_app.llvm_ir.find("declare i64 @__telos_m_7_workers_worker_loop") != std::string::npos);
+    // ref<mutex<i64>> parameter MUST carry nonnull and MUST NOT carry readonly!
+    CHECK(ir_app.llvm_ir.find("declare i64 @__telos_m_7_workers_bump_mutex_ref(ptr nonnull)") !=
+          std::string::npos);
+    CHECK(ir_app.llvm_ir.find("define i32 @main()") != std::string::npos);
+
+    // Emit 3 separate .o files & link native ELF executable (-pthread)
+    const auto o_state = tmp.dir / "shared_state.o";
+    const auto o_workers = tmp.dir / "workers.o";
+    const auto o_app = tmp.dir / "main_app.o";
+    const auto exe1 = tmp.dir / "app_v1";
+
+    CHECK(TelosLlvmBackend::emit_module_object(
+              *vm_state, lookup_imports("shared_state"), &hints, o_state.string(),
+              CodegenOptions{.opt_level = OptLevel::O2})
+              .ok);
+    CHECK(TelosLlvmBackend::emit_module_object(
+              *vm_workers, lookup_imports("workers"), &hints, o_workers.string(),
+              CodegenOptions{.opt_level = OptLevel::O2})
+              .ok);
+    CHECK(TelosLlvmBackend::emit_module_object(
+              *vm_app, lookup_imports("main_app"), &hints, o_app.string(),
+              CodegenOptions{.opt_level = OptLevel::O2})
+              .ok);
+
+    const LinkResult link1 = TelosLlvmBackend::link_objects_to_executable(
+        {o_state.string(), o_workers.string(), o_app.string()}, exe1.string());
+    if (!link1.ok) {
+        std::cerr << "link_objects_to_executable failed: " << link1.error << "\n";
+    }
+    CHECK(link1.ok);
+
+    const ProcResult run1 = spawn_process({exe1.string()}, false);
+    CHECK(run1.spawned);
+    CHECK(run1.exit_code == 0);
+    CHECK(run1.stdout_data == "OK 100000\n");
+
+    // Incremental relink: edit ONLY main_app, reuse untouched shared_state.o & workers.o!
+    const auto state_bytes_before = read_binary_file(o_state);
+    const auto workers_bytes_before = read_binary_file(o_workers);
+
+    const TelosModule mod_app_v2 = build_main_app("OK 100000 RELINKED");
+    const auto ws2 = TelosVerifier::verify_workspace({mod_state, mod_workers, mod_app_v2}, vopts);
+    CHECK(ws2.ok && ws2.verified.has_value());
+    if (ws2.verified.has_value()) {
+        const VerifiedTelosModule* vm_app2 = ws2.verified->find_module("main_app");
+        CHECK(vm_app2 != nullptr);
+        const auto it2 = ws2.verified->import_tables().find("main_app");
+        const ImportedSymbolTable* imp2 =
+            (it2 == ws2.verified->import_tables().end()) ? nullptr : &it2->second;
+        const auto o_app2 = tmp.dir / "main_app_v2.o";
+        const auto exe2 = tmp.dir / "app_v2";
+        CHECK(TelosLlvmBackend::emit_module_object(
+                  *vm_app2, imp2, &hints, o_app2.string(),
+                  CodegenOptions{.opt_level = OptLevel::O2})
+                  .ok);
+        const LinkResult link2 = TelosLlvmBackend::link_objects_to_executable(
+            {o_state.string(), o_workers.string(), o_app2.string()}, exe2.string());
+        CHECK(link2.ok);
+        const ProcResult run2 = spawn_process({exe2.string()}, false);
+        CHECK(run2.spawned && run2.exit_code == 0);
+        CHECK(run2.stdout_data == "OK 100000 RELINKED\n");
+        CHECK(read_binary_file(o_state) == state_bytes_before);
+        CHECK(read_binary_file(o_workers) == workers_bytes_before);
+    }
+
+    // Fail-closed linker injection & empty-input guards
+    CHECK(!TelosLlvmBackend::link_objects_to_executable({}, exe1.string()).ok);
+    CHECK(!TelosLlvmBackend::link_objects_to_executable({"--version"}, exe1.string()).ok);
+    CHECK(!TelosLlvmBackend::link_objects_to_executable({"@resp"}, exe1.string()).ok);
+    CHECK(!TelosLlvmBackend::link_objects_to_static_lib({}, (tmp.dir / "empty.a").string()).ok);
+    CHECK(!TelosLlvmBackend::link_objects_to_static_lib({"-bad"}, (tmp.dir / "bad.a").string()).ok);
+    CHECK(!TelosLlvmBackend::link_objects_to_static_lib({o_state.string()}, "@resp.a").ok);
+}
+
+// ============================================================================
+// Test 14: v0.5 Static Library (.a) & Unified C11 + C++20 Header Parity
+// ============================================================================
+
+void test_v5_static_lib_and_unified_c11_cpp20_header() {
+    using namespace telos;
+
+    TempDirGuard tmp("telos_v5_static_lib");
+
+    TelosModule geometry;
+    geometry.ir_version = 5;
+    geometry.module_name = "geometry";
+    {
+        StructDecl vec2;
+        vec2.name = "Vec2";
+        vec2.visibility = Visibility::Public;
+        vec2.fields = {
+            FieldDecl{"x", TelosType{TypeKind::I64}},
+            FieldDecl{"y", TelosType{TypeKind::I64}},
+        };
+        geometry.structs.push_back(std::move(vec2));
+
+        // Pure public helper (non-export_c) with contract -> proves willreturn + memory(none)
+        FuncDecl dot;
+        dot.id = "fn:dot_i64";
+        dot.name = "dot_i64";
+        dot.visibility = Visibility::Public;
+        dot.visibility_explicit = true;
+        dot.params = {
+            ParamDecl{"a", TelosType::make_struct("Vec2")},
+            ParamDecl{"b", TelosType::make_struct("Vec2")},
+        };
+        dot.ret_type = TelosType{TypeKind::I64};
+        dot.effects = EffectBits::Pure;
+        dot.body.push_back(Stmt::Return{Expr::make_binary(
+            BinaryOp::Add,
+            Expr::make_binary(
+                BinaryOp::Mul,
+                Expr::make_field_get(Expr::make_var("a"), "x"),
+                Expr::make_field_get(Expr::make_var("b"), "x")),
+            Expr::make_binary(
+                BinaryOp::Mul,
+                Expr::make_field_get(Expr::make_var("a"), "y"),
+                Expr::make_field_get(Expr::make_var("b"), "y")))});
+        geometry.functions.push_back(std::move(dot));
+
+        FuncDecl c_dot;
+        c_dot.id = "fn:vec2_dot";
+        c_dot.name = "vec2_dot";
+        c_dot.export_c = true;
+        c_dot.visibility = Visibility::Public;
+        c_dot.visibility_explicit = true;
+        c_dot.params = {
+            ParamDecl{"a", TelosType::make_struct("Vec2")},
+            ParamDecl{"b", TelosType::make_struct("Vec2")},
+        };
+        c_dot.ret_type = TelosType{TypeKind::I64};
+        c_dot.effects = EffectBits::Pure;
+        c_dot.body.push_back(
+            Stmt::Return{Expr::make_call("fn:dot_i64", {Expr::make_var("a"), Expr::make_var("b")})});
+        geometry.functions.push_back(std::move(c_dot));
+    }
+
+    TelosModule metrics;
+    metrics.ir_version = 5;
+    metrics.module_name = "metrics";
+    metrics.imports.push_back(ImportDecl{"geometry", "g", {}});
+    {
+        FuncDecl scaled;
+        scaled.id = "fn:scaled_dot";
+        scaled.name = "scaled_dot";
+        scaled.export_c = true;
+        scaled.visibility = Visibility::Public;
+        scaled.visibility_explicit = true;
+        scaled.params = {
+            ParamDecl{"a", TelosType::make_struct("g::Vec2")},
+            ParamDecl{"b", TelosType::make_struct("g::Vec2")},
+            ParamDecl{"scale", TelosType{TypeKind::I64}},
+        };
+        scaled.ret_type = TelosType{TypeKind::I64};
+        scaled.effects = EffectBits::Pure;
+        scaled.body.push_back(Stmt::Return{Expr::make_binary(
+            BinaryOp::Mul,
+            Expr::make_call("g::fn:dot_i64", {Expr::make_var("a"), Expr::make_var("b")}),
+            Expr::make_var("scale"))});
+        metrics.functions.push_back(std::move(scaled));
+
+        FuncDecl first_x;
+        first_x.id = "fn:sum_vec2_x";
+        first_x.name = "sum_vec2_x";
+        first_x.export_c = true;
+        first_x.visibility = Visibility::Public;
+        first_x.visibility_explicit = true;
+        first_x.params = {
+            ParamDecl{"items", TelosType::make_slice(TelosType::make_struct("g::Vec2"))},
+        };
+        first_x.ret_type = TelosType{TypeKind::I64};
+        first_x.effects = EffectBits::Pure;
+        first_x.requires_exprs = {
+            Expr::make_binary(
+                BinaryOp::Gte, Expr::make_slice_len(Expr::make_var("items")), Expr::make_i64(0)),
+            Expr::make_binary(
+                BinaryOp::Lte, Expr::make_slice_len(Expr::make_var("items")), Expr::make_i64(1000)),
+        };
+        first_x.body.push_back(Stmt::Let{"acc", TelosType{TypeKind::I64}, Expr::make_i64(0)});
+        first_x.body.push_back(Stmt::Let{"i", TelosType{TypeKind::I64}, Expr::make_i64(0)});
+        Stmt::While loop;
+        loop.cond = Expr::make_binary(
+            BinaryOp::Lt, Expr::make_var("i"), Expr::make_slice_len(Expr::make_var("items")));
+        loop.invariants = {
+            Expr::make_binary(BinaryOp::Gte, Expr::make_var("i"), Expr::make_i64(0)),
+            Expr::make_binary(
+                BinaryOp::Lte, Expr::make_var("i"), Expr::make_slice_len(Expr::make_var("items"))),
+            Expr::make_binary(BinaryOp::Gte, Expr::make_var("acc"), Expr::make_i64(0)),
+            Expr::make_binary(
+                BinaryOp::Lte,
+                Expr::make_var("acc"),
+                Expr::make_binary(BinaryOp::Mul, Expr::make_var("i"), Expr::make_i64(1000000))),
+        };
+        loop.decreases = Expr::make_binary(
+            BinaryOp::Sub, Expr::make_slice_len(Expr::make_var("items")), Expr::make_var("i"));
+        loop.body.push_back(Stmt::Let{
+            "vx",
+            TelosType{TypeKind::I64},
+            Expr::make_field_get(
+                Expr::make_slice_index(Expr::make_var("items"), Expr::make_var("i")), "x"),
+        });
+        Stmt::If vx_range;
+        vx_range.cond = Expr::make_binary(
+            BinaryOp::And,
+            Expr::make_binary(BinaryOp::Gte, Expr::make_var("vx"), Expr::make_i64(0)),
+            Expr::make_binary(BinaryOp::Lte, Expr::make_var("vx"), Expr::make_i64(1000000)));
+        vx_range.then_body.push_back(Stmt::Assign{
+            "acc",
+            Expr::make_binary(BinaryOp::Add, Expr::make_var("acc"), Expr::make_var("vx")),
+        });
+        loop.body.push_back(std::move(vx_range));
+        loop.body.push_back(Stmt::Assign{
+            "i",
+            Expr::make_binary(BinaryOp::Add, Expr::make_var("i"), Expr::make_i64(1)),
+        });
+        first_x.body.push_back(std::move(loop));
+        first_x.body.push_back(Stmt::Return{Expr::make_var("acc")});
+        metrics.functions.push_back(std::move(first_x));
+    }
+
+    TelosVerifyOptions vopts;
+    vopts.strict_dead_code = false;
+    const auto ws = TelosVerifier::verify_workspace({geometry, metrics}, vopts);
+    if (!ws.ok) {
+        for (const auto& d : ws.diagnostics) {
+            std::cerr << "v5 lib verify diag: " << d.code << " @ " << d.json_path << ": "
+                      << d.message << "\n";
+        }
+    }
+    CHECK(ws.ok && ws.verified.has_value());
+    if (!ws.verified.has_value()) {
+        return;
+    }
+
+    std::unordered_map<std::string, ImportedModuleProofHints> hints;
+    for (const auto& vm : ws.verified->ordered_modules()) {
+        ImportedModuleProofHints h;
+        for (const auto& id : vm.report().overflow_proved_fn_ids) {
+            h.overflow_proved_fn_ids.insert(id);
+        }
+        for (const auto& id : vm.report().loops_proved_fn_ids) {
+            h.loops_proved_fn_ids.insert(id);
+        }
+        hints.emplace(vm.module().module_name, std::move(h));
+    }
+
+    const VerifiedTelosModule* vm_geom = ws.verified->find_module("geometry");
+    const VerifiedTelosModule* vm_met = ws.verified->find_module("metrics");
+    CHECK(vm_geom != nullptr && vm_met != nullptr);
+    if (!vm_geom || !vm_met) {
+        return;
+    }
+
+    const auto lookup_imports = [&](const std::string& mod_name) -> const ImportedSymbolTable* {
+        const auto it = ws.verified->import_tables().find(mod_name);
+        return (it == ws.verified->import_tables().end()) ? nullptr : &it->second;
+    };
+
+    // Verify cross-module LLVM attribute propagation on imported Pure + loops_proved fn
+    const CodegenResult ir_met = TelosLlvmBackend::emit_module_ir(
+        *vm_met, lookup_imports("metrics"), &hints, CodegenOptions{.opt_level = OptLevel::O0});
+    CHECK(ir_met.ok);
+    CHECK(ir_met.llvm_ir.find("declare i64 @__telos_m_8_geometry_dot_i64") != std::string::npos);
+    CHECK(ir_met.llvm_ir.find("willreturn") != std::string::npos);
+    CHECK(ir_met.llvm_ir.find("memory(none)") != std::string::npos);
+
+    const auto o_geom = tmp.dir / "geometry.o";
+    const auto o_met = tmp.dir / "metrics.o";
+    const auto lib_a = tmp.dir / "libgeom.a";
+    const auto hdr_h = tmp.dir / "geom.h";
+
+    CHECK(TelosLlvmBackend::emit_module_object(
+              *vm_geom, lookup_imports("geometry"), &hints, o_geom.string(),
+              CodegenOptions{.opt_level = OptLevel::O2})
+              .ok);
+    CHECK(TelosLlvmBackend::emit_module_object(
+              *vm_met, lookup_imports("metrics"), &hints, o_met.string(),
+              CodegenOptions{.opt_level = OptLevel::O2})
+              .ok);
+
+    const LinkResult ar_res = TelosLlvmBackend::link_objects_to_static_lib(
+        {o_geom.string(), o_met.string()}, lib_a.string());
+    if (!ar_res.ok) {
+        std::cerr << "link_objects_to_static_lib failed: " << ar_res.error << "\n";
+    }
+    CHECK(ar_res.ok);
+    CHECK(std::filesystem::exists(lib_a));
+
+    const std::string hdr = TelosLlvmBackend::emit_workspace_c_header(*ws.verified);
+    CHECK(hdr.find("#ifndef TELOS_WS_") != std::string::npos);
+    CHECK(hdr.find("extern \"C\"") != std::string::npos);
+    CHECK(hdr.find("typedef struct Vec2") != std::string::npos);
+    CHECK(hdr.find("vec2_dot(") != std::string::npos);
+    CHECK(hdr.find("scaled_dot(") != std::string::npos);
+    CHECK(hdr.find("sum_vec2_x(") != std::string::npos);
+    CHECK(hdr.find("::") == std::string::npos);
+    // Ensure Vec2 is defined exactly once
+    const size_t first_vec2 = hdr.find("typedef struct Vec2");
+    CHECK(first_vec2 != std::string::npos &&
+          hdr.find("typedef struct Vec2", first_vec2 + 1) == std::string::npos);
+    CHECK(write_text_file(hdr_h, hdr));
+
+    const char* c11_src =
+        "#include \"geom.h\"\n"
+        "#include <stdio.h>\n"
+        "int main(void) {\n"
+        "    Vec2 a = { 3, 4 };\n"
+        "    Vec2 b = { 5, 6 };\n"
+        "    int64_t d = vec2_dot(a, b);\n"
+        "    int64_t s = scaled_dot(a, b, 10);\n"
+        "    Vec2 arr[3] = { {10, 1}, {20, 2}, {12, 3} };\n"
+        "    telos_slice_S4_Vec2 sl = { arr, 3 };\n"
+        "    int64_t sx = sum_vec2_x(sl);\n"
+        "    if (d != 39) return 1;\n"
+        "    if (s != 390) return 2;\n"
+        "    if (sx != 42) return 3;\n"
+        "    printf(\"%lld %lld %lld\\n\", (long long)d, (long long)s, (long long)sx);\n"
+        "    return 0;\n"
+        "}\n";
+    const auto c11_path = tmp.dir / "harness_c11.c";
+    const auto cpp20_path = tmp.dir / "harness_cpp20.cpp";
+    const auto exe_c11 = tmp.dir / "harness_c11";
+    const auto exe_cpp20 = tmp.dir / "harness_cpp20";
+    CHECK(write_text_file(c11_path, c11_src));
+    CHECK(write_text_file(cpp20_path, c11_src));
+
+    const ProcResult cc_c11 = spawn_process(
+        {"cc", "-std=c11", "-Wall", "-Wextra", "-Werror", c11_path.string(), lib_a.string(),
+         "-pthread", "-o", exe_c11.string()},
+        true);
+    if (cc_c11.exit_code != 0) {
+        std::cerr << "v5 C11 harness stderr:\n" << cc_c11.stderr_data << "\nHeader:\n" << hdr << "\n";
+    }
+    CHECK(cc_c11.spawned && cc_c11.exit_code == 0);
+
+    const ProcResult cc_cpp20 = spawn_process(
+        {"c++", "-std=c++20", "-Wall", "-Wextra", "-Werror", cpp20_path.string(), lib_a.string(),
+         "-pthread", "-o", exe_cpp20.string()},
+        true);
+    if (cc_cpp20.exit_code != 0) {
+        std::cerr << "v5 C++20 harness stderr:\n" << cc_cpp20.stderr_data << "\n";
+    }
+    CHECK(cc_cpp20.spawned && cc_cpp20.exit_code == 0);
+
+    const ProcResult r_c11 = spawn_process({exe_c11.string()}, false);
+    const ProcResult r_cpp20 = spawn_process({exe_cpp20.string()}, false);
+    CHECK(r_c11.spawned && r_c11.exit_code == 0 && r_c11.stdout_data == "39 390 42\n");
+    CHECK(r_cpp20.spawned && r_cpp20.exit_code == 0 && r_cpp20.stdout_data == "39 390 42\n");
+}
+
+// ============================================================================
+// Test 15: v0.5 Multi-Module ORC LLJIT (run_workspace_tests_jit & run_workspace_jit)
+// ============================================================================
+
+void test_v5_workspace_orc_lljit_tests_and_entry() {
+    using namespace telos;
+
+    TelosModule math_mod;
+    math_mod.ir_version = 5;
+    math_mod.module_name = "math_mod";
+    {
+        FuncDecl inc;
+        inc.id = "fn:inc";
+        inc.name = "inc";
+        inc.visibility = Visibility::Private;
+        inc.visibility_explicit = true;
+        inc.params = {ParamDecl{"x", TelosType{TypeKind::I32}}};
+        inc.ret_type = TelosType{TypeKind::I32};
+        inc.requires_exprs = {
+            Expr::make_binary(BinaryOp::Gte, Expr::make_var("x"), Expr::make_i32(-1000)),
+            Expr::make_binary(BinaryOp::Lte, Expr::make_var("x"), Expr::make_i32(1000)),
+        };
+        inc.ensures_exprs = {
+            Expr::make_binary(
+                BinaryOp::Eq, Expr::make_var("result"),
+                Expr::make_binary(BinaryOp::Add, Expr::make_var("x"), Expr::make_i32(1))),
+        };
+        inc.body.push_back(
+            Stmt::Return{Expr::make_binary(BinaryOp::Add, Expr::make_var("x"), Expr::make_i32(1))});
+        math_mod.functions.push_back(std::move(inc));
+
+        FuncDecl triple;
+        triple.id = "fn:triple";
+        triple.name = "triple";
+        triple.visibility = Visibility::Public;
+        triple.visibility_explicit = true;
+        triple.params = {ParamDecl{"x", TelosType{TypeKind::I32}}};
+        triple.ret_type = TelosType{TypeKind::I32};
+        triple.requires_exprs = {
+            Expr::make_binary(BinaryOp::Gte, Expr::make_var("x"), Expr::make_i32(-1000)),
+            Expr::make_binary(BinaryOp::Lte, Expr::make_var("x"), Expr::make_i32(1000)),
+        };
+        triple.ensures_exprs = {
+            Expr::make_binary(
+                BinaryOp::Eq, Expr::make_var("result"),
+                Expr::make_binary(BinaryOp::Mul, Expr::make_var("x"), Expr::make_i32(3))),
+        };
+        triple.body.push_back(
+            Stmt::Return{Expr::make_binary(BinaryOp::Mul, Expr::make_var("x"), Expr::make_i32(3))});
+        math_mod.functions.push_back(std::move(triple));
+
+        math_mod.tests.push_back(TestDecl{
+            "test:math_inc", "fn:inc", {Expr::make_i32(41)}, Expr::make_i32(42), false});
+        math_mod.tests.push_back(TestDecl{
+            "test:math_triple", "fn:triple", {Expr::make_i32(7)}, Expr::make_i32(21), false});
+    }
+
+    TelosModule app_mod;
+    app_mod.ir_version = 5;
+    app_mod.module_name = "app_mod";
+    app_mod.imports.push_back(ImportDecl{"math_mod", "m", {}});
+    {
+        FuncDecl tp1;
+        tp1.id = "fn:triple_plus_one";
+        tp1.name = "triple_plus_one";
+        tp1.visibility = Visibility::Public;
+        tp1.visibility_explicit = true;
+        tp1.params = {ParamDecl{"x", TelosType{TypeKind::I32}}};
+        tp1.ret_type = TelosType{TypeKind::I32};
+        tp1.requires_exprs = {
+            Expr::make_binary(BinaryOp::Gte, Expr::make_var("x"), Expr::make_i32(-1000)),
+            Expr::make_binary(BinaryOp::Lte, Expr::make_var("x"), Expr::make_i32(1000)),
+        };
+        tp1.ensures_exprs = {
+            Expr::make_binary(
+                BinaryOp::Eq, Expr::make_var("result"),
+                Expr::make_binary(
+                    BinaryOp::Add,
+                    Expr::make_binary(BinaryOp::Mul, Expr::make_var("x"), Expr::make_i32(3)),
+                    Expr::make_i32(1))),
+        };
+        tp1.body.push_back(Stmt::Return{Expr::make_binary(
+            BinaryOp::Add,
+            Expr::make_call("m::fn:triple", {Expr::make_var("x")}),
+            Expr::make_i32(1))});
+        app_mod.functions.push_back(std::move(tp1));
+
+        FuncDecl main_fn;
+        main_fn.id = "fn:main";
+        main_fn.name = "main";
+        main_fn.export_c = true;
+        main_fn.visibility = Visibility::Public;
+        main_fn.visibility_explicit = true;
+        main_fn.ret_type = TelosType{TypeKind::I32};
+        main_fn.body.push_back(Stmt::Let{
+            "v",
+            TelosType{TypeKind::I32},
+            Expr::make_call("fn:triple_plus_one", {Expr::make_i32(14)}),
+        });
+        main_fn.body.push_back(Stmt::Return{
+            Expr::make_binary(BinaryOp::Sub, Expr::make_var("v"), Expr::make_i32(43)),
+        });
+        app_mod.functions.push_back(std::move(main_fn));
+
+        FuncDecl answer_fn;
+        answer_fn.id = "fn:compute_answer";
+        answer_fn.name = "compute_answer";
+        answer_fn.visibility = Visibility::Private;
+        answer_fn.visibility_explicit = true;
+        answer_fn.ret_type = TelosType{TypeKind::I32};
+        answer_fn.body.push_back(Stmt::Return{Expr::make_binary(
+            BinaryOp::Sub,
+            Expr::make_call("fn:triple_plus_one", {Expr::make_i32(14)}),
+            Expr::make_i32(1))});
+        app_mod.functions.push_back(std::move(answer_fn));
+
+        app_mod.tests.push_back(TestDecl{
+            "test:app_tp1", "fn:triple_plus_one", {Expr::make_i32(10)}, Expr::make_i32(31), false});
+        app_mod.tests.push_back(TestDecl{
+            "test:app_cross_direct", "m::fn:triple", {Expr::make_i32(9)}, Expr::make_i32(27), false});
+    }
+
+    TelosVerifyOptions vopts;
+    vopts.strict_dead_code = false;
+    const auto ws = TelosVerifier::verify_workspace({app_mod, math_mod}, vopts);
+    if (!ws.ok) {
+        for (const auto& d : ws.diagnostics) {
+            std::cerr << "v5 lljit verify diag: " << d.code << " @ " << d.json_path << ": "
+                      << d.message << "\n";
+        }
+    }
+    CHECK(ws.ok && ws.verified.has_value());
+    if (!ws.verified.has_value()) {
+        return;
+    }
+
+    const TestSuiteRunResult tres =
+        TelosLlvmBackend::run_workspace_tests_jit(*ws.verified, CodegenOptions{.opt_level = OptLevel::O2});
+    if (!tres.ok) {
+        std::cerr << "run_workspace_tests_jit error: " << tres.error << "\n";
+        for (const auto& r : tres.results) {
+            if (!r.passed) {
+                std::cerr << "  failed test " << r.test_id << ": " << r.error << "\n";
+            }
+        }
+    }
+    CHECK(tres.ok);
+    CHECK(tres.passed_tests == 4);
+    CHECK(tres.failed_tests == 0);
+    CHECK(tres.results.size() == 4);
+
+    const JitRunResult jmain =
+        TelosLlvmBackend::run_workspace_jit(*ws.verified, "app_mod", "main");
+    if (!jmain.ok) {
+        std::cerr << "run_workspace_jit(main) error: " << jmain.error << "\n";
+    }
+    CHECK(jmain.ok);
+    CHECK(jmain.exit_value == 0);
+
+    const JitRunResult jans =
+        TelosLlvmBackend::run_workspace_jit(*ws.verified, "app_mod", "compute_answer");
+    if (!jans.ok) {
+        std::cerr << "run_workspace_jit(compute_answer) error: " << jans.error << "\n";
+    }
+    CHECK(jans.ok);
+    CHECK(jans.exit_value == 42);
+
+    // Fail closed on unknown module / unknown function
+    CHECK(!TelosLlvmBackend::run_workspace_jit(*ws.verified, "no_such_mod", "main").ok);
+    CHECK(!TelosLlvmBackend::run_workspace_jit(*ws.verified, "app_mod", "no_such_fn").ok);
+}
+
+// ============================================================================
+// Test 16: v0.5 3-Module Transitive Struct ABI Layout (base -> mid -> app)
+// ============================================================================
+
+void test_v5_transitive_3_module_struct_abi_layout() {
+    using namespace telos;
+
+    TempDirGuard tmp("telos_v5_transitive_abi");
+
+    // Module 1: base — 24-byte struct Point (>16B => SysV ByVal / SRet)
+    TelosModule base;
+    base.ir_version = 5;
+    base.module_name = "base";
+    {
+        StructDecl pt;
+        pt.name = "Point";
+        pt.visibility = Visibility::Public;
+        pt.fields = {
+            FieldDecl{"x", TelosType{TypeKind::I64}},
+            FieldDecl{"y", TelosType{TypeKind::I64}},
+            FieldDecl{"flag", TelosType{TypeKind::Bool}},
+            FieldDecl{"tag", TelosType{TypeKind::U8}},
+        };
+        base.structs.push_back(std::move(pt));
+
+        FuncDecl mk;
+        mk.id = "fn:make_point";
+        mk.name = "make_point";
+        mk.visibility = Visibility::Public;
+        mk.visibility_explicit = true;
+        mk.params = {
+            ParamDecl{"x", TelosType{TypeKind::I64}},
+            ParamDecl{"y", TelosType{TypeKind::I64}},
+            ParamDecl{"flag", TelosType{TypeKind::Bool}},
+            ParamDecl{"tag", TelosType{TypeKind::U8}},
+        };
+        mk.ret_type = TelosType::make_struct("Point");
+        mk.body.push_back(Stmt::Return{Expr::make_struct_init(
+            "Point",
+            {Expr::make_var("x"), Expr::make_var("y"), Expr::make_var("flag"),
+             Expr::make_var("tag")})});
+        base.functions.push_back(std::move(mk));
+
+        FuncDecl chk;
+        chk.id = "fn:point_checksum";
+        chk.name = "point_checksum";
+        chk.visibility = Visibility::Public;
+        chk.visibility_explicit = true;
+        chk.params = {ParamDecl{"p", TelosType::make_struct("Point")}};
+        chk.ret_type = TelosType{TypeKind::I64};
+        chk.body.push_back(Stmt::Let{
+            "f_i64",
+            TelosType{TypeKind::I64},
+            Expr::make_cast(TelosType{TypeKind::I64},
+                            Expr::make_field_get(Expr::make_var("p"), "flag")),
+        });
+        chk.body.push_back(Stmt::Let{
+            "t_i64",
+            TelosType{TypeKind::I64},
+            Expr::make_cast(TelosType{TypeKind::I64},
+                            Expr::make_field_get(Expr::make_var("p"), "tag")),
+        });
+        chk.body.push_back(Stmt::Return{Expr::make_binary(
+            BinaryOp::Add,
+            Expr::make_binary(
+                BinaryOp::Add,
+                Expr::make_binary(
+                    BinaryOp::Mul,
+                    Expr::make_field_get(Expr::make_var("p"), "x"),
+                    Expr::make_i64(100)),
+                Expr::make_binary(
+                    BinaryOp::Mul,
+                    Expr::make_field_get(Expr::make_var("p"), "y"),
+                    Expr::make_i64(10))),
+            Expr::make_binary(BinaryOp::Add, Expr::make_var("f_i64"), Expr::make_var("t_i64")))});
+        base.functions.push_back(std::move(chk));
+    }
+
+    // Module 2: mid — imports base as "b", embeds b::Point in Segment (48 bytes)
+    TelosModule mid;
+    mid.ir_version = 5;
+    mid.module_name = "mid";
+    mid.imports.push_back(ImportDecl{"base", "b", {}});
+    {
+        StructDecl seg;
+        seg.name = "Segment";
+        seg.visibility = Visibility::Public;
+        seg.fields = {
+            FieldDecl{"a", TelosType::make_struct("b::Point")},
+            FieldDecl{"b", TelosType::make_struct("b::Point")},
+        };
+        mid.structs.push_back(std::move(seg));
+
+        FuncDecl mk_seg;
+        mk_seg.id = "fn:make_segment";
+        mk_seg.name = "make_segment";
+        mk_seg.visibility = Visibility::Public;
+        mk_seg.visibility_explicit = true;
+        mk_seg.params = {
+            ParamDecl{"a", TelosType::make_struct("b::Point")},
+            ParamDecl{"b", TelosType::make_struct("b::Point")},
+        };
+        mk_seg.ret_type = TelosType::make_struct("Segment");
+        mk_seg.body.push_back(Stmt::Return{
+            Expr::make_struct_init("Segment", {Expr::make_var("a"), Expr::make_var("b")})});
+        mid.functions.push_back(std::move(mk_seg));
+
+        FuncDecl score;
+        score.id = "fn:segment_score";
+        score.name = "segment_score";
+        score.visibility = Visibility::Public;
+        score.visibility_explicit = true;
+        score.params = {ParamDecl{"seg", TelosType::make_struct("Segment")}};
+        score.ret_type = TelosType{TypeKind::I64};
+        score.body.push_back(Stmt::Return{Expr::make_binary(
+            BinaryOp::Add,
+            Expr::make_call("b::fn:point_checksum",
+                            {Expr::make_field_get(Expr::make_var("seg"), "a")}),
+            Expr::make_call("b::fn:point_checksum",
+                            {Expr::make_field_get(Expr::make_var("seg"), "b")}))});
+        mid.functions.push_back(std::move(score));
+    }
+
+    // Module 3: app — imports base as "b_alias" and mid as "m_alias" (distinct aliases!)
+    TelosModule app;
+    app.ir_version = 5;
+    app.module_name = "app";
+    app.imports.push_back(ImportDecl{"base", "b_alias", {}});
+    app.imports.push_back(ImportDecl{"mid", "m_alias", {}});
+    {
+        FuncDecl main_fn;
+        main_fn.id = "fn:main";
+        main_fn.name = "main";
+        main_fn.export_c = true;
+        main_fn.visibility = Visibility::Public;
+        main_fn.visibility_explicit = true;
+        main_fn.ret_type = TelosType{TypeKind::I32};
+
+        main_fn.body.push_back(Stmt::Let{
+            "p1",
+            TelosType::make_struct("b_alias::Point"),
+            Expr::make_call("b_alias::fn:make_point",
+                            {Expr::make_i64(3), Expr::make_i64(4), Expr::make_bool(true),
+                             Expr::make_cast(TelosType{TypeKind::U8}, Expr::make_i32(5))}),
+        });
+        main_fn.body.push_back(Stmt::Let{
+            "p2",
+            TelosType::make_struct("b_alias::Point"),
+            Expr::make_struct_init(
+                "b_alias::Point",
+                {Expr::make_i64(7), Expr::make_i64(8), Expr::make_bool(false),
+                 Expr::make_cast(TelosType{TypeKind::U8}, Expr::make_i32(2))}),
+        });
+        main_fn.body.push_back(Stmt::Let{
+            "seg",
+            TelosType::make_struct("m_alias::Segment"),
+            Expr::make_call("m_alias::fn:make_segment", {Expr::make_var("p1"), Expr::make_var("p2")}),
+        });
+        main_fn.body.push_back(Stmt::Let{
+            "sc",
+            TelosType{TypeKind::I64},
+            Expr::make_call("m_alias::fn:segment_score", {Expr::make_var("seg")}),
+        });
+        main_fn.body.push_back(Stmt::Let{
+            "direct_sum",
+            TelosType{TypeKind::I64},
+            Expr::make_binary(
+                BinaryOp::Add,
+                Expr::make_field_get(Expr::make_field_get(Expr::make_var("seg"), "a"), "x"),
+                Expr::make_field_get(Expr::make_field_get(Expr::make_var("seg"), "b"), "y")),
+        });
+        // p1: 3*100 + 4*10 + 1 + 5 = 346; p2: 7*100 + 8*10 + 0 + 2 = 782; total = 1128; direct = 11
+        Stmt::If chk_if;
+        chk_if.cond = Expr::make_binary(
+            BinaryOp::And,
+            Expr::make_binary(BinaryOp::Eq, Expr::make_var("sc"), Expr::make_i64(1128)),
+            Expr::make_binary(BinaryOp::Eq, Expr::make_var("direct_sum"), Expr::make_i64(11)));
+        chk_if.then_body.push_back(Stmt::Return{Expr::make_i32(0)});
+        chk_if.else_body.push_back(Stmt::Return{Expr::make_i32(1)});
+        main_fn.body.push_back(std::move(chk_if));
+        app.functions.push_back(std::move(main_fn));
+    }
+
+    TelosVerifyOptions vopts;
+    vopts.strict_dead_code = false;
+    const auto ws = TelosVerifier::verify_workspace({app, mid, base}, vopts);
+    if (!ws.ok) {
+        for (const auto& d : ws.diagnostics) {
+            std::cerr << "v5 transitive verify diag: " << d.code << " @ " << d.json_path << ": "
+                      << d.message << "\n";
+        }
+    }
+    CHECK(ws.ok && ws.verified.has_value());
+    if (!ws.verified.has_value()) {
+        return;
+    }
+
+    // 1. Multi-module ORC LLJIT
+    const JitRunResult jres = TelosLlvmBackend::run_workspace_jit(*ws.verified, "app", "main");
+    if (!jres.ok) {
+        std::cerr << "v5 transitive LLJIT error: " << jres.error << "\n";
+    }
+    CHECK(jres.ok);
+    CHECK(jres.exit_value == 0);
+
+    // 2. Native 3-object ELF executable
+    std::vector<std::string> objs;
+    for (const auto& vm : ws.verified->ordered_modules()) {
+        const auto obj_path = tmp.dir / (vm.module().module_name + ".o");
+        const auto it = ws.verified->import_tables().find(vm.module().module_name);
+        const ImportedSymbolTable* imp =
+            (it == ws.verified->import_tables().end()) ? nullptr : &it->second;
+        const CodegenResult cr = TelosLlvmBackend::emit_module_object(
+            vm, imp, nullptr, obj_path.string(), CodegenOptions{.opt_level = OptLevel::O2});
+        if (!cr.ok) {
+            std::cerr << "v5 transitive emit_module_object(" << vm.module().module_name
+                      << ") error: " << cr.error << "\n";
+        }
+        CHECK(cr.ok);
+        objs.push_back(obj_path.string());
+    }
+    const auto exe_path = tmp.dir / "transitive_app";
+    const LinkResult lr = TelosLlvmBackend::link_objects_to_executable(objs, exe_path.string());
+    CHECK(lr.ok);
+    const ProcResult rr = spawn_process({exe_path.string()}, false);
+    CHECK(rr.spawned && rr.exit_code == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -5115,6 +6139,10 @@ int main() {
     test_v4_c_abi_header_c11_and_cpp20();
     test_v4_native_aot_numerics_mut_slice_and_raii_parity();
     test_v4_raii_allocation_balance_and_sse_abi();
+    test_v5_multimodule_pthread_elf_and_relink();
+    test_v5_static_lib_and_unified_c11_cpp20_header();
+    test_v5_workspace_orc_lljit_tests_and_entry();
+    test_v5_transitive_3_module_struct_abi_layout();
 
     std::cout << "test_telos_llvm: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;
