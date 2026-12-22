@@ -385,6 +385,63 @@ private:
             expr.node);
     }
 
+    std::optional<VarKey> resolve_root_var_key(const Expr& expr,
+                                               const ScopeStack& scopes,
+                                               uint32_t depth = 0) const {
+        if (depth > kMaxIrDepth) {
+            return std::nullopt;
+        }
+        return std::visit(
+            [&](const auto& node) -> std::optional<VarKey> {
+                using T = std::decay_t<decltype(node)>;
+                if constexpr (std::is_same_v<T, Expr::Var>) {
+                    for (size_t s = scopes.size(); s-- > 0;) {
+                        if (scopes[s].contains(node.name)) {
+                            return VarKey{s, node.name};
+                        }
+                    }
+                    return std::nullopt;
+                } else if constexpr (std::is_same_v<T, Expr::Borrow> ||
+                                     std::is_same_v<T, Expr::BorrowMut>) {
+                    for (size_t s = scopes.size(); s-- > 0;) {
+                        if (scopes[s].contains(node.var_name)) {
+                            return VarKey{s, node.var_name};
+                        }
+                    }
+                    return std::nullopt;
+                } else if constexpr (std::is_same_v<T, Expr::FieldGet>) {
+                    if (node.base) {
+                        return resolve_root_var_key(*node.base, scopes, depth + 1);
+                    }
+                    return std::nullopt;
+                } else if constexpr (std::is_same_v<T, Expr::Deref>) {
+                    if (node.operand) {
+                        return resolve_root_var_key(*node.operand, scopes, depth + 1);
+                    }
+                    return std::nullopt;
+                } else {
+                    (void)node;
+                    return std::nullopt;
+                }
+            },
+            expr.node);
+    }
+
+    void check_not_locked(size_t scope_idx,
+                          const std::string& var_name,
+                          const std::string& path,
+                          std::string_view action) {
+        if (active_locked_vars_.contains(VarKey{scope_idx, var_name})) {
+            diags_.push_back(make_diag(
+                "BorrowConflict",
+                path,
+                "Cannot " + std::string(action) + " '" + var_name +
+                    "' while its mutex is locked in enclosing with_lock",
+                "exit with_lock before accessing locked mutex or its container",
+                var_name));
+        }
+    }
+
     void emit_depth_exceeded(const std::string& path, uint32_t depth) {
         diags_.push_back(make_diag(
             "DepthLimitExceeded",
@@ -653,8 +710,14 @@ private:
                         collect_call_arg_uses(*node.index, scopes, /*allow_move=*/true, counts, depth + 1);
                     }
                 } else if constexpr (std::is_same_v<T, Expr::Deref>) {
-                    if (node.operand) {
-                        collect_call_arg_uses(*node.operand, scopes, /*allow_move=*/false, counts, depth + 1);
+                    if (!node.operand) return;
+                    collect_call_arg_uses(*node.operand, scopes, /*allow_move=*/false, counts, depth + 1);
+                    if (allow_move) {
+                        const ExprCheckInfo info = infer_expr_readonly(expr, scopes, depth);
+                        if (info.type.has_value() && !is_copy(*info.type) &&
+                            !info.rooted_in_borrow && info.root_var.has_value()) {
+                            counts[*info.root_var].moving_uses++;
+                        }
                     }
                 } else if constexpr (std::is_same_v<T, Expr::Cast>) {
                     if (node.operand) {
@@ -793,8 +856,11 @@ private:
                     }
                     ExprCheckInfo init_info;
                     if (node.init.has_value()) {
-                        init_info =
-                            check_expr(*node.init, path + ".init", scopes, /*allow_move=*/true, depth + 1);
+                        const bool allow_spawn = (node.type.kind == TypeKind::ThreadHandle);
+                        init_info = check_expr(*node.init, path + ".init", scopes,
+                                               /*allow_move=*/true, depth + 1,
+                                               /*allow_buf_as_slice=*/false,
+                                               /*allow_spawn_binding=*/allow_spawn);
                     }
                     if (!node.name.empty()) {
                         VarSlot slot;
@@ -811,8 +877,15 @@ private:
                     }
                     return false;
                 } else if constexpr (std::is_same_v<T, Stmt::Assign>) {
+                    bool allow_spawn = false;
+                    if (auto found_pre = lookup_var_scoped(scopes, node.name)) {
+                        allow_spawn = (!found_pre->second->is_global &&
+                                       found_pre->second->is_thread_handle);
+                    }
                     const ExprCheckInfo val_info =
-                        check_expr(node.value, path + ".value", scopes, /*allow_move=*/true, depth + 1);
+                        check_expr(node.value, path + ".value", scopes, /*allow_move=*/true,
+                                   depth + 1, /*allow_buf_as_slice=*/false,
+                                   /*allow_spawn_binding=*/allow_spawn);
                     if (auto found = lookup_var_scoped(scopes, node.name)) {
                         const size_t sidx = found->first;
                         VarSlot* slot = found->second;
@@ -832,14 +905,7 @@ private:
                                 "local variable",
                                 node.name));
                         } else {
-                            if (active_locked_vars_.contains(VarKey{sidx, node.name})) {
-                                diags_.push_back(make_diag(
-                                    "BorrowConflict",
-                                    path + ".name",
-                                    "Cannot reassign mutex '" + node.name + "' while locked in with_lock",
-                                    "unlock mutex before reassignment",
-                                    node.name));
-                            }
+                            check_not_locked(sidx, node.name, path + ".name", "reassign");
                             check_not_pinned(scopes, sidx, node.name, *slot,
                                              /*allow_sync_interior_mut=*/false, path + ".name",
                                              "reassign");
@@ -876,6 +942,8 @@ private:
                                 "owned variable",
                                 node.var_name));
                         } else {
+                            check_not_locked(sidx, node.var_name, path + ".var_name",
+                                             "mutate field on");
                             check_not_pinned(scopes, sidx, node.var_name, *slot,
                                              /*allow_sync_interior_mut=*/false, path + ".var_name",
                                              "mutate field on");
@@ -896,6 +964,8 @@ private:
                                 "owned mut_ref/box variable",
                                 node.var_name));
                         } else {
+                            check_not_locked(sidx, node.var_name, path + ".var_name",
+                                             "deref-assign");
                             check_not_pinned(scopes, sidx, node.var_name, *slot,
                                              /*allow_sync_interior_mut=*/false, path + ".var_name",
                                              "deref-assign");
@@ -916,6 +986,8 @@ private:
                                 "owned mut_slice/buf variable",
                                 node.var_name));
                         } else {
+                            check_not_locked(sidx, node.var_name, path + ".var_name",
+                                             "mutate element of");
                             check_not_pinned(scopes, sidx, node.var_name, *slot,
                                              /*allow_sync_interior_mut=*/false, path + ".var_name",
                                              "mutate element of");
@@ -927,17 +999,22 @@ private:
                     (void)check_expr(node.value, path + ".value", scopes, /*allow_move=*/true, depth + 1);
                     return false;
                 } else if constexpr (std::is_same_v<T, Stmt::WithLock>) {
+                    const std::optional<VarKey> locked_key =
+                        resolve_root_var_key(node.mutex_expr, scopes);
+                    const bool already_locked =
+                        locked_key.has_value() && active_locked_vars_.contains(*locked_key);
+                    if (already_locked) {
+                        diags_.push_back(make_diag(
+                            "BorrowConflict",
+                            path + ".mutex_expr",
+                            "Cannot re-entrantly lock mutex '" + locked_key->second +
+                                "' while it is already locked in an enclosing with_lock",
+                            "non-reentrant lock acquisition",
+                            locked_key->second));
+                    }
                     const ExprCheckInfo mtx_info =
                         check_expr(node.mutex_expr, path + ".mutex_expr", scopes,
                                    /*allow_move=*/false, depth + 1);
-                    std::optional<VarKey> locked_key;
-                    if (const auto* var_e = std::get_if<Expr::Var>(&node.mutex_expr.node)) {
-                        if (auto found = lookup_var_scoped(scopes, var_e->name)) {
-                            if (!found->second->is_global) {
-                                locked_key = VarKey{found->first, var_e->name};
-                            }
-                        }
-                    }
                     std::optional<TelosType> inner_ty;
                     if (mtx_info.type.has_value()) {
                         const TelosType* u = &(*mtx_info.type);
@@ -949,7 +1026,8 @@ private:
                         }
                     }
                     const bool inserted_lock =
-                        locked_key.has_value() && active_locked_vars_.insert(*locked_key).second;
+                        !already_locked && locked_key.has_value() &&
+                        active_locked_vars_.insert(*locked_key).second;
                     scopes.emplace_back();
                     if (inner_ty.has_value() && !node.guard_name.empty()) {
                         VarSlot gs;
@@ -970,7 +1048,8 @@ private:
                 } else if constexpr (std::is_same_v<T, Stmt::ExprStmt>) {
                     const ExprCheckInfo info =
                         check_expr(node.expr, path + ".expr", scopes, /*allow_move=*/true, depth + 1);
-                    if (info.type.has_value() && info.type->kind == TypeKind::ThreadHandle) {
+                    if (!std::holds_alternative<Expr::Spawn>(node.expr.node) &&
+                        info.type.has_value() && info.type->kind == TypeKind::ThreadHandle) {
                         diags_.push_back(make_diag(
                             "UnjoinedThread",
                             path + ".expr",
@@ -1116,23 +1195,84 @@ private:
                     const size_t base_scopes = scopes.size();
                     const ScopeStack pre_loop_scopes = scopes;
 
-                    (void)check_expr(node.cond, path + ".cond", scopes, /*allow_move=*/true, depth + 1);
-
-                    ScopeStack body_scopes = scopes;
-                    body_scopes.emplace_back();
-                    const bool body_always_returns =
-                        check_block(node.body, path + ".body", body_scopes, depth + 1);
-                    if (!body_always_returns) {
-                        check_unjoined_in_scope(body_scopes.back(), path + ".body");
+                    // Compute upper bound for Kleene fixpoint over outer ThreadHandle pinned_vars.
+                    size_t total_vars = 0;
+                    size_t total_handles = 0;
+                    for (const auto& sc : pre_loop_scopes) {
+                        total_vars += sc.size();
+                        for (const auto& [_, slot] : sc) {
+                            if (slot.is_thread_handle) {
+                                total_handles++;
+                            }
+                        }
                     }
-                    body_scopes.pop_back();
+                    const size_t max_iters =
+                        std::min<size_t>(1024, std::max<size_t>(2, total_handles * total_vars + 2));
+
+                    ScopeStack loop_head_scopes = pre_loop_scopes;
+                    ScopeStack final_cond_scopes;
+                    ScopeStack final_body_scopes;
+                    bool body_always_returns = false;
+
+                    for (size_t iter = 0; iter < max_iters; ++iter) {
+                        const size_t diag_checkpoint = diags_.size();
+
+                        ScopeStack cond_scopes = loop_head_scopes;
+                        (void)check_expr(node.cond, path + ".cond", cond_scopes,
+                                         /*allow_move=*/true, depth + 1);
+
+                        ScopeStack body_scopes = cond_scopes;
+                        body_scopes.emplace_back();
+                        body_always_returns =
+                            check_block(node.body, path + ".body", body_scopes, depth + 1);
+                        if (!body_always_returns) {
+                            check_unjoined_in_scope(body_scopes.back(), path + ".body");
+                        }
+                        body_scopes.pop_back();
+
+                        bool pins_grew = false;
+                        if (!body_always_returns) {
+                            for (size_t s = 0; s < base_scopes; ++s) {
+                                for (auto& [name, head_slot] : loop_head_scopes[s]) {
+                                    if (!head_slot.is_thread_handle) {
+                                        continue;
+                                    }
+                                    const auto& post_slot = body_scopes[s].at(name);
+                                    if (post_slot.state != MoveState::Moved) {
+                                        const size_t before = head_slot.pinned_vars.size();
+                                        head_slot.pinned_vars.insert(post_slot.pinned_vars.begin(),
+                                                                     post_slot.pinned_vars.end());
+                                        if (head_slot.pinned_vars.size() > before) {
+                                            pins_grew = true;
+                                        }
+                                        const MoveState next_state =
+                                            join_move_state(head_slot.state, post_slot.state);
+                                        if (next_state != head_slot.state) {
+                                            head_slot.state = next_state;
+                                            pins_grew = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (!pins_grew || iter + 1 == max_iters) {
+                            final_cond_scopes = std::move(cond_scopes);
+                            final_body_scopes = std::move(body_scopes);
+                            break;
+                        }
+                        // Suppress intermediate non-converged pass diagnostics and re-run with grown pins.
+                        diags_.resize(diag_checkpoint);
+                    }
+
+                    scopes = std::move(final_cond_scopes);
 
                     if (!body_always_returns) {
                         std::vector<std::string> loop_moved;
                         std::vector<std::string> loop_unjoined;
                         for (size_t s = 0; s < base_scopes; ++s) {
                             for (const auto& [name, pre_slot] : pre_loop_scopes[s]) {
-                                const auto& post_slot = body_scopes[s].at(name);
+                                const auto& post_slot = final_body_scopes[s].at(name);
                                 if (pre_slot.is_thread_handle && pre_slot.state == MoveState::Moved &&
                                     post_slot.state != MoveState::Moved) {
                                     loop_unjoined.push_back(name);
@@ -1166,7 +1306,7 @@ private:
                         }
                         for (size_t s = 0; s < base_scopes; ++s) {
                             for (auto& [name, slot] : scopes[s]) {
-                                const auto& post_slot = body_scopes[s].at(name);
+                                const auto& post_slot = final_body_scopes[s].at(name);
                                 slot.state = join_move_state(slot.state, post_slot.state);
                                 if (slot.is_thread_handle && slot.state != MoveState::Moved) {
                                     slot.pinned_vars.insert(post_slot.pinned_vars.begin(),
@@ -1185,7 +1325,9 @@ private:
                              const std::string& path,
                              ScopeStack& scopes,
                              bool allow_move,
-                             uint32_t depth) {
+                             uint32_t depth,
+                             bool allow_buf_as_slice = false,
+                             bool allow_spawn_binding = false) {
         if (depth > kMaxIrDepth) {
             emit_depth_exceeded(path, depth);
             return {};
@@ -1237,14 +1379,7 @@ private:
                                 "owned (unmoved) variable",
                                 node.name));
                         } else if (allow_move) {
-                            if (active_locked_vars_.contains(VarKey{sidx, node.name})) {
-                                diags_.push_back(make_diag(
-                                    "BorrowConflict",
-                                    path,
-                                    "Cannot move mutex '" + node.name + "' while locked in with_lock",
-                                    "unlock mutex before moving",
-                                    node.name));
-                            }
+                            check_not_locked(sidx, node.name, path, "move");
                             check_not_pinned(scopes, sidx, node.name, *slot,
                                              /*allow_sync_interior_mut=*/false, path, "move");
                             slot->state = MoveState::Moved;
@@ -1313,7 +1448,8 @@ private:
                             path + ".args[" + std::to_string(i) + "]",
                             scopes,
                             /*allow_move=*/true,
-                            depth + 1);
+                            depth + 1,
+                            /*allow_buf_as_slice=*/true);
                     }
                     const auto it = callee_ret_types_.find(node.callee_id);
                     if (it != callee_ret_types_.end()) {
@@ -1356,6 +1492,8 @@ private:
                                 type_to_string(*field_ty)));
                         } else if (base.root_var.has_value()) {
                             if (auto found = lookup_var_scoped(scopes, *base.root_var)) {
+                                check_not_locked(found->first, *base.root_var, path,
+                                                 "move field out of");
                                 check_not_pinned(scopes, found->first, *base.root_var, *found->second,
                                                  /*allow_sync_interior_mut=*/false, path, "move field out of");
                                 if (!found->second->is_copy) {
@@ -1381,14 +1519,16 @@ private:
                 } else if constexpr (std::is_same_v<T, Expr::SliceLen>) {
                     if (node.slice) {
                         (void)check_expr(
-                            *node.slice, path + ".slice", scopes, /*allow_move=*/false, depth + 1);
+                            *node.slice, path + ".slice", scopes, /*allow_move=*/false, depth + 1,
+                            /*allow_buf_as_slice=*/true);
                     }
                     return {TelosType{TypeKind::I64}, false, std::nullopt};
                 } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
                     ExprCheckInfo sty;
                     if (node.slice) {
                         sty = check_expr(
-                            *node.slice, path + ".slice", scopes, /*allow_move=*/false, depth + 1);
+                            *node.slice, path + ".slice", scopes, /*allow_move=*/false, depth + 1,
+                            /*allow_buf_as_slice=*/true);
                     }
                     if (node.index) {
                         (void)check_expr(
@@ -1420,6 +1560,7 @@ private:
                     if (!found.has_value()) {
                         return {};
                     }
+                    const size_t sidx = found->first;
                     VarSlot* slot = found->second;
                     if (is_borrow_kind(slot->type.kind)) {
                         diags_.push_back(make_diag(
@@ -1436,6 +1577,8 @@ private:
                             "Cannot borrow moved affine variable '" + node.var_name + "'",
                             "owned variable",
                             node.var_name));
+                    } else {
+                        check_not_locked(sidx, node.var_name, path, "borrow");
                     }
                     return {TelosType::make_ref(slot->type), true, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::BorrowMut>) {
@@ -1468,15 +1611,7 @@ private:
                             "owned variable",
                             node.var_name));
                     } else {
-                        if (active_locked_vars_.contains(VarKey{sidx, node.var_name})) {
-                            diags_.push_back(make_diag(
-                                "BorrowConflict",
-                                path,
-                                "Cannot mutably borrow mutex '" + node.var_name +
-                                    "' while locked in with_lock",
-                                "unlock mutex before mutable borrow",
-                                node.var_name));
-                        }
+                        check_not_locked(sidx, node.var_name, path, "mutably borrow");
                         check_not_pinned(scopes, sidx, node.var_name, *slot,
                                          /*allow_sync_interior_mut=*/false, path,
                                          "mutably borrow");
@@ -1512,6 +1647,8 @@ private:
                                     type_to_string(*op.type->elem)));
                             } else if (op.root_var.has_value()) {
                                 if (auto found = lookup_var_scoped(scopes, *op.root_var)) {
+                                    check_not_locked(found->first, *op.root_var, path,
+                                                     "move out of");
                                     check_not_pinned(scopes, found->first, *op.root_var, *found->second,
                                                      /*allow_sync_interior_mut=*/false, path, "move out of");
                                     if (!found->second->is_copy) {
@@ -1556,8 +1693,18 @@ private:
                     }
                     return {TelosType{TypeKind::I64}, false, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::BufAsSlice>) {
+                    if (!allow_buf_as_slice) {
+                        diags_.push_back(make_diag(
+                            "EscapingBorrow",
+                            path,
+                            "buf_as_slice creates a second-class borrowed slice and may only appear "
+                            "directly as an argument to call, spawn, slice_len, or slice_index",
+                            "direct call, spawn, slice_len, or slice_index operand",
+                            "buf_as_slice(" + node.var_name + ")"));
+                    }
                     auto found = lookup_var_scoped(scopes, node.var_name);
                     if (!found.has_value()) return {};
+                    const size_t sidx = found->first;
                     VarSlot* slot = found->second;
                     if (!slot->is_copy && !slot->is_global && slot->state != MoveState::Owned) {
                         diags_.push_back(make_diag(
@@ -1566,6 +1713,8 @@ private:
                             "Cannot borrow slice from moved buf variable '" + node.var_name + "'",
                             "owned buf variable",
                             node.var_name));
+                    } else {
+                        check_not_locked(sidx, node.var_name, path, "borrow slice of");
                     }
                     const TelosType* u = &slot->type;
                     if ((u->kind == TypeKind::Ref || u->kind == TypeKind::MutRef ||
@@ -1589,6 +1738,7 @@ private:
                             "owned buf variable",
                             node.var_name));
                     } else {
+                        check_not_locked(sidx, node.var_name, path, "mutably borrow slice of");
                         check_not_pinned(scopes, sidx, node.var_name, *slot,
                                          /*allow_sync_interior_mut=*/false, path,
                                          "mutably borrow slice of");
@@ -1662,6 +1812,15 @@ private:
                     }
                     return {TelosType{TypeKind::Bool}, false, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::Spawn>) {
+                    if (!allow_spawn_binding) {
+                        diags_.push_back(make_diag(
+                            "UnjoinedThread",
+                            path,
+                            "spawn expression must be directly bound to a local thread_handle variable "
+                            "(let t: thread_handle<R> = spawn(...); join(t))",
+                            "direct let or assignment binding to thread_handle",
+                            "unbound spawn(" + node.callee_id + ")"));
+                    }
                     // Aliasing exclusivity across spawn args
                     std::map<std::string, CallArgUseCounts> use_counts;
                     for (const auto& arg : node.args) {
@@ -1690,7 +1849,8 @@ private:
                     for (size_t i = 0; i < node.args.size(); ++i) {
                         collect_spawn_borrowed_vars(node.args[i], scopes, pins, depth + 1);
                         (void)check_expr(node.args[i], path + ".args[" + std::to_string(i) + "]",
-                                         scopes, /*allow_move=*/true, depth + 1);
+                                         scopes, /*allow_move=*/true, depth + 1,
+                                         /*allow_buf_as_slice=*/true);
                     }
 
                     const auto it = callee_ret_types_.find(node.callee_id);

@@ -1839,7 +1839,7 @@ bool decode_expr_json(const Json& j,
                 "box_new requires 'elem_type'", "TelosType"));
             ok = false;
         } else {
-            ok = decode_type_value(*et_it, path + ".elem_type", elem_t, diags, /*type_depth=*/1) && ok;
+            ok = decode_type_value(*et_it, path + ".elem_type", elem_t, diags, /*type_depth=*/2) && ok;
         }
         auto val_it = j.find("value");
         if (val_it == j.end()) {
@@ -1867,7 +1867,7 @@ bool decode_expr_json(const Json& j,
                 "buf_alloc requires 'elem_type'", "TelosType"));
             ok = false;
         } else {
-            ok = decode_type_value(*et_it, path + ".elem_type", elem_t, diags, /*type_depth=*/1) && ok;
+            ok = decode_type_value(*et_it, path + ".elem_type", elem_t, diags, /*type_depth=*/2) && ok;
         }
         auto len_it = j.find("len");
         if (len_it == j.end()) {
@@ -3428,7 +3428,7 @@ bool encode_expr_l3(lite3cpp::Buffer& buf,
                 }
                 buf.set_str(obj_ofs, kL3Kind, "box_new");
                 if (!encode_type_l3(buf, obj_ofs, kL3ElemType, node.elem_type,
-                                    path + ".elem_type", 1, diags)) {
+                                    path + ".elem_type", 2, diags)) {
                     return false;
                 }
                 const size_t v_ofs = buf.set_obj(obj_ofs, kL3Value);
@@ -3442,7 +3442,7 @@ bool encode_expr_l3(lite3cpp::Buffer& buf,
                 }
                 buf.set_str(obj_ofs, kL3Kind, "buf_alloc");
                 if (!encode_type_l3(buf, obj_ofs, kL3ElemType, node.elem_type,
-                                    path + ".elem_type", 1, diags)) {
+                                    path + ".elem_type", 2, diags)) {
                     return false;
                 }
                 const size_t l_ofs = buf.set_obj(obj_ofs, kL3Len);
@@ -5073,6 +5073,13 @@ bool decode_expr_l3(Lite3DecodeCtx& ctx,
                 std::string(l3_type_name(vt))));
             return false;
         }
+        if (!std::isfinite(*dval)) {
+            diags.push_back(make_diag(
+                ErrorCode::AttrTypeMismatch, "InvalidFloat", path + ".value",
+                "lit_f64 non-finite values must be encoded as canonical strings ('Inf', '-Inf', 'NaN', or 'nan:0x...')",
+                "finite f64 or canonical non-finite string", "non-finite f64"));
+            return false;
+        }
         out = Expr::make_f64(*dval);
         return keys_ok;
     }
@@ -5101,7 +5108,7 @@ bool decode_expr_l3(Lite3DecodeCtx& ctx,
         static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "elem_type", "value"}};
         bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
         TelosType elem_t;
-        ok = decode_type_field_l3(ctx, obj_ofs, kL3ElemType, path, elem_t, /*type_depth=*/1) && ok;
+        ok = decode_type_field_l3(ctx, obj_ofs, kL3ElemType, path, elem_t, /*type_depth=*/2) && ok;
         const auto v_ofs = view.try_get_obj(obj_ofs, kL3Value);
         Expr val;
         if (!v_ofs.has_value()) {
@@ -5121,7 +5128,7 @@ bool decode_expr_l3(Lite3DecodeCtx& ctx,
         static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "elem_type", "len"}};
         bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
         TelosType elem_t;
-        ok = decode_type_field_l3(ctx, obj_ofs, kL3ElemType, path, elem_t, /*type_depth=*/1) && ok;
+        ok = decode_type_field_l3(ctx, obj_ofs, kL3ElemType, path, elem_t, /*type_depth=*/2) && ok;
         const auto l_ofs = view.try_get_obj(obj_ofs, kL3Len);
         Expr len;
         if (!l_ofs.has_value()) {

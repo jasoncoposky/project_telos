@@ -1526,6 +1526,370 @@ void test_v4_must_join_pinned_borrows_mut_slice_and_globals() {
     }
 }
 
+void test_v4_soundness_review_regressions() {
+    // 1. BufAsSlice escape in Let, Return, StructInit -> EscapingBorrow in BorrowChecker
+    {
+        TelosModule mod;
+        mod.ir_version = 4;
+        mod.module_name = "buf_as_slice_escape_bc";
+        mod.structs.push_back(StructDecl{
+            "Wrap", {FieldDecl{"s", TelosType::make_slice(TelosType{TypeKind::I32})}}});
+
+        FuncDecl fn_let;
+        fn_let.id = "fn:esc_let";
+        fn_let.name = "esc_let";
+        fn_let.params = {ParamDecl{"b", TelosType::make_buf(TelosType{TypeKind::I32})}};
+        fn_let.ret_type = TelosType{TypeKind::Void};
+        fn_let.body.push_back(Stmt::Let{
+            "s", TelosType::make_slice(TelosType{TypeKind::I32}), Expr::make_buf_as_slice("b")});
+        fn_let.body.push_back(Stmt::Return{std::nullopt});
+        mod.functions.push_back(std::move(fn_let));
+
+        FuncDecl fn_ret;
+        fn_ret.id = "fn:esc_ret";
+        fn_ret.name = "esc_ret";
+        fn_ret.params = {ParamDecl{"b", TelosType::make_buf(TelosType{TypeKind::I32})}};
+        fn_ret.ret_type = TelosType::make_slice(TelosType{TypeKind::I32});
+        fn_ret.body.push_back(Stmt::Return{Expr::make_buf_as_slice("b")});
+        mod.functions.push_back(std::move(fn_ret));
+
+        FuncDecl fn_struct;
+        fn_struct.id = "fn:esc_struct";
+        fn_struct.name = "esc_struct";
+        fn_struct.params = {ParamDecl{"b", TelosType::make_buf(TelosType{TypeKind::I32})}};
+        fn_struct.ret_type = TelosType::make_struct("Wrap");
+        fn_struct.body.push_back(Stmt::Return{
+            Expr::make_struct_init("Wrap", {Expr::make_buf_as_slice("b")})});
+        mod.functions.push_back(std::move(fn_struct));
+
+        const auto bc = TelosBorrowChecker{}.check(mod);
+        CHECK(!bc.ok);
+        size_t esc = 0;
+        for (const auto& d : bc.diagnostics) {
+            if (d.code == "EscapingBorrow") ++esc;
+        }
+        CHECK(esc >= 3);
+    }
+
+    // 2. While back-edge pin growth exploit:
+    //    let t = spawn(reader, borrow(x));
+    //    while (cond) { y = 99; join(t); t = spawn(reader, borrow(y)); }
+    //    join(t);  -> MUST emit SpawnedBorrowConflict!
+    {
+        TelosModule mod;
+        mod.ir_version = 4;
+        mod.module_name = "while_backedge_pin_exploit";
+        FuncDecl reader;
+        reader.id = "fn:reader";
+        reader.name = "reader";
+        reader.params = {ParamDecl{"p", TelosType::make_ref(TelosType{TypeKind::I32})}};
+        reader.ret_type = TelosType{TypeKind::I32};
+        reader.body.push_back(Stmt::Return{Expr::make_deref(Expr::make_var("p"))});
+        mod.functions.push_back(std::move(reader));
+
+        FuncDecl main_fn;
+        main_fn.id = "fn:exploit";
+        main_fn.name = "exploit";
+        main_fn.params = {ParamDecl{"cond", TelosType{TypeKind::Bool}}};
+        main_fn.ret_type = TelosType{TypeKind::I32};
+        main_fn.effects = EffectBits::Thread;
+        main_fn.body.push_back(Stmt::Let{"x", TelosType{TypeKind::I32}, Expr::make_i32(1)});
+        main_fn.body.push_back(Stmt::Let{"y", TelosType{TypeKind::I32}, Expr::make_i32(2)});
+        main_fn.body.push_back(Stmt::Let{
+            "t", TelosType::make_thread_handle(TelosType{TypeKind::I32}),
+            Expr::make_spawn("fn:reader", {Expr::make_borrow("x")})});
+        main_fn.body.push_back(Stmt::make_while(
+            Expr::make_var("cond"),
+            {},
+            std::nullopt,
+            {
+                Stmt::Assign{"y", Expr::make_i32(99)},
+                Stmt::ExprStmt{Expr::make_join("t")},
+                Stmt::Assign{"t", Expr::make_spawn("fn:reader", {Expr::make_borrow("y")})},
+            }));
+        main_fn.body.push_back(Stmt::Return{Expr::make_join("t")});
+        mod.functions.push_back(std::move(main_fn));
+
+        CHECK(TelosTypeChecker{}.check(mod).ok);
+        const auto bc = TelosBorrowChecker{}.check(mod);
+        CHECK(!bc.ok);
+        CHECK(has_diag_code(bc.diagnostics, "SpawnedBorrowConflict"));
+    }
+
+    // 3. Expr::Deref move-vs-borrow conflict in Call & Spawn for b: box<own<i32>>
+    {
+        TelosModule mod;
+        mod.ir_version = 4;
+        mod.module_name = "box_deref_aliasing_conflict";
+        FuncDecl take_both;
+        take_both.id = "fn:take_both";
+        take_both.name = "take_both";
+        take_both.params = {
+            ParamDecl{"r", TelosType::make_ref(TelosType::make_box(TelosType::make_own(TelosType{TypeKind::I32})))},
+            ParamDecl{"v", TelosType::make_own(TelosType{TypeKind::I32})},
+        };
+        take_both.ret_type = TelosType{TypeKind::Void};
+        take_both.body.push_back(Stmt::Return{std::nullopt});
+        mod.functions.push_back(std::move(take_both));
+
+        FuncDecl bad_call;
+        bad_call.id = "fn:bad_call";
+        bad_call.name = "bad_call";
+        bad_call.params = {ParamDecl{"b", TelosType::make_box(TelosType::make_own(TelosType{TypeKind::I32}))}};
+        bad_call.ret_type = TelosType{TypeKind::Void};
+        bad_call.body.push_back(Stmt::ExprStmt{
+            Expr::make_call("fn:take_both", {Expr::make_borrow("b"), Expr::make_deref(Expr::make_var("b"))})});
+        bad_call.body.push_back(Stmt::Return{std::nullopt});
+        mod.functions.push_back(std::move(bad_call));
+
+        FuncDecl bad_spawn;
+        bad_spawn.id = "fn:bad_spawn";
+        bad_spawn.name = "bad_spawn";
+        bad_spawn.params = {ParamDecl{"b", TelosType::make_box(TelosType::make_own(TelosType{TypeKind::I32}))}};
+        bad_spawn.ret_type = TelosType{TypeKind::Void};
+        bad_spawn.effects = EffectBits::Thread;
+        bad_spawn.body.push_back(Stmt::Let{
+            "t", TelosType::make_thread_handle(TelosType{TypeKind::Void}),
+            Expr::make_spawn("fn:take_both", {Expr::make_borrow("b"), Expr::make_deref(Expr::make_var("b"))})});
+        bad_spawn.body.push_back(Stmt::ExprStmt{Expr::make_join("t")});
+        bad_spawn.body.push_back(Stmt::Return{std::nullopt});
+        mod.functions.push_back(std::move(bad_spawn));
+
+        CHECK(TelosTypeChecker{}.check(mod).ok);
+        const auto bc = TelosBorrowChecker{}.check(mod);
+        CHECK(!bc.ok);
+        size_t conflicts = 0;
+        for (const auto& d : bc.diagnostics) {
+            if (d.code == "BorrowConflict") ++conflicts;
+        }
+        CHECK(conflicts >= 2);
+    }
+
+    // 4. Stmt::WithLock re-entrancy (local & global) and root-mutex protection (borrow(m), s.mtx, borrow(m) inside lock)
+    {
+        auto check_conflict = [](const TelosModule& mod) {
+            CHECK(TelosTypeChecker{}.check(mod).ok);
+            const auto bc = TelosBorrowChecker{}.check(mod);
+            CHECK(!bc.ok);
+            CHECK(has_diag_code(bc.diagnostics, "BorrowConflict"));
+        };
+
+        // 4a. Nested local with_lock(m, g1, { with_lock(m, g2, ...) })
+        {
+            TelosModule mod;
+            mod.ir_version = 4;
+            mod.module_name = "reentrant_local_lock";
+            FuncDecl fn;
+            fn.id = "fn:f";
+            fn.name = "f";
+            fn.ret_type = TelosType{TypeKind::Void};
+            fn.effects = EffectBits::Lock;
+            fn.body.push_back(Stmt::Let{
+                "m", TelosType::make_mutex(TelosType{TypeKind::I32}),
+                Expr::make_mutex_new(TelosType{TypeKind::I32}, Expr::make_i32(0))});
+            fn.body.push_back(Stmt::make_with_lock(
+                Expr::make_var("m"), "g1",
+                {Stmt::make_with_lock(Expr::make_var("m"), "g2",
+                                      {Stmt::make_deref_assign("g2", Expr::make_i32(1))})}));
+            fn.body.push_back(Stmt::Return{std::nullopt});
+            mod.functions.push_back(std::move(fn));
+            check_conflict(mod);
+        }
+
+        // 4b. Nested global with_lock(g_m, g1, { with_lock(g_m, g2, ...) })
+        {
+            TelosModule mod;
+            mod.ir_version = 4;
+            mod.module_name = "reentrant_global_lock";
+            mod.globals.push_back(GlobalDecl{
+                "global:gm", "g_m", TelosType::make_mutex(TelosType{TypeKind::I32}), Expr::make_i32(0)});
+            FuncDecl fn;
+            fn.id = "fn:f";
+            fn.name = "f";
+            fn.ret_type = TelosType{TypeKind::Void};
+            fn.effects = EffectBits::Lock;
+            fn.body.push_back(Stmt::make_with_lock(
+                Expr::make_var("g_m"), "g1",
+                {Stmt::make_with_lock(Expr::make_var("g_m"), "g2",
+                                      {Stmt::make_deref_assign("g2", Expr::make_i32(1))})}));
+            fn.body.push_back(Stmt::Return{std::nullopt});
+            mod.functions.push_back(std::move(fn));
+            check_conflict(mod);
+        }
+
+        // 4c. with_lock(borrow(m), g, { move(m) })
+        {
+            TelosModule mod;
+            mod.ir_version = 4;
+            mod.module_name = "move_borrowed_locked_mutex";
+            FuncDecl consume;
+            consume.id = "fn:consume";
+            consume.name = "consume";
+            consume.params = {ParamDecl{"m", TelosType::make_mutex(TelosType{TypeKind::I32})}};
+            consume.ret_type = TelosType{TypeKind::Void};
+            consume.body.push_back(Stmt::Return{std::nullopt});
+            mod.functions.push_back(std::move(consume));
+
+            FuncDecl fn;
+            fn.id = "fn:f";
+            fn.name = "f";
+            fn.ret_type = TelosType{TypeKind::Void};
+            fn.effects = EffectBits::Lock;
+            fn.body.push_back(Stmt::Let{
+                "m", TelosType::make_mutex(TelosType{TypeKind::I32}),
+                Expr::make_mutex_new(TelosType{TypeKind::I32}, Expr::make_i32(0))});
+            fn.body.push_back(Stmt::make_with_lock(
+                Expr::make_borrow("m"), "g",
+                {Stmt::ExprStmt{Expr::make_call("fn:consume", {Expr::make_var("m")})}}));
+            fn.body.push_back(Stmt::Return{std::nullopt});
+            mod.functions.push_back(std::move(fn));
+            check_conflict(mod);
+        }
+
+        // 4d. with_lock(s.mtx, g, { move(s) })
+        {
+            TelosModule mod;
+            mod.ir_version = 4;
+            mod.module_name = "move_struct_holding_locked_mutex";
+            mod.structs.push_back(StructDecl{
+                "BoxedLock", {FieldDecl{"mtx", TelosType::make_mutex(TelosType{TypeKind::I32})}}});
+            FuncDecl consume;
+            consume.id = "fn:consume_s";
+            consume.name = "consume_s";
+            consume.params = {ParamDecl{"s", TelosType::make_struct("BoxedLock")}};
+            consume.ret_type = TelosType{TypeKind::Void};
+            consume.body.push_back(Stmt::Return{std::nullopt});
+            mod.functions.push_back(std::move(consume));
+
+            FuncDecl fn;
+            fn.id = "fn:f";
+            fn.name = "f";
+            fn.ret_type = TelosType{TypeKind::Void};
+            fn.effects = EffectBits::Lock;
+            fn.body.push_back(Stmt::Let{
+                "s", TelosType::make_struct("BoxedLock"),
+                Expr::make_struct_init("BoxedLock", {Expr::make_mutex_new(TelosType{TypeKind::I32}, Expr::make_i32(0))})});
+            fn.body.push_back(Stmt::make_with_lock(
+                Expr::make_field_get(Expr::make_var("s"), "mtx"), "g",
+                {Stmt::ExprStmt{Expr::make_call("fn:consume_s", {Expr::make_var("s")})}}));
+            fn.body.push_back(Stmt::Return{std::nullopt});
+            mod.functions.push_back(std::move(fn));
+            check_conflict(mod);
+        }
+
+        // 4e. with_lock(m, g, { call(f, g, borrow(m)) })
+        {
+            TelosModule mod;
+            mod.ir_version = 4;
+            mod.module_name = "reborrow_locked_mutex_in_call";
+            FuncDecl helper;
+            helper.id = "fn:helper";
+            helper.name = "helper";
+            helper.params = {
+                ParamDecl{"g", TelosType::make_mut_ref(TelosType{TypeKind::I32})},
+                ParamDecl{"m", TelosType::make_ref(TelosType::make_mutex(TelosType{TypeKind::I32}))},
+            };
+            helper.ret_type = TelosType{TypeKind::Void};
+            helper.body.push_back(Stmt::Return{std::nullopt});
+            mod.functions.push_back(std::move(helper));
+
+            FuncDecl fn;
+            fn.id = "fn:f";
+            fn.name = "f";
+            fn.ret_type = TelosType{TypeKind::Void};
+            fn.effects = EffectBits::Lock;
+            fn.body.push_back(Stmt::Let{
+                "m", TelosType::make_mutex(TelosType{TypeKind::I32}),
+                Expr::make_mutex_new(TelosType{TypeKind::I32}, Expr::make_i32(0))});
+            fn.body.push_back(Stmt::make_with_lock(
+                Expr::make_var("m"), "g",
+                {Stmt::ExprStmt{Expr::make_call("fn:helper", {Expr::make_var("g"), Expr::make_borrow("m")})}}));
+            fn.body.push_back(Stmt::Return{std::nullopt});
+            mod.functions.push_back(std::move(fn));
+            check_conflict(mod);
+        }
+    }
+
+    // 5. Standalone BorrowChecker rejects discarded ExprStmt{Spawn} & nested Spawn in Call -> UnjoinedThread
+    {
+        TelosModule mod;
+        mod.ir_version = 4;
+        mod.module_name = "unbound_spawn_standalone";
+        FuncDecl worker;
+        worker.id = "fn:w";
+        worker.name = "w";
+        worker.ret_type = TelosType{TypeKind::I32};
+        worker.body.push_back(Stmt::Return{Expr::make_i32(1)});
+        mod.functions.push_back(std::move(worker));
+
+        FuncDecl fn;
+        fn.id = "fn:f";
+        fn.name = "f";
+        fn.ret_type = TelosType{TypeKind::Void};
+        fn.effects = EffectBits::Thread;
+        fn.body.push_back(Stmt::ExprStmt{Expr::make_spawn("fn:w", {})});
+        fn.body.push_back(Stmt::ExprStmt{
+            Expr::make_call("fn:unknown", {Expr::make_spawn("fn:unknown_worker", {})})});
+        fn.body.push_back(Stmt::Return{std::nullopt});
+        mod.functions.push_back(std::move(fn));
+
+        const auto bc = TelosBorrowChecker{}.check(mod);
+        CHECK(!bc.ok);
+        size_t unjoined = 0;
+        for (const auto& d : bc.diagnostics) {
+            if (d.code == "UnjoinedThread") ++unjoined;
+        }
+        CHECK(unjoined == 2);
+    }
+
+    // 6. Double join(t) -> UseAfterMove, and BorrowMut on pinned var -> SpawnedBorrowConflict
+    {
+        TelosModule mod;
+        mod.ir_version = 4;
+        mod.module_name = "double_join_and_pinned_mut_borrow";
+        FuncDecl reader;
+        reader.id = "fn:reader";
+        reader.name = "reader";
+        reader.params = {ParamDecl{"p", TelosType::make_ref(TelosType{TypeKind::I32})}};
+        reader.ret_type = TelosType{TypeKind::I32};
+        reader.body.push_back(Stmt::Return{Expr::make_deref(Expr::make_var("p"))});
+        mod.functions.push_back(std::move(reader));
+
+        FuncDecl writer;
+        writer.id = "fn:writer";
+        writer.name = "writer";
+        writer.params = {ParamDecl{"p", TelosType::make_mut_ref(TelosType{TypeKind::I32})}};
+        writer.ret_type = TelosType{TypeKind::Void};
+        writer.effects = EffectBits::WriteMem;
+        writer.body.push_back(Stmt::make_deref_assign("p", Expr::make_i32(7)));
+        writer.body.push_back(Stmt::Return{std::nullopt});
+        mod.functions.push_back(std::move(writer));
+
+        FuncDecl fn;
+        fn.id = "fn:f";
+        fn.name = "f";
+        fn.ret_type = TelosType{TypeKind::I32};
+        fn.effects = EffectBits::Thread | EffectBits::WriteMem;
+        fn.body.push_back(Stmt::Let{"x", TelosType{TypeKind::I32}, Expr::make_i32(1)});
+        fn.body.push_back(Stmt::Let{
+            "t", TelosType::make_thread_handle(TelosType{TypeKind::I32}),
+            Expr::make_spawn("fn:reader", {Expr::make_borrow("x")})});
+        fn.body.push_back(Stmt::ExprStmt{
+            Expr::make_call("fn:writer", {Expr::make_borrow_mut("x")})});
+        fn.body.push_back(Stmt::Let{"r1", TelosType{TypeKind::I32}, Expr::make_join("t")});
+        fn.body.push_back(Stmt::Let{"r2", TelosType{TypeKind::I32}, Expr::make_join("t")});
+        fn.body.push_back(Stmt::Return{
+            Expr::make_binary(BinaryOp::Add, Expr::make_var("r1"), Expr::make_var("r2"))});
+        mod.functions.push_back(std::move(fn));
+
+        CHECK(TelosTypeChecker{}.check(mod).ok);
+        const auto bc = TelosBorrowChecker{}.check(mod);
+        CHECK(!bc.ok);
+        CHECK(has_diag_code(bc.diagnostics, "SpawnedBorrowConflict"));
+        CHECK(has_diag_code(bc.diagnostics, "UseAfterMove"));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1542,6 +1906,7 @@ int main() {
     test_nested_field_get_moves_and_copy_leaf_through_borrow();
     test_rhs_move_branch_joins_while_reinit_slice_and_shadowing();
     test_v4_must_join_pinned_borrows_mut_slice_and_globals();
+    test_v4_soundness_review_regressions();
 
     std::cout << "test_telos_borrow: " << g_pass << " passed, " << g_fail << " failed\n";
     return g_fail == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

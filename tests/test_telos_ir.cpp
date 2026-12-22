@@ -6,6 +6,7 @@
 #include "node.hpp"
 #include "utils/hash.hpp"
 
+#include <bit>
 #include <cstring>
 #include <cstdint>
 #include <iostream>
@@ -3372,6 +3373,326 @@ void test_typecheck_v4_rules() {
     }
 }
 
+void test_v4_review_regressions() {
+    using namespace telos;
+    auto has_code = [](const auto& diags, std::string_view code) {
+        for (const auto& d : diags) {
+            if (d.code == code) return true;
+        }
+        return false;
+    };
+
+    // 1. BufAsSlice second-class borrow: rejected in Let/Return/StructInit, allowed in Call/Spawn/SliceLen/SliceIndex
+    {
+        TelosModule mod;
+        mod.ir_version = 4;
+        mod.module_name = "buf_as_slice_escape_tc";
+        mod.structs.push_back(StructDecl{
+            "SliceBox", {FieldDecl{"s", TelosType::make_slice(TelosType{TypeKind::I32})}}});
+
+        FuncDecl fn_let;
+        fn_let.id = "fn:esc_let";
+        fn_let.name = "esc_let";
+        fn_let.params = {ParamDecl{"b", TelosType::make_buf(TelosType{TypeKind::I32})}};
+        fn_let.ret_type = TelosType{TypeKind::Void};
+        fn_let.body.push_back(Stmt::Let{
+            "s", TelosType::make_slice(TelosType{TypeKind::I32}), Expr::make_buf_as_slice("b")});
+        fn_let.body.push_back(Stmt::Return{std::nullopt});
+        mod.functions.push_back(std::move(fn_let));
+
+        FuncDecl fn_ret;
+        fn_ret.id = "fn:esc_ret";
+        fn_ret.name = "esc_ret";
+        fn_ret.params = {ParamDecl{"b", TelosType::make_buf(TelosType{TypeKind::I32})}};
+        fn_ret.ret_type = TelosType::make_slice(TelosType{TypeKind::I32});
+        fn_ret.body.push_back(Stmt::Return{Expr::make_buf_as_slice("b")});
+        mod.functions.push_back(std::move(fn_ret));
+
+        FuncDecl fn_struct;
+        fn_struct.id = "fn:esc_struct";
+        fn_struct.name = "esc_struct";
+        fn_struct.params = {ParamDecl{"b", TelosType::make_buf(TelosType{TypeKind::I32})}};
+        fn_struct.ret_type = TelosType::make_struct("SliceBox");
+        fn_struct.body.push_back(Stmt::Return{
+            Expr::make_struct_init("SliceBox", {Expr::make_buf_as_slice("b")})});
+        mod.functions.push_back(std::move(fn_struct));
+
+        const auto tc = TelosTypeChecker{}.check(mod);
+        CHECK(!tc.ok);
+        size_t esc_count = 0;
+        for (const auto& d : tc.diagnostics) {
+            if (d.code == "EscapingBorrow") ++esc_count;
+        }
+        CHECK(esc_count >= 3);
+
+        // Direct Call/Spawn/SliceLen/SliceIndex with BufAsSlice still passes
+        TelosModule ok_mod;
+        ok_mod.ir_version = 4;
+        ok_mod.module_name = "buf_as_slice_direct_ok";
+        FuncDecl reader;
+        reader.id = "fn:reader";
+        reader.name = "reader";
+        reader.params = {ParamDecl{"s", TelosType::make_slice(TelosType{TypeKind::I32})}};
+        reader.ret_type = TelosType{TypeKind::I64};
+        reader.body.push_back(Stmt::Return{Expr::make_slice_len(Expr::make_var("s"))});
+        ok_mod.functions.push_back(std::move(reader));
+
+        FuncDecl caller;
+        caller.id = "fn:caller";
+        caller.name = "caller";
+        caller.params = {ParamDecl{"b", TelosType::make_buf(TelosType{TypeKind::I32})}};
+        caller.ret_type = TelosType{TypeKind::I64};
+        caller.effects = EffectBits::Thread;
+        caller.body.push_back(Stmt::Let{
+            "n1", TelosType{TypeKind::I64}, Expr::make_slice_len(Expr::make_buf_as_slice("b"))});
+        caller.body.push_back(Stmt::Let{
+            "v0", TelosType{TypeKind::I32},
+            Expr::make_slice_index(Expr::make_buf_as_slice("b"), Expr::make_i64(0))});
+        caller.body.push_back(Stmt::Let{
+            "n2", TelosType{TypeKind::I64},
+            Expr::make_call("fn:reader", {Expr::make_buf_as_slice("b")})});
+        caller.body.push_back(Stmt::Let{
+            "th", TelosType::make_thread_handle(TelosType{TypeKind::I64}),
+            Expr::make_spawn("fn:reader", {Expr::make_buf_as_slice("b")})});
+        caller.body.push_back(Stmt::Let{
+            "n3", TelosType{TypeKind::I64}, Expr::make_join("th")});
+        caller.body.push_back(Stmt::Return{
+            Expr::make_binary(BinaryOp::Add, Expr::make_var("n1"),
+                              Expr::make_binary(BinaryOp::Add, Expr::make_var("n2"), Expr::make_var("n3")))});
+        ok_mod.functions.push_back(std::move(caller));
+
+        const auto tc_ok = TelosTypeChecker{}.check(ok_mod);
+        CHECK(tc_ok.ok);
+        CHECK(tc_ok.diagnostics.empty());
+    }
+
+    // 2. Stmt::SliceSet on with_lock guard of mutex<buf<i32>> with EffectBits::Lock only -> passes!
+    {
+        TelosModule mod;
+        mod.ir_version = 4;
+        mod.module_name = "slice_set_with_lock_guard";
+        FuncDecl fn;
+        fn.id = "fn:write_locked_buf";
+        fn.name = "write_locked_buf";
+        fn.params = {ParamDecl{"m", TelosType::make_ref(TelosType::make_mutex(
+                                        TelosType::make_buf(TelosType{TypeKind::I32})))}};
+        fn.ret_type = TelosType{TypeKind::Void};
+        fn.effects = EffectBits::Lock;  // Lock ONLY, no WriteMem!
+        fn.body.push_back(Stmt::make_with_lock(
+            Expr::make_var("m"), "guard",
+            {Stmt::make_slice_set("guard", Expr::make_i64(0), Expr::make_i32(42))}));
+        fn.body.push_back(Stmt::Return{std::nullopt});
+        mod.functions.push_back(std::move(fn));
+
+        const auto tc = TelosTypeChecker{}.check(mod);
+        CHECK(tc.ok);
+        CHECK(tc.diagnostics.empty());
+    }
+
+    // 3. BoxNew & BufAlloc kMaxTypeDepth boundary (elem_type depth 14 accepted, depth 15 rejected)
+    {
+        auto make_nested_box = [](size_t depth) {
+            TelosType t{TypeKind::I32};
+            for (size_t i = 0; i < depth; ++i) {
+                t = TelosType::make_box(std::move(t));
+            }
+            return t;
+        };
+
+        auto make_buf_alloc_mod = [&](size_t elem_depth) {
+            TelosModule m;
+            m.ir_version = 4;
+            m.module_name = "depth_boundary";
+            FuncDecl fn;
+            fn.id = "fn:alloc_d";
+            fn.name = "alloc_d";
+            fn.ret_type = TelosType{TypeKind::Void};
+            fn.effects = EffectBits::Alloc;
+            fn.body.push_back(Stmt::ExprStmt{
+                Expr::make_buf_alloc(make_nested_box(elem_depth), Expr::make_i64(1))});
+            fn.body.push_back(Stmt::Return{std::nullopt});
+            m.functions.push_back(std::move(fn));
+            return m;
+        };
+
+        // Depth 14: Result<Buf<14x Box<i32>>, i32> -> leaf i32 at depth 2 + 14 = 16 <= kMaxTypeDepth
+        const TelosModule mod14 = make_buf_alloc_mod(14);
+        CHECK(TelosTypeChecker{}.check(mod14).ok);
+        const std::string j14 = encode_json(mod14);
+        CHECK(decode_json(j14).ok);
+        const auto l14 = encode_lite3(mod14);
+        CHECK(l14.ok);
+        if (l14.ok) {
+            CHECK(decode_lite3(l14.value).ok);
+        }
+        const std::string s14 = encode_sexpr(mod14);
+        CHECK(decode_sexpr(s14).ok);
+
+        // Depth 15: Result<Buf<15x Box<i32>>, i32> -> leaf i32 at depth 2 + 15 = 17 > kMaxTypeDepth
+        const TelosModule mod15 = make_buf_alloc_mod(15);
+        const auto tc15 = TelosTypeChecker{}.check(mod15);
+        CHECK(!tc15.ok);
+        CHECK(has_code(tc15.diagnostics, "DepthLimitExceeded"));
+        const std::string j15 = encode_json(mod15);
+        const auto rj15 = decode_json(j15);
+        CHECK(!rj15.ok);
+        CHECK(has_code(rj15.diagnostics, "DepthLimitExceeded"));
+        const auto l15 = encode_lite3(mod15);
+        CHECK(!l15.ok);
+        CHECK(has_code(l15.diagnostics, "DepthLimitExceeded"));
+        const std::string s15 = encode_sexpr(mod15);
+        const auto rs15 = decode_sexpr(s15);
+        CHECK(!rs15.ok);
+        CHECK(has_code(rs15.diagnostics, "DepthLimitExceeded"));
+
+        // Same boundary on BoxNew (depth 15 rejected in JSON/Lite3/S-expr/TypeChecker)
+        TelosModule box15;
+        box15.ir_version = 4;
+        box15.module_name = "box_depth_15";
+        {
+            FuncDecl fn;
+            fn.id = "fn:b15";
+            fn.name = "b15";
+            fn.ret_type = TelosType{TypeKind::Void};
+            fn.effects = EffectBits::Alloc;
+            fn.body.push_back(Stmt::ExprStmt{
+                Expr::make_box_new(make_nested_box(15), Expr::make_i32(0))});
+            fn.body.push_back(Stmt::Return{std::nullopt});
+            box15.functions.push_back(std::move(fn));
+        }
+        CHECK(!TelosTypeChecker{}.check(box15).ok);
+        CHECK(has_code(TelosTypeChecker{}.check(box15).diagnostics, "DepthLimitExceeded"));
+        CHECK(!decode_json(encode_json(box15)).ok);
+        CHECK(!encode_lite3(box15).ok);
+        CHECK(!decode_sexpr(encode_sexpr(box15)).ok);
+    }
+
+    // 4. Codec edge cases: subnormals, nan:0x... payloads, negative u64, f32 overflow, raw non-finite Lite3 f64
+    {
+        TelosModule mod;
+        mod.ir_version = 4;
+        mod.module_name = "float_bit_edge_cases";
+        FuncDecl fn;
+        fn.id = "fn:floats";
+        fn.name = "floats";
+        fn.ret_type = TelosType{TypeKind::Void};
+
+        const float f32_sub = std::numeric_limits<float>::denorm_min();
+        const double f64_sub = std::numeric_limits<double>::denorm_min();
+        const float f32_nan_payload = std::bit_cast<float>(uint32_t{0x7fc12345u});
+        const double f64_nan_payload = std::bit_cast<double>(uint64_t{0xfff8000012345678ull});
+
+        fn.body.push_back(Stmt::ExprStmt{Expr::make_f32(f32_sub)});
+        fn.body.push_back(Stmt::ExprStmt{Expr::make_f64(f64_sub)});
+        fn.body.push_back(Stmt::ExprStmt{Expr::make_f32(f32_nan_payload)});
+        fn.body.push_back(Stmt::ExprStmt{Expr::make_f64(f64_nan_payload)});
+        fn.body.push_back(Stmt::Return{std::nullopt});
+        mod.functions.push_back(std::move(fn));
+
+        const auto dj = decode_json(encode_json(mod));
+        CHECK(dj.ok);
+        if (dj.ok) CHECK(dj.value == mod);
+
+        const auto el = encode_lite3(mod);
+        CHECK(el.ok);
+        if (el.ok) {
+            const auto dl = decode_lite3(el.value);
+            CHECK(dl.ok);
+            if (dl.ok) CHECK(dl.value == mod);
+        }
+
+        const auto ds = decode_sexpr(encode_sexpr(mod));
+        CHECK(ds.ok);
+        if (ds.ok) CHECK(ds.value == mod);
+
+        // Negative u64 rejected in JSON and S-expr
+        const std::string bad_u64_json =
+            R"({"ir_version":4,"module_name":"m","functions":[{"id":"fn:f","name":"f","ret_type":"void","body":[{"kind":"expr","expr":{"kind":"lit_u64","value":-1}}]}]})";
+        CHECK(!decode_json(bad_u64_json).ok);
+        const std::string bad_u64_sexpr =
+            R"((module "m" (ir_version 4) (fn "fn:f" "f" () void (expr (u64 -1)))))";
+        CHECK(!decode_sexpr(bad_u64_sexpr).ok);
+
+        // f32 finite overflow (1e300) rejected in JSON, Lite3, and S-expr
+        const std::string bad_f32_json =
+            R"({"ir_version":4,"module_name":"m","functions":[{"id":"fn:f","name":"f","ret_type":"void","body":[{"kind":"expr","expr":{"kind":"lit_f32","value":1e300}}]}]})";
+        CHECK(!decode_json(bad_f32_json).ok);
+        const std::string bad_f32_sexpr =
+            R"((module "m" (ir_version 4) (fn "fn:f" "f" () void (expr (f32 1e300)))))";
+        CHECK(!decode_sexpr(bad_f32_sexpr).ok);
+
+        // Raw Lite3 f32 overflow (1e300) & raw non-finite Float64 rejected with InvalidFloat
+        auto make_raw_float_l3 = [](std::string_view kind, double v) {
+            lite3cpp::Buffer raw_buf(4096);
+            raw_buf.init_object();
+            raw_buf.set_i64(0, "ir_version", 4);
+            raw_buf.set_str(0, "module_name", "raw_float");
+            const size_t fns_ofs = raw_buf.set_arr(0, "functions");
+            const size_t fn_ofs = raw_buf.arr_append_obj(fns_ofs);
+            raw_buf.set_str(fn_ofs, "id", "fn:f");
+            raw_buf.set_str(fn_ofs, "name", "f");
+            raw_buf.set_str(fn_ofs, "ret_type", "void");
+            const size_t body_ofs = raw_buf.set_arr(fn_ofs, "body");
+            const size_t st_ofs = raw_buf.arr_append_obj(body_ofs);
+            raw_buf.set_str(st_ofs, "kind", "expr");
+            const size_t ex_ofs = raw_buf.set_obj(st_ofs, "expr");
+            raw_buf.set_str(ex_ofs, "kind", std::string(kind));
+            raw_buf.set_f64(ex_ofs, "value", v);
+            return std::vector<uint8_t>(raw_buf.data(), raw_buf.data() + raw_buf.size());
+        };
+        const auto raw_f32_ovf = decode_lite3(make_raw_float_l3("lit_f32", 1e300));
+        CHECK(!raw_f32_ovf.ok);
+        const auto raw_res = decode_lite3(make_raw_float_l3("lit_f64", std::numeric_limits<double>::quiet_NaN()));
+        CHECK(!raw_res.ok);
+        CHECK(has_code(raw_res.diagnostics, "InvalidFloat"));
+        const auto raw_inf = decode_lite3(make_raw_float_l3("lit_f64", std::numeric_limits<double>::infinity()));
+        CHECK(!raw_inf.ok);
+        CHECK(has_code(raw_inf.diagnostics, "InvalidFloat"));
+    }
+
+    // 5. Typechecker edge cases: GlobalDecl ID collision, SpawnExternForbidden, AtomicFetchAdd on bool, illegal Cast target
+    {
+        TelosModule mod;
+        mod.ir_version = 4;
+        mod.module_name = "v4_tc_edge_cases";
+        mod.structs.push_back(StructDecl{"Pt", {FieldDecl{"x", TelosType{TypeKind::I32}}}});
+        mod.globals.push_back(GlobalDecl{
+            "global:dup", "g_a", TelosType::make_atomic(TelosType{TypeKind::Bool}), Expr::make_bool(false)});
+        mod.globals.push_back(GlobalDecl{
+            "global:dup", "g_b", TelosType::make_atomic(TelosType{TypeKind::I32}), Expr::make_i32(0)});
+        ExternFuncDecl ext;
+        ext.id = "extern:c_worker";
+        ext.c_name = "c_worker";
+        ext.ret_type = TelosType{TypeKind::I32};
+        ext.effects = EffectBits::Ffi;
+        mod.externs.push_back(std::move(ext));
+
+        FuncDecl fn;
+        fn.id = "fn:bad_edges";
+        fn.name = "bad_edges";
+        fn.ret_type = TelosType{TypeKind::Void};
+        fn.effects = EffectBits::Thread | EffectBits::Lock | EffectBits::Ffi;
+        fn.body.push_back(Stmt::Let{
+            "th", TelosType::make_thread_handle(TelosType{TypeKind::I32}),
+            Expr::make_spawn("extern:c_worker", {})});
+        fn.body.push_back(Stmt::ExprStmt{Expr::make_join("th")});
+        fn.body.push_back(Stmt::ExprStmt{
+            Expr::make_atomic_fetch_add(Expr::make_var("g_a"), Expr::make_bool(true), MemoryOrder::SeqCst)});
+        fn.body.push_back(Stmt::ExprStmt{
+            Expr::make_cast(TelosType{TypeKind::StrZ}, Expr::make_i32(1))});
+        fn.body.push_back(Stmt::ExprStmt{
+            Expr::make_cast(TelosType::make_struct("Pt"), Expr::make_i32(1))});
+        fn.body.push_back(Stmt::Return{std::nullopt});
+        mod.functions.push_back(std::move(fn));
+
+        const auto tc = TelosTypeChecker{}.check(mod);
+        CHECK(!tc.ok);
+        CHECK(has_code(tc.diagnostics, "DuplicateSymbolId"));
+        CHECK(has_code(tc.diagnostics, "SpawnExternForbidden"));
+        CHECK(has_code(tc.diagnostics, "TypeMismatch"));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3403,6 +3724,7 @@ int main() {
     test_typecheck_deep_struct_chain_and_cycle();
     test_v4_tri_format_bijection_and_patch_globals();
     test_typecheck_v4_rules();
+    test_v4_review_regressions();
 
     std::cout << "test_telos_ir: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

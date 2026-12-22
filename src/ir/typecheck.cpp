@@ -889,10 +889,10 @@ private:
                     "Global '" + g.name + "' initializer must be a pure constant expression",
                     "constant expression", "non-constant expression"));
             } else {
-                scopes_.clear();
-                scopes_.emplace_back();
+                clear_scopes();
+                push_scope();
                 const auto init_ty = check_expr(g.init, path + ".init", 1, EffectBits::Pure);
-                scopes_.clear();
+                clear_scopes();
                 if (type_ok && g.type.elem && init_ty.has_value() && *init_ty != *g.type.elem) {
                     diags_.push_back(make_diag(
                         ErrorCode::TypeMismatch, "TypeMismatch", path + ".init",
@@ -1158,8 +1158,8 @@ private:
             }
             const std::string ext_path = "$.externs[" + std::to_string(i) + "]";
 
-            scopes_.clear();
-            scopes_.emplace_back();
+            clear_scopes();
+            push_scope();
             for (const auto& p : ext.params) {
                 if (!p.name.empty() && is_valid_value_type(p.type) && !scopes_.back().contains(p.name)) {
                     scopes_.back().emplace(p.name, p.type);
@@ -1205,7 +1205,7 @@ private:
                 }
             }
 
-            scopes_.clear();
+            clear_scopes();
         }
     }
 
@@ -1247,7 +1247,7 @@ private:
             }
 
             const FuncDecl& target = mod_.functions[fn_it->second];
-            scopes_.clear();
+            clear_scopes();
 
             if (test.args.size() != target.params.size()) {
                 diags_.push_back(make_diag(
@@ -1310,7 +1310,7 @@ private:
                         arg_path,
                         "Test argument " + std::to_string(k) + " in test '" + test.id +
                             "' must be a literal expression",
-                        "literal (bool, i32, i64, str_z, or negated int literal)"));
+                        "literal (bool, i32, i64, u32, u64, f32, f64, str_z, or negated numeric literal)"));
                     continue;
                 }
                 if (k < target.params.size() && is_valid_value_type(target.params[k].type)) {
@@ -1360,7 +1360,7 @@ private:
                         "NonLiteralTestExpected",
                         t_path + ".expected_ret",
                         "Test expected_ret in test '" + test.id + "' must be a literal expression",
-                        "literal (bool, i32, i64, str_z, or negated int literal)"));
+                        "literal (bool, i32, i64, u32, u64, f32, f64, str_z, or negated numeric literal)"));
                 } else {
                     check_test_literal_type(
                         *test.expected_ret,
@@ -1957,7 +1957,11 @@ private:
                                 "slice_set requires 'mut_slice<T>' or owned 'buf<T>' variable",
                                 "mut_slice<T> | buf<T>", type_to_string(*var_ty)));
                         }
-                        if (requires_write_mem && (allowed_effects & EffectBits::WriteMem) == 0) {
+                        const bool guard_authorized =
+                            is_lock_guard_var(node.var_name) &&
+                            ((allowed_effects & EffectBits::Lock) != 0);
+                        if (requires_write_mem && !guard_authorized &&
+                            (allowed_effects & EffectBits::WriteMem) == 0) {
                             diags_.push_back(make_diag(
                                 ErrorCode::DomainValidationFailed, "MissingEffect", path,
                                 "slice_set through mut_slice/mut_ref '" + node.var_name +
@@ -2068,7 +2072,8 @@ private:
     std::optional<TelosType> check_expr(const Expr& expr,
                                         const std::string& path,
                                         uint32_t depth,
-                                        uint32_t allowed_effects) {
+                                        uint32_t allowed_effects,
+                                        bool allow_buf_as_slice = false) {
         if (depth > kMaxIrDepth) {
             diags_.push_back(make_diag(
                 ErrorCode::DepthLimitExceeded,
@@ -2355,8 +2360,8 @@ private:
                                     path + ".lhs",
                                     "Equality operator '" +
                                         std::string(binary_op_to_string(node.op)) +
-                                        "' requires scalar type (bool, i32, i64, or u8)",
-                                    "bool | i32 | i64 | u8",
+                                        "' requires scalar type (bool, u8, i32, i64, u32, u64, f32, or f64)",
+                                    "bool | u8 | i32 | i64 | u32 | u64 | f32 | f64",
                                     std::string(type_to_string(*lhs_ty))));
                                 ok = false;
                             }
@@ -2367,8 +2372,8 @@ private:
                                     path + ".rhs",
                                     "Equality operator '" +
                                         std::string(binary_op_to_string(node.op)) +
-                                        "' requires scalar type (bool, i32, i64, or u8)",
-                                    "bool | i32 | i64 | u8",
+                                        "' requires scalar type (bool, u8, i32, i64, u32, u64, f32, or f64)",
+                                    "bool | u8 | i32 | i64 | u32 | u64 | f32 | f64",
                                     std::string(type_to_string(*rhs_ty))));
                                 ok = false;
                             } else if (ok && *lhs_ty != *rhs_ty) {
@@ -2431,7 +2436,8 @@ private:
                             node.args[i],
                             path + ".args[" + std::to_string(i) + "]",
                             depth + 1,
-                            allowed_effects));
+                            allowed_effects,
+                            /*allow_buf_as_slice=*/true));
                     }
 
                     const auto sym_it = symbols_.find(node.callee_id);
@@ -2694,8 +2700,8 @@ private:
                             "SliceLen expression has null slice", "non-null Expr", "null"));
                         return std::nullopt;
                     }
-                    const auto sty =
-                        check_expr(*node.slice, path + ".slice", depth + 1, allowed_effects);
+                    const auto sty = check_expr(*node.slice, path + ".slice", depth + 1,
+                                                allowed_effects, /*allow_buf_as_slice=*/true);
                     if (!sty.has_value()) {
                         return std::nullopt;
                     }
@@ -2722,7 +2728,8 @@ private:
                             ErrorCode::DomainValidationFailed, "NullOperand", path + ".slice",
                             "SliceIndex expression has null slice", "non-null Expr", "null"));
                     } else {
-                        sty = check_expr(*node.slice, path + ".slice", depth + 1, allowed_effects);
+                        sty = check_expr(*node.slice, path + ".slice", depth + 1, allowed_effects,
+                                         /*allow_buf_as_slice=*/true);
                     }
                     if (!node.index) {
                         diags_.push_back(make_diag(
@@ -2892,7 +2899,7 @@ private:
                     }
                     const bool elem_ok = validate_type(
                         node.elem_type, path + ".elem_type", /*allow_void=*/false,
-                        /*forbid_borrow=*/true, /*depth=*/1, "BorrowInAggregate", true);
+                        /*forbid_borrow=*/true, /*depth=*/2, "BorrowInAggregate", true);
                     if (!node.value) {
                         diags_.push_back(make_diag(
                             ErrorCode::DomainValidationFailed, "NullOperand", path + ".value",
@@ -2918,7 +2925,7 @@ private:
                     }
                     const bool elem_ok = validate_type(
                         node.elem_type, path + ".elem_type", /*allow_void=*/false,
-                        /*forbid_borrow=*/true, /*depth=*/1, "BorrowInAggregate", true);
+                        /*forbid_borrow=*/true, /*depth=*/2, "BorrowInAggregate", true);
                     if (!node.len) {
                         diags_.push_back(make_diag(
                             ErrorCode::DomainValidationFailed, "NullOperand", path + ".len",
@@ -2958,6 +2965,14 @@ private:
                     }
                     return TelosType{TypeKind::I64};
                 } else if constexpr (std::is_same_v<T, Expr::BufAsSlice>) {
+                    if (!allow_buf_as_slice) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "EscapingBorrow", path,
+                            "buf_as_slice creates a second-class borrowed slice and may only appear "
+                            "directly as an argument to call, spawn, slice_len, or slice_index",
+                            "direct call, spawn, slice_len, or slice_index operand",
+                            "buf_as_slice(" + node.var_name + ")"));
+                    }
                     const auto var_ty = lookup_var(node.var_name);
                     if (!var_ty.has_value()) {
                         diags_.push_back(make_diag(
@@ -3211,7 +3226,8 @@ private:
                     arg_types.reserve(node.args.size());
                     for (size_t i = 0; i < node.args.size(); ++i) {
                         const std::string apath = path + ".args[" + std::to_string(i) + "]";
-                        auto aty = check_expr(node.args[i], apath, depth + 1, allowed_effects);
+                        auto aty = check_expr(node.args[i], apath, depth + 1, allowed_effects,
+                                              /*allow_buf_as_slice=*/true);
                         if (aty.has_value() &&
                             (aty->kind == TypeKind::MutRef || aty->kind == TypeKind::MutSlice)) {
                             diags_.push_back(make_diag(

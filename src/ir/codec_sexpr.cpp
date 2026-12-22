@@ -1815,7 +1815,7 @@ bool decode_expr_sexpr(const SExpr& node,
         }
         TelosType elem_t;
         Expr val;
-        bool ok = decode_type_sexpr(node.items[1], path + ".elem_type", elem_t, diags, /*type_depth=*/1);
+        bool ok = decode_type_sexpr(node.items[1], path + ".elem_type", elem_t, diags, /*type_depth=*/2);
         ok = decode_expr_sexpr(node.items[2], path + ".value", depth + 1, val, diags) && ok;
         if (!ok) return false;
         out = Expr::make_box_new(std::move(elem_t), std::move(val));
@@ -1832,7 +1832,7 @@ bool decode_expr_sexpr(const SExpr& node,
         }
         TelosType elem_t;
         Expr len;
-        bool ok = decode_type_sexpr(node.items[1], path + ".elem_type", elem_t, diags, /*type_depth=*/1);
+        bool ok = decode_type_sexpr(node.items[1], path + ".elem_type", elem_t, diags, /*type_depth=*/2);
         ok = decode_expr_sexpr(node.items[2], path + ".len", depth + 1, len, diags) && ok;
         if (!ok) return false;
         out = Expr::make_buf_alloc(std::move(elem_t), std::move(len));
@@ -2020,7 +2020,7 @@ bool decode_stmt_sexpr(const SExpr& node,
             path,
             "Statement must be a non-empty list starting with a statement keyword at line " +
                 std::to_string(node.line),
-            "(let|set|if|while|ret|expr|field_set|deref_set|match ...)"));
+            "(let|set|if|while|ret|expr|field_set|deref_set|match|slice_set|atomic_store|with_lock ...)"));
         return false;
     }
 
@@ -3345,8 +3345,8 @@ CodecResult<TelosModule> decode_sexpr(std::string_view sexpr) {
                 ErrorCode::WireDecodeError,
                 "InvalidTopLevelDecl",
                 "$",
-                "Top-level module entry must be (ir_version ...), (struct ...), (enum ...), (extern ...), (fn ...), or (test ...)",
-                "(ir_version ...) | (struct ...) | (enum ...) | (extern ...) | (fn ...) | (test ...)"));
+                "Top-level module entry must be (ir_version ...), (struct ...), (enum ...), (global ...), (extern ...), (fn ...), or (test ...)",
+                "(ir_version ...) | (struct ...) | (enum ...) | (global ...) | (extern ...) | (fn ...) | (test ...)"));
             continue;
         }
         const std::string& head = decl.items[0].text;
