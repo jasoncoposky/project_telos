@@ -1,6 +1,7 @@
 #pragma once
 
 #include "telos/ir.hpp"
+#include "telos/module_index.hpp"
 #include "dendron/synth.hpp"
 
 #include <cstddef>
@@ -48,19 +49,22 @@ public:
     [[nodiscard]] static TestAuditResult audit_and_measure_coverage(
         const TelosModule& mod,
         bool require_path_complete = false,
-        unsigned timeout_ms = 5000);
+        unsigned timeout_ms = 5000,
+        const ImportedSymbolTable* imports = nullptr);
 
     [[nodiscard]] static std::vector<CandidateTestInput> synthesize_missing_inputs(
         const TelosModule& mod,
         std::string_view fn_filter = {},
-        unsigned timeout_ms = 5000);
+        unsigned timeout_ms = 5000,
+        const ImportedSymbolTable* imports = nullptr);
 
     [[nodiscard]] static bool check_ensures_for_concrete_io(
         const TelosModule& mod,
         std::string_view target_fn_id,
         const std::vector<Expr>& args,
         const std::optional<Expr>& ret_val,
-        unsigned timeout_ms = 5000);
+        unsigned timeout_ms = 5000,
+        const ImportedSymbolTable* imports = nullptr);
 };
 
 }  // namespace telos

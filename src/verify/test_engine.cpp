@@ -319,23 +319,18 @@ void audit_tests_against_contracts(
     const std::unordered_map<std::string, CalleeContract>& callees,
     unsigned timeout_ms,
     TestAuditResult& out) {
-    std::unordered_map<std::string, const FuncDecl*> fn_by_id;
-    fn_by_id.reserve(mod.functions.size());
-    for (const auto& fn : mod.functions) {
-        fn_by_id.emplace(fn.id, &fn);
-    }
-
     for (size_t i = 0; i < mod.tests.size(); ++i) {
         const TestDecl& test = mod.tests[i];
         const std::string t_path = "$.tests[" + std::to_string(i) + "]";
         ++out.tests_audited;
 
-        const auto fn_it = fn_by_id.find(test.target_fn_id);
-        if (fn_it == fn_by_id.end()) {
+        const auto fn_it = callees.find(test.target_fn_id);
+        if (fn_it == callees.end() || fn_it->second.params == nullptr ||
+            fn_it->second.requires_exprs == nullptr || fn_it->second.ensures_exprs == nullptr) {
             continue;
         }
-        const FuncDecl& target_fn = *fn_it->second;
-        if (test.args.size() != target_fn.params.size()) {
+        const CalleeContract& target_fn = fn_it->second;
+        if (test.args.size() != target_fn.params->size()) {
             continue;
         }
 
@@ -344,13 +339,13 @@ void audit_tests_against_contracts(
         concrete_env.push_scope();
 
         bool all_args_ok = true;
-        for (size_t k = 0; k < target_fn.params.size(); ++k) {
-            auto arg_val = z3ctx.eval_literal_to_z3(test.args[k], target_fn.params[k].type);
+        for (size_t k = 0; k < target_fn.params->size(); ++k) {
+            auto arg_val = z3ctx.eval_literal_to_z3(test.args[k], (*target_fn.params)[k].type);
             if (!arg_val.has_value()) {
                 all_args_ok = false;
                 break;
             }
-            concrete_env.scopes.back().emplace(target_fn.params[k].name, std::move(*arg_val));
+            concrete_env.scopes.back().emplace((*target_fn.params)[k].name, std::move(*arg_val));
         }
         if (!all_args_ok) {
             continue;
@@ -358,11 +353,11 @@ void audit_tests_against_contracts(
 
         // 1. Check test args satisfy requires_exprs
         bool requires_ok = true;
-        if (!target_fn.requires_exprs.empty()) {
+        if (!target_fn.requires_exprs->empty()) {
             z3::expr extra_pc = z3ctx.ctx().bool_val(true);
             z3::expr req_conj = z3ctx.ctx().bool_val(true);
             bool req_eval_ok = true;
-            for (const auto& req_e : target_fn.requires_exprs) {
+            for (const auto& req_e : *target_fn.requires_exprs) {
                 const SymVal rv = z3ctx.eval_expr(req_e, concrete_env, extra_pc);
                 if (!rv.expr.has_value()) {
                     req_eval_ok = false;
@@ -404,7 +399,7 @@ void audit_tests_against_contracts(
         }
 
         // 2. Check test expected_ret is consistent with ensures_exprs
-        if (requires_ok && !target_fn.ensures_exprs.empty()) {
+        if (requires_ok && !target_fn.ensures_exprs->empty()) {
             SymEnv ens_env = concrete_env;
             bool ret_ok = true;
             if (target_fn.ret_type.kind != TypeKind::Void) {
@@ -423,7 +418,7 @@ void audit_tests_against_contracts(
                 z3::expr extra_pc = z3ctx.ctx().bool_val(true);
                 z3::expr ens_conj = z3ctx.ctx().bool_val(true);
                 bool ens_eval_ok = true;
-                for (const auto& ens_e : target_fn.ensures_exprs) {
+                for (const auto& ens_e : *target_fn.ensures_exprs) {
                     const SymVal ev = z3ctx.eval_expr(ens_e, ens_env, extra_pc);
                     if (!ev.expr.has_value()) {
                         ens_eval_ok = false;
@@ -952,9 +947,10 @@ PathCoverageReport analyze_path_coverage(
 TestAuditResult TelosTestEngine::audit_and_measure_coverage(
     const TelosModule& mod,
     bool require_path_complete,
-    unsigned timeout_ms) {
+    unsigned timeout_ms,
+    const ImportedSymbolTable* imports) {
     TestAuditResult res;
-    const auto callees = build_callee_table(mod);
+    const auto callees = build_callee_table(mod, imports);
 
     audit_tests_against_contracts(mod, callees, timeout_ms, res);
     res.coverage = analyze_path_coverage(
@@ -965,8 +961,9 @@ TestAuditResult TelosTestEngine::audit_and_measure_coverage(
 std::vector<CandidateTestInput> TelosTestEngine::synthesize_missing_inputs(
     const TelosModule& mod,
     std::string_view fn_filter,
-    unsigned timeout_ms) {
-    const auto callees = build_callee_table(mod);
+    unsigned timeout_ms,
+    const ImportedSymbolTable* imports) {
+    const auto callees = build_callee_table(mod, imports);
     std::vector<RepairDiagnostic> unused_diags;
     const PathCoverageReport cov = analyze_path_coverage(
         mod, callees, fn_filter, /*require_path_complete=*/false, timeout_ms, unused_diags);
@@ -1003,19 +1000,17 @@ bool TelosTestEngine::check_ensures_for_concrete_io(
     std::string_view target_fn_id,
     const std::vector<Expr>& args,
     const std::optional<Expr>& ret_val,
-    unsigned timeout_ms) {
-    const FuncDecl* target_fn = nullptr;
-    for (const auto& fn : mod.functions) {
-        if (fn.id == target_fn_id) {
-            target_fn = &fn;
-            break;
-        }
-    }
-    if (target_fn == nullptr || args.size() != target_fn->params.size()) {
+    unsigned timeout_ms,
+    const ImportedSymbolTable* imports) {
+    const auto callees = build_callee_table(mod, imports);
+    const auto it = callees.find(std::string(target_fn_id));
+    if (it == callees.end() || it->second.params == nullptr ||
+        it->second.ensures_exprs == nullptr || args.size() != it->second.params->size()) {
         return false;
     }
+    const CalleeContract& target_fn = it->second;
 
-    if (target_fn->ret_type.kind == TypeKind::Void) {
+    if (target_fn.ret_type.kind == TypeKind::Void) {
         if (ret_val.has_value()) {
             return false;
         }
@@ -1025,34 +1020,33 @@ bool TelosTestEngine::check_ensures_for_concrete_io(
         }
     }
 
-    const auto callees = build_callee_table(mod);
     Z3EvalContext z3ctx(callees, timeout_ms);
 
     SymEnv env;
     env.push_scope();
-    for (size_t k = 0; k < target_fn->params.size(); ++k) {
-        auto arg_z3 = z3ctx.eval_literal_to_z3(args[k], target_fn->params[k].type);
+    for (size_t k = 0; k < target_fn.params->size(); ++k) {
+        auto arg_z3 = z3ctx.eval_literal_to_z3(args[k], (*target_fn.params)[k].type);
         if (!arg_z3.has_value()) {
             return false;
         }
-        env.scopes.back().emplace(target_fn->params[k].name, std::move(*arg_z3));
+        env.scopes.back().emplace((*target_fn.params)[k].name, std::move(*arg_z3));
     }
 
-    if (target_fn->ret_type.kind != TypeKind::Void) {
-        auto ret_z3 = z3ctx.eval_literal_to_z3(*ret_val, target_fn->ret_type);
+    if (target_fn.ret_type.kind != TypeKind::Void) {
+        auto ret_z3 = z3ctx.eval_literal_to_z3(*ret_val, target_fn.ret_type);
         if (!ret_z3.has_value()) {
             return false;
         }
         env.scopes.back().emplace("result", std::move(*ret_z3));
     }
 
-    if (target_fn->ensures_exprs.empty()) {
+    if (target_fn.ensures_exprs->empty()) {
         return true;
     }
 
     z3::expr extra_pc = z3ctx.ctx().bool_val(true);
     z3::expr ens_conj = z3ctx.ctx().bool_val(true);
-    for (const auto& ens_e : target_fn->ensures_exprs) {
+    for (const auto& ens_e : *target_fn.ensures_exprs) {
         const SymVal ev = z3ctx.eval_expr(ens_e, env, extra_pc);
         if (!ev.expr.has_value()) {
             return false;

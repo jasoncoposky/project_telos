@@ -1,7 +1,9 @@
 #include "telos/codec.hpp"
 #include "telos/graph_lower.hpp"
 #include "telos/ir.hpp"
+#include "telos/module_index.hpp"
 #include "telos/synth_profile.hpp"
+#include "telos/vc_prover.hpp"
 #include "telos/verifier.hpp"
 
 #include "buffer_view.hpp"
@@ -1772,6 +1774,558 @@ void test_patch_global_decl_blast_radius() {
     }
 }
 
+// ============================================================================
+// Test 11: Multi-Module Workspace Verification (Taint, Typestate, Concurrency,
+//          Dead Code, Cycles, Proof Cache & Module-Namespaced Graph Stitching)
+// ============================================================================
+
+static_assert(!std::is_default_constructible_v<telos::VerifiedWorkspace>);
+
+class WorkspaceTestProofCache final : public telos::IVcProofCache {
+public:
+    std::optional<telos::FnProofCacheEntry> lookup(std::string_view key) const override {
+        const auto it = map_.find(std::string(key));
+        if (it == map_.end()) {
+            return std::nullopt;
+        }
+        return it->second;
+    }
+
+    void store(std::string_view key, const telos::FnProofCacheEntry& entry) override {
+        map_.insert_or_assign(std::string(key), entry);
+    }
+
+private:
+    std::unordered_map<std::string, telos::FnProofCacheEntry> map_;
+};
+
+void test_workspace_cross_module_taint_typestate_concurrency_and_cache() {
+    using namespace telos;
+
+    // 11a. Cross-module IFDS Taint: net::fn:read_untrusted (Source) -> db extern:exec_sql (Sink)
+    {
+        TelosModule net_mod;
+        net_mod.ir_version = 5;
+        net_mod.module_name = "net";
+        {
+            ExternFuncDecl raw_recv;
+            raw_recv.id = "extern:raw_recv";
+            raw_recv.c_name = "raw_recv";
+            raw_recv.ret_type = TelosType{TypeKind::StrZ};
+            raw_recv.effects = EffectBits::Ffi | EffectBits::Io;
+            raw_recv.taint_role = TaintRole::Source;
+            net_mod.externs.push_back(std::move(raw_recv));
+
+            FuncDecl read_untrusted;
+            read_untrusted.id = "fn:read_untrusted";
+            read_untrusted.name = "read_untrusted";
+            read_untrusted.visibility = Visibility::Public;
+            read_untrusted.visibility_explicit = true;
+            read_untrusted.ret_type = TelosType{TypeKind::StrZ};
+            read_untrusted.effects = EffectBits::Ffi | EffectBits::Io;
+            read_untrusted.taint_role = TaintRole::Source;
+            read_untrusted.body.push_back(
+                Stmt::Return{Expr::make_call("extern:raw_recv", {})});
+            net_mod.functions.push_back(std::move(read_untrusted));
+        }
+
+        auto make_db_mod = [](bool sanitize_before_sink) {
+            TelosModule db_mod;
+            db_mod.ir_version = 5;
+            db_mod.module_name = "db";
+            db_mod.imports.push_back(ImportDecl{"net", "net", {}});
+
+            ExternFuncDecl exec_sql;
+            exec_sql.id = "extern:exec_sql";
+            exec_sql.c_name = "exec_sql";
+            exec_sql.params = {ParamDecl{"q", TelosType{TypeKind::StrZ}}};
+            exec_sql.ret_type = TelosType{TypeKind::I32};
+            exec_sql.effects = EffectBits::Ffi | EffectBits::Io;
+            exec_sql.taint_role = TaintRole::Sink;
+            db_mod.externs.push_back(std::move(exec_sql));
+
+            if (sanitize_before_sink) {
+                ExternFuncDecl clean_sql;
+                clean_sql.id = "extern:clean_sql";
+                clean_sql.c_name = "clean_sql";
+                clean_sql.params = {ParamDecl{"q", TelosType{TypeKind::StrZ}}};
+                clean_sql.ret_type = TelosType{TypeKind::StrZ};
+                clean_sql.effects = EffectBits::Ffi;
+                clean_sql.taint_role = TaintRole::Sanitizer;
+                db_mod.externs.push_back(std::move(clean_sql));
+            }
+
+            FuncDecl run_q;
+            run_q.id = "fn:run_query";
+            run_q.name = "run_query";
+            run_q.export_c = true;
+            run_q.visibility = Visibility::Public;
+            run_q.visibility_explicit = true;
+            run_q.ret_type = TelosType{TypeKind::I32};
+            run_q.effects = EffectBits::Ffi | EffectBits::Io;
+            run_q.body.push_back(Stmt::Let{
+                "raw",
+                TelosType{TypeKind::StrZ},
+                Expr::make_call("net::fn:read_untrusted", {}),
+            });
+            if (sanitize_before_sink) {
+                run_q.body.push_back(Stmt::Let{
+                    "safe",
+                    TelosType{TypeKind::StrZ},
+                    Expr::make_call("extern:clean_sql", {Expr::make_var("raw")}),
+                });
+                run_q.body.push_back(Stmt::Return{
+                    Expr::make_call("extern:exec_sql", {Expr::make_var("safe")}),
+                });
+            } else {
+                run_q.body.push_back(Stmt::Return{
+                    Expr::make_call("extern:exec_sql", {Expr::make_var("raw")}),
+                });
+            }
+            db_mod.functions.push_back(std::move(run_q));
+            return db_mod;
+        };
+
+        // Unsanitized cross-module taint -> TaintViolation!
+        {
+            const WorkspaceVerifyOutcome bad =
+                TelosVerifier::verify_workspace({make_db_mod(false), net_mod});
+            CHECK(!bad.ok);
+            CHECK(!bad.verified.has_value());
+            CHECK(bad.report.taint_violations >= 1);
+            CHECK(has_diag_code(bad.diagnostics, "TaintViolation"));
+        }
+
+        // Sanitized cross-module flow -> PASSES!
+        {
+            const WorkspaceVerifyOutcome good =
+                TelosVerifier::verify_workspace({make_db_mod(true), net_mod});
+            CHECK(good.ok);
+            CHECK(good.verified.has_value());
+            CHECK(good.report.taint_violations == 0);
+            if (good.verified.has_value()) {
+                CHECK(good.verified->ordered_modules().size() == 2);
+                CHECK(good.verified->ordered_modules()[0].module().module_name == "net");
+                CHECK(good.verified->ordered_modules()[1].module().module_name == "db");
+                CHECK(good.verified->symbol_id_to_node_id().contains("net::fn:read_untrusted"));
+                CHECK(good.verified->symbol_id_to_node_id().contains("db::fn:run_query"));
+                const insight::NodeId net_nid =
+                    good.verified->symbol_id_to_node_id().at("net::fn:read_untrusted");
+                const insight::NodeId db_nid =
+                    good.verified->symbol_id_to_node_id().at("db::fn:run_query");
+                CHECK((net_nid >> 32) == 1ULL);
+                CHECK((db_nid >> 32) == 2ULL);
+                CHECK(good.verified->node_id_to_symbol_info().contains(net_nid));
+                if (good.verified->node_id_to_symbol_info().contains(net_nid)) {
+                    const auto& info = good.verified->node_id_to_symbol_info().at(net_nid);
+                    CHECK(info.module_name == "net");
+                    CHECK(info.symbol_id == "fn:read_untrusted");
+                    CHECK(info.kind == "fn");
+                }
+            }
+        }
+    }
+
+    // 11b. Cross-module IDE Typestate: io::fn:open_file (Open) -> app leaks handle -> TypestateViolation
+    {
+        TelosModule io_mod;
+        io_mod.ir_version = 5;
+        io_mod.module_name = "io";
+        {
+            ExternFuncDecl c_open;
+            c_open.id = "extern:c_open";
+            c_open.c_name = "c_open";
+            c_open.ret_type = TelosType::make_handle("File");
+            c_open.effects = EffectBits::Ffi | EffectBits::Io;
+            c_open.typestate_op = TypestateOp::Open;
+            io_mod.externs.push_back(std::move(c_open));
+
+            ExternFuncDecl c_close;
+            c_close.id = "extern:c_close";
+            c_close.c_name = "c_close";
+            c_close.params = {ParamDecl{"h", TelosType::make_handle("File")}};
+            c_close.ret_type = TelosType{TypeKind::Void};
+            c_close.effects = EffectBits::Ffi | EffectBits::Io;
+            c_close.typestate_op = TypestateOp::Close;
+            io_mod.externs.push_back(std::move(c_close));
+
+            FuncDecl open_file;
+            open_file.id = "fn:open_file";
+            open_file.name = "open_file";
+            open_file.visibility = Visibility::Public;
+            open_file.visibility_explicit = true;
+            open_file.ret_type = TelosType::make_handle("File");
+            open_file.effects = EffectBits::Ffi | EffectBits::Io;
+            open_file.typestate_op = TypestateOp::Open;
+            open_file.body.push_back(Stmt::Return{Expr::make_call("extern:c_open", {})});
+            io_mod.functions.push_back(std::move(open_file));
+
+            FuncDecl close_file;
+            close_file.id = "fn:close_file";
+            close_file.name = "close_file";
+            close_file.visibility = Visibility::Public;
+            close_file.visibility_explicit = true;
+            close_file.params = {ParamDecl{"h", TelosType::make_handle("File")}};
+            close_file.ret_type = TelosType{TypeKind::Void};
+            close_file.effects = EffectBits::Ffi | EffectBits::Io;
+            close_file.typestate_op = TypestateOp::Close;
+            close_file.body.push_back(
+                Stmt::ExprStmt{Expr::make_call("extern:c_close", {Expr::make_var("h")})});
+            close_file.body.push_back(Stmt::Return{std::nullopt});
+            io_mod.functions.push_back(std::move(close_file));
+        }
+
+        auto make_app_mod = [](bool close_it) {
+            TelosModule app;
+            app.ir_version = 5;
+            app.module_name = "app";
+            app.imports.push_back(ImportDecl{"io", "io", {}});
+
+            FuncDecl entry;
+            entry.id = "fn:run_io";
+            entry.name = "run_io";
+            entry.export_c = true;
+            entry.visibility = Visibility::Public;
+            entry.visibility_explicit = true;
+            entry.ret_type = TelosType{TypeKind::I32};
+            entry.effects = EffectBits::Ffi | EffectBits::Io;
+            entry.body.push_back(Stmt::Let{
+                "f",
+                TelosType::make_handle("File"),
+                Expr::make_call("io::fn:open_file", {}),
+            });
+            if (close_it) {
+                entry.body.push_back(Stmt::ExprStmt{
+                    Expr::make_call("io::fn:close_file", {Expr::make_var("f")}),
+                });
+            }
+            entry.body.push_back(Stmt::Return{Expr::make_i32(0)});
+            app.functions.push_back(std::move(entry));
+            return app;
+        };
+
+        // Leak across module boundary -> TypestateViolation!
+        {
+            const WorkspaceVerifyOutcome bad =
+                TelosVerifier::verify_workspace({io_mod, make_app_mod(false)});
+            CHECK(!bad.ok);
+            CHECK(bad.report.typestate_violations >= 1);
+            CHECK(has_diag_code(bad.diagnostics, "TypestateViolation"));
+        }
+
+        // Closed properly via io::fn:close_file -> PASSES!
+        {
+            const WorkspaceVerifyOutcome good =
+                TelosVerifier::verify_workspace({io_mod, make_app_mod(true)});
+            CHECK(good.ok);
+            CHECK(good.report.typestate_violations == 0);
+        }
+    }
+
+    // 11c. Cross-module Stage 3c ConcurrencyAnalyzer: 3-module AB/BA DeadlockCycle over
+    //      shared Public GlobalDecl mutex<i64> (locks, worker_ab, worker_ba)
+    {
+        TelosModule locks_mod;
+        locks_mod.ir_version = 5;
+        locks_mod.module_name = "locks";
+        {
+            GlobalDecl mtx_a;
+            mtx_a.id = "g:mtx_a";
+            mtx_a.name = "mtx_a";
+            mtx_a.type = TelosType::make_mutex(TelosType{TypeKind::I64});
+            mtx_a.init = Expr::make_i64(0);
+            mtx_a.visibility = Visibility::Public;
+            locks_mod.globals.push_back(std::move(mtx_a));
+
+            GlobalDecl mtx_b;
+            mtx_b.id = "g:mtx_b";
+            mtx_b.name = "mtx_b";
+            mtx_b.type = TelosType::make_mutex(TelosType{TypeKind::I64});
+            mtx_b.init = Expr::make_i64(0);
+            mtx_b.visibility = Visibility::Public;
+            locks_mod.globals.push_back(std::move(mtx_b));
+        }
+
+        auto make_worker = [](const std::string& mod_name,
+                              const std::string& fn_id,
+                              const std::string& fn_name,
+                              const std::string& first_lock,
+                              const std::string& second_lock) {
+            TelosModule wm;
+            wm.ir_version = 5;
+            wm.module_name = mod_name;
+            wm.imports.push_back(ImportDecl{"locks", "locks", {}});
+
+            FuncDecl fn;
+            fn.id = fn_id;
+            fn.name = fn_name;
+            fn.export_c = true;
+            fn.visibility = Visibility::Public;
+            fn.visibility_explicit = true;
+            fn.ret_type = TelosType{TypeKind::I64};
+            fn.effects = EffectBits::Lock;
+
+            Stmt::WithLock inner;
+            inner.mutex_expr = Expr::make_borrow(second_lock);
+            inner.guard_name = "gb";
+            inner.body.push_back(Stmt::DerefAssign{
+                "gb",
+                Expr::make_binary(
+                    BinaryOp::Add,
+                    Expr::make_deref(Expr::make_var("ga")),
+                    Expr::make_i64(1)),
+            });
+
+            Stmt::WithLock outer;
+            outer.mutex_expr = Expr::make_borrow(first_lock);
+            outer.guard_name = "ga";
+            outer.body.push_back(std::move(inner));
+
+            fn.body.push_back(std::move(outer));
+            fn.body.push_back(Stmt::Return{Expr::make_i64(0)});
+            wm.functions.push_back(std::move(fn));
+            return wm;
+        };
+
+        // AB + BA across 3 modules -> DeadlockCycle!
+        {
+            const TelosModule worker_ab =
+                make_worker("worker_ab", "fn:run_ab", "run_ab", "locks::mtx_a", "locks::mtx_b");
+            const TelosModule worker_ba =
+                make_worker("worker_ba", "fn:run_ba", "run_ba", "locks::mtx_b", "locks::mtx_a");
+            const WorkspaceVerifyOutcome res =
+                TelosVerifier::verify_workspace({worker_ab, worker_ba, locks_mod});
+            CHECK(!res.ok);
+            CHECK(res.report.concurrency_violations >= 1);
+            const auto* d = find_diag_code(res.diagnostics, "ConcurrencyViolation");
+            CHECK(d != nullptr);
+            if (d != nullptr) {
+                CHECK(d->actual == "DeadlockCycle");
+            }
+        }
+
+        // Consistent AB + AB across 3 modules -> PASSES!
+        {
+            const TelosModule worker_ab1 =
+                make_worker("worker_ab1", "fn:run_ab1", "run_ab1", "locks::mtx_a", "locks::mtx_b");
+            const TelosModule worker_ab2 =
+                make_worker("worker_ab2", "fn:run_ab2", "run_ab2", "locks::mtx_a", "locks::mtx_b");
+            const WorkspaceVerifyOutcome res =
+                TelosVerifier::verify_workspace({worker_ab1, worker_ab2, locks_mod});
+            CHECK(res.ok);
+            CHECK(res.report.concurrency_violations == 0);
+        }
+    }
+
+    // 11d. Cross-module ref<mutex<i64>> DoubleLock via specialization across 3 modules:
+    //      shared_locks exports Public g:mtx_a + Public fn:touch_a (locks mtx_a);
+    //      lock_helper imports shared_locks and exports Public fn:mid_ref(m: ref<mutex<i64>>)
+    //        (locks m then calls shared_locks::fn:touch_a);
+    //      caller imports both and calls lh::fn:mid_ref(borrow sl::mtx_a) ->
+    //        passes TelosBorrowChecker (m is abstract ref), caught by ConcurrencyAnalyzer as DoubleLock!
+    {
+        TelosModule shared_mod;
+        shared_mod.ir_version = 5;
+        shared_mod.module_name = "shared_locks";
+        {
+            GlobalDecl mtx;
+            mtx.id = "g:mtx_a";
+            mtx.name = "mtx_a";
+            mtx.type = TelosType::make_mutex(TelosType{TypeKind::I64});
+            mtx.init = Expr::make_i64(0);
+            mtx.visibility = Visibility::Public;
+            shared_mod.globals.push_back(std::move(mtx));
+
+            FuncDecl touch_a;
+            touch_a.id = "fn:touch_a";
+            touch_a.name = "touch_a";
+            touch_a.visibility = Visibility::Public;
+            touch_a.visibility_explicit = true;
+            touch_a.ret_type = TelosType{TypeKind::Void};
+            touch_a.effects = EffectBits::Lock;
+            Stmt::WithLock wl;
+            wl.mutex_expr = Expr::make_var("mtx_a");
+            wl.guard_name = "g2";
+            wl.body.push_back(Stmt::DerefAssign{"g2", Expr::make_i64(9)});
+            touch_a.body.push_back(std::move(wl));
+            touch_a.body.push_back(Stmt::Return{std::nullopt});
+            shared_mod.functions.push_back(std::move(touch_a));
+        }
+
+        TelosModule helper_mod;
+        helper_mod.ir_version = 5;
+        helper_mod.module_name = "lock_helper";
+        helper_mod.imports.push_back(ImportDecl{"shared_locks", "sl", {}});
+        {
+            FuncDecl mid_ref;
+            mid_ref.id = "fn:mid_ref";
+            mid_ref.name = "mid_ref";
+            mid_ref.visibility = Visibility::Public;
+            mid_ref.visibility_explicit = true;
+            mid_ref.params = {ParamDecl{
+                "m", TelosType::make_ref(TelosType::make_mutex(TelosType{TypeKind::I64}))}};
+            mid_ref.ret_type = TelosType{TypeKind::Void};
+            mid_ref.effects = EffectBits::Lock;
+
+            Stmt::WithLock wl;
+            wl.mutex_expr = Expr::make_var("m");
+            wl.guard_name = "g1";
+            wl.body.push_back(Stmt::ExprStmt{Expr::make_call("sl::fn:touch_a", {})});
+            mid_ref.body.push_back(std::move(wl));
+            mid_ref.body.push_back(Stmt::Return{std::nullopt});
+            helper_mod.functions.push_back(std::move(mid_ref));
+        }
+
+        TelosModule caller_mod;
+        caller_mod.ir_version = 5;
+        caller_mod.module_name = "caller";
+        caller_mod.imports.push_back(ImportDecl{"shared_locks", "sl", {}});
+        caller_mod.imports.push_back(ImportDecl{"lock_helper", "lh", {}});
+        {
+            FuncDecl entry;
+            entry.id = "fn:double_lock_cross";
+            entry.name = "double_lock_cross";
+            entry.export_c = true;
+            entry.visibility = Visibility::Public;
+            entry.visibility_explicit = true;
+            entry.ret_type = TelosType{TypeKind::I32};
+            entry.effects = EffectBits::Lock;
+            entry.body.push_back(Stmt::ExprStmt{
+                Expr::make_call("lh::fn:mid_ref", {Expr::make_borrow("sl::mtx_a")}),
+            });
+            entry.body.push_back(Stmt::Return{Expr::make_i32(0)});
+            caller_mod.functions.push_back(std::move(entry));
+        }
+
+        const WorkspaceVerifyOutcome res =
+            TelosVerifier::verify_workspace({caller_mod, helper_mod, shared_mod});
+        CHECK(!res.ok);
+        CHECK(res.report.concurrency_violations >= 1);
+        const bool has_double_lock = std::any_of(
+            res.diagnostics.begin(), res.diagnostics.end(),
+            [](const auto& d) {
+                return d.code == "ConcurrencyViolation" && d.actual == "DoubleLock";
+            });
+        CHECK(has_double_lock);
+    }
+
+    // 11e. CircularModuleImport rejection + GraphStatsAnalyzer dead-code check +
+    //      verify_workspace proof cache hit/miss & option-flip invalidation!
+    {
+        // Cycle: a -> b -> a
+        TelosModule mod_a;
+        mod_a.ir_version = 5;
+        mod_a.module_name = "cyc_a";
+        mod_a.imports.push_back(ImportDecl{"cyc_b", "cyc_b", {}});
+        TelosModule mod_b;
+        mod_b.ir_version = 5;
+        mod_b.module_name = "cyc_b";
+        mod_b.imports.push_back(ImportDecl{"cyc_a", "cyc_a", {}});
+
+        const WorkspaceVerifyOutcome cyc_res = TelosVerifier::verify_workspace({mod_a, mod_b});
+        CHECK(!cyc_res.ok);
+        CHECK(!cyc_res.verified.has_value());
+        CHECK(has_diag_code(cyc_res.diagnostics, "CircularModuleImport"));
+
+        // Live imported Public helper passes; unused Private helper rejected as DeadCode!
+        auto make_core = [](bool add_unused_private) {
+            TelosModule core;
+            core.ir_version = 5;
+            core.module_name = "core";
+
+            FuncDecl pub_add;
+            pub_add.id = "fn:inc_pos";
+            pub_add.name = "inc_pos";
+            pub_add.visibility = Visibility::Public;
+            pub_add.visibility_explicit = true;
+            pub_add.params = {ParamDecl{"x", TelosType{TypeKind::I32}}};
+            pub_add.ret_type = TelosType{TypeKind::I32};
+            pub_add.requires_exprs.push_back(
+                Expr::make_binary(BinaryOp::Gte, Expr::make_var("x"), Expr::make_i32(0)));
+            pub_add.requires_exprs.push_back(
+                Expr::make_binary(BinaryOp::Lt, Expr::make_var("x"), Expr::make_i32(1000)));
+            pub_add.ensures_exprs.push_back(
+                Expr::make_binary(BinaryOp::Gt, Expr::make_var("result"), Expr::make_i32(0)));
+            pub_add.body.push_back(Stmt::Return{
+                Expr::make_binary(BinaryOp::Add, Expr::make_var("x"), Expr::make_i32(1))});
+            core.functions.push_back(std::move(pub_add));
+
+            if (add_unused_private) {
+                FuncDecl priv_dead;
+                priv_dead.id = "fn:unused_priv";
+                priv_dead.name = "unused_priv";
+                priv_dead.visibility = Visibility::Private;
+                priv_dead.visibility_explicit = true;
+                priv_dead.ret_type = TelosType{TypeKind::I32};
+                priv_dead.body.push_back(Stmt::Return{Expr::make_i32(99)});
+                core.functions.push_back(std::move(priv_dead));
+            }
+            return core;
+        };
+
+        TelosModule app;
+        app.ir_version = 5;
+        app.module_name = "app";
+        app.imports.push_back(ImportDecl{"core", "core", {}});
+        {
+            FuncDecl main_fn;
+            main_fn.id = "fn:main";
+            main_fn.name = "main";
+            main_fn.export_c = true;
+            main_fn.visibility = Visibility::Public;
+            main_fn.visibility_explicit = true;
+            main_fn.ret_type = TelosType{TypeKind::I32};
+            main_fn.body.push_back(Stmt::Return{
+                Expr::make_call("core::fn:inc_pos", {Expr::make_i32(5)})});
+            app.functions.push_back(std::move(main_fn));
+        }
+
+        // Unused Private helper -> DeadCode!
+        {
+            const WorkspaceVerifyOutcome dead_res =
+                TelosVerifier::verify_workspace({make_core(true), app});
+            CHECK(!dead_res.ok);
+            CHECK(dead_res.report.unreferenced_internal_symbols == 1);
+            CHECK(has_diag_code(dead_res.diagnostics, "DeadCode"));
+        }
+
+        // Clean 2-module workspace + IVcProofCache hit/miss + option-flip invalidation!
+        {
+            WorkspaceTestProofCache cache;
+            TelosVerifyOptions opts{};
+            const TelosModule clean_core = make_core(false);
+
+            const WorkspaceVerifyOutcome r1 =
+                TelosVerifier::verify_workspace({app, clean_core}, opts, &cache);
+            CHECK(r1.ok);
+            CHECK(r1.verified.has_value());
+            CHECK(r1.proof_cache_misses == 2);
+            CHECK(r1.proof_cache_hits == 0);
+            CHECK(r1.report.unreferenced_internal_symbols == 0);
+
+            const WorkspaceVerifyOutcome r2 =
+                TelosVerifier::verify_workspace({app, clean_core}, opts, &cache);
+            CHECK(r2.ok);
+            CHECK(r2.verified.has_value());
+            CHECK(r2.proof_cache_hits == 2);
+            CHECK(r2.proof_cache_misses == 0);
+            if (r2.verified.has_value()) {
+                CHECK(r2.verified->proof_cache_hits() == 2);
+                CHECK(r2.verified->proof_cache_misses() == 0);
+            }
+
+            // Flipping strict_overflow_checks forces fresh cache misses!
+            TelosVerifyOptions opts_no_ovf = opts;
+            opts_no_ovf.strict_overflow_checks = false;
+            const WorkspaceVerifyOutcome r3 =
+                TelosVerifier::verify_workspace({app, clean_core}, opts_no_ovf, &cache);
+            CHECK(r3.ok);
+            CHECK(r3.proof_cache_misses == 2);
+            CHECK(r3.proof_cache_hits == 0);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1785,6 +2339,7 @@ int main() {
     test_paths_truncated_reporting();
     test_v4_patch_globals_and_schema();
     test_patch_global_decl_blast_radius();
+    test_workspace_cross_module_taint_typestate_concurrency_and_cache();
 
     std::cout << "test_telos_verify: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

@@ -1,5 +1,6 @@
 #include "telos/vc_prover.hpp"
 
+#include "telos/codec.hpp"
 #include "z3_common.hpp"
 
 #include <nlohmann/json.hpp>
@@ -11,8 +12,10 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
@@ -651,7 +654,8 @@ public:
                      const std::unordered_map<std::string, CalleeContract>& callees,
                      const std::unordered_set<std::string>& cyclic_symbol_ids,
                      const VcProofOptions& opts,
-                     VcProofSummary& summary)
+                     VcProofSummary& summary,
+                     const ImportedSymbolTable* imports = nullptr)
         : mod_(mod),
           fn_(fn),
           fn_idx_(fn_idx),
@@ -660,6 +664,7 @@ public:
           cyclic_symbol_ids_(cyclic_symbol_ids),
           opts_(opts),
           summary_(summary),
+          imports_(imports),
           ctx_(),
           solver_(ctx_),
           check_fn_overflow_(opts.check_overflow &&
@@ -671,13 +676,51 @@ public:
         p.set("timeout", opts_.timeout_ms);
         solver_.set(p);
 
-        structs_.reserve(mod_.structs.size());
+        structs_.reserve(mod_.structs.size() * 2 +
+                         (imports_ != nullptr ? imports_->canonical_structs.size() * 2 : 0));
         for (const auto& s : mod_.structs) {
             structs_.emplace(s.name, &s);
+            if (!mod_.module_name.empty()) {
+                structs_.emplace(mod_.module_name + "::" + s.name, &s);
+            }
         }
-        enums_.reserve(mod_.enums.size());
+        enums_.reserve(mod_.enums.size() * 2 +
+                       (imports_ != nullptr ? imports_->canonical_enums.size() * 2 : 0));
         for (const auto& e : mod_.enums) {
             enums_.emplace(e.name, &e);
+            if (!mod_.module_name.empty()) {
+                enums_.emplace(mod_.module_name + "::" + e.name, &e);
+            }
+        }
+        if (imports_ != nullptr) {
+            for (const auto& [ckey, sd] : imports_->canonical_structs) {
+                structs_.emplace(ckey, &sd);
+            }
+            for (const auto& [ckey, ed] : imports_->canonical_enums) {
+                enums_.emplace(ckey, &ed);
+            }
+            for (const auto& [alias, view] : imports_->modules_by_alias) {
+                for (const auto& s : view.structs) {
+                    const std::string ckey = view.module_name + "::" + s.name;
+                    const StructDecl* ptr = &s;
+                    if (const auto it = imports_->canonical_structs.find(ckey);
+                        it != imports_->canonical_structs.end()) {
+                        ptr = &it->second;
+                    }
+                    structs_.insert_or_assign(alias + "::" + s.name, ptr);
+                    structs_.try_emplace(ckey, ptr);
+                }
+                for (const auto& e : view.enums) {
+                    const std::string ckey = view.module_name + "::" + e.name;
+                    const EnumDecl* ptr = &e;
+                    if (const auto it = imports_->canonical_enums.find(ckey);
+                        it != imports_->canonical_enums.end()) {
+                        ptr = &it->second;
+                    }
+                    enums_.insert_or_assign(alias + "::" + e.name, ptr);
+                    enums_.try_emplace(ckey, ptr);
+                }
+            }
         }
     }
 
@@ -686,8 +729,8 @@ public:
     void verify() {
         const size_t failed_before = summary_.checks_failed;
 
-        // 1. Initialize symbolic entry environment: Scope 0 = module globals (fresh symbolic
-        //    values accounting for concurrent thread modifications), Scope 1 = function params
+        // 1. Initialize symbolic entry environment: Scope 0 = module & imported globals (fresh
+        //    symbolic values accounting for concurrent thread modifications), Scope 1 = params
         z3::expr req_pc = ctx_.bool_val(true);
         z3::expr req_extra = ctx_.bool_val(true);
         entry_env_.push_scope();
@@ -695,6 +738,22 @@ public:
             entry_env_.scopes.back().emplace(
                 g.name,
                 make_fresh_sym("global_" + sanitize_ident(g.name), g.type, &req_pc));
+        }
+        if (imports_ != nullptr) {
+            for (const auto& [alias, view] : imports_->modules_by_alias) {
+                for (const auto& g : view.globals) {
+                    const SymVal gsv = make_fresh_sym(
+                        "imp_global_" + sanitize_ident(alias) + "_" + sanitize_ident(g.name),
+                        g.type,
+                        &req_pc);
+                    if (!g.name.empty()) {
+                        entry_env_.scopes.back().emplace(alias + "::" + g.name, gsv);
+                    }
+                    if (!g.id.empty() && g.id != g.name) {
+                        entry_env_.scopes.back().emplace(alias + "::" + g.id, gsv);
+                    }
+                }
+            }
         }
         entry_env_.push_scope();
         for (const auto& param : fn_.params) {
@@ -937,13 +996,118 @@ private:
             code));
     }
     const StructDecl* find_struct(const std::string& name) const {
+        if (!active_type_namespace_.empty() && name.find("::") == std::string::npos) {
+            if (auto it = structs_.find(active_type_namespace_ + "::" + name);
+                it != structs_.end()) {
+                return it->second;
+            }
+        }
         auto it = structs_.find(name);
         return it != structs_.end() ? it->second : nullptr;
     }
 
     const EnumDecl* find_enum(const std::string& name) const {
+        if (!active_type_namespace_.empty() && name.find("::") == std::string::npos) {
+            if (auto it = enums_.find(active_type_namespace_ + "::" + name);
+                it != enums_.end()) {
+                return it->second;
+            }
+        }
         auto it = enums_.find(name);
         return it != enums_.end() ? it->second : nullptr;
+    }
+
+    const CalleeContract* lookup_callee(const std::string& callee_id) const {
+        if (!active_import_alias_.empty() && callee_id.find("::") == std::string::npos) {
+            if (auto it = callees_.find(active_import_alias_ + "::" + callee_id);
+                it != callees_.end()) {
+                return &it->second;
+            }
+        }
+        if (auto it = callees_.find(callee_id); it != callees_.end()) {
+            return &it->second;
+        }
+        return nullptr;
+    }
+
+    struct TypeNamespaceGuard {
+        std::string& ns_ref;
+        std::string& alias_ref;
+        std::string saved_ns;
+        std::string saved_alias;
+        TypeNamespaceGuard(std::string& ns,
+                           std::string& al,
+                           std::string next_ns,
+                           std::string next_al)
+            : ns_ref(ns),
+              alias_ref(al),
+              saved_ns(std::move(ns)),
+              saved_alias(std::move(al)) {
+            ns_ref = std::move(next_ns);
+            alias_ref = std::move(next_al);
+        }
+        ~TypeNamespaceGuard() {
+            ns_ref = std::move(saved_ns);
+            alias_ref = std::move(saved_alias);
+        }
+    };
+
+    void populate_callee_globals(const CalleeContract& callee,
+                                 const std::string& prefix,
+                                 SymEnv& callee_env,
+                                 z3::expr& pc,
+                                 z3::expr& extra_pc) {
+        if (callee.owner_view != nullptr) {
+            for (const auto& g : callee.owner_view->globals) {
+                z3::expr g_assump = ctx_.bool_val(true);
+                const SymVal gsv = make_fresh_sym(
+                    prefix + sanitize_ident(callee.owner_module) + "_" + sanitize_ident(g.name),
+                    g.type,
+                    &g_assump);
+                if (!g_assump.is_true()) {
+                    pc = pc && g_assump;
+                    extra_pc = extra_pc && g_assump;
+                }
+                if (!g.name.empty()) {
+                    callee_env.scopes.back().emplace(g.name, gsv);
+                }
+                if (!g.id.empty() && g.id != g.name) {
+                    callee_env.scopes.back().emplace(g.id, gsv);
+                }
+            }
+            return;
+        }
+        for (const auto& g : mod_.globals) {
+            z3::expr g_assump = ctx_.bool_val(true);
+            callee_env.scopes.back().emplace(
+                g.name,
+                make_fresh_sym(prefix + sanitize_ident(g.name), g.type, &g_assump));
+            if (!g_assump.is_true()) {
+                pc = pc && g_assump;
+                extra_pc = extra_pc && g_assump;
+            }
+        }
+        if (imports_ != nullptr) {
+            for (const auto& [alias, view] : imports_->modules_by_alias) {
+                for (const auto& g : view.globals) {
+                    z3::expr g_assump = ctx_.bool_val(true);
+                    const SymVal gsv = make_fresh_sym(
+                        prefix + sanitize_ident(alias) + "_" + sanitize_ident(g.name),
+                        g.type,
+                        &g_assump);
+                    if (!g_assump.is_true()) {
+                        pc = pc && g_assump;
+                        extra_pc = extra_pc && g_assump;
+                    }
+                    if (!g.name.empty()) {
+                        callee_env.scopes.back().emplace(alias + "::" + g.name, gsv);
+                    }
+                    if (!g.id.empty() && g.id != g.name) {
+                        callee_env.scopes.back().emplace(alias + "::" + g.id, gsv);
+                    }
+                }
+            }
+        }
     }
 
     std::optional<z3::sort> scalar_z3_sort(const TelosType& type, uint32_t depth = 0) {
@@ -1768,12 +1932,12 @@ private:
                         }
                     };
 
-                    const auto it = callees_.find(node.callee_id);
-                    if (it == callees_.end()) {
+                    const CalleeContract* callee_ptr = lookup_callee(node.callee_id);
+                    if (callee_ptr == nullptr) {
                         havoc_call_mut_args();
                         return SymVal{TelosType{TypeKind::Void}, std::nullopt};
                     }
-                    const CalleeContract& callee = it->second;
+                    const CalleeContract& callee = *callee_ptr;
 
                     // Guard against infinite recursion when expanding callee contracts
                     const bool is_known_cyclic = cyclic_symbol_ids_.contains(callee.id);
@@ -1811,17 +1975,8 @@ private:
                     ActiveContractGuard guard{active_contract_callees_, callee.id};
 
                     SymEnv callee_env;
-                    callee_env.push_scope();  // Scope 0: module globals (fresh symbolic state)
-                    for (const auto& g : mod_.globals) {
-                        z3::expr g_assump = ctx_.bool_val(true);
-                        callee_env.scopes.back().emplace(
-                            g.name,
-                            make_fresh_sym("callee_global_" + sanitize_ident(g.name), g.type, &g_assump));
-                        if (!g_assump.is_true()) {
-                            pc = pc && g_assump;
-                            extra_pc = extra_pc && g_assump;
-                        }
-                    }
+                    callee_env.push_scope();  // Scope 0: callee module globals (fresh symbolic state)
+                    populate_callee_globals(callee, "callee_global_", callee_env, pc, extra_pc);
                     callee_env.push_scope();  // Scope 1: callee parameters
                     const size_t n_params = std::min(callee.params->size(), arg_vals.size());
                     for (size_t k = 0; k < n_params; ++k) {
@@ -1829,6 +1984,11 @@ private:
                     }
 
                     if (check_safety) {
+                        TypeNamespaceGuard ns_guard(
+                            active_type_namespace_,
+                            active_import_alias_,
+                            callee.owner_module,
+                            callee.import_alias);
                         for (size_t k = 0; k < callee.requires_exprs->size(); ++k) {
                             z3::expr req_eval_pc = pc;
                             z3::expr req_eval_extra = ctx_.bool_val(true);
@@ -1908,24 +2068,31 @@ private:
                         callee_env.scopes.back().emplace("result", ret_sym);
                     }
 
-                    for (size_t k = 0; k < callee.ensures_exprs->size(); ++k) {
-                        z3::expr ens_eval_pc = pc;
-                        z3::expr ens_eval_extra = ctx_.bool_val(true);
-                        const SymVal ens_v = eval_expr(
-                            (*callee.ensures_exprs)[k],
-                            callee_env,
-                            ens_eval_pc,
-                            ens_eval_extra,
-                            path + ".callee_ensures[" + std::to_string(k) + "]",
-                            /*check_safety=*/false,
-                            /*havoc_mut_borrows=*/false);
-                        if (!ens_eval_extra.is_true()) {
-                            pc = pc && ens_eval_extra;
-                            extra_pc = extra_pc && ens_eval_extra;
-                        }
-                        if (ens_v.expr.has_value()) {
-                            pc = pc && *ens_v.expr;
-                            extra_pc = extra_pc && *ens_v.expr;
+                    {
+                        TypeNamespaceGuard ns_guard(
+                            active_type_namespace_,
+                            active_import_alias_,
+                            callee.owner_module,
+                            callee.import_alias);
+                        for (size_t k = 0; k < callee.ensures_exprs->size(); ++k) {
+                            z3::expr ens_eval_pc = pc;
+                            z3::expr ens_eval_extra = ctx_.bool_val(true);
+                            const SymVal ens_v = eval_expr(
+                                (*callee.ensures_exprs)[k],
+                                callee_env,
+                                ens_eval_pc,
+                                ens_eval_extra,
+                                path + ".callee_ensures[" + std::to_string(k) + "]",
+                                /*check_safety=*/false,
+                                /*havoc_mut_borrows=*/false);
+                            if (!ens_eval_extra.is_true()) {
+                                pc = pc && ens_eval_extra;
+                                extra_pc = extra_pc && ens_eval_extra;
+                            }
+                            if (ens_v.expr.has_value()) {
+                                pc = pc && *ens_v.expr;
+                                extra_pc = extra_pc && *ens_v.expr;
+                            }
                         }
                     }
 
@@ -2509,11 +2676,11 @@ private:
                             path + ".args[" + std::to_string(i) + "]",
                             check_safety, havoc_mut_borrows));
                     }
-                    const auto it = callees_.find(node.callee_id);
-                    if (it == callees_.end()) {
+                    const CalleeContract* callee_ptr = lookup_callee(node.callee_id);
+                    if (callee_ptr == nullptr) {
                         return SymVal{};
                     }
-                    const CalleeContract& callee = it->second;
+                    const CalleeContract& callee = *callee_ptr;
                     if (check_safety && !cyclic_symbol_ids_.contains(callee.id) &&
                         !active_contract_callees_.contains(callee.id) &&
                         !callee.requires_exprs->empty()) {
@@ -2526,23 +2693,18 @@ private:
                         ActiveGuard guard{active_contract_callees_, callee.id};
 
                         SymEnv callee_env;
-                        callee_env.push_scope();  // Scope 0: module globals
-                        for (const auto& g : mod_.globals) {
-                            z3::expr g_assump = ctx_.bool_val(true);
-                            callee_env.scopes.back().emplace(
-                                g.name,
-                                make_fresh_sym("spawn_global_" + sanitize_ident(g.name), g.type,
-                                               &g_assump));
-                            if (!g_assump.is_true()) {
-                                pc = pc && g_assump;
-                                extra_pc = extra_pc && g_assump;
-                            }
-                        }
+                        callee_env.push_scope();  // Scope 0: callee module globals
+                        populate_callee_globals(callee, "spawn_global_", callee_env, pc, extra_pc);
                         callee_env.push_scope();  // Scope 1: callee parameters
                         const size_t n_params = std::min(callee.params->size(), arg_vals.size());
                         for (size_t k = 0; k < n_params; ++k) {
                             callee_env.scopes.back().emplace((*callee.params)[k].name, arg_vals[k]);
                         }
+                        TypeNamespaceGuard ns_guard(
+                            active_type_namespace_,
+                            active_import_alias_,
+                            callee.owner_module,
+                            callee.import_alias);
                         for (size_t k = 0; k < callee.requires_exprs->size(); ++k) {
                             z3::expr req_eval_pc = pc;
                             z3::expr req_eval_extra = ctx_.bool_val(true);
@@ -3512,9 +3674,12 @@ private:
     const std::unordered_set<std::string>& cyclic_symbol_ids_;
     const VcProofOptions& opts_;
     VcProofSummary& summary_;
+    const ImportedSymbolTable* imports_ = nullptr;
 
     std::unordered_map<std::string, const StructDecl*> structs_;
     std::unordered_map<std::string, const EnumDecl*> enums_;
+    std::string active_type_namespace_;
+    std::string active_import_alias_;
 
     z3::context ctx_;
     z3::solver solver_;
@@ -3528,15 +3693,175 @@ private:
     std::unordered_map<std::string, uint64_t> str_handles_;
 };
 
+std::string serialize_module_canonical_bytes(const TelosModule& mod) {
+    const auto encoded = encode_lite3(mod);
+    if (encoded.ok) {
+        return std::string(reinterpret_cast<const char*>(encoded.value.data()), encoded.value.size());
+    }
+    return encode_json(mod);
+}
+
+void append_len_prefixed(std::string& dst, std::string_view part) {
+    dst.append(std::to_string(part.size()));
+    dst.push_back(':');
+    dst.append(part);
+    dst.push_back(';');
+}
+
 }  // namespace
 
-VcProofSummary TelosVcProver::verify_module(const TelosModule& mod, const VcProofOptions& opts) {
+std::string compute_fn_proof_key(const TelosModule& mod,
+                                 const FuncDecl& fn,
+                                 const VcProofOptions& opts,
+                                 const ImportedSymbolTable* imports) {
+    // Build a deterministic, canonical projection capturing everything that can influence
+    // fn's modular Z3 proof: fn itself (with body), all local structs/enums/globals/externs,
+    // all OTHER local functions' signatures + contracts (without their bodies, so body-only edits
+    // to sibling local functions preserve modular cache hits while contract changes invalidate!),
+    // and sorted imports.
+    TelosModule proj;
+    proj.ir_version = std::max<uint32_t>(mod.ir_version, 5u);
+    proj.module_name = mod.module_name;
+
+    proj.structs = mod.structs;
+    std::sort(proj.structs.begin(), proj.structs.end(),
+              [](const StructDecl& a, const StructDecl& b) { return a.name < b.name; });
+
+    proj.enums = mod.enums;
+    std::sort(proj.enums.begin(), proj.enums.end(),
+              [](const EnumDecl& a, const EnumDecl& b) { return a.name < b.name; });
+
+    proj.globals = mod.globals;
+    std::sort(proj.globals.begin(), proj.globals.end(),
+              [](const GlobalDecl& a, const GlobalDecl& b) { return a.id < b.id; });
+
+    proj.externs = mod.externs;
+    std::sort(proj.externs.begin(), proj.externs.end(),
+              [](const ExternFuncDecl& a, const ExternFuncDecl& b) { return a.id < b.id; });
+
+    proj.imports = mod.imports;
+    for (auto& imp : proj.imports) {
+        std::sort(imp.symbols.begin(), imp.symbols.end());
+    }
+    std::sort(proj.imports.begin(), proj.imports.end(),
+              [](const ImportDecl& a, const ImportDecl& b) {
+                  if (a.effective_alias() != b.effective_alias()) {
+                      return a.effective_alias() < b.effective_alias();
+                  }
+                  if (a.module_name != b.module_name) {
+                      return a.module_name < b.module_name;
+                  }
+                  return a.symbols < b.symbols;
+              });
+
+    // Include target fn with full body, and all other local functions as contract-only stubs
+    // (preserving modular isolation while remaining 100% fail-closed on local callee contracts).
+    proj.functions.reserve(mod.functions.size() + 1);
+    bool included_target = false;
+    for (const auto& other : mod.functions) {
+        if (other.id == fn.id) {
+            proj.functions.push_back(fn);
+            included_target = true;
+        } else {
+            FuncDecl stub;
+            stub.id = other.id;
+            stub.name = other.name;
+            stub.export_c = other.export_c;
+            stub.params = other.params;
+            stub.ret_type = other.ret_type;
+            stub.effects = other.effects;
+            stub.requires_exprs = other.requires_exprs;
+            stub.ensures_exprs = other.ensures_exprs;
+            stub.taint_role = other.taint_role;
+            stub.typestate_op = other.typestate_op;
+            stub.visibility = other.visibility;
+            stub.visibility_explicit = other.visibility_explicit;
+            proj.functions.push_back(std::move(stub));
+        }
+    }
+    if (!included_target) {
+        proj.functions.push_back(fn);
+    }
+    std::sort(proj.functions.begin(), proj.functions.end(),
+              [](const FuncDecl& a, const FuncDecl& b) { return a.id < b.id; });
+
+    std::string payload;
+    payload.reserve(4096);
+    append_len_prefixed(payload, "telos.proof.v1");
+    append_len_prefixed(payload, kTelosVersion);
+    append_len_prefixed(payload, std::to_string(mod.ir_version));
+    append_len_prefixed(payload, fn.id);
+
+    // Serialize VcProofOptions (fail-closed on any option change)
+    std::string opts_str;
+    opts_str += opts.check_overflow ? "ovf=1;" : "ovf=0;";
+    opts_str += opts.check_all_functions_overflow ? "all_ovf=1;" : "all_ovf=0;";
+    opts_str += opts.strict_tautological_ensures ? "taut=1;" : "taut=0;";
+    opts_str += "timeout=" + std::to_string(opts.timeout_ms) + ";";
+    append_len_prefixed(payload, opts_str);
+
+    // Canonical Lite3 bytes of the target function + local context projection
+    append_len_prefixed(payload, serialize_module_canonical_bytes(proj));
+
+    // Imported module interfaces + transitive canonical type definitions (sorted, fail-closed)
+    if (imports != nullptr) {
+        append_len_prefixed(payload, "has_imports");
+        std::vector<std::tuple<std::string, std::string, std::string>> imp_pairs;
+        imp_pairs.reserve(imports->modules_by_alias.size());
+        for (const auto& [alias, view] : imports->modules_by_alias) {
+            imp_pairs.emplace_back(alias, view.module_name, view.interface_sha256);
+        }
+        std::sort(imp_pairs.begin(), imp_pairs.end());
+        for (const auto& [alias, mod_name, iface_sha] : imp_pairs) {
+            append_len_prefixed(payload, alias);
+            append_len_prefixed(payload, mod_name);
+            append_len_prefixed(payload, iface_sha);
+        }
+
+        // Also hash transitive canonical structs/enums so indirect upstream type field changes
+        // invalidate downstream proofs fail-closed.
+        if (!imports->canonical_structs.empty() || !imports->canonical_enums.empty()) {
+            TelosModule canon_types_mod;
+            canon_types_mod.ir_version = 5;
+            canon_types_mod.module_name = "__canonical_types";
+            for (const auto& [ckey, sd] : imports->canonical_structs) {
+                StructDecl tagged = sd;
+                tagged.name = ckey;
+                canon_types_mod.structs.push_back(std::move(tagged));
+            }
+            std::sort(canon_types_mod.structs.begin(), canon_types_mod.structs.end(),
+                      [](const StructDecl& a, const StructDecl& b) { return a.name < b.name; });
+            for (const auto& [ckey, ed] : imports->canonical_enums) {
+                EnumDecl tagged = ed;
+                tagged.name = ckey;
+                canon_types_mod.enums.push_back(std::move(tagged));
+            }
+            std::sort(canon_types_mod.enums.begin(), canon_types_mod.enums.end(),
+                      [](const EnumDecl& a, const EnumDecl& b) { return a.name < b.name; });
+            append_len_prefixed(payload, serialize_module_canonical_bytes(canon_types_mod));
+        }
+    } else {
+        append_len_prefixed(payload, "no_imports");
+    }
+
+    return dendron::synth::sha256_hex(std::string_view(payload));
+}
+
+VcProofSummary TelosVcProver::verify_module(const TelosModule& mod,
+                                            const VcProofOptions& opts,
+                                            const ImportedSymbolTable* imports,
+                                            IVcProofCache* cache,
+                                            size_t* cache_hits_out,
+                                            size_t* cache_misses_out) {
     VcProofSummary summary;
+    size_t hits = 0;
+    size_t misses = 0;
 
-    // 1. Build callee contract lookup table (functions + externs)
-    const auto callees = build_callee_table(mod);
+    // 1. Build callee contract lookup table (local functions + externs + imported public functions)
+    const auto callees = build_callee_table(mod, imports);
 
-    // 2. Recursion guard via unified call-graph SCC analysis (functions + extern contracts)
+    // 2. Recursion guard via unified call-graph SCC analysis (local functions + extern contracts;
+    //    cross-module imports are already guaranteed acyclic by resolve_topological_order)
     const RecursionCheckResult rec = detect_recursion(mod);
     for (const auto& site : rec.cyclic_sites) {
         ++summary.checks_failed;
@@ -3558,19 +3883,74 @@ VcProofSummary TelosVcProver::verify_module(const TelosModule& mod, const VcProo
             site.symbol_id));
     }
 
-    // 3. Verify each non-cyclic function modularly
+    // 3. Verify each non-cyclic function modularly (consulting optional IVcProofCache)
     bool all_fns_overflow_proved = opts.check_overflow && rec.cyclic_fn_indices.empty();
     for (size_t i = 0; i < mod.functions.size(); ++i) {
         if (rec.cyclic_fn_indices.contains(i)) {
             all_fns_overflow_proved = false;
             continue;
         }
+
+        const FuncDecl& fn = mod.functions[i];
+        std::string proof_key;
+        if (cache != nullptr) {
+            proof_key = compute_fn_proof_key(mod, fn, opts, imports);
+            if (const auto cached = cache->lookup(proof_key);
+                cached.has_value() && cached->proved) {
+                ++hits;
+                summary.checks_passed += cached->vc_checks_passed;
+                summary.loops_proved += cached->loops_proved;
+                summary.slice_bounds_proved += cached->slice_bounds_proved;
+                ++summary.functions_proved;
+                if (cached->loop_proved) {
+                    summary.loops_proved_fn_ids.push_back(fn.id);
+                }
+                if (cached->overflow_proved) {
+                    summary.overflow_proved_fn_ids.push_back(fn.id);
+                } else {
+                    all_fns_overflow_proved = false;
+                }
+                summary.proof_checks.push_back(ProofCheckResult{
+                    "$.functions[" + std::to_string(i) + "]:CachedProof",
+                    ProofCheckStatus::Proven,
+                    0,
+                    "Replayed cached modular VC proof for '" + fn.name + "'",
+                    "",
+                });
+                continue;
+            }
+            ++misses;
+        }
+
+        const size_t passed_before = summary.checks_passed;
+        const size_t failed_before = summary.checks_failed;
+        const size_t loops_before = summary.loops_proved;
+        const size_t slice_before = summary.slice_bounds_proved;
+
         FunctionVcProver prover(
-            mod, mod.functions[i], i, callees, rec.cyclic_symbol_ids, opts, summary);
+            mod, fn, i, callees, rec.cyclic_symbol_ids, opts, summary, imports);
         prover.verify();
         if (!prover.overflow_proved()) {
             all_fns_overflow_proved = false;
         }
+
+        if (cache != nullptr && summary.checks_failed == failed_before) {
+            FnProofCacheEntry entry;
+            entry.proved = true;
+            entry.vc_checks_passed = summary.checks_passed - passed_before;
+            entry.loops_proved = summary.loops_proved - loops_before;
+            entry.slice_bounds_proved = summary.slice_bounds_proved - slice_before;
+            entry.overflow_proved = prover.overflow_proved();
+            entry.loop_proved = true;
+            cache->store(proof_key, entry);
+        }
+    }
+
+    if (cache_hits_out != nullptr) {
+        *cache_hits_out = hits;
+    }
+    if (cache_misses_out != nullptr) {
+        *cache_misses_out = misses;
     }
 
     summary.overflow_proved =

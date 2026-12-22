@@ -2,6 +2,8 @@
 
 #include "telos/graph_lower.hpp"
 #include "telos/ir.hpp"
+#include "telos/module_index.hpp"
+#include "telos/vc_prover.hpp"
 
 #include "dendron/synth.hpp"
 #include "insight/graph/graph.hpp"
@@ -9,6 +11,7 @@
 #include <cstddef>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -120,9 +123,101 @@ struct PatchOutcome {
     std::vector<dendron::synth::RepairDiagnostic> diagnostics;
 };
 
+// Type-enforced whole-workspace verification barrier: ONLY TelosVerifier can construct VerifiedWorkspace!
+class VerifiedWorkspace {
+public:
+    [[nodiscard]] const std::vector<VerifiedTelosModule>& ordered_modules() const noexcept {
+        return ordered_modules_;
+    }
+    [[nodiscard]] const std::unordered_map<std::string, ImportedSymbolTable>& import_tables()
+        const noexcept {
+        return import_tables_;
+    }
+    [[nodiscard]] const insight::InsightGraph& graph() const noexcept { return graph_; }
+    [[nodiscard]] const std::unordered_map<insight::NodeId, std::string>& node_id_to_json_path()
+        const noexcept {
+        return node_id_to_json_path_;
+    }
+    [[nodiscard]] const std::unordered_map<insight::NodeId, WorkspaceSymbolInfo>&
+    node_id_to_symbol_info() const noexcept {
+        return node_id_to_symbol_info_;
+    }
+    [[nodiscard]] const std::unordered_map<std::string, insight::NodeId>& symbol_id_to_node_id()
+        const noexcept {
+        return symbol_id_to_node_id_;
+    }
+    [[nodiscard]] const TelosVerificationReport& report() const noexcept { return report_; }
+    [[nodiscard]] size_t proof_cache_hits() const noexcept { return proof_cache_hits_; }
+    [[nodiscard]] size_t proof_cache_misses() const noexcept { return proof_cache_misses_; }
+
+    [[nodiscard]] const VerifiedTelosModule* find_module(
+        std::string_view module_name) const noexcept {
+        for (const auto& vm : ordered_modules_) {
+            if (vm.module().module_name == module_name) {
+                return &vm;
+            }
+        }
+        return nullptr;
+    }
+
+private:
+    friend class TelosVerifier;
+    VerifiedWorkspace(
+        std::vector<VerifiedTelosModule> ordered_modules,
+        std::unordered_map<std::string, ImportedSymbolTable> import_tables,
+        insight::InsightGraph graph,
+        std::unordered_map<insight::NodeId, std::string> node_id_to_json_path,
+        std::unordered_map<insight::NodeId, WorkspaceSymbolInfo> node_id_to_symbol_info,
+        std::unordered_map<std::string, insight::NodeId> symbol_id_to_node_id,
+        TelosVerificationReport report,
+        size_t proof_cache_hits,
+        size_t proof_cache_misses)
+        : ordered_modules_(std::move(ordered_modules)),
+          import_tables_(std::move(import_tables)),
+          graph_(std::move(graph)),
+          node_id_to_json_path_(std::move(node_id_to_json_path)),
+          node_id_to_symbol_info_(std::move(node_id_to_symbol_info)),
+          symbol_id_to_node_id_(std::move(symbol_id_to_node_id)),
+          report_(std::move(report)),
+          proof_cache_hits_(proof_cache_hits),
+          proof_cache_misses_(proof_cache_misses) {}
+
+    std::vector<VerifiedTelosModule> ordered_modules_;
+    std::unordered_map<std::string, ImportedSymbolTable> import_tables_;
+    insight::InsightGraph graph_;
+    std::unordered_map<insight::NodeId, std::string> node_id_to_json_path_;
+    std::unordered_map<insight::NodeId, WorkspaceSymbolInfo> node_id_to_symbol_info_;
+    std::unordered_map<std::string, insight::NodeId> symbol_id_to_node_id_;
+    TelosVerificationReport report_;
+    size_t proof_cache_hits_ = 0;
+    size_t proof_cache_misses_ = 0;
+};
+
+struct WorkspaceVerifyOutcome {
+    bool ok = false;
+    std::optional<VerifiedWorkspace> verified;
+    TelosVerificationReport report;
+    std::unordered_map<std::string, TelosVerificationReport> module_reports;
+    std::vector<std::string> ordered_module_names;
+    size_t proof_cache_hits = 0;
+    size_t proof_cache_misses = 0;
+    std::vector<dendron::synth::RepairDiagnostic> diagnostics;
+};
+
 class TelosVerifier {
 public:
     [[nodiscard]] static TelosVerifyOutcome verify(const TelosModule& mod, TelosVerifyOptions opts = {});
+    [[nodiscard]] static TelosVerifyOutcome verify_with_imports(
+        const TelosModule& mod,
+        const ImportedSymbolTable* imports,
+        TelosVerifyOptions opts = {},
+        IVcProofCache* proof_cache = nullptr,
+        size_t* cache_hits_out = nullptr,
+        size_t* cache_misses_out = nullptr);
+    [[nodiscard]] static WorkspaceVerifyOutcome verify_workspace(
+        const std::vector<TelosModule>& modules,
+        TelosVerifyOptions opts = {},
+        IVcProofCache* proof_cache = nullptr);
     [[nodiscard]] static PatchOutcome apply_and_verify_patch(
         const TelosModule& base,
         const TelosPatch& patch,

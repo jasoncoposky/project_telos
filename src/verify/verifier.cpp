@@ -275,8 +275,10 @@ void compute_slice_impact(const insight::InsightGraph& graph,
             if (n->category == insight::NodeCategory::Symbol &&
                 n->subkind == static_cast<uint32_t>(insight::SymbolKind::Function)) {
                 collect_fn_symbol(n);
-            } else if (n->category == insight::NodeCategory::Data &&
-                       n->subkind == static_cast<uint32_t>(insight::DataKind::Variable)) {
+            } else if ((n->category == insight::NodeCategory::Data &&
+                        n->subkind == static_cast<uint32_t>(insight::DataKind::Variable)) ||
+                       (n->category == insight::NodeCategory::Symbol &&
+                        n->subkind == static_cast<uint32_t>(insight::SymbolKind::GlobalVar))) {
                 const std::string gid = n->get_attribute("telos.global_id");
                 if (!gid.empty()) {
                     affected_symbol_ids.insert(gid);
@@ -294,13 +296,713 @@ void compute_slice_impact(const insight::InsightGraph& graph,
     collect_symbols(bwd_union);
 }
 
+void prefix_module_diags(const std::string& mod_name,
+                         std::vector<RepairDiagnostic>& dst,
+                         std::vector<RepairDiagnostic> src) {
+    for (auto& d : src) {
+        if (!d.json_path.empty() && d.json_path.find(':') == std::string::npos) {
+            d.json_path = mod_name + ":" + d.json_path;
+        }
+        dst.push_back(std::move(d));
+    }
+}
+
+bool matches_default_exact(std::string_view name, const std::vector<std::string>& defaults) {
+    return std::find(defaults.begin(), defaults.end(), name) != defaults.end();
+}
+
+std::optional<insight::NodeId> parse_node_id_attr(std::string_view s) {
+    if (s.empty()) {
+        return std::nullopt;
+    }
+    insight::NodeId val = 0;
+    const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), val);
+    if (ec == std::errc{} && ptr == s.data() + s.size()) {
+        return val;
+    }
+    return std::nullopt;
+}
+
+void populate_taint_config_for_module(const TelosModule& mod,
+                                      const ImportedSymbolTable* imports,
+                                      bool qualify_fn_names,
+                                      const insight::TaintAnalysisConfig& default_taint,
+                                      insight::TaintAnalysisConfig& taint_cfg) {
+    auto register_taint_role = [&](const std::string& name, TaintRole role) {
+        if (name.empty()) {
+            return;
+        }
+        if (role == TaintRole::Source) {
+            taint_cfg.source_patterns.push_back(name);
+        } else if (role == TaintRole::Sink) {
+            taint_cfg.sink_patterns.push_back(name);
+        } else if (role == TaintRole::Sanitizer) {
+            taint_cfg.sanitizer_patterns.push_back(name);
+        }
+    };
+    for (const auto& ext : mod.externs) {
+        if (ext.taint_role != TaintRole::None) {
+            register_taint_role(ext.c_name, ext.taint_role);
+        } else if (ext.typestate_op == TypestateOp::None) {
+            if (matches_default_exact(ext.c_name, default_taint.source_patterns)) {
+                taint_cfg.source_patterns.push_back(ext.c_name);
+            }
+            if (matches_default_exact(ext.c_name, default_taint.sink_patterns)) {
+                taint_cfg.sink_patterns.push_back(ext.c_name);
+            }
+            if (matches_default_exact(ext.c_name, default_taint.sanitizer_patterns)) {
+                taint_cfg.sanitizer_patterns.push_back(ext.c_name);
+            }
+        }
+    }
+    for (const auto& fn : mod.functions) {
+        if (fn.taint_role != TaintRole::None) {
+            const std::string label =
+                qualify_fn_names ? (mod.module_name + "::" + fn.name) : fn.name;
+            register_taint_role(label, fn.taint_role);
+        }
+    }
+    if (!qualify_fn_names && imports != nullptr) {
+        for (const auto& [_, view] : imports->modules_by_alias) {
+            for (const auto& ifn : view.functions) {
+                if (ifn.taint_role != TaintRole::None) {
+                    register_taint_role(view.module_name + "::" + ifn.name, ifn.taint_role);
+                }
+            }
+        }
+    }
+}
+
+void populate_typestate_config_for_module(const TelosModule& mod,
+                                          const ImportedSymbolTable* imports,
+                                          bool qualify_fn_names,
+                                          const insight::TypestateConfig& default_ts,
+                                          insight::TypestateConfig& ts_cfg) {
+    auto register_typestate_op = [&](const std::string& name, TypestateOp op) {
+        if (name.empty()) {
+            return;
+        }
+        if (op == TypestateOp::Open) {
+            ts_cfg.open_patterns.push_back(name);
+        } else if (op == TypestateOp::Use) {
+            ts_cfg.use_patterns.push_back(name);
+        } else if (op == TypestateOp::Close) {
+            ts_cfg.close_patterns.push_back(name);
+        }
+    };
+    for (const auto& ext : mod.externs) {
+        if (ext.typestate_op != TypestateOp::None) {
+            register_typestate_op(ext.c_name, ext.typestate_op);
+        } else if (ext.taint_role == TaintRole::None) {
+            if (matches_default_exact(ext.c_name, default_ts.open_patterns)) {
+                ts_cfg.open_patterns.push_back(ext.c_name);
+            }
+            if (matches_default_exact(ext.c_name, default_ts.use_patterns)) {
+                ts_cfg.use_patterns.push_back(ext.c_name);
+            }
+            if (matches_default_exact(ext.c_name, default_ts.close_patterns)) {
+                ts_cfg.close_patterns.push_back(ext.c_name);
+            }
+        }
+    }
+    for (const auto& fn : mod.functions) {
+        if (fn.typestate_op != TypestateOp::None) {
+            const std::string label =
+                qualify_fn_names ? (mod.module_name + "::" + fn.name) : fn.name;
+            register_typestate_op(label, fn.typestate_op);
+        }
+    }
+    if (!qualify_fn_names && imports != nullptr) {
+        for (const auto& [_, view] : imports->modules_by_alias) {
+            for (const auto& ifn : view.functions) {
+                if (ifn.typestate_op != TypestateOp::None) {
+                    register_typestate_op(view.module_name + "::" + ifn.name, ifn.typestate_op);
+                }
+            }
+        }
+    }
+}
+
+void run_ifds_uninit_pass(
+    const insight::InsightGraph& graph,
+    const insight::InterproceduralCFG& icfg,
+    const std::unordered_map<insight::NodeId, std::string>& node_id_to_json_path,
+    TelosVerificationReport& report,
+    std::vector<RepairDiagnostic>& diagnostics) {
+    insight::UninitializedVariableProblem uninit_problem(graph, icfg);
+    insight::IFDSSolver<insight::UninitFact> uninit_solver(uninit_problem, icfg);
+    uninit_solver.solve();
+
+    auto warnings = uninit_problem.collect_warnings(uninit_solver);
+    auto path_for = [&](insight::NodeId nid) -> std::string {
+        auto it = node_id_to_json_path.find(nid);
+        return it != node_id_to_json_path.end() ? it->second : std::string("$");
+    };
+
+    std::sort(warnings.begin(), warnings.end(), [&](const auto& a, const auto& b) {
+        const std::string pa = path_for(a.use_node);
+        const std::string pb = path_for(b.use_node);
+        if (pa != pb) return pa < pb;
+        if (a.variable_name != b.variable_name) return a.variable_name < b.variable_name;
+        return a.use_node < b.use_node;
+    });
+
+    report.uninit_warnings = warnings.size();
+    for (const auto& w : warnings) {
+        const std::string json_path = path_for(w.use_node);
+        diagnostics.push_back(make_diag(
+            SynthStage::Validate,
+            ErrorCode::DomainValidationFailed,
+            "UninitializedUse",
+            json_path,
+            "Use of possibly uninitialized variable '" + w.variable_name + "'",
+            "variable initialized on all paths before use",
+            w.variable_name));
+    }
+}
+
+void run_ifds_taint_pass(
+    const insight::InsightGraph& graph,
+    const insight::InterproceduralCFG& icfg,
+    const std::unordered_map<insight::NodeId, std::string>& node_id_to_json_path,
+    insight::TaintAnalysisConfig taint_cfg,
+    const TelosVerifyOptions& opts,
+    TelosVerificationReport& report,
+    std::vector<RepairDiagnostic>& diagnostics) {
+    auto path_for = [&](insight::NodeId nid) -> std::string {
+        auto it = node_id_to_json_path.find(nid);
+        return it != node_id_to_json_path.end() ? it->second : std::string("$");
+    };
+
+    insight::TaintAnalysisProblem taint_problem(graph, icfg, std::move(taint_cfg));
+    insight::IFDSSolver<insight::TaintFact> taint_solver(taint_problem, icfg);
+    taint_solver.solve();
+
+    auto vulns = taint_problem.collect_vulnerabilities(taint_solver);
+    std::sort(vulns.begin(), vulns.end(), [&](const auto& a, const auto& b) {
+        const std::string pa = path_for(a.sink_node);
+        const std::string pb = path_for(b.sink_node);
+        if (pa != pb) return pa < pb;
+        if (a.sink_name != b.sink_name) return a.sink_name < b.sink_name;
+        if (a.source_name != b.source_name) return a.source_name < b.source_name;
+        return a.sink_node < b.sink_node;
+    });
+
+    report.taint_violations = vulns.size();
+    if (opts.strict_taint) {
+        for (const auto& v : vulns) {
+            const std::string sink_path = path_for(v.sink_node);
+            const std::string src_label =
+                v.source_name.empty() ? std::string("taint_source") : v.source_name;
+            const std::string snk_label =
+                v.sink_name.empty() ? std::string("taint_sink") : v.sink_name;
+            diagnostics.push_back(make_diag(
+                SynthStage::Validate,
+                ErrorCode::DomainValidationFailed,
+                "TaintViolation",
+                sink_path,
+                "Unsanitized tainted data from '" + src_label + "' flows into sink '" +
+                    snk_label + "'",
+                "tainted value sanitized before reaching sink",
+                snk_label));
+        }
+    }
+}
+
+void run_ide_typestate_pass(
+    const insight::InsightGraph& graph,
+    const insight::InterproceduralCFG& icfg,
+    const std::unordered_map<insight::NodeId, std::string>& node_id_to_json_path,
+    insight::TypestateConfig ts_cfg,
+    const TelosVerifyOptions& opts,
+    TelosVerificationReport& report,
+    std::vector<RepairDiagnostic>& diagnostics) {
+    auto path_for = [&](insight::NodeId nid) -> std::string {
+        auto it = node_id_to_json_path.find(nid);
+        return it != node_id_to_json_path.end() ? it->second : std::string("$");
+    };
+
+    insight::TypestateProblem ts_problem(graph, icfg, std::move(ts_cfg));
+    insight::IDESolver<insight::TypestateFact, insight::ResourceState> ts_solver(ts_problem, icfg);
+    ts_solver.solve();
+
+    auto raw_violations = ts_problem.collect_violations(ts_solver);
+    std::unordered_set<std::string> seen_vkeys;
+    for (const auto& v : raw_violations) {
+        seen_vkeys.insert(std::to_string(v.site_node) + ":" +
+                          std::to_string(v.resource_node) + ":" + v.violation_type);
+    }
+    auto add_extra_violation = [&](insight::NodeId site_node,
+                                   insight::NodeId res_node,
+                                   const std::string& vtype) {
+        const std::string key =
+            std::to_string(site_node) + ":" + std::to_string(res_node) + ":" + vtype;
+        if (!seen_vkeys.insert(key).second) {
+            return;
+        }
+        insight::TypestateViolation v;
+        v.site_node = site_node;
+        v.resource_node = res_node;
+        v.violation_type = vtype;
+        v.resource_name = ts_problem.get_variable_name(res_node);
+        raw_violations.push_back(std::move(v));
+    };
+
+    // Supplement 1: Inspect call sites for Bottom join states, POINTS_TO aliases, and
+    // open-call overwrites of already-opened resources.
+    for (const auto& [nid, node] : graph.nodes()) {
+        if (node.category != insight::NodeCategory::Control) {
+            continue;
+        }
+        if (ts_problem.is_close_call(nid) || ts_problem.is_use_call(nid)) {
+            const std::string vtype =
+                ts_problem.is_close_call(nid) ? "DOUBLE_CLOSE" : "USE_AFTER_CLOSE";
+            const auto args = ts_problem.get_call_args(nid);
+            const auto ret_sites = icfg.get_return_sites(nid);
+            for (const auto& [_, arg_var] : args) {
+                std::vector<insight::NodeId> candidates = {arg_var};
+                for (const auto& pt_e :
+                     graph.get_outgoing_edges(arg_var, insight::EdgeKind::POINTS_TO)) {
+                    candidates.push_back(pt_e.target);
+                }
+                for (insight::NodeId res_id : candidates) {
+                    const insight::TypestateFact fact{res_id, false};
+                    const insight::ResourceState in_state = ts_solver.get_result_at(nid, fact);
+                    bool ret_is_error = false;
+                    for (insight::NodeId r : ret_sites) {
+                        if (ts_solver.get_result_at(r, fact) == insight::ResourceState::Error) {
+                            ret_is_error = true;
+                            break;
+                        }
+                    }
+                    if (in_state == insight::ResourceState::Closed ||
+                        in_state == insight::ResourceState::Error ||
+                        in_state == insight::ResourceState::Bottom ||
+                        ret_is_error) {
+                        add_extra_violation(nid, res_id, vtype);
+                    }
+                }
+            }
+        }
+        if (ts_problem.is_open_call(nid)) {
+            const insight::NodeId lhs = ts_problem.get_call_lhs(nid);
+            if (lhs != 0) {
+                const insight::ResourceState in_state =
+                    ts_solver.get_result_at(nid, insight::TypestateFact{lhs, false});
+                if (in_state == insight::ResourceState::Opened ||
+                    in_state == insight::ResourceState::Bottom) {
+                    add_extra_violation(nid, lhs, "RESOURCE_LEAK");
+                }
+            }
+        }
+    }
+
+    // Supplement 2: Inspect exit nodes where a non-param, non-returned resource reached
+    // ResourceState::Bottom (e.g. closed on only one branch of an if/match -> leak on other).
+    std::unordered_set<insight::NodeId> checked_exits;
+    std::unordered_map<insight::NodeId, insight::NodeId> exit_to_fn_entry;
+    for (const auto& [nid, node] : graph.nodes()) {
+        if (node.category != insight::NodeCategory::Control) {
+            continue;
+        }
+        const auto ck = static_cast<insight::ControlKind>(node.subkind);
+        if (ck == insight::ControlKind::FunctionEntry) {
+            for (insight::NodeId ex : icfg.get_exit_nodes(nid)) {
+                checked_exits.insert(ex);
+                exit_to_fn_entry[ex] = nid;
+            }
+        } else if ((ck == insight::ControlKind::FunctionExit ||
+                    ck == insight::ControlKind::ScopeExit) &&
+                   icfg.is_exit_node(nid)) {
+            checked_exits.insert(nid);
+        }
+    }
+
+    auto is_aliased_to = [&](insight::NodeId a, insight::NodeId b) -> bool {
+        if (a == 0 || b == 0) {
+            return false;
+        }
+        if (a == b) {
+            return true;
+        }
+        for (const auto& e : graph.get_outgoing_edges(a, insight::EdgeKind::POINTS_TO)) {
+            if (e.target == b) return true;
+        }
+        for (const auto& e : graph.get_outgoing_edges(b, insight::EdgeKind::POINTS_TO)) {
+            if (e.target == a) return true;
+        }
+        return false;
+    };
+
+    for (insight::NodeId exit_node : checked_exits) {
+        insight::NodeId func_entry = 0;
+        const insight::NodeId enclosing_fn = icfg.get_enclosing_function(exit_node);
+        if (enclosing_fn != 0) {
+            const insight::Node* fn_node = graph.get_node(enclosing_fn);
+            if (fn_node != nullptr && fn_node->category == insight::NodeCategory::Control &&
+                fn_node->subkind == static_cast<uint32_t>(insight::ControlKind::FunctionEntry)) {
+                func_entry = enclosing_fn;
+            } else {
+                for (const auto& e :
+                     graph.get_outgoing_edges(enclosing_fn, insight::EdgeKind::CONTAINS)) {
+                    const insight::Node* dest = graph.get_node(e.target);
+                    if (dest != nullptr && dest->category == insight::NodeCategory::Control &&
+                        dest->subkind ==
+                            static_cast<uint32_t>(insight::ControlKind::FunctionEntry)) {
+                        func_entry = e.target;
+                        break;
+                    }
+                }
+            }
+        }
+        if (func_entry == 0) {
+            if (auto it = exit_to_fn_entry.find(exit_node); it != exit_to_fn_entry.end()) {
+                func_entry = it->second;
+            }
+        }
+
+        std::vector<std::pair<unsigned, insight::NodeId>> fn_params;
+        if (func_entry != 0) {
+            fn_params = ts_problem.get_callee_params(func_entry);
+        } else if (enclosing_fn != 0) {
+            fn_params = ts_problem.get_callee_params(enclosing_fn);
+        }
+
+        std::vector<insight::NodeId> ret_vars;
+        auto collect_ret_vars = [&](insight::NodeId n) {
+            if (const insight::Node* pn = graph.get_node(n)) {
+                if (auto parsed = parse_node_id_attr(pn->get_attribute("return_var"));
+                    parsed.has_value()) {
+                    ret_vars.push_back(*parsed);
+                }
+            }
+            for (const auto& e : graph.get_outgoing_edges(n, insight::EdgeKind::RET_FLOW)) {
+                ret_vars.push_back(e.target);
+            }
+        };
+        collect_ret_vars(exit_node);
+        for (insight::NodeId pred : icfg.get_intra_predecessors(exit_node)) {
+            collect_ret_vars(pred);
+        }
+
+        const auto& results = ts_solver.get_results_at(exit_node);
+        for (const auto& [fact, state] : results) {
+            if (fact.is_zero || state != insight::ResourceState::Bottom) {
+                continue;
+            }
+            bool is_param = false;
+            for (const auto& [_, p_node] : fn_params) {
+                if (is_aliased_to(p_node, fact.resource_node)) {
+                    is_param = true;
+                    break;
+                }
+            }
+            if (is_param) {
+                continue;
+            }
+            bool is_returned = false;
+            for (insight::NodeId rv : ret_vars) {
+                if (is_aliased_to(rv, fact.resource_node)) {
+                    is_returned = true;
+                    break;
+                }
+            }
+            if (is_returned) {
+                continue;
+            }
+            add_extra_violation(exit_node, fact.resource_node, "RESOURCE_LEAK");
+        }
+    }
+
+    // Deduplicate FunctionExit RESOURCE_LEAK when a more specific ScopeExit already reports it.
+    std::unordered_set<insight::NodeId> scope_exit_leaked_resources;
+    for (const auto& v : raw_violations) {
+        if (v.violation_type == "RESOURCE_LEAK") {
+            const insight::Node* n = graph.get_node(v.site_node);
+            if (n != nullptr && n->category == insight::NodeCategory::Control &&
+                n->subkind == static_cast<uint32_t>(insight::ControlKind::ScopeExit)) {
+                scope_exit_leaked_resources.insert(v.resource_node);
+            }
+        }
+    }
+
+    std::vector<insight::TypestateViolation> violations;
+    violations.reserve(raw_violations.size());
+    for (auto& v : raw_violations) {
+        if (v.violation_type == "RESOURCE_LEAK" &&
+            scope_exit_leaked_resources.contains(v.resource_node)) {
+            const insight::Node* n = graph.get_node(v.site_node);
+            if (n != nullptr && n->category == insight::NodeCategory::Control &&
+                n->subkind == static_cast<uint32_t>(insight::ControlKind::FunctionExit)) {
+                continue;
+            }
+        }
+        violations.push_back(std::move(v));
+    }
+
+    std::sort(violations.begin(), violations.end(), [&](const auto& a, const auto& b) {
+        const std::string pa = path_for(a.site_node);
+        const std::string pb = path_for(b.site_node);
+        if (pa != pb) return pa < pb;
+        if (a.violation_type != b.violation_type) return a.violation_type < b.violation_type;
+        if (a.resource_name != b.resource_name) return a.resource_name < b.resource_name;
+        return a.site_node < b.site_node;
+    });
+
+    report.typestate_violations = violations.size();
+    if (opts.strict_typestate) {
+        for (const auto& v : violations) {
+            const std::string site_path = path_for(v.site_node);
+            const std::string res_name =
+                v.resource_name.empty() ? std::string("<resource>") : v.resource_name;
+            diagnostics.push_back(make_diag(
+                SynthStage::Validate,
+                ErrorCode::DomainValidationFailed,
+                "TypestateViolation",
+                site_path,
+                v.violation_type + " on resource '" + res_name + "'",
+                "valid resource open -> use* -> close lifecycle",
+                v.violation_type));
+        }
+    }
+}
+
+void run_concurrency_pass(
+    const insight::InsightGraph& graph,
+    const insight::InterproceduralCFG& icfg,
+    const std::unordered_map<insight::NodeId, std::string>& node_id_to_json_path,
+    const TelosVerifyOptions& opts,
+    TelosVerificationReport& report,
+    std::vector<RepairDiagnostic>& diagnostics) {
+    auto path_for = [&](insight::NodeId nid) -> std::string {
+        auto it = node_id_to_json_path.find(nid);
+        return it != node_id_to_json_path.end() ? it->second : std::string("$");
+    };
+
+    insight::ConcurrencyConfig conc_cfg;
+    conc_cfg.check_deadlocks = true;
+    conc_cfg.check_lock_leaks = true;
+    conc_cfg.check_data_races = true;
+    conc_cfg.verify_smt = false;
+
+    insight::ConcurrencyAnalyzer conc_analyzer(graph, icfg, conc_cfg);
+    insight::ConcurrencyReport conc_report = conc_analyzer.analyze();
+
+    std::sort(conc_report.findings.begin(), conc_report.findings.end(),
+              [&](const insight::ConcurrencyFinding& a, const insight::ConcurrencyFinding& b) {
+                  const std::string pa = path_for(a.site_node);
+                  const std::string pb = path_for(b.site_node);
+                  if (pa != pb) return pa < pb;
+                  if (a.kind != b.kind) {
+                      return static_cast<int>(a.kind) < static_cast<int>(b.kind);
+                  }
+                  if (a.description != b.description) return a.description < b.description;
+                  return a.site_node < b.site_node;
+              });
+
+    report.concurrency_violations = conc_report.findings.size();
+    if (opts.strict_concurrency) {
+        for (const auto& f : conc_report.findings) {
+            const std::string site_path = path_for(f.site_node);
+            const std::string kind_str(insight::finding_kind_to_string(f.kind));
+            std::string msg = kind_str + ": " + f.description;
+            if (f.kind == insight::ConcurrencyFindingKind::DeadlockCycle &&
+                !f.cycle_summary.empty()) {
+                msg += " [cycle: ";
+                for (size_t ci = 0; ci < f.cycle_summary.size(); ++ci) {
+                    if (ci > 0) msg += " | ";
+                    msg += f.cycle_summary[ci];
+                }
+                msg += "]";
+            }
+            diagnostics.push_back(make_diag(
+                SynthStage::Validate,
+                ErrorCode::DomainValidationFailed,
+                "ConcurrencyViolation",
+                site_path,
+                std::move(msg),
+                "deadlock-free and race-free lock discipline",
+                kind_str));
+        }
+    }
+}
+
+void run_smt_branch_pass(
+    const insight::InsightGraph& graph,
+    const insight::InterproceduralCFG& icfg,
+    const std::vector<BranchRecord>& branches,
+    const TelosVerifyOptions& opts,
+    TelosVerificationReport& report,
+    VerificationCertificate& cert,
+    std::vector<RepairDiagnostic>& diagnostics) {
+    const insight::SMTPathVerifier smt(opts.smt_timeout_ms);
+    bool saw_cex = false;
+    bool saw_unknown = false;
+
+    if (branches.empty()) {
+        ProofCheckResult chk;
+        chk.name = "branch_feasibility";
+        chk.status = ProofCheckStatus::Proven;
+        chk.elapsed_ms = 0;
+        chk.detail = "0 branches checked; vacuously feasible";
+        cert.checks.push_back(std::move(chk));
+        cert.z3_status = ProofCheckStatus::Proven;
+        return;
+    }
+
+    for (const auto& br : branches) {
+        const auto t0 = std::chrono::steady_clock::now();
+        report.checked_branches.push_back(br.json_path + ": " + br.condition_expr);
+
+        const insight::PathFeasibilityResult local_then =
+            smt.verify_path({br.branch_node, br.then_entry}, graph, icfg);
+        const insight::PathFeasibilityResult local_else =
+            smt.verify_path({br.branch_node, br.else_entry}, graph, icfg);
+
+        const bool local_then_dead = (local_then.status == insight::PathFeasibility::Infeasible);
+        const bool local_else_dead = (local_else.status == insight::PathFeasibility::Infeasible);
+
+        const PrefixPathSearchResult prefix_res =
+            find_cfg_prefix_paths(graph, br.fn_entry, br.branch_node);
+
+        insight::PathFeasibilityResult then_res = local_then;
+        insight::PathFeasibilityResult else_res = local_else;
+
+        if (prefix_res.paths.empty()) {
+            if (!prefix_res.truncated) {
+                then_res.status = insight::PathFeasibility::Infeasible;
+                then_res.unsat_proof = "UNSAT: branch unreachable from function entry";
+                else_res.status = insight::PathFeasibility::Infeasible;
+                else_res.unsat_proof = "UNSAT: branch unreachable from function entry";
+            } else {
+                if (!local_then_dead) {
+                    then_res.status = insight::PathFeasibility::Unknown;
+                }
+                if (!local_else_dead) {
+                    else_res.status = insight::PathFeasibility::Unknown;
+                }
+            }
+        } else {
+            if (!local_then_dead) {
+                std::vector<std::vector<insight::NodeId>> then_paths;
+                then_paths.reserve(prefix_res.paths.size());
+                for (const auto& pref : prefix_res.paths) {
+                    auto tp = pref;
+                    tp.push_back(br.then_entry);
+                    then_paths.push_back(std::move(tp));
+                }
+                then_res = smt.verify_candidate_paths(then_paths, graph, icfg);
+                if (prefix_res.truncated &&
+                    then_res.status == insight::PathFeasibility::Infeasible) {
+                    then_res.status = insight::PathFeasibility::Unknown;
+                }
+            }
+            if (!local_else_dead) {
+                std::vector<std::vector<insight::NodeId>> else_paths;
+                else_paths.reserve(prefix_res.paths.size());
+                for (const auto& pref : prefix_res.paths) {
+                    auto ep = pref;
+                    ep.push_back(br.else_entry);
+                    else_paths.push_back(std::move(ep));
+                }
+                else_res = smt.verify_candidate_paths(else_paths, graph, icfg);
+                if (prefix_res.truncated &&
+                    else_res.status == insight::PathFeasibility::Infeasible) {
+                    else_res.status = insight::PathFeasibility::Unknown;
+                }
+            }
+        }
+
+        const uint64_t elapsed = elapsed_ms_since(t0);
+        const bool then_dead =
+            local_then_dead ||
+            (!prefix_res.truncated && then_res.status == insight::PathFeasibility::Infeasible);
+        const bool else_dead =
+            local_else_dead ||
+            (!prefix_res.truncated && else_res.status == insight::PathFeasibility::Infeasible);
+
+        if (then_dead || else_dead) {
+            ++report.dead_branches;
+            saw_cex = true;
+
+            std::string dead_arm;
+            if (then_dead && else_dead) {
+                dead_arm = "then and else";
+            } else if (then_dead) {
+                dead_arm = "then";
+            } else {
+                dead_arm = "else";
+            }
+
+            ProofCheckResult chk;
+            chk.name = br.json_path;
+            chk.status = ProofCheckStatus::Counterexample;
+            chk.elapsed_ms = elapsed;
+            chk.detail = "Infeasible " + dead_arm + " branch for condition '" + br.condition_expr + "'";
+            cert.checks.push_back(std::move(chk));
+
+            if (opts.strict_dead_branches) {
+                diagnostics.push_back(make_diag(
+                    SynthStage::FormalProof,
+                    ErrorCode::DomainValidationFailed,
+                    "DeadBranch",
+                    br.json_path,
+                    "Branch condition '" + br.condition_expr + "' has an infeasible " +
+                        dead_arm + " path",
+                    "both then and else paths satisfiable",
+                    br.condition_expr));
+            }
+        } else if (then_res.status == insight::PathFeasibility::Unknown ||
+                   else_res.status == insight::PathFeasibility::Unknown) {
+            saw_unknown = true;
+            ProofCheckResult chk;
+            chk.name = br.json_path;
+            chk.status = ProofCheckStatus::Unknown;
+            chk.elapsed_ms = elapsed;
+            chk.detail = "SMT solver returned Unknown for condition '" + br.condition_expr + "'";
+            cert.checks.push_back(std::move(chk));
+        } else {
+            ProofCheckResult chk;
+            chk.name = br.json_path;
+            chk.status = ProofCheckStatus::Proven;
+            chk.elapsed_ms = elapsed;
+            chk.detail = "Both branches satisfiable for '" + br.condition_expr + "'";
+            cert.checks.push_back(std::move(chk));
+        }
+    }
+
+    if (saw_cex) {
+        cert.z3_status = ProofCheckStatus::Counterexample;
+    } else if (saw_unknown) {
+        cert.z3_status = ProofCheckStatus::Unknown;
+    } else {
+        cert.z3_status = ProofCheckStatus::Proven;
+    }
+}
+
 }  // namespace
 
 TelosVerifyOutcome TelosVerifier::verify(const TelosModule& mod, TelosVerifyOptions opts) {
+    return verify_with_imports(mod, nullptr, opts, nullptr, nullptr, nullptr);
+}
+
+TelosVerifyOutcome TelosVerifier::verify_with_imports(const TelosModule& mod,
+                                                      const ImportedSymbolTable* imports,
+                                                      TelosVerifyOptions opts,
+                                                      IVcProofCache* proof_cache,
+                                                      size_t* cache_hits_out,
+                                                      size_t* cache_misses_out) {
+    if (cache_hits_out != nullptr) {
+        *cache_hits_out = 0;
+    }
+    if (cache_misses_out != nullptr) {
+        *cache_misses_out = 0;
+    }
+
     TelosVerifyOutcome outcome;
 
     // Stage 1: Static Type, Symbol, Effect & Control-Flow Check
-    const TypeCheckResult tc = TelosTypeChecker{}.check(mod);
+    const TypeCheckResult tc = TelosTypeChecker{}.check(mod, imports);
     if (!tc.ok) {
         outcome.ok = false;
         outcome.diagnostics = tc.diagnostics;
@@ -308,7 +1010,7 @@ TelosVerifyOutcome TelosVerifier::verify(const TelosModule& mod, TelosVerifyOpti
     }
 
     // Stage 1b: Lexical Affine Ownership & Scoped Borrow Check
-    const BorrowCheckResult bc = TelosBorrowChecker{}.check(mod);
+    const BorrowCheckResult bc = TelosBorrowChecker{}.check(mod, imports);
     if (!bc.ok) {
         outcome.ok = false;
         outcome.diagnostics = bc.diagnostics;
@@ -316,631 +1018,44 @@ TelosVerifyOutcome TelosVerifier::verify(const TelosModule& mod, TelosVerifyOpti
     }
 
     // Stage 2: Lower verified-typed IR to InsightGraph
-    LoweredGraph lowered = lower_to_insight_graph(mod);
+    LoweredGraph lowered = lower_to_insight_graph(mod, 0, imports);
     outcome.report.graph_nodes = lowered.graph.node_count();
     outcome.report.graph_edges = lowered.graph.edge_count();
 
     const insight::InterproceduralCFG icfg(lowered.graph);
 
     // Stage 3: IFDS Uninitialized Variable Analysis
-    {
-        insight::UninitializedVariableProblem uninit_problem(lowered.graph, icfg);
-        insight::IFDSSolver<insight::UninitFact> uninit_solver(uninit_problem, icfg);
-        uninit_solver.solve();
-
-        auto warnings = uninit_problem.collect_warnings(uninit_solver);
-        auto path_for = [&](insight::NodeId nid) -> std::string {
-            auto it = lowered.node_id_to_json_path.find(nid);
-            return it != lowered.node_id_to_json_path.end() ? it->second : std::string("$");
-        };
-
-        std::sort(warnings.begin(), warnings.end(), [&](const auto& a, const auto& b) {
-            const std::string pa = path_for(a.use_node);
-            const std::string pb = path_for(b.use_node);
-            if (pa != pb) return pa < pb;
-            if (a.variable_name != b.variable_name) return a.variable_name < b.variable_name;
-            return a.use_node < b.use_node;
-        });
-
-        outcome.report.uninit_warnings = warnings.size();
-        for (const auto& w : warnings) {
-            const std::string json_path = path_for(w.use_node);
-            outcome.diagnostics.push_back(make_diag(
-                SynthStage::Validate,
-                ErrorCode::DomainValidationFailed,
-                "UninitializedUse",
-                json_path,
-                "Use of possibly uninitialized variable '" + w.variable_name + "'",
-                "variable initialized on all paths before use",
-                w.variable_name));
-        }
-    }
+    run_ifds_uninit_pass(
+        lowered.graph, icfg, lowered.node_id_to_json_path, outcome.report, outcome.diagnostics);
 
     // Stage 3b: insight_analysis IFDS Taint & IDE Typestate Security Gates
     {
-        auto path_for = [&](insight::NodeId nid) -> std::string {
-            auto it = lowered.node_id_to_json_path.find(nid);
-            return it != lowered.node_id_to_json_path.end() ? it->second : std::string("$");
-        };
+        const insight::TaintAnalysisConfig default_taint = insight::default_taint_config();
+        insight::TaintAnalysisConfig taint_cfg{};
+        populate_taint_config_for_module(
+            mod, imports, /*qualify_fn_names=*/false, default_taint, taint_cfg);
+        run_ifds_taint_pass(
+            lowered.graph, icfg, lowered.node_id_to_json_path, std::move(taint_cfg), opts,
+            outcome.report, outcome.diagnostics);
 
-        auto matches_default_exact = [](std::string_view name,
-                                        const std::vector<std::string>& defaults) -> bool {
-            return std::find(defaults.begin(), defaults.end(), name) != defaults.end();
-        };
-        auto parse_node_id = [](std::string_view s) -> std::optional<insight::NodeId> {
-            if (s.empty()) {
-                return std::nullopt;
-            }
-            insight::NodeId val = 0;
-            const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), val);
-            if (ec == std::errc{} && ptr == s.data() + s.size()) {
-                return val;
-            }
-            return std::nullopt;
-        };
-
-        // 3b-i: IFDS Taint Analysis (scoped default POSIX patterns to unannotated externs only)
-        {
-            const insight::TaintAnalysisConfig default_taint = insight::default_taint_config();
-            insight::TaintAnalysisConfig taint_cfg{};
-            auto register_taint_role = [&](const std::string& name, TaintRole role) {
-                if (name.empty()) {
-                    return;
-                }
-                if (role == TaintRole::Source) {
-                    taint_cfg.source_patterns.push_back(name);
-                } else if (role == TaintRole::Sink) {
-                    taint_cfg.sink_patterns.push_back(name);
-                } else if (role == TaintRole::Sanitizer) {
-                    taint_cfg.sanitizer_patterns.push_back(name);
-                }
-            };
-            for (const auto& ext : mod.externs) {
-                if (ext.taint_role != TaintRole::None) {
-                    register_taint_role(ext.c_name, ext.taint_role);
-                } else if (ext.typestate_op == TypestateOp::None) {
-                    if (matches_default_exact(ext.c_name, default_taint.source_patterns)) {
-                        taint_cfg.source_patterns.push_back(ext.c_name);
-                    }
-                    if (matches_default_exact(ext.c_name, default_taint.sink_patterns)) {
-                        taint_cfg.sink_patterns.push_back(ext.c_name);
-                    }
-                    if (matches_default_exact(ext.c_name, default_taint.sanitizer_patterns)) {
-                        taint_cfg.sanitizer_patterns.push_back(ext.c_name);
-                    }
-                }
-            }
-            for (const auto& fn : mod.functions) {
-                if (fn.taint_role != TaintRole::None) {
-                    register_taint_role(fn.name, fn.taint_role);
-                }
-            }
-
-            insight::TaintAnalysisProblem taint_problem(lowered.graph, icfg, std::move(taint_cfg));
-            insight::IFDSSolver<insight::TaintFact> taint_solver(taint_problem, icfg);
-            taint_solver.solve();
-
-            auto vulns = taint_problem.collect_vulnerabilities(taint_solver);
-            std::sort(vulns.begin(), vulns.end(), [&](const auto& a, const auto& b) {
-                const std::string pa = path_for(a.sink_node);
-                const std::string pb = path_for(b.sink_node);
-                if (pa != pb) return pa < pb;
-                if (a.sink_name != b.sink_name) return a.sink_name < b.sink_name;
-                if (a.source_name != b.source_name) return a.source_name < b.source_name;
-                return a.sink_node < b.sink_node;
-            });
-
-            outcome.report.taint_violations = vulns.size();
-            if (opts.strict_taint) {
-                for (const auto& v : vulns) {
-                    const std::string sink_path = path_for(v.sink_node);
-                    const std::string src_label =
-                        v.source_name.empty() ? std::string("taint_source") : v.source_name;
-                    const std::string snk_label =
-                        v.sink_name.empty() ? std::string("taint_sink") : v.sink_name;
-                    outcome.diagnostics.push_back(make_diag(
-                        SynthStage::Validate,
-                        ErrorCode::DomainValidationFailed,
-                        "TaintViolation",
-                        sink_path,
-                        "Unsanitized tainted data from '" + src_label + "' flows into sink '" +
-                            snk_label + "'",
-                        "tainted value sanitized before reaching sink",
-                        snk_label));
-                }
-            }
-        }
-
-        // 3b-ii: IDE Typestate Analysis (including Bottom join states, POINTS_TO aliases & overwrite leaks)
-        {
-            const insight::TypestateConfig default_ts{};
-            insight::TypestateConfig ts_cfg{{}, {}, {}};
-            auto register_typestate_op = [&](const std::string& name, TypestateOp op) {
-                if (name.empty()) {
-                    return;
-                }
-                if (op == TypestateOp::Open) {
-                    ts_cfg.open_patterns.push_back(name);
-                } else if (op == TypestateOp::Use) {
-                    ts_cfg.use_patterns.push_back(name);
-                } else if (op == TypestateOp::Close) {
-                    ts_cfg.close_patterns.push_back(name);
-                }
-            };
-            for (const auto& ext : mod.externs) {
-                if (ext.typestate_op != TypestateOp::None) {
-                    register_typestate_op(ext.c_name, ext.typestate_op);
-                } else if (ext.taint_role == TaintRole::None) {
-                    if (matches_default_exact(ext.c_name, default_ts.open_patterns)) {
-                        ts_cfg.open_patterns.push_back(ext.c_name);
-                    }
-                    if (matches_default_exact(ext.c_name, default_ts.use_patterns)) {
-                        ts_cfg.use_patterns.push_back(ext.c_name);
-                    }
-                    if (matches_default_exact(ext.c_name, default_ts.close_patterns)) {
-                        ts_cfg.close_patterns.push_back(ext.c_name);
-                    }
-                }
-            }
-            for (const auto& fn : mod.functions) {
-                if (fn.typestate_op != TypestateOp::None) {
-                    register_typestate_op(fn.name, fn.typestate_op);
-                }
-            }
-
-            insight::TypestateProblem ts_problem(lowered.graph, icfg, std::move(ts_cfg));
-            insight::IDESolver<insight::TypestateFact, insight::ResourceState> ts_solver(
-                ts_problem, icfg);
-            ts_solver.solve();
-
-            auto raw_violations = ts_problem.collect_violations(ts_solver);
-            std::unordered_set<std::string> seen_vkeys;
-            for (const auto& v : raw_violations) {
-                seen_vkeys.insert(std::to_string(v.site_node) + ":" +
-                                  std::to_string(v.resource_node) + ":" + v.violation_type);
-            }
-            auto add_extra_violation = [&](insight::NodeId site_node,
-                                           insight::NodeId res_node,
-                                           const std::string& vtype) {
-                const std::string key =
-                    std::to_string(site_node) + ":" + std::to_string(res_node) + ":" + vtype;
-                if (!seen_vkeys.insert(key).second) {
-                    return;
-                }
-                insight::TypestateViolation v;
-                v.site_node = site_node;
-                v.resource_node = res_node;
-                v.violation_type = vtype;
-                v.resource_name = ts_problem.get_variable_name(res_node);
-                raw_violations.push_back(std::move(v));
-            };
-
-            // Supplement 1: Inspect call sites for Bottom join states, POINTS_TO aliases, and
-            // open-call overwrites of already-opened resources.
-            for (const auto& [nid, node] : lowered.graph.nodes()) {
-                if (node.category != insight::NodeCategory::Control) {
-                    continue;
-                }
-                if (ts_problem.is_close_call(nid) || ts_problem.is_use_call(nid)) {
-                    const std::string vtype =
-                        ts_problem.is_close_call(nid) ? "DOUBLE_CLOSE" : "USE_AFTER_CLOSE";
-                    const auto args = ts_problem.get_call_args(nid);
-                    const auto ret_sites = icfg.get_return_sites(nid);
-                    for (const auto& [_, arg_var] : args) {
-                        std::vector<insight::NodeId> candidates = {arg_var};
-                        for (const auto& pt_e :
-                             lowered.graph.get_outgoing_edges(arg_var, insight::EdgeKind::POINTS_TO)) {
-                            candidates.push_back(pt_e.target);
-                        }
-                        for (insight::NodeId res_id : candidates) {
-                            const insight::TypestateFact fact{res_id, false};
-                            const insight::ResourceState in_state = ts_solver.get_result_at(nid, fact);
-                            bool ret_is_error = false;
-                            for (insight::NodeId r : ret_sites) {
-                                if (ts_solver.get_result_at(r, fact) == insight::ResourceState::Error) {
-                                    ret_is_error = true;
-                                    break;
-                                }
-                            }
-                            if (in_state == insight::ResourceState::Closed ||
-                                in_state == insight::ResourceState::Error ||
-                                in_state == insight::ResourceState::Bottom ||
-                                ret_is_error) {
-                                add_extra_violation(nid, res_id, vtype);
-                            }
-                        }
-                    }
-                }
-                if (ts_problem.is_open_call(nid)) {
-                    const insight::NodeId lhs = ts_problem.get_call_lhs(nid);
-                    if (lhs != 0) {
-                        const insight::ResourceState in_state =
-                            ts_solver.get_result_at(nid, insight::TypestateFact{lhs, false});
-                        if (in_state == insight::ResourceState::Opened ||
-                            in_state == insight::ResourceState::Bottom) {
-                            add_extra_violation(nid, lhs, "RESOURCE_LEAK");
-                        }
-                    }
-                }
-            }
-
-            // Supplement 2: Inspect exit nodes where a non-param, non-returned resource reached
-            // ResourceState::Bottom (e.g. closed on only one branch of an if/match -> leak on other).
-            std::unordered_set<insight::NodeId> checked_exits;
-            std::unordered_map<insight::NodeId, insight::NodeId> exit_to_fn_entry;
-            for (const auto& [nid, node] : lowered.graph.nodes()) {
-                if (node.category != insight::NodeCategory::Control) {
-                    continue;
-                }
-                const auto ck = static_cast<insight::ControlKind>(node.subkind);
-                if (ck == insight::ControlKind::FunctionEntry) {
-                    for (insight::NodeId ex : icfg.get_exit_nodes(nid)) {
-                        checked_exits.insert(ex);
-                        exit_to_fn_entry[ex] = nid;
-                    }
-                } else if ((ck == insight::ControlKind::FunctionExit ||
-                            ck == insight::ControlKind::ScopeExit) &&
-                           icfg.is_exit_node(nid)) {
-                    checked_exits.insert(nid);
-                }
-            }
-
-            auto is_aliased_to = [&](insight::NodeId a, insight::NodeId b) -> bool {
-                if (a == 0 || b == 0) {
-                    return false;
-                }
-                if (a == b) {
-                    return true;
-                }
-                for (const auto& e : lowered.graph.get_outgoing_edges(a, insight::EdgeKind::POINTS_TO)) {
-                    if (e.target == b) return true;
-                }
-                for (const auto& e : lowered.graph.get_outgoing_edges(b, insight::EdgeKind::POINTS_TO)) {
-                    if (e.target == a) return true;
-                }
-                return false;
-            };
-
-            for (insight::NodeId exit_node : checked_exits) {
-                insight::NodeId func_entry = 0;
-                const insight::NodeId enclosing_fn = icfg.get_enclosing_function(exit_node);
-                if (enclosing_fn != 0) {
-                    const insight::Node* fn_node = lowered.graph.get_node(enclosing_fn);
-                    if (fn_node != nullptr && fn_node->category == insight::NodeCategory::Control &&
-                        fn_node->subkind == static_cast<uint32_t>(insight::ControlKind::FunctionEntry)) {
-                        func_entry = enclosing_fn;
-                    } else {
-                        for (const auto& e :
-                             lowered.graph.get_outgoing_edges(enclosing_fn, insight::EdgeKind::CONTAINS)) {
-                            const insight::Node* dest = lowered.graph.get_node(e.target);
-                            if (dest != nullptr && dest->category == insight::NodeCategory::Control &&
-                                dest->subkind ==
-                                    static_cast<uint32_t>(insight::ControlKind::FunctionEntry)) {
-                                func_entry = e.target;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if (func_entry == 0) {
-                    if (auto it = exit_to_fn_entry.find(exit_node); it != exit_to_fn_entry.end()) {
-                        func_entry = it->second;
-                    }
-                }
-
-                std::vector<std::pair<unsigned, insight::NodeId>> fn_params;
-                if (func_entry != 0) {
-                    fn_params = ts_problem.get_callee_params(func_entry);
-                } else if (enclosing_fn != 0) {
-                    fn_params = ts_problem.get_callee_params(enclosing_fn);
-                }
-
-                std::vector<insight::NodeId> ret_vars;
-                auto collect_ret_vars = [&](insight::NodeId n) {
-                    if (const insight::Node* pn = lowered.graph.get_node(n)) {
-                        if (auto parsed = parse_node_id(pn->get_attribute("return_var"));
-                            parsed.has_value()) {
-                            ret_vars.push_back(*parsed);
-                        }
-                    }
-                    for (const auto& e :
-                         lowered.graph.get_outgoing_edges(n, insight::EdgeKind::RET_FLOW)) {
-                        ret_vars.push_back(e.target);
-                    }
-                };
-                collect_ret_vars(exit_node);
-                for (insight::NodeId pred : icfg.get_intra_predecessors(exit_node)) {
-                    collect_ret_vars(pred);
-                }
-
-                const auto& results = ts_solver.get_results_at(exit_node);
-                for (const auto& [fact, state] : results) {
-                    if (fact.is_zero || state != insight::ResourceState::Bottom) {
-                        continue;
-                    }
-                    bool is_param = false;
-                    for (const auto& [_, p_node] : fn_params) {
-                        if (is_aliased_to(p_node, fact.resource_node)) {
-                            is_param = true;
-                            break;
-                        }
-                    }
-                    if (is_param) {
-                        continue;
-                    }
-                    bool is_returned = false;
-                    for (insight::NodeId rv : ret_vars) {
-                        if (is_aliased_to(rv, fact.resource_node)) {
-                            is_returned = true;
-                            break;
-                        }
-                    }
-                    if (is_returned) {
-                        continue;
-                    }
-                    add_extra_violation(exit_node, fact.resource_node, "RESOURCE_LEAK");
-                }
-            }
-
-            // Deduplicate FunctionExit RESOURCE_LEAK when a more specific ScopeExit (explicit
-            // return statement) already reports RESOURCE_LEAK for the same resource.
-            std::unordered_set<insight::NodeId> scope_exit_leaked_resources;
-            for (const auto& v : raw_violations) {
-                if (v.violation_type == "RESOURCE_LEAK") {
-                    const insight::Node* n = lowered.graph.get_node(v.site_node);
-                    if (n != nullptr && n->category == insight::NodeCategory::Control &&
-                        n->subkind == static_cast<uint32_t>(insight::ControlKind::ScopeExit)) {
-                        scope_exit_leaked_resources.insert(v.resource_node);
-                    }
-                }
-            }
-
-            std::vector<insight::TypestateViolation> violations;
-            violations.reserve(raw_violations.size());
-            for (auto& v : raw_violations) {
-                if (v.violation_type == "RESOURCE_LEAK" &&
-                    scope_exit_leaked_resources.contains(v.resource_node)) {
-                    const insight::Node* n = lowered.graph.get_node(v.site_node);
-                    if (n != nullptr && n->category == insight::NodeCategory::Control &&
-                        n->subkind == static_cast<uint32_t>(insight::ControlKind::FunctionExit)) {
-                        continue;
-                    }
-                }
-                violations.push_back(std::move(v));
-            }
-
-            std::sort(violations.begin(), violations.end(), [&](const auto& a, const auto& b) {
-                const std::string pa = path_for(a.site_node);
-                const std::string pb = path_for(b.site_node);
-                if (pa != pb) return pa < pb;
-                if (a.violation_type != b.violation_type) return a.violation_type < b.violation_type;
-                if (a.resource_name != b.resource_name) return a.resource_name < b.resource_name;
-                return a.site_node < b.site_node;
-            });
-
-            outcome.report.typestate_violations = violations.size();
-            if (opts.strict_typestate) {
-                for (const auto& v : violations) {
-                    const std::string site_path = path_for(v.site_node);
-                    const std::string res_name =
-                        v.resource_name.empty() ? std::string("<resource>") : v.resource_name;
-                    outcome.diagnostics.push_back(make_diag(
-                        SynthStage::Validate,
-                        ErrorCode::DomainValidationFailed,
-                        "TypestateViolation",
-                        site_path,
-                        v.violation_type + " on resource '" + res_name + "'",
-                        "valid resource open -> use* -> close lifecycle",
-                        v.violation_type));
-                }
-            }
-        }
+        const insight::TypestateConfig default_ts{};
+        insight::TypestateConfig ts_cfg{{}, {}, {}};
+        populate_typestate_config_for_module(
+            mod, imports, /*qualify_fn_names=*/false, default_ts, ts_cfg);
+        run_ide_typestate_pass(
+            lowered.graph, icfg, lowered.node_id_to_json_path, std::move(ts_cfg), opts,
+            outcome.report, outcome.diagnostics);
     }
 
     // Stage 3c: insight_analysis ConcurrencyAnalyzer (DeadlockCycle, DoubleLock, Lock Leak, Data Race)
-    {
-        auto path_for = [&](insight::NodeId nid) -> std::string {
-            auto it = lowered.node_id_to_json_path.find(nid);
-            return it != lowered.node_id_to_json_path.end() ? it->second : std::string("$");
-        };
-
-        insight::ConcurrencyConfig conc_cfg;
-        conc_cfg.check_deadlocks = true;
-        conc_cfg.check_lock_leaks = true;
-        conc_cfg.check_data_races = true;
-        conc_cfg.verify_smt = false;
-
-        insight::ConcurrencyAnalyzer conc_analyzer(lowered.graph, icfg, conc_cfg);
-        insight::ConcurrencyReport conc_report = conc_analyzer.analyze();
-
-        std::sort(conc_report.findings.begin(), conc_report.findings.end(),
-                  [&](const insight::ConcurrencyFinding& a, const insight::ConcurrencyFinding& b) {
-                      const std::string pa = path_for(a.site_node);
-                      const std::string pb = path_for(b.site_node);
-                      if (pa != pb) return pa < pb;
-                      if (a.kind != b.kind) {
-                          return static_cast<int>(a.kind) < static_cast<int>(b.kind);
-                      }
-                      if (a.description != b.description) return a.description < b.description;
-                      return a.site_node < b.site_node;
-                  });
-
-        outcome.report.concurrency_violations = conc_report.findings.size();
-        if (opts.strict_concurrency) {
-            for (const auto& f : conc_report.findings) {
-                const std::string site_path = path_for(f.site_node);
-                const std::string kind_str(insight::finding_kind_to_string(f.kind));
-                std::string msg = kind_str + ": " + f.description;
-                if (f.kind == insight::ConcurrencyFindingKind::DeadlockCycle &&
-                    !f.cycle_summary.empty()) {
-                    msg += " [cycle: ";
-                    for (size_t ci = 0; ci < f.cycle_summary.size(); ++ci) {
-                        if (ci > 0) msg += " | ";
-                        msg += f.cycle_summary[ci];
-                    }
-                    msg += "]";
-                }
-                outcome.diagnostics.push_back(make_diag(
-                    SynthStage::Validate,
-                    ErrorCode::DomainValidationFailed,
-                    "ConcurrencyViolation",
-                    site_path,
-                    std::move(msg),
-                    "deadlock-free and race-free lock discipline",
-                    kind_str));
-            }
-        }
-    }
+    run_concurrency_pass(
+        lowered.graph, icfg, lowered.node_id_to_json_path, opts, outcome.report,
+        outcome.diagnostics);
 
     // Stage 4: Z3 SMT Branch Feasibility Proof Gate
     VerificationCertificate cert;
-    {
-        const insight::SMTPathVerifier smt(opts.smt_timeout_ms);
-        bool saw_cex = false;
-        bool saw_unknown = false;
-
-        if (lowered.branches.empty()) {
-            ProofCheckResult chk;
-            chk.name = "branch_feasibility";
-            chk.status = ProofCheckStatus::Proven;
-            chk.elapsed_ms = 0;
-            chk.detail = "0 branches checked; vacuously feasible";
-            cert.checks.push_back(std::move(chk));
-            cert.z3_status = ProofCheckStatus::Proven;
-        } else {
-            for (const auto& br : lowered.branches) {
-                const auto t0 = std::chrono::steady_clock::now();
-                outcome.report.checked_branches.push_back(br.json_path + ": " + br.condition_expr);
-
-                // 1. Standalone local branch feasibility (always catches local contradictions even
-                //    in deep/branchy functions where prefix enumeration is truncated).
-                const insight::PathFeasibilityResult local_then =
-                    smt.verify_path({br.branch_node, br.then_entry}, lowered.graph, icfg);
-                const insight::PathFeasibilityResult local_else =
-                    smt.verify_path({br.branch_node, br.else_entry}, lowered.graph, icfg);
-
-                const bool local_then_dead = (local_then.status == insight::PathFeasibility::Infeasible);
-                const bool local_else_dead = (local_else.status == insight::PathFeasibility::Infeasible);
-
-                // 2. Path-sensitive prefix feasibility check (with sound truncation downgrade).
-                const PrefixPathSearchResult prefix_res =
-                    find_cfg_prefix_paths(lowered.graph, br.fn_entry, br.branch_node);
-
-                insight::PathFeasibilityResult then_res = local_then;
-                insight::PathFeasibilityResult else_res = local_else;
-
-                if (prefix_res.paths.empty()) {
-                    if (!prefix_res.truncated) {
-                        then_res.status = insight::PathFeasibility::Infeasible;
-                        then_res.unsat_proof = "UNSAT: branch unreachable from function entry";
-                        else_res.status = insight::PathFeasibility::Infeasible;
-                        else_res.unsat_proof = "UNSAT: branch unreachable from function entry";
-                    } else {
-                        if (!local_then_dead) {
-                            then_res.status = insight::PathFeasibility::Unknown;
-                        }
-                        if (!local_else_dead) {
-                            else_res.status = insight::PathFeasibility::Unknown;
-                        }
-                    }
-                } else {
-                    if (!local_then_dead) {
-                        std::vector<std::vector<insight::NodeId>> then_paths;
-                        then_paths.reserve(prefix_res.paths.size());
-                        for (const auto& pref : prefix_res.paths) {
-                            auto tp = pref;
-                            tp.push_back(br.then_entry);
-                            then_paths.push_back(std::move(tp));
-                        }
-                        then_res = smt.verify_candidate_paths(then_paths, lowered.graph, icfg);
-                        if (prefix_res.truncated &&
-                            then_res.status == insight::PathFeasibility::Infeasible) {
-                            then_res.status = insight::PathFeasibility::Unknown;
-                        }
-                    }
-                    if (!local_else_dead) {
-                        std::vector<std::vector<insight::NodeId>> else_paths;
-                        else_paths.reserve(prefix_res.paths.size());
-                        for (const auto& pref : prefix_res.paths) {
-                            auto ep = pref;
-                            ep.push_back(br.else_entry);
-                            else_paths.push_back(std::move(ep));
-                        }
-                        else_res = smt.verify_candidate_paths(else_paths, lowered.graph, icfg);
-                        if (prefix_res.truncated &&
-                            else_res.status == insight::PathFeasibility::Infeasible) {
-                            else_res.status = insight::PathFeasibility::Unknown;
-                        }
-                    }
-                }
-
-                const uint64_t elapsed = elapsed_ms_since(t0);
-                const bool then_dead =
-                    local_then_dead ||
-                    (!prefix_res.truncated && then_res.status == insight::PathFeasibility::Infeasible);
-                const bool else_dead =
-                    local_else_dead ||
-                    (!prefix_res.truncated && else_res.status == insight::PathFeasibility::Infeasible);
-
-                if (then_dead || else_dead) {
-                    ++outcome.report.dead_branches;
-                    saw_cex = true;
-
-                    std::string dead_arm;
-                    if (then_dead && else_dead) {
-                        dead_arm = "then and else";
-                    } else if (then_dead) {
-                        dead_arm = "then";
-                    } else {
-                        dead_arm = "else";
-                    }
-
-                    ProofCheckResult chk;
-                    chk.name = br.json_path;
-                    chk.status = ProofCheckStatus::Counterexample;
-                    chk.elapsed_ms = elapsed;
-                    chk.detail = "Infeasible " + dead_arm + " branch for condition '" + br.condition_expr + "'";
-                    cert.checks.push_back(std::move(chk));
-
-                    if (opts.strict_dead_branches) {
-                        outcome.diagnostics.push_back(make_diag(
-                            SynthStage::FormalProof,
-                            ErrorCode::DomainValidationFailed,
-                            "DeadBranch",
-                            br.json_path,
-                            "Branch condition '" + br.condition_expr + "' has an infeasible " +
-                                dead_arm + " path",
-                            "both then and else paths satisfiable",
-                            br.condition_expr));
-                    }
-                } else if (then_res.status == insight::PathFeasibility::Unknown ||
-                           else_res.status == insight::PathFeasibility::Unknown) {
-                    saw_unknown = true;
-                    ProofCheckResult chk;
-                    chk.name = br.json_path;
-                    chk.status = ProofCheckStatus::Unknown;
-                    chk.elapsed_ms = elapsed;
-                    chk.detail = "SMT solver returned Unknown for condition '" + br.condition_expr + "'";
-                    cert.checks.push_back(std::move(chk));
-                } else {
-                    ProofCheckResult chk;
-                    chk.name = br.json_path;
-                    chk.status = ProofCheckStatus::Proven;
-                    chk.elapsed_ms = elapsed;
-                    chk.detail = "Both branches satisfiable for '" + br.condition_expr + "'";
-                    cert.checks.push_back(std::move(chk));
-                }
-            }
-
-            if (saw_cex) {
-                cert.z3_status = ProofCheckStatus::Counterexample;
-            } else if (saw_unknown) {
-                cert.z3_status = ProofCheckStatus::Unknown;
-            } else {
-                cert.z3_status = ProofCheckStatus::Proven;
-            }
-        }
-    }
+    run_smt_branch_pass(
+        lowered.graph, icfg, lowered.branches, opts, outcome.report, cert, outcome.diagnostics);
 
     // Stage 4b: Modular Z3 Bitvector VC Proof Gate (Contracts, Overflow/Div0 Safety, Inductive Loops)
     if (opts.verify_contracts) {
@@ -950,7 +1065,8 @@ TelosVerifyOutcome TelosVerifier::verify(const TelosModule& mod, TelosVerifyOpti
         vc_opts.strict_tautological_ensures = opts.strict_tautological_ensures;
         vc_opts.timeout_ms = opts.smt_timeout_ms;
 
-        VcProofSummary vc_res = TelosVcProver::verify_module(mod, vc_opts);
+        VcProofSummary vc_res = TelosVcProver::verify_module(
+            mod, vc_opts, imports, proof_cache, cache_hits_out, cache_misses_out);
         outcome.report.vc_checks_passed = vc_res.checks_passed;
         outcome.report.vc_checks_failed = vc_res.checks_failed;
         outcome.report.loops_proved = vc_res.loops_proved;
@@ -986,7 +1102,7 @@ TelosVerifyOutcome TelosVerifier::verify(const TelosModule& mod, TelosVerifyOpti
     if (opts.verify_contracts && (!mod.tests.empty() || opts.require_path_complete_tests)) {
         const auto t0 = std::chrono::steady_clock::now();
         TestAuditResult test_audit = TelosTestEngine::audit_and_measure_coverage(
-            mod, opts.require_path_complete_tests, opts.smt_timeout_ms);
+            mod, opts.require_path_complete_tests, opts.smt_timeout_ms, imports);
         const uint64_t elapsed = elapsed_ms_since(t0);
         outcome.report.tests_audited = test_audit.tests_audited;
         outcome.report.feasible_paths = test_audit.coverage.total_feasible_paths;
@@ -1044,8 +1160,15 @@ TelosVerifyOutcome TelosVerifier::verify(const TelosModule& mod, TelosVerifyOpti
         for (size_t i = 0; i < mod.functions.size(); ++i) {
             fn_id_to_index.emplace(mod.functions[i].id, i);
         }
+        std::unordered_set<std::string> test_target_ids;
+        for (const auto& t : mod.tests) {
+            test_target_ids.insert(t.target_fn_id);
+        }
 
         for (const auto& unref_node : metrics.unreferenced_symbols) {
+            if (unref_node.get_attribute("telos.is_imported") == "true") {
+                continue;
+            }
             const std::string sym_id = unref_node.get_attribute("telos.symbol_id");
             const auto it = fn_id_to_index.find(sym_id);
             if (it == fn_id_to_index.end()) {
@@ -1053,7 +1176,9 @@ TelosVerifyOutcome TelosVerifier::verify(const TelosModule& mod, TelosVerifyOpti
             }
             const size_t fn_idx = it->second;
             const auto& fn = mod.functions[fn_idx];
-            if (!fn.export_c && fn.name != "main") {
+            const bool is_public_v5 = (mod.ir_version >= 5 && fn.visibility == Visibility::Public);
+            if (!fn.export_c && fn.name != "main" && !is_public_v5 &&
+                !test_target_ids.contains(fn.id)) {
                 ++outcome.report.unreferenced_internal_symbols;
                 outcome.report.dead_symbol_names.push_back(fn.name);
                 if (opts.strict_dead_code) {
@@ -1089,6 +1214,369 @@ TelosVerifyOutcome TelosVerifier::verify(const TelosModule& mod, TelosVerifyOpti
         std::move(lowered.symbol_id_to_node_id),
         outcome.report,
         std::move(cert)));
+    return outcome;
+}
+
+WorkspaceVerifyOutcome TelosVerifier::verify_workspace(const std::vector<TelosModule>& modules,
+                                                       TelosVerifyOptions opts,
+                                                       IVcProofCache* proof_cache) {
+    WorkspaceVerifyOutcome outcome;
+
+    // 1. Topological sort (fails closed on CircularModuleImport, DuplicateModuleName, UnknownImportModule)
+    const TopoSortResult topo = resolve_topological_order(modules);
+    if (!topo.ok) {
+        outcome.ok = false;
+        outcome.diagnostics = topo.diagnostics;
+        return outcome;
+    }
+
+    std::vector<TelosModule> ordered_mods;
+    ordered_mods.reserve(topo.ordered_indices.size());
+    for (size_t idx : topo.ordered_indices) {
+        ordered_mods.push_back(modules[idx]);
+    }
+    outcome.ordered_module_names = topo.ordered_module_names;
+
+    std::unordered_map<std::string, const TelosModule*> mod_ptr_by_name;
+    mod_ptr_by_name.reserve(ordered_mods.size());
+    for (const auto& m : ordered_mods) {
+        mod_ptr_by_name.emplace(m.module_name, &m);
+    }
+
+    // 2. Build ImportedSymbolTable for every module
+    std::unordered_map<std::string, ImportedSymbolTable> import_tables;
+    import_tables.reserve(ordered_mods.size());
+    for (const auto& mod : ordered_mods) {
+        ImportBuildResult imp = build_imported_symbol_table(mod, mod_ptr_by_name);
+        if (!imp.ok) {
+            prefix_module_diags(mod.module_name, outcome.diagnostics, std::move(imp.diagnostics));
+        }
+        import_tables.emplace(mod.module_name, std::move(imp.table));
+    }
+    if (!outcome.diagnostics.empty()) {
+        outcome.ok = false;
+        return outcome;
+    }
+
+    // 3. Per-module Static TypeCheck + BorrowCheck (with cross-module ImportedSymbolTable)
+    for (const auto& mod : ordered_mods) {
+        const ImportedSymbolTable* imp_ptr = &import_tables.at(mod.module_name);
+        TypeCheckResult tc = TelosTypeChecker{}.check(mod, imp_ptr);
+        if (!tc.ok) {
+            prefix_module_diags(mod.module_name, outcome.diagnostics, std::move(tc.diagnostics));
+            continue;
+        }
+        BorrowCheckResult bc = TelosBorrowChecker{}.check(mod, imp_ptr);
+        if (!bc.ok) {
+            prefix_module_diags(mod.module_name, outcome.diagnostics, std::move(bc.diagnostics));
+        }
+    }
+    if (!outcome.diagnostics.empty()) {
+        outcome.ok = false;
+        return outcome;
+    }
+
+    // Per-module reports & certificates
+    std::vector<TelosVerificationReport> per_mod_reports(ordered_mods.size());
+    std::vector<VerificationCertificate> per_mod_certs(ordered_mods.size());
+
+    // 4. Per-module Modular Z3 Bitvector VC Proof Gate (with optional IVcProofCache)
+    if (opts.verify_contracts) {
+        VcProofOptions vc_opts;
+        vc_opts.check_overflow = opts.strict_overflow_checks;
+        vc_opts.check_all_functions_overflow = opts.verify_all_functions_overflow;
+        vc_opts.strict_tautological_ensures = opts.strict_tautological_ensures;
+        vc_opts.timeout_ms = opts.smt_timeout_ms;
+
+        bool all_mods_overflow_proved = opts.strict_overflow_checks;
+        for (size_t i = 0; i < ordered_mods.size(); ++i) {
+            const auto& mod = ordered_mods[i];
+            const ImportedSymbolTable* imp_ptr = &import_tables.at(mod.module_name);
+            size_t mod_hits = 0;
+            size_t mod_misses = 0;
+
+            VcProofSummary vc_res = TelosVcProver::verify_module(
+                mod, vc_opts, imp_ptr, proof_cache, &mod_hits, &mod_misses);
+            outcome.proof_cache_hits += mod_hits;
+            outcome.proof_cache_misses += mod_misses;
+
+            auto& mrep = per_mod_reports[i];
+            auto& mcert = per_mod_certs[i];
+            mrep.vc_checks_passed = vc_res.checks_passed;
+            mrep.vc_checks_failed = vc_res.checks_failed;
+            mrep.loops_proved = vc_res.loops_proved;
+            mrep.slice_bounds_proved = vc_res.slice_bounds_proved;
+            mrep.overflow_proved = vc_res.overflow_proved;
+            mrep.overflow_proved_fn_ids = vc_res.overflow_proved_fn_ids;
+            mrep.loops_proved_fn_ids = vc_res.loops_proved_fn_ids;
+
+            outcome.report.vc_checks_passed += vc_res.checks_passed;
+            outcome.report.vc_checks_failed += vc_res.checks_failed;
+            outcome.report.loops_proved += vc_res.loops_proved;
+            outcome.report.slice_bounds_proved += vc_res.slice_bounds_proved;
+            for (const auto& fid : vc_res.overflow_proved_fn_ids) {
+                outcome.report.overflow_proved_fn_ids.push_back(mod.module_name + "::" + fid);
+            }
+            for (const auto& fid : vc_res.loops_proved_fn_ids) {
+                outcome.report.loops_proved_fn_ids.push_back(mod.module_name + "::" + fid);
+            }
+            if (!vc_res.overflow_proved) {
+                all_mods_overflow_proved = false;
+            }
+
+            bool vc_saw_cex = false;
+            bool vc_saw_unknown = false;
+            for (auto& chk : vc_res.proof_checks) {
+                if (chk.status == ProofCheckStatus::Counterexample) {
+                    vc_saw_cex = true;
+                } else if (chk.status == ProofCheckStatus::Unknown) {
+                    vc_saw_unknown = true;
+                }
+                mcert.checks.push_back(std::move(chk));
+            }
+            prefix_module_diags(mod.module_name, outcome.diagnostics, std::move(vc_res.diagnostics));
+
+            if (vc_saw_cex) {
+                mcert.z3_status = ProofCheckStatus::Counterexample;
+            } else if (vc_saw_unknown && mcert.z3_status != ProofCheckStatus::Counterexample) {
+                mcert.z3_status = ProofCheckStatus::Unknown;
+            } else if (mcert.z3_status == ProofCheckStatus::Skipped && !mcert.checks.empty()) {
+                mcert.z3_status = ProofCheckStatus::Proven;
+            }
+        }
+        outcome.report.overflow_proved =
+            opts.strict_overflow_checks && outcome.report.vc_checks_failed == 0 &&
+            all_mods_overflow_proved;
+    }
+
+    // 5. Stitch whole-workspace InsightGraph (deterministic module-namespaced NodeIds)
+    LoweredWorkspaceGraph ws_lowered =
+        lower_workspace_to_insight_graph(ordered_mods, import_tables);
+    outcome.report.graph_nodes = ws_lowered.graph.node_count();
+    outcome.report.graph_edges = ws_lowered.graph.edge_count();
+
+    const insight::InterproceduralCFG icfg(ws_lowered.graph);
+
+    // 6. Stage 3: Whole-workspace IFDS Uninitialized Variable Analysis
+    run_ifds_uninit_pass(
+        ws_lowered.graph, icfg, ws_lowered.node_id_to_json_path, outcome.report,
+        outcome.diagnostics);
+
+    // 7. Stage 3b: Whole-workspace IFDS Taint & IDE Typestate Security Gates
+    {
+        const insight::TaintAnalysisConfig default_taint = insight::default_taint_config();
+        insight::TaintAnalysisConfig taint_cfg{};
+        const insight::TypestateConfig default_ts{};
+        insight::TypestateConfig ts_cfg{{}, {}, {}};
+
+        for (const auto& mod : ordered_mods) {
+            populate_taint_config_for_module(
+                mod, nullptr, /*qualify_fn_names=*/true, default_taint, taint_cfg);
+            populate_typestate_config_for_module(
+                mod, nullptr, /*qualify_fn_names=*/true, default_ts, ts_cfg);
+        }
+
+        run_ifds_taint_pass(
+            ws_lowered.graph, icfg, ws_lowered.node_id_to_json_path, std::move(taint_cfg), opts,
+            outcome.report, outcome.diagnostics);
+        run_ide_typestate_pass(
+            ws_lowered.graph, icfg, ws_lowered.node_id_to_json_path, std::move(ts_cfg), opts,
+            outcome.report, outcome.diagnostics);
+    }
+
+    // 8. Stage 3c: Whole-workspace ConcurrencyAnalyzer (cross-module DeadlockCycle, DoubleLock, etc.)
+    run_concurrency_pass(
+        ws_lowered.graph, icfg, ws_lowered.node_id_to_json_path, opts, outcome.report,
+        outcome.diagnostics);
+
+    // 9. Stage 4: Whole-workspace Z3 SMT Branch Feasibility Gate
+    {
+        std::vector<BranchRecord> flat_branches;
+        flat_branches.reserve(ws_lowered.branches.size());
+        for (const auto& wb : ws_lowered.branches) {
+            flat_branches.push_back(wb.branch);
+        }
+        VerificationCertificate ws_branch_cert;
+        run_smt_branch_pass(
+            ws_lowered.graph, icfg, flat_branches, opts, outcome.report, ws_branch_cert,
+            outcome.diagnostics);
+    }
+
+    // 10. Stage 4c: Test-to-Contract Soundness (T |= S) & Path-Completeness across workspace modules
+    for (size_t i = 0; i < ordered_mods.size(); ++i) {
+        const auto& mod = ordered_mods[i];
+        if (opts.verify_contracts && (!mod.tests.empty() || opts.require_path_complete_tests)) {
+            const ImportedSymbolTable* imp_ptr = &import_tables.at(mod.module_name);
+            const auto t0 = std::chrono::steady_clock::now();
+            TestAuditResult test_audit = TelosTestEngine::audit_and_measure_coverage(
+                mod, opts.require_path_complete_tests, opts.smt_timeout_ms, imp_ptr);
+            const uint64_t elapsed = elapsed_ms_since(t0);
+
+            auto& mrep = per_mod_reports[i];
+            auto& mcert = per_mod_certs[i];
+            mrep.tests_audited = test_audit.tests_audited;
+            mrep.feasible_paths = test_audit.coverage.total_feasible_paths;
+            mrep.covered_paths = test_audit.coverage.covered_paths;
+            mrep.paths_truncated = test_audit.coverage.truncated;
+
+            outcome.report.tests_audited += test_audit.tests_audited;
+            outcome.report.feasible_paths += test_audit.coverage.total_feasible_paths;
+            outcome.report.covered_paths += test_audit.coverage.covered_paths;
+            outcome.report.paths_truncated =
+                outcome.report.paths_truncated || test_audit.coverage.truncated;
+
+            bool test_saw_cex = false;
+            bool test_saw_unknown = false;
+            for (auto& diag : test_audit.diagnostics) {
+                ProofCheckResult chk;
+                chk.name = diag.json_path + ":" + diag.code;
+                if (diag.code == "ProofTimeout") {
+                    chk.status = ProofCheckStatus::Unknown;
+                    test_saw_unknown = true;
+                } else {
+                    chk.status = ProofCheckStatus::Counterexample;
+                    test_saw_cex = true;
+                }
+                chk.elapsed_ms = elapsed;
+                chk.detail = diag.message;
+                chk.witness_json = diag.witness_json;
+                mcert.checks.push_back(std::move(chk));
+            }
+            prefix_module_diags(
+                mod.module_name, outcome.diagnostics, std::move(test_audit.diagnostics));
+
+            if (test_saw_cex) {
+                mcert.z3_status = ProofCheckStatus::Counterexample;
+            } else if (test_saw_unknown && mcert.z3_status != ProofCheckStatus::Counterexample) {
+                mcert.z3_status = ProofCheckStatus::Unknown;
+            } else if (mcert.z3_status == ProofCheckStatus::Skipped) {
+                mcert.z3_status = ProofCheckStatus::Proven;
+            }
+        }
+    }
+
+    // 11. Stage 5: Whole-workspace GraphStatsAnalyzer Dead Code Gate
+    {
+        const insight::GraphStatsAnalyzer stats_analyzer;
+        const insight::GraphMetricsReport metrics = stats_analyzer.analyze(ws_lowered.graph);
+
+        std::unordered_map<std::string, std::pair<size_t, size_t>> fn_lookup;
+        for (size_t mi = 0; mi < ordered_mods.size(); ++mi) {
+            const auto& mod = ordered_mods[mi];
+            for (size_t fi = 0; fi < mod.functions.size(); ++fi) {
+                fn_lookup.emplace(mod.module_name + "::" + mod.functions[fi].id, std::pair{mi, fi});
+            }
+        }
+
+        // Seed all TestDecl targets across every module (both local and imported qualified targets)
+        std::unordered_set<std::string> seeded_test_targets;
+        for (const auto& mod : ordered_mods) {
+            const auto& imp_tbl = import_tables.at(mod.module_name);
+            for (const auto& t : mod.tests) {
+                if (const auto q = split_qualified_name(t.target_fn_id); q.has_value()) {
+                    if (const auto* view = imp_tbl.find_module_by_alias(q->alias);
+                        view != nullptr) {
+                        if (const auto* ifn = view->find_func(q->local); ifn != nullptr) {
+                            seeded_test_targets.insert(view->module_name + "::" + ifn->id);
+                        }
+                    }
+                } else {
+                    seeded_test_targets.insert(mod.module_name + "::" + t.target_fn_id);
+                }
+            }
+        }
+
+        for (const auto& unref_node : metrics.unreferenced_symbols) {
+            const auto info_it = ws_lowered.node_id_to_symbol_info.find(unref_node.id);
+            if (info_it == ws_lowered.node_id_to_symbol_info.end() ||
+                info_it->second.kind != "fn") {
+                continue;
+            }
+            const std::string qual_id = info_it->second.module_name + "::" + info_it->second.symbol_id;
+            const auto fit = fn_lookup.find(qual_id);
+            if (fit == fn_lookup.end()) {
+                continue;
+            }
+            const auto [mi, fi] = fit->second;
+            const auto& mod = ordered_mods[mi];
+            const auto& fn = mod.functions[fi];
+
+            const bool is_live_root =
+                fn.export_c ||
+                fn.name == "main" ||
+                fn.visibility == Visibility::Public ||
+                seeded_test_targets.contains(qual_id);
+            if (!is_live_root) {
+                ++outcome.report.unreferenced_internal_symbols;
+                ++per_mod_reports[mi].unreferenced_internal_symbols;
+                outcome.report.dead_symbol_names.push_back(mod.module_name + "::" + fn.name);
+                per_mod_reports[mi].dead_symbol_names.push_back(fn.name);
+                if (opts.strict_dead_code) {
+                    outcome.diagnostics.push_back(make_diag(
+                        SynthStage::Validate,
+                        ErrorCode::DomainValidationFailed,
+                        "DeadCode",
+                        mod.module_name + ":$.functions[" + std::to_string(fi) + "]",
+                        "Internal function '" + fn.name + "' (id '" + fn.id + "' in module '" +
+                            mod.module_name + "') is unreferenced across the workspace",
+                        "called by another function, targeted by a test, or marked Public / export_c",
+                        qual_id));
+                }
+            }
+        }
+    }
+
+    for (size_t i = 0; i < ordered_mods.size(); ++i) {
+        outcome.module_reports.emplace(ordered_mods[i].module_name, per_mod_reports[i]);
+    }
+
+    // 12. Final Pre-Commit Workspace Verification Barrier
+    if (!outcome.diagnostics.empty()) {
+        outcome.ok = false;
+        outcome.verified = std::nullopt;
+        return outcome;
+    }
+
+    std::vector<VerifiedTelosModule> verified_mods;
+    verified_mods.reserve(ordered_mods.size());
+    for (size_t i = 0; i < ordered_mods.size(); ++i) {
+        const auto& mod = ordered_mods[i];
+        const ImportedSymbolTable* imp_ptr = &import_tables.at(mod.module_name);
+        LoweredGraph mod_graph =
+            lower_to_insight_graph(mod, static_cast<uint32_t>(i + 1), imp_ptr);
+        auto& mrep = per_mod_reports[i];
+        mrep.graph_nodes = mod_graph.graph.node_count();
+        mrep.graph_edges = mod_graph.graph.edge_count();
+        outcome.module_reports[mod.module_name] = mrep;
+
+        auto& mcert = per_mod_certs[i];
+        mcert.validated = true;
+        mcert.dry_run_passed = true;
+        mcert.dry_run_count = 0;
+        if (mcert.z3_status == ProofCheckStatus::Skipped) {
+            mcert.z3_status = ProofCheckStatus::Proven;
+        }
+
+        verified_mods.push_back(VerifiedTelosModule(
+            mod,
+            std::move(mod_graph.graph),
+            std::move(mod_graph.node_id_to_json_path),
+            std::move(mod_graph.symbol_id_to_node_id),
+            mrep,
+            std::move(mcert)));
+    }
+
+    outcome.ok = true;
+    outcome.verified.emplace(VerifiedWorkspace(
+        std::move(verified_mods),
+        std::move(import_tables),
+        std::move(ws_lowered.graph),
+        std::move(ws_lowered.node_id_to_json_path),
+        std::move(ws_lowered.node_id_to_symbol_info),
+        std::move(ws_lowered.symbol_id_to_node_id),
+        outcome.report,
+        outcome.proof_cache_hits,
+        outcome.proof_cache_misses));
     return outcome;
 }
 

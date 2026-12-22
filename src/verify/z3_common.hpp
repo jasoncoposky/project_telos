@@ -1,6 +1,7 @@
 #pragma once
 
 #include "telos/ir.hpp"
+#include "telos/module_index.hpp"
 
 #include "dendron/synth.hpp"
 
@@ -97,11 +98,22 @@ struct CalleeContract {
     TelosType ret_type{};
     const std::vector<Expr>* requires_exprs = nullptr;
     const std::vector<Expr>* ensures_exprs = nullptr;
+    std::string owner_module;
+    std::string import_alias;
+    const ImportedModuleView* owner_view = nullptr;
 };
 
-inline std::unordered_map<std::string, CalleeContract> build_callee_table(const TelosModule& mod) {
+inline std::unordered_map<std::string, CalleeContract> build_callee_table(
+    const TelosModule& mod,
+    const ImportedSymbolTable* imports = nullptr) {
     std::unordered_map<std::string, CalleeContract> callees;
-    callees.reserve(mod.externs.size() + mod.functions.size());
+    size_t extra_imported = 0;
+    if (imports != nullptr) {
+        for (const auto& [_, view] : imports->modules_by_alias) {
+            extra_imported += view.functions.size();
+        }
+    }
+    callees.reserve(mod.externs.size() + mod.functions.size() + extra_imported);
     for (const auto& ext : mod.externs) {
         callees.emplace(
             ext.id,
@@ -112,6 +124,9 @@ inline std::unordered_map<std::string, CalleeContract> build_callee_table(const 
                 ext.ret_type,
                 &ext.requires_exprs,
                 &ext.ensures_exprs,
+                {},
+                {},
+                nullptr,
             });
     }
     for (const auto& fn : mod.functions) {
@@ -124,7 +139,30 @@ inline std::unordered_map<std::string, CalleeContract> build_callee_table(const 
                 fn.ret_type,
                 &fn.requires_exprs,
                 &fn.ensures_exprs,
+                {},
+                {},
+                nullptr,
             });
+    }
+    if (imports != nullptr) {
+        for (const auto& [alias, view] : imports->modules_by_alias) {
+            for (const auto& ifn : view.functions) {
+                const std::string qid = alias + "::" + ifn.id;
+                callees.emplace(
+                    qid,
+                    CalleeContract{
+                        qid,
+                        ifn.name,
+                        &ifn.params,
+                        ifn.ret_type,
+                        &ifn.requires_exprs,
+                        &ifn.ensures_exprs,
+                        ifn.owner_module,
+                        alias,
+                        &view,
+                    });
+            }
+        }
     }
     return callees;
 }

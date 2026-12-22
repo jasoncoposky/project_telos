@@ -1,4 +1,5 @@
 #include "telos/ir.hpp"
+#include "telos/module_index.hpp"
 #include "telos/vc_prover.hpp"
 #include "telos/verifier.hpp"
 
@@ -1283,6 +1284,284 @@ void test_vc_review_regression_hardening() {
     }
 }
 
+// ============================================================================
+// Test 8: Modular Cross-Module Z3 Contract Proofs & IVcProofCache Invalidation
+// ============================================================================
+
+class InMemoryVcProofCache final : public telos::IVcProofCache {
+public:
+    std::optional<telos::FnProofCacheEntry> lookup(std::string_view key) const override {
+        const auto it = entries_.find(std::string(key));
+        if (it == entries_.end()) {
+            return std::nullopt;
+        }
+        return it->second;
+    }
+
+    void store(std::string_view key, const telos::FnProofCacheEntry& entry) override {
+        entries_.insert_or_assign(std::string(key), entry);
+    }
+
+    size_t size() const noexcept { return entries_.size(); }
+
+private:
+    std::unordered_map<std::string, telos::FnProofCacheEntry> entries_;
+};
+
+void test_vc_cross_module_contracts_and_proof_cache() {
+    using namespace telos;
+
+    // 8a. Module `math` exports Public struct Pair & Public fn:abs_pos(x > 0) -> result > 0
+    //     plus Public fn:pair_sum(p: Pair) with requires p.a >= 0 && p.b >= 0, ensures result >= 0
+    TelosModule math_mod;
+    math_mod.ir_version = 5;
+    math_mod.module_name = "math";
+    {
+        StructDecl pair;
+        pair.name = "Pair";
+        pair.visibility = Visibility::Public;
+        pair.fields = {
+            FieldDecl{"a", TelosType{TypeKind::I32}},
+            FieldDecl{"b", TelosType{TypeKind::I32}},
+        };
+        math_mod.structs.push_back(std::move(pair));
+
+        FuncDecl abs_pos;
+        abs_pos.id = "fn:abs_pos";
+        abs_pos.name = "abs_pos";
+        abs_pos.visibility = Visibility::Public;
+        abs_pos.visibility_explicit = true;
+        abs_pos.params = {ParamDecl{"x", TelosType{TypeKind::I32}}};
+        abs_pos.ret_type = TelosType{TypeKind::I32};
+        abs_pos.requires_exprs.push_back(
+            Expr::make_binary(BinaryOp::Gt, Expr::make_var("x"), Expr::make_i32(0)));
+        abs_pos.ensures_exprs.push_back(
+            Expr::make_binary(BinaryOp::Gt, Expr::make_var("result"), Expr::make_i32(0)));
+        abs_pos.body.push_back(Stmt::Return{Expr::make_var("x")});
+        math_mod.functions.push_back(std::move(abs_pos));
+
+        FuncDecl pair_first;
+        pair_first.id = "fn:pair_first";
+        pair_first.name = "pair_first";
+        pair_first.visibility = Visibility::Public;
+        pair_first.visibility_explicit = true;
+        pair_first.params = {ParamDecl{"p", TelosType::make_struct("Pair")}};
+        pair_first.ret_type = TelosType{TypeKind::I32};
+        pair_first.requires_exprs.push_back(Expr::make_binary(
+            BinaryOp::Gt,
+            Expr::make_field_get(Expr::make_var("p"), "a"),
+            Expr::make_i32(0)));
+        pair_first.ensures_exprs.push_back(
+            Expr::make_binary(BinaryOp::Gt, Expr::make_var("result"), Expr::make_i32(0)));
+        pair_first.body.push_back(Stmt::Return{Expr::make_field_get(Expr::make_var("p"), "a")});
+        math_mod.functions.push_back(std::move(pair_first));
+    }
+
+    auto make_app_module = [](bool constrain_caller_x, bool local_helper_strict) {
+        TelosModule app;
+        app.ir_version = 5;
+        app.module_name = "app";
+        app.imports.push_back(ImportDecl{"math", "m", {}});
+
+        // Local helper function whose contract affects fn:main's proof key
+        FuncDecl helper;
+        helper.id = "fn:bump";
+        helper.name = "bump";
+        helper.visibility = Visibility::Private;
+        helper.visibility_explicit = true;
+        helper.params = {ParamDecl{"v", TelosType{TypeKind::I32}}};
+        helper.ret_type = TelosType{TypeKind::I32};
+        helper.requires_exprs.push_back(
+            Expr::make_binary(BinaryOp::Gte, Expr::make_var("v"), Expr::make_i32(0)));
+        helper.requires_exprs.push_back(
+            Expr::make_binary(BinaryOp::Lt, Expr::make_var("v"), Expr::make_i32(1000)));
+        helper.ensures_exprs.push_back(Expr::make_binary(
+            BinaryOp::Gte,
+            Expr::make_var("result"),
+            Expr::make_i32(local_helper_strict ? 1 : 0)));
+        helper.body.push_back(Stmt::Return{
+            Expr::make_binary(BinaryOp::Add, Expr::make_var("v"), Expr::make_i32(1))});
+        app.functions.push_back(std::move(helper));
+
+        FuncDecl main_fn;
+        main_fn.id = "fn:main_entry";
+        main_fn.name = "main_entry";
+        main_fn.export_c = true;
+        main_fn.visibility = Visibility::Public;
+        main_fn.visibility_explicit = true;
+        main_fn.params = {ParamDecl{"x", TelosType{TypeKind::I32}}};
+        main_fn.ret_type = TelosType{TypeKind::I32};
+        if (constrain_caller_x) {
+            main_fn.requires_exprs.push_back(
+                Expr::make_binary(BinaryOp::Gt, Expr::make_var("x"), Expr::make_i32(0)));
+            main_fn.requires_exprs.push_back(
+                Expr::make_binary(BinaryOp::Lt, Expr::make_var("x"), Expr::make_i32(1000)));
+        }
+        main_fn.ensures_exprs.push_back(
+            Expr::make_binary(BinaryOp::Gt, Expr::make_var("result"), Expr::make_i32(0)));
+
+        // Call local helper + cross-module fn:abs_pos + cross-module fn:pair_first(m::Pair{r, 1})
+        main_fn.body.push_back(Stmt::Let{
+            "r",
+            TelosType{TypeKind::I32},
+            Expr::make_call("m::fn:abs_pos", {Expr::make_var("x")}),
+        });
+        main_fn.body.push_back(Stmt::Let{
+            "b",
+            TelosType{TypeKind::I32},
+            Expr::make_call("fn:bump", {Expr::make_var("x")}),
+        });
+        main_fn.body.push_back(Stmt::Let{
+            "p",
+            TelosType::make_struct("m::Pair"),
+            Expr::make_struct_init("m::Pair", {Expr::make_var("r"), Expr::make_var("b")}),
+        });
+        main_fn.body.push_back(Stmt::Return{
+            Expr::make_call("m::fn:pair_first", {Expr::make_var("p")}),
+        });
+        app.functions.push_back(std::move(main_fn));
+        return app;
+    };
+
+    // 8a-i. Passing caller: proves ensures (result > 0) purely from math's contracts
+    {
+        const TelosModule app_ok = make_app_module(/*constrain_caller_x=*/true, true);
+        const std::unordered_map<std::string, const TelosModule*> avail{
+            {"math", &math_mod},
+            {"app", &app_ok},
+        };
+        const ImportBuildResult imp = build_imported_symbol_table(app_ok, avail);
+        CHECK(imp.ok);
+
+        const TelosVerifyOutcome res = TelosVerifier::verify_with_imports(app_ok, &imp.table);
+        CHECK(res.ok);
+        CHECK(res.verified.has_value());
+        CHECK(res.report.vc_checks_passed > 0);
+        CHECK(res.report.vc_checks_failed == 0);
+    }
+
+    // 8a-ii. Failing unconstrained caller: fails with PreconditionNotMet + concrete witness (x <= 0)
+    {
+        const TelosModule app_bad = make_app_module(/*constrain_caller_x=*/false, true);
+        const std::unordered_map<std::string, const TelosModule*> avail{
+            {"math", &math_mod},
+            {"app", &app_bad},
+        };
+        const ImportBuildResult imp = build_imported_symbol_table(app_bad, avail);
+        CHECK(imp.ok);
+
+        const TelosVerifyOutcome res = TelosVerifier::verify_with_imports(app_bad, &imp.table);
+        CHECK(!res.ok);
+        const auto* d = find_diag(res.diagnostics, "PreconditionNotMet");
+        CHECK(d != nullptr);
+        if (d != nullptr) {
+            CHECK(!d->witness_json.empty());
+            const auto w = nlohmann::json::parse(d->witness_json, nullptr, false);
+            CHECK(!w.is_discarded());
+            CHECK(w.contains("x"));
+            if (w.contains("x")) {
+                CHECK(w["x"].get<int64_t>() <= 0);
+            }
+        }
+    }
+
+    // 8b. IVcProofCache hit/miss + fail-closed invalidation on opts, body, local helper contract,
+    //     and imported module interface_sha256!
+    {
+        const TelosModule app_ok = make_app_module(/*constrain_caller_x=*/true, true);
+        const std::unordered_map<std::string, const TelosModule*> avail{
+            {"math", &math_mod},
+            {"app", &app_ok},
+        };
+        const ImportBuildResult imp = build_imported_symbol_table(app_ok, avail);
+        CHECK(imp.ok);
+
+        const VcProofOptions opts{};
+        const std::string k_base =
+            compute_fn_proof_key(app_ok, app_ok.functions[1], opts, &imp.table);
+        CHECK(k_base.size() == 64);
+
+        // (1) Flipping opts MUST change proof key
+        VcProofOptions opts2 = opts;
+        opts2.check_overflow = !opts.check_overflow;
+        const std::string k_opts =
+            compute_fn_proof_key(app_ok, app_ok.functions[1], opts2, &imp.table);
+        CHECK(k_opts != k_base);
+
+        // (2) Changing fn body MUST change proof key
+        TelosModule app_body_edit = app_ok;
+        app_body_edit.functions[1].body.push_back(Stmt::ExprStmt{Expr::make_i32(0)});
+        const std::string k_body =
+            compute_fn_proof_key(app_body_edit, app_body_edit.functions[1], opts, &imp.table);
+        CHECK(k_body != k_base);
+
+        // (3) Changing local helper's contract MUST change caller's proof key!
+        const TelosModule app_helper_contract = make_app_module(true, /*local_helper_strict=*/false);
+        const std::string k_local_helper = compute_fn_proof_key(
+            app_helper_contract, app_helper_contract.functions[1], opts, &imp.table);
+        CHECK(k_local_helper != k_base);
+
+        // (4) Changing imported module's body ONLY keeps interface_sha256 & caller proof key identical!
+        TelosModule math_body_only = math_mod;
+        math_body_only.functions[0].body.clear();
+        math_body_only.functions[0].body.push_back(
+            Stmt::Let{"tmp", TelosType{TypeKind::I32}, Expr::make_var("x")});
+        math_body_only.functions[0].body.push_back(Stmt::Return{Expr::make_var("tmp")});
+        const std::unordered_map<std::string, const TelosModule*> avail_body{
+            {"math", &math_body_only},
+            {"app", &app_ok},
+        };
+        const ImportBuildResult imp_body = build_imported_symbol_table(app_ok, avail_body);
+        CHECK(imp_body.ok);
+        const std::string k_imp_body =
+            compute_fn_proof_key(app_ok, app_ok.functions[1], opts, &imp_body.table);
+        CHECK(k_imp_body == k_base);
+
+        // (5) Changing imported module's Public contract changes interface_sha256 -> MUST change key!
+        TelosModule math_iface_edit = math_mod;
+        math_iface_edit.functions[0].requires_exprs[0] =
+            Expr::make_binary(BinaryOp::Gt, Expr::make_var("x"), Expr::make_i32(10));
+        const std::unordered_map<std::string, const TelosModule*> avail_iface{
+            {"math", &math_iface_edit},
+            {"app", &app_ok},
+        };
+        const ImportBuildResult imp_iface = build_imported_symbol_table(app_ok, avail_iface);
+        CHECK(imp_iface.ok);
+        const std::string k_imp_iface =
+            compute_fn_proof_key(app_ok, app_ok.functions[1], opts, &imp_iface.table);
+        CHECK(k_imp_iface != k_base);
+
+        // (6) Cache hit/miss behavior in TelosVcProver::verify_module & TelosVerifier::verify_workspace
+        InMemoryVcProofCache cache;
+        size_t hits = 0;
+        size_t misses = 0;
+        const VcProofSummary s1 =
+            TelosVcProver::verify_module(app_ok, opts, &imp.table, &cache, &hits, &misses);
+        CHECK(s1.checks_failed == 0);
+        CHECK(s1.checks_passed > 0);
+        CHECK(misses == 2);
+        CHECK(hits == 0);
+        CHECK(cache.size() == 2);
+
+        const VcProofSummary s2 =
+            TelosVcProver::verify_module(app_ok, opts, &imp.table, &cache, &hits, &misses);
+        CHECK(s2.checks_failed == 0);
+        CHECK(s2.checks_passed == s1.checks_passed);
+        CHECK(s2.overflow_proved == s1.overflow_proved);
+        CHECK(s2.overflow_proved_fn_ids == s1.overflow_proved_fn_ids);
+        CHECK(s2.loops_proved_fn_ids == s1.loops_proved_fn_ids);
+        CHECK(hits == 2);
+        CHECK(misses == 0);
+
+        // Flipping opts forces fresh misses!
+        const VcProofSummary s3 =
+            TelosVcProver::verify_module(app_ok, opts2, &imp.table, &cache, &hits, &misses);
+        CHECK(s3.checks_failed == 0);
+        CHECK(misses == 2);
+        CHECK(hits == 0);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1293,6 +1572,7 @@ int main() {
     test_vc_modular_interprocedural_calls();
     test_vc_vacuity_tautology_recursion_and_i64();
     test_vc_review_regression_hardening();
+    test_vc_cross_module_contracts_and_proof_cache();
 
     std::cout << "test_telos_vc: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

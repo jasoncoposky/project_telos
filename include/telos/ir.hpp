@@ -12,6 +12,7 @@
 
 namespace telos {
 
+inline constexpr std::string_view kTelosVersion = "0.5.0";
 inline constexpr uint32_t kMaxTypeDepth = 16;
 
 enum class TypeKind : uint8_t {
