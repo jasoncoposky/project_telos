@@ -5,6 +5,7 @@
 #include "telos/codec.hpp"
 #include "telos/ir.hpp"
 #include "telos/llvm_codegen.hpp"
+#include "telos/mutator.hpp"
 #include "telos/synth_profile.hpp"
 #include "telos/verifier.hpp"
 
@@ -30,21 +31,26 @@ void print_usage(std::ostream& os) {
        << "  telos fmt --input <file|-> --to json|sexpr|lite3 [--out <file>]\n"
        << "  telos verify --input <file|-> [--author <id>] [--key-file <path> | --allow-unkeyed]\n"
        << "               [--key-id <id>] [--out <bundle.l3b>]\n"
-       << "               [--require-path-complete] [--strict-overflow-all]\n"
-       << "               [--no-strict-tautological-ensures]\n"
+       << "               [--require-path-complete] [--require-zero-spec-ambiguity]\n"
+       << "               [--max-mutants <1..128>] [-O0|-O2|-O3] [--cpu <name>]\n"
+       << "               [--strict-overflow-all] [--no-strict-tautological-ensures]\n"
+       << "               [--no-strict-taint] [--no-strict-typestate]\n"
        << "               [--no-strict-dead-branches] [--no-strict-dead-code]\n"
        << "  telos patch --base <file> --patch <file> [--to json|sexpr] [--out <file>]\n"
        << "              [--no-strict-dead-branches] [--no-strict-dead-code]\n"
        << "  telos run --input <file|bundle.l3b> [--fn main] [--key-file <path> | --allow-unkeyed]\n"
-       << "            [--key-id <id>] [-O0|-O2]\n"
+       << "            [--key-id <id>] [-O0|-O2|-O3] [--cpu <name>]\n"
        << "  telos build --input <file|bundle.l3b> [--out <bin>] [--emit-ir <out.ll>]\n"
-       << "              [--emit-obj <out.o>] [--emit-header <out.h>] [--target <triple>]\n"
-       << "              [-O0|-O2] [--key-file <path> | --allow-unkeyed] [--key-id <id>]\n"
+       << "              [--emit-obj <out.o>] [--emit-header|--header <out.h>] [--target <triple>]\n"
+       << "              [-O0|-O2|-O3] [--cpu <name>] [--key-file <path> | --allow-unkeyed] [--key-id <id>]\n"
        << "  telos test --input <file|bundle.l3b> [--require-path-complete] [--strict-overflow-all]\n"
-       << "             [--key-file <path> | --allow-unkeyed] [--key-id <id>] [-O0|-O2]\n"
+       << "             [--key-file <path> | --allow-unkeyed] [--key-id <id>] [-O0|-O2|-O3] [--cpu <name>]\n"
        << "  telos synth-tests --input <file> [--fn <symbol_id>] [--out <file>]\n"
-       << "                    [--to sexpr|json] [-O0|-O2]\n"
-       << "  telos --stdio [--key-file <path> | --allow-unkeyed] [--key-id <id>]\n";
+       << "                    [--to sexpr|json] [-O0|-O2|-O3] [--cpu <name>]\n"
+       << "  telos mutate --input <file|bundle.l3b> [--fn <symbol_id>] [--max-mutants <1..128>]\n"
+       << "               [--fail-on-ambiguity] [-O0|-O2|-O3] [--cpu <name>]\n"
+       << "               [--key-file <path> | --allow-unkeyed] [--key-id <id>]\n"
+       << "  telos [mcp] --stdio [--key-file <path> | --allow-unkeyed] [--key-id <id>]\n";
 }
 
 // ============================================================================
@@ -203,6 +209,8 @@ int cmd_verify(int argc, char** argv) {
     SealerConfig sealer_cfg;
     std::optional<std::string> out_path;
     telos::TelosVerifyOptions verify_opts;
+    telos::CodegenOptions codegen_opts;
+    size_t max_mutants = telos::kMaxMutantsPerFn;
 
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg = argv[i];
@@ -241,10 +249,40 @@ int cmd_verify(int argc, char** argv) {
             out_path = argv[++i];
         } else if (arg == "--require-path-complete") {
             verify_opts.require_path_complete_tests = true;
+        } else if (arg == "--require-zero-spec-ambiguity") {
+            verify_opts.require_zero_spec_ambiguity = true;
+        } else if (arg == "--max-mutants") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --max-mutants requires an integer in [1, "
+                          << kMaxMutantsUpperBound << "]\n";
+                return 1;
+            }
+            if (!parse_max_mutants_value(argv[++i], max_mutants)) {
+                std::cerr << "Error: invalid --max-mutants value (expected integer in [1, "
+                          << kMaxMutantsUpperBound << "])\n";
+                return 1;
+            }
+        } else if (parse_opt_level(arg, codegen_opts.opt_level, /*cli_flag=*/true)) {
+            // parsed into codegen_opts.opt_level
+        } else if (arg == "--cpu") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --cpu requires a CPU name\n";
+                return 1;
+            }
+            const std::string_view cpu_val = argv[++i];
+            if (!is_valid_cpu_name(cpu_val)) {
+                std::cerr << "Error: invalid --cpu value '" << cpu_val << "'\n";
+                return 1;
+            }
+            codegen_opts.cpu = std::string(cpu_val);
         } else if (arg == "--strict-overflow-all") {
             verify_opts.verify_all_functions_overflow = true;
         } else if (arg == "--no-strict-tautological-ensures") {
             verify_opts.strict_tautological_ensures = false;
+        } else if (arg == "--no-strict-taint") {
+            verify_opts.strict_taint = false;
+        } else if (arg == "--no-strict-typestate") {
+            verify_opts.strict_typestate = false;
         } else if (arg == "--no-strict-dead-branches") {
             verify_opts.strict_dead_branches = false;
         } else if (arg == "--no-strict-dead-code") {
@@ -308,6 +346,58 @@ int cmd_verify(int argc, char** argv) {
         return 2;
     }
 
+    std::optional<OrderedJson> mutation_audit_json;
+    if (verify_opts.require_zero_spec_ambiguity) {
+        telos::CodecResult<telos::TelosModule> decoded =
+            is_lite3
+                ? telos::decode_lite3(bytes)
+                : telos::decode_telos_auto(
+                      std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+        if (!decoded.ok) {
+            OrderedJson out = OrderedJson::object();
+            out["ok"] = false;
+            out["diagnostics"] = diagnostics_to_json(decoded.diagnostics);
+            std::cout << out.dump(2) << "\n";
+            return 2;
+        }
+        const auto ver = telos::TelosVerifier::verify(decoded.value, verify_opts);
+        if (!ver.ok || !ver.verified.has_value()) {
+            OrderedJson out = OrderedJson::object();
+            out["ok"] = false;
+            out["diagnostics"] = diagnostics_to_json(ver.diagnostics);
+            std::cout << out.dump(2) << "\n";
+            return 2;
+        }
+
+        telos::MutationAuditOptions mut_opts;
+        mut_opts.max_mutants_per_fn = max_mutants;
+        mut_opts.smt_timeout_ms = verify_opts.smt_timeout_ms;
+        mut_opts.fail_on_ambiguity = true;
+
+        const CapturedMutationAuditResult mut_cap =
+            audit_mutations_jit_capturing_stdout(*ver.verified, mut_opts, codegen_opts);
+        if (!mut_cap.capture_ok) {
+            std::cerr << "Error: Failed to capture JIT stdout during mutation audit: "
+                      << mut_cap.capture_error << "\n";
+            return 1;
+        }
+        if (has_mutation_jit_infra_error(mut_cap.report)) {
+            std::cerr << "Error: JIT infrastructure error during mutation audit\n";
+            return 1;
+        }
+
+        mutation_audit_json = mutation_report_to_json(mut_cap.report);
+        if (mut_cap.report.survived_ambiguities > 0 || !mut_cap.report.ok) {
+            OrderedJson out = OrderedJson::object();
+            out["ok"] = false;
+            out["report"] = report_to_json(report);
+            out["mutation_audit"] = *mutation_audit_json;
+            out["diagnostics"] = diagnostics_to_json(mut_cap.report.diagnostics);
+            std::cout << out.dump(2) << "\n";
+            return 2;
+        }
+    }
+
     if (out_path.has_value()) {
         std::string err;
         if (!write_file_bytes(*out_path, synth_res.bundle_lite3, err)) {
@@ -323,6 +413,9 @@ int cmd_verify(int argc, char** argv) {
     out["status"] = std::string(dendron::synth::bundle_status_name(synth_res.status));
     out["keyed"] = synth_res.keyed_seal;
     out["report"] = report_to_json(report);
+    if (mutation_audit_json.has_value()) {
+        out["mutation_audit"] = std::move(*mutation_audit_json);
+    }
     out["certificate"] = certificate_to_json(synth_res.certificate);
     std::cout << out.dump(2) << "\n";
     return 0;
@@ -496,10 +589,23 @@ int cmd_run(int argc, char** argv) {
             sealer_cfg.key_id = argv[++i];
         } else if (arg == "--allow-unkeyed") {
             sealer_cfg.allow_unkeyed = true;
-        } else if (arg == "-O0") {
-            codegen_opts.opt_level = telos::OptLevel::O0;
-        } else if (arg == "-O2") {
-            codegen_opts.opt_level = telos::OptLevel::O2;
+        } else if (parse_opt_level(arg, codegen_opts.opt_level, /*cli_flag=*/true)) {
+            // parsed into codegen_opts.opt_level
+        } else if (arg == "--cpu") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --cpu requires a CPU name\n";
+                return 1;
+            }
+            const std::string_view cpu_val = argv[++i];
+            if (!is_valid_cpu_name(cpu_val)) {
+                std::cerr << "Error: invalid --cpu value '" << cpu_val << "'\n";
+                return 1;
+            }
+            codegen_opts.cpu = std::string(cpu_val);
+        } else if (arg == "--no-strict-taint") {
+            verify_opts.strict_taint = false;
+        } else if (arg == "--no-strict-typestate") {
+            verify_opts.strict_typestate = false;
         } else if (arg == "--no-strict-dead-branches") {
             verify_opts.strict_dead_branches = false;
         } else if (arg == "--no-strict-dead-code") {
@@ -579,9 +685,9 @@ int cmd_build(int argc, char** argv) {
                 return 1;
             }
             emit_obj_path = argv[++i];
-        } else if (arg == "--emit-header") {
+        } else if (arg == "--emit-header" || arg == "--header") {
             if (i + 1 >= argc) {
-                std::cerr << "Error: --emit-header requires a file path\n";
+                std::cerr << "Error: " << arg << " requires a file path\n";
                 return 1;
             }
             emit_header_path = argv[++i];
@@ -591,10 +697,19 @@ int cmd_build(int argc, char** argv) {
                 return 1;
             }
             codegen_opts.target_triple = argv[++i];
-        } else if (arg == "-O0") {
-            codegen_opts.opt_level = telos::OptLevel::O0;
-        } else if (arg == "-O2") {
-            codegen_opts.opt_level = telos::OptLevel::O2;
+        } else if (parse_opt_level(arg, codegen_opts.opt_level, /*cli_flag=*/true)) {
+            // parsed into codegen_opts.opt_level
+        } else if (arg == "--cpu") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --cpu requires a CPU name\n";
+                return 1;
+            }
+            const std::string_view cpu_val = argv[++i];
+            if (!is_valid_cpu_name(cpu_val)) {
+                std::cerr << "Error: invalid --cpu value '" << cpu_val << "'\n";
+                return 1;
+            }
+            codegen_opts.cpu = std::string(cpu_val);
         } else if (arg == "--key-file") {
             if (i + 1 >= argc) {
                 std::cerr << "Error: --key-file requires a path\n";
@@ -609,6 +724,10 @@ int cmd_build(int argc, char** argv) {
             sealer_cfg.key_id = argv[++i];
         } else if (arg == "--allow-unkeyed") {
             sealer_cfg.allow_unkeyed = true;
+        } else if (arg == "--no-strict-taint") {
+            verify_opts.strict_taint = false;
+        } else if (arg == "--no-strict-typestate") {
+            verify_opts.strict_typestate = false;
         } else if (arg == "--no-strict-dead-branches") {
             verify_opts.strict_dead_branches = false;
         } else if (arg == "--no-strict-dead-code") {
@@ -751,10 +870,23 @@ int cmd_test(int argc, char** argv) {
             sealer_cfg.key_id = argv[++i];
         } else if (arg == "--allow-unkeyed") {
             sealer_cfg.allow_unkeyed = true;
-        } else if (arg == "-O0") {
-            codegen_opts.opt_level = telos::OptLevel::O0;
-        } else if (arg == "-O2") {
-            codegen_opts.opt_level = telos::OptLevel::O2;
+        } else if (parse_opt_level(arg, codegen_opts.opt_level, /*cli_flag=*/true)) {
+            // parsed into codegen_opts.opt_level
+        } else if (arg == "--cpu") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --cpu requires a CPU name\n";
+                return 1;
+            }
+            const std::string_view cpu_val = argv[++i];
+            if (!is_valid_cpu_name(cpu_val)) {
+                std::cerr << "Error: invalid --cpu value '" << cpu_val << "'\n";
+                return 1;
+            }
+            codegen_opts.cpu = std::string(cpu_val);
+        } else if (arg == "--no-strict-taint") {
+            verify_opts.strict_taint = false;
+        } else if (arg == "--no-strict-typestate") {
+            verify_opts.strict_typestate = false;
         } else {
             std::cerr << "Error: unknown argument '" << arg << "' for 'test'\n";
             return 1;
@@ -840,14 +972,27 @@ int cmd_synth_tests(int argc, char** argv) {
                 return 1;
             }
             to_format = argv[++i];
-        } else if (arg == "-O0") {
-            codegen_opts.opt_level = telos::OptLevel::O0;
-        } else if (arg == "-O2") {
-            codegen_opts.opt_level = telos::OptLevel::O2;
+        } else if (parse_opt_level(arg, codegen_opts.opt_level, /*cli_flag=*/true)) {
+            // parsed into codegen_opts.opt_level
+        } else if (arg == "--cpu") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --cpu requires a CPU name\n";
+                return 1;
+            }
+            const std::string_view cpu_val = argv[++i];
+            if (!is_valid_cpu_name(cpu_val)) {
+                std::cerr << "Error: invalid --cpu value '" << cpu_val << "'\n";
+                return 1;
+            }
+            codegen_opts.cpu = std::string(cpu_val);
         } else if (arg == "--strict-overflow-all") {
             verify_opts.verify_all_functions_overflow = true;
         } else if (arg == "--no-strict-tautological-ensures") {
             verify_opts.strict_tautological_ensures = false;
+        } else if (arg == "--no-strict-taint") {
+            verify_opts.strict_taint = false;
+        } else if (arg == "--no-strict-typestate") {
+            verify_opts.strict_typestate = false;
         } else if (arg == "--no-strict-dead-branches") {
             verify_opts.strict_dead_branches = false;
         } else if (arg == "--no-strict-dead-code") {
@@ -951,6 +1096,144 @@ int cmd_synth_tests(int argc, char** argv) {
     out["diagnostics"] = OrderedJson::array();
     std::cout << out.dump(2) << "\n";
     return 0;
+}
+
+// ============================================================================
+// Subcommand 9: telos mutate
+// ============================================================================
+
+int cmd_mutate(int argc, char** argv) {
+    std::string input;
+    SealerConfig sealer_cfg;
+    telos::MutationAuditOptions mut_opts;
+    telos::CodegenOptions codegen_opts;
+    telos::TelosVerifyOptions verify_opts;
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--input" || arg == "-i") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --input requires a file path\n";
+                return 1;
+            }
+            input = argv[++i];
+        } else if (arg == "--fn") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --fn requires a function symbol id\n";
+                return 1;
+            }
+            mut_opts.fn_filter = argv[++i];
+        } else if (arg == "--max-mutants") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --max-mutants requires an integer in [1, "
+                          << kMaxMutantsUpperBound << "]\n";
+                return 1;
+            }
+            if (!parse_max_mutants_value(argv[++i], mut_opts.max_mutants_per_fn)) {
+                std::cerr << "Error: invalid --max-mutants value (expected integer in [1, "
+                          << kMaxMutantsUpperBound << "])\n";
+                return 1;
+            }
+        } else if (arg == "--fail-on-ambiguity") {
+            mut_opts.fail_on_ambiguity = true;
+        } else if (parse_opt_level(arg, codegen_opts.opt_level, /*cli_flag=*/true)) {
+            // parsed into codegen_opts.opt_level
+        } else if (arg == "--cpu") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --cpu requires a CPU name\n";
+                return 1;
+            }
+            const std::string_view cpu_val = argv[++i];
+            if (!is_valid_cpu_name(cpu_val)) {
+                std::cerr << "Error: invalid --cpu value '" << cpu_val << "'\n";
+                return 1;
+            }
+            codegen_opts.cpu = std::string(cpu_val);
+        } else if (arg == "--key-file") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --key-file requires a path\n";
+                return 1;
+            }
+            sealer_cfg.key_file = argv[++i];
+        } else if (arg == "--key-id") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --key-id requires a string\n";
+                return 1;
+            }
+            sealer_cfg.key_id = argv[++i];
+        } else if (arg == "--allow-unkeyed") {
+            sealer_cfg.allow_unkeyed = true;
+        } else if (arg == "--strict-overflow-all") {
+            verify_opts.verify_all_functions_overflow = true;
+        } else if (arg == "--no-strict-tautological-ensures") {
+            verify_opts.strict_tautological_ensures = false;
+        } else if (arg == "--no-strict-taint") {
+            verify_opts.strict_taint = false;
+        } else if (arg == "--no-strict-typestate") {
+            verify_opts.strict_typestate = false;
+        } else if (arg == "--no-strict-dead-branches") {
+            verify_opts.strict_dead_branches = false;
+        } else if (arg == "--no-strict-dead-code") {
+            verify_opts.strict_dead_code = false;
+        } else {
+            std::cerr << "Error: unknown argument '" << arg << "' for 'mutate'\n";
+            return 1;
+        }
+    }
+
+    if (input.empty()) {
+        std::cerr << "Error: 'telos mutate' requires --input <file|bundle.l3b>\n";
+        return 1;
+    }
+
+    const LoadedVerifiedModule loaded = load_and_verify_input(input, sealer_cfg, verify_opts);
+    if (!loaded.ok) {
+        if (loaded.exit_code == 2) {
+            OrderedJson out = OrderedJson::object();
+            out["ok"] = false;
+            out["diagnostics"] = diagnostics_to_json(loaded.diagnostics);
+            std::cout << out.dump(2) << "\n";
+            return 2;
+        }
+        std::cerr << "Error: " << loaded.error << "\n";
+        return 1;
+    }
+
+    if (!mut_opts.fn_filter.empty() &&
+        !has_matching_function(loaded.verified->module(), mut_opts.fn_filter)) {
+        std::cerr << "Error: Unknown function filter '" << mut_opts.fn_filter
+                  << "' (no matching function id or name in module)\n";
+        return 1;
+    }
+
+    mut_opts.smt_timeout_ms = verify_opts.smt_timeout_ms;
+    const CapturedMutationAuditResult cap =
+        audit_mutations_jit_capturing_stdout(*loaded.verified, mut_opts, codegen_opts);
+    if (!cap.capture_ok) {
+        std::cerr << "Error: Failed to capture JIT stdout during mutation audit: "
+                  << cap.capture_error << "\n";
+        return 1;
+    }
+    if (has_mutation_jit_infra_error(cap.report)) {
+        std::cerr << "Error: JIT infrastructure error during mutation audit\n";
+        return 1;
+    }
+
+    OrderedJson report_json = mutation_report_to_json(cap.report);
+    OrderedJson out = OrderedJson::object();
+    out["ok"] = report_json["ok"];
+    out["total_mutants"] = report_json["total_mutants"];
+    out["equivalent_mutants"] = report_json["equivalent_mutants"];
+    out["killed_by_contract"] = report_json["killed_by_contract"];
+    out["killed_by_test"] = report_json["killed_by_test"];
+    out["survived_ambiguities"] = report_json["survived_ambiguities"];
+    out["mutation_score_pct"] = report_json["mutation_score_pct"];
+    out["contract_weaknesses"] = std::move(report_json["contract_weaknesses"]);
+    out["spec_ambiguities"] = std::move(report_json["spec_ambiguities"]);
+    out["stdout"] = cap.captured_stdout;
+    out["diagnostics"] = std::move(report_json["diagnostics"]);
+    std::cout << out.dump(2) << "\n";
+    return cap.report.ok ? 0 : 2;
 }
 
 }  // namespace telos::cli

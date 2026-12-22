@@ -20,10 +20,13 @@ int main(int argc, char** argv) {
         std::cout << "telos " << telos::cli::kTelosVersion << "\n";
         return 0;
     }
-    if (cmd == "--stdio") {
+    if (cmd == "--stdio" || cmd == "mcp") {
         telos::cli::SealerConfig sealer_cfg;
         for (int i = 2; i < argc; ++i) {
             const std::string_view arg = argv[i];
+            if (cmd == "mcp" && arg == "--stdio") {
+                continue;
+            }
             if (arg == "--key-file") {
                 if (i + 1 >= argc) {
                     std::cerr << "Error: --key-file requires a path\n";
@@ -39,7 +42,7 @@ int main(int argc, char** argv) {
             } else if (arg == "--allow-unkeyed") {
                 sealer_cfg.allow_unkeyed = true;
             } else {
-                std::cerr << "Error: unknown argument '" << arg << "' for '--stdio'\n";
+                std::cerr << "Error: unknown argument '" << arg << "' for '" << cmd << "'\n";
                 return 1;
             }
         }
@@ -68,6 +71,9 @@ int main(int argc, char** argv) {
     }
     if (cmd == "synth-tests") {
         return telos::cli::cmd_synth_tests(argc, argv);
+    }
+    if (cmd == "mutate") {
+        return telos::cli::cmd_mutate(argc, argv);
     }
 
     std::cerr << "Error: unknown subcommand '" << cmd << "'\n";

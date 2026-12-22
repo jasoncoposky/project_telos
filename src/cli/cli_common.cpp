@@ -138,6 +138,77 @@ bool has_matching_function(const telos::TelosModule& mod, std::string_view fn_fi
     return false;
 }
 
+bool parse_opt_level(std::string_view value, telos::OptLevel& out, bool cli_flag) noexcept {
+    if (cli_flag) {
+        if (value == "-O0") {
+            out = telos::OptLevel::O0;
+            return true;
+        }
+        if (value == "-O2") {
+            out = telos::OptLevel::O2;
+            return true;
+        }
+        if (value == "-O3") {
+            out = telos::OptLevel::O3;
+            return true;
+        }
+        return false;
+    }
+    if (value == "O0") {
+        out = telos::OptLevel::O0;
+        return true;
+    }
+    if (value == "O2") {
+        out = telos::OptLevel::O2;
+        return true;
+    }
+    if (value == "O3") {
+        out = telos::OptLevel::O3;
+        return true;
+    }
+    return false;
+}
+
+bool is_valid_cpu_name(std::string_view cpu) noexcept {
+    if (cpu.empty() || cpu.front() == '-') {
+        return false;
+    }
+    for (const char c : cpu) {
+        const auto uc = static_cast<unsigned char>(c);
+        if (uc <= 0x20 || uc >= 0x7f || std::isspace(uc) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool parse_max_mutants_value(std::string_view sv, size_t& out) noexcept {
+    if (sv.empty() || sv.size() > 6) {
+        return false;
+    }
+    size_t val = 0;
+    for (const char c : sv) {
+        if (c < '0' || c > '9') {
+            return false;
+        }
+        val = val * 10 + static_cast<size_t>(c - '0');
+    }
+    if (val < 1 || val > kMaxMutantsUpperBound) {
+        return false;
+    }
+    out = val;
+    return true;
+}
+
+bool has_mutation_jit_infra_error(const telos::MutationAuditReport& report) noexcept {
+    for (const auto& d : report.diagnostics) {
+        if (d.code == "JitExecutionError") {
+            return true;
+        }
+    }
+    return false;
+}
+
 ReadResult read_stdin_bounded(size_t max_bytes) {
     ReadResult res;
     std::array<char, 8192> chunk{};
@@ -461,6 +532,59 @@ OrderedJson test_decls_to_json(const std::vector<telos::TestDecl>& tests) {
     return std::move(parsed["upsert_tests"]);
 }
 
+OrderedJson mutation_report_to_json(const telos::MutationAuditReport& report) {
+    OrderedJson obj = OrderedJson::object();
+    obj["ok"] = report.ok;
+    obj["total_mutants"] = report.total_mutants;
+    obj["equivalent_mutants"] = report.equivalent_mutants;
+    obj["killed_by_contract"] = report.killed_by_contract;
+    obj["killed_by_test"] = report.killed_by_test;
+    obj["survived_ambiguities"] = report.survived_ambiguities;
+    obj["mutation_score_pct"] = report.mutation_score_pct;
+
+    OrderedJson weaknesses = OrderedJson::array();
+    for (const auto& cw : report.contract_weaknesses) {
+        OrderedJson item = OrderedJson::object();
+        item["mutant_id"] = cw.mutant_id;
+        item["function_id"] = cw.function_id;
+        item["json_path"] = cw.json_path;
+        item["operator"] = cw.operator_name;
+        item["original_sexpr"] = cw.original_sexpr;
+        item["mutated_sexpr"] = cw.mutated_sexpr;
+        item["killed_by_test_id"] = cw.killed_by_test_id;
+        weaknesses.push_back(std::move(item));
+    }
+    obj["contract_weaknesses"] = std::move(weaknesses);
+
+    OrderedJson ambiguities = OrderedJson::array();
+    for (const auto& sa : report.spec_ambiguities) {
+        OrderedJson item = OrderedJson::object();
+        item["mutant_id"] = sa.mutant_id;
+        item["function_id"] = sa.function_id;
+        item["json_path"] = sa.json_path;
+        item["operator"] = sa.operator_name;
+        item["original_sexpr"] = sa.original_sexpr;
+        item["mutated_sexpr"] = sa.mutated_sexpr;
+        if (!sa.distinguishing_args_json.empty()) {
+            auto parsed = OrderedJson::parse(sa.distinguishing_args_json, nullptr, false);
+            if (!parsed.is_discarded()) {
+                item["distinguishing_args"] = std::move(parsed);
+            } else {
+                item["distinguishing_args"] = sa.distinguishing_args_json;
+            }
+        } else {
+            item["distinguishing_args"] = std::string{};
+        }
+        item["orig_output"] = sa.orig_output;
+        item["mutant_output"] = sa.mutant_output;
+        ambiguities.push_back(std::move(item));
+    }
+    obj["spec_ambiguities"] = std::move(ambiguities);
+
+    obj["diagnostics"] = diagnostics_to_json(report.diagnostics);
+    return obj;
+}
+
 // ============================================================================
 // Shared Input Loader + Verifier (for run & build)
 // ============================================================================
@@ -679,6 +803,21 @@ CapturedTestSynthResult synthesize_tests_jit_capturing_stdout(
     res.capture_ok = capture_stdout_during(
         [&]() {
             res.synth = telos::TelosLlvmBackend::synthesize_tests_jit(verified, fn_filter, opts);
+        },
+        res.captured_stdout,
+        res.capture_error);
+    return res;
+}
+
+CapturedMutationAuditResult audit_mutations_jit_capturing_stdout(
+    const telos::VerifiedTelosModule& verified,
+    const telos::MutationAuditOptions& mut_opts,
+    const telos::CodegenOptions& cg_opts) {
+    CapturedMutationAuditResult res;
+    res.capture_ok = capture_stdout_during(
+        [&]() {
+            res.report =
+                telos::TelosLlvmBackend::audit_mutations_jit(verified, mut_opts, cg_opts);
         },
         res.captured_stdout,
         res.capture_error);

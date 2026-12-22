@@ -4,6 +4,7 @@
 #include "telos/graph_lower.hpp"
 #include "telos/ir.hpp"
 #include "telos/llvm_codegen.hpp"
+#include "telos/mutator.hpp"
 #include "telos/synth_profile.hpp"
 #include "telos/verifier.hpp"
 
@@ -13,6 +14,7 @@
 #include <csignal>
 #include <cstring>
 #include <exception>
+#include <filesystem>
 #include <iostream>
 #include <optional>
 #include <span>
@@ -163,9 +165,9 @@ OrderedJson build_tools_list() {
     tools.push_back(OrderedJson{
         {"name", "telos_verify"},
         {"description",
-         "Type-check, lower to InsightGraph, run IFDS + Z3 SMT contracts/loops/overflow + "
-         "test soundness + GraphStats pre-commit verification, and seal a cryptographically "
-         "verifiable ExecutableBundle (telos.ir.v1)."},
+         "Type-check, borrow-check, lower to InsightGraph, run IFDS uninit/taint + IDE typestate + "
+         "Z3 SMT contracts/loops/overflow/slice-bounds + test soundness + optional zero-SpecAmbiguity "
+         "mutation gate, and seal a cryptographically verifiable ExecutableBundle (telos.ir.v1)."},
         {"inputSchema",
          {
              {"type", "object"},
@@ -177,6 +179,17 @@ OrderedJson build_tools_list() {
                   {"strict_dead_code", {{"type", "boolean"}, {"default", true}}},
                   {"require_path_complete", {{"type", "boolean"}, {"default", false}}},
                   {"strict_overflow_all", {{"type", "boolean"}, {"default", false}}},
+                  {"strict_tautological_ensures", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_taint", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_typestate", {{"type", "boolean"}, {"default", true}}},
+                  {"require_zero_spec_ambiguity", {{"type", "boolean"}, {"default", false}}},
+                  {"max_mutants",
+                   {{"type", "integer"}, {"minimum", 1}, {"maximum", 128}, {"default", 32}}},
+                  {"opt_level",
+                   {{"type", "string"},
+                    {"enum", OrderedJson::array({"O0", "O2", "O3"})},
+                    {"default", "O2"}}},
+                  {"cpu", {{"type", "string"}, {"description", "Optional target CPU name"}}},
               }},
              {"required", OrderedJson::array({"input"})},
              {"additionalProperties", false},
@@ -222,8 +235,9 @@ OrderedJson build_tools_list() {
                   {"fn", {{"type", "string"}, {"default", "main"}}},
                   {"opt_level",
                    {{"type", "string"},
-                    {"enum", OrderedJson::array({"O0", "O2"})},
+                    {"enum", OrderedJson::array({"O0", "O2", "O3"})},
                     {"default", "O2"}}},
+                  {"cpu", {{"type", "string"}, {"description", "Optional target CPU name"}}},
               }},
              {"required", OrderedJson::array({"input"})},
              {"additionalProperties", false},
@@ -249,8 +263,9 @@ OrderedJson build_tools_list() {
                   {"target_triple", {{"type", "string"}}},
                   {"opt_level",
                    {{"type", "string"},
-                    {"enum", OrderedJson::array({"O0", "O2"})},
+                    {"enum", OrderedJson::array({"O0", "O2", "O3"})},
                     {"default", "O2"}}},
+                  {"cpu", {{"type", "string"}, {"description", "Optional target CPU name"}}},
               }},
              {"required", OrderedJson::array({"input"})},
              {"additionalProperties", false},
@@ -291,8 +306,9 @@ OrderedJson build_tools_list() {
                   {"strict_overflow_all", {{"type", "boolean"}, {"default", false}}},
                   {"opt_level",
                    {{"type", "string"},
-                    {"enum", OrderedJson::array({"O0", "O2"})},
+                    {"enum", OrderedJson::array({"O0", "O2", "O3"})},
                     {"default", "O2"}}},
+                  {"cpu", {{"type", "string"}, {"description", "Optional target CPU name"}}},
               }},
              {"required", OrderedJson::array({"input"})},
              {"additionalProperties", false},
@@ -318,8 +334,44 @@ OrderedJson build_tools_list() {
                     {"default", "sexpr"}}},
                   {"opt_level",
                    {{"type", "string"},
-                    {"enum", OrderedJson::array({"O0", "O2"})},
+                    {"enum", OrderedJson::array({"O0", "O2", "O3"})},
                     {"default", "O2"}}},
+                  {"cpu", {{"type", "string"}, {"description", "Optional target CPU name"}}},
+              }},
+             {"required", OrderedJson::array({"input"})},
+             {"additionalProperties", false},
+         }},
+    });
+
+    // 10. telos_mutate_audit
+    tools.push_back(OrderedJson{
+        {"name", "telos_mutate_audit"},
+        {"description",
+         "Run semantic AST mutation auditing with Z3 equivalent-mutant filtering, contract-kill "
+         "verification, stdout-isolated LLVM 18 ORC JIT test/witness evaluation, and SpecAmbiguity "
+         "escalation."},
+        {"inputSchema",
+         {
+             {"type", "object"},
+             {"properties",
+              {
+                  {"input",
+                   {{"type", "string"},
+                    {"description", "TelosModule in S-expr/JSON or path to a module/bundle file"}}},
+                  {"fn_id", {{"type", "string"}, {"description", "Optional function symbol ID filter"}}},
+                  {"max_mutants",
+                   {{"type", "integer"}, {"minimum", 1}, {"maximum", 128}, {"default", 32}}},
+                  {"fail_on_ambiguity", {{"type", "boolean"}, {"default", false}}},
+                  {"opt_level",
+                   {{"type", "string"},
+                    {"enum", OrderedJson::array({"O0", "O2", "O3"})},
+                    {"default", "O2"}}},
+                  {"cpu", {{"type", "string"}, {"description", "Optional target CPU name"}}},
+                  {"strict_taint", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_typestate", {{"type", "boolean"}, {"default", true}}},
+                  {"key_file", {{"type", "string"}}},
+                  {"key_id", {{"type", "string"}}},
+                  {"allow_unkeyed", {{"type", "boolean"}}},
               }},
              {"required", OrderedJson::array({"input"})},
              {"additionalProperties", false},
@@ -339,7 +391,7 @@ OrderedJson build_resources_list() {
         },
         OrderedJson{
             {"uri", "telos://sexpr-grammar"},
-            {"name", "Telos IR v0.2 S-Expression Grammar"},
+            {"name", "Telos IR v0.3 S-Expression Grammar"},
             {"description", "Canonical lossless bijective S-expression syntax specification"},
             {"mimeType", "text/plain"},
         },
@@ -359,25 +411,56 @@ bool parse_optional_bool(const Json& args, const char* key, bool& dst, std::stri
     return true;
 }
 
-bool parse_opt_level(const Json& args, telos::OptLevel& dst, std::string& err) {
-    if (!args.contains("opt_level")) {
+bool parse_mcp_opt_level(const Json& args, telos::OptLevel& dst, std::string& err) {
+    if (!args.contains("opt_level") || args["opt_level"].is_null()) {
         return true;
     }
     if (!args["opt_level"].is_string()) {
-        err = "'opt_level' must be 'O0' or 'O2'";
+        err = "'opt_level' must be 'O0', 'O2', or 'O3'";
         return false;
     }
     const std::string ol = args["opt_level"].get<std::string>();
-    if (ol == "O0") {
-        dst = telos::OptLevel::O0;
+    if (parse_opt_level(ol, dst, /*cli_flag=*/false)) {
         return true;
     }
-    if (ol == "O2") {
-        dst = telos::OptLevel::O2;
-        return true;
-    }
-    err = "'opt_level' must be 'O0' or 'O2'";
+    err = "'opt_level' must be 'O0', 'O2', or 'O3'";
     return false;
+}
+
+bool parse_optional_cpu(const Json& args, std::string& dst, std::string& err) {
+    if (!args.contains("cpu") || args["cpu"].is_null()) {
+        return true;
+    }
+    if (!args["cpu"].is_string()) {
+        err = "'cpu' must be a string";
+        return false;
+    }
+    const std::string val = args["cpu"].get<std::string>();
+    if (!is_valid_cpu_name(val)) {
+        err = "Invalid 'cpu' value '" + val + "'";
+        return false;
+    }
+    dst = val;
+    return true;
+}
+
+bool parse_optional_max_mutants(const Json& args, size_t& dst, std::string& err) {
+    if (!args.contains("max_mutants") || args["max_mutants"].is_null()) {
+        return true;
+    }
+    if (!args["max_mutants"].is_number_integer()) {
+        err = "'max_mutants' must be an integer in [1, " +
+              std::to_string(kMaxMutantsUpperBound) + "]";
+        return false;
+    }
+    const int64_t val = args["max_mutants"].get<int64_t>();
+    if (val < 1 || static_cast<uint64_t>(val) > kMaxMutantsUpperBound) {
+        err = "'max_mutants' must be an integer in [1, " +
+              std::to_string(kMaxMutantsUpperBound) + "]";
+        return false;
+    }
+    dst = static_cast<size_t>(val);
+    return true;
 }
 
 OrderedJson tool_get_schema(const Json& args) {
@@ -468,11 +551,22 @@ OrderedJson tool_verify(const Json& args,
     }
 
     telos::TelosVerifyOptions verify_opts;
+    telos::CodegenOptions cg_opts;
+    size_t max_mutants = telos::kMaxMutantsPerFn;
     std::string err;
     if (!parse_optional_bool(args, "strict_dead_branches", verify_opts.strict_dead_branches, err) ||
         !parse_optional_bool(args, "strict_dead_code", verify_opts.strict_dead_code, err) ||
         !parse_optional_bool(args, "require_path_complete", verify_opts.require_path_complete_tests, err) ||
-        !parse_optional_bool(args, "strict_overflow_all", verify_opts.verify_all_functions_overflow, err)) {
+        !parse_optional_bool(args, "strict_overflow_all", verify_opts.verify_all_functions_overflow, err) ||
+        !parse_optional_bool(
+            args, "strict_tautological_ensures", verify_opts.strict_tautological_ensures, err) ||
+        !parse_optional_bool(args, "strict_taint", verify_opts.strict_taint, err) ||
+        !parse_optional_bool(args, "strict_typestate", verify_opts.strict_typestate, err) ||
+        !parse_optional_bool(
+            args, "require_zero_spec_ambiguity", verify_opts.require_zero_spec_ambiguity, err) ||
+        !parse_optional_max_mutants(args, max_mutants, err) ||
+        !parse_mcp_opt_level(args, cg_opts.opt_level, err) ||
+        !parse_optional_cpu(args, cg_opts.cpu, err)) {
         return make_tool_error(err);
     }
 
@@ -499,6 +593,48 @@ OrderedJson tool_verify(const Json& args,
         return make_tool_result(out, false);
     }
 
+    std::optional<OrderedJson> mutation_audit_json;
+    if (verify_opts.require_zero_spec_ambiguity) {
+        const auto dec = telos::decode_telos_auto(input);
+        if (!dec.ok) {
+            OrderedJson out = OrderedJson::object();
+            out["ok"] = false;
+            out["diagnostics"] = diagnostics_to_json(dec.diagnostics);
+            return make_tool_result(out, true);
+        }
+        const auto ver = telos::TelosVerifier::verify(dec.value, verify_opts);
+        if (!ver.ok || !ver.verified.has_value()) {
+            OrderedJson out = OrderedJson::object();
+            out["ok"] = false;
+            out["diagnostics"] = diagnostics_to_json(ver.diagnostics);
+            return make_tool_result(out, true);
+        }
+
+        telos::MutationAuditOptions mut_opts;
+        mut_opts.max_mutants_per_fn = max_mutants;
+        mut_opts.smt_timeout_ms = verify_opts.smt_timeout_ms;
+        mut_opts.fail_on_ambiguity = true;
+
+        const CapturedMutationAuditResult mut_cap =
+            audit_mutations_jit_capturing_stdout(*ver.verified, mut_opts, cg_opts);
+        if (!mut_cap.capture_ok) {
+            return make_tool_error("Failed to capture JIT stdout during mutation audit: " +
+                                   mut_cap.capture_error);
+        }
+
+        mutation_audit_json = mutation_report_to_json(mut_cap.report);
+        if (has_mutation_jit_infra_error(mut_cap.report) ||
+            mut_cap.report.survived_ambiguities > 0 || !mut_cap.report.ok) {
+            OrderedJson out = OrderedJson::object();
+            out["ok"] = false;
+            out["report"] = report_to_json(report);
+            out["mutation_audit"] = *mutation_audit_json;
+            out["stdout"] = mut_cap.captured_stdout;
+            out["diagnostics"] = diagnostics_to_json(mut_cap.report.diagnostics);
+            return make_tool_result(out, true);
+        }
+    }
+
     OrderedJson out = OrderedJson::object();
     out["ok"] = true;
     out["bundle_id"] = synth_res.bundle_id;
@@ -507,6 +643,9 @@ OrderedJson tool_verify(const Json& args,
     out["status"] = std::string(dendron::synth::bundle_status_name(synth_res.status));
     out["keyed"] = synth_res.keyed_seal;
     out["report"] = report_to_json(report);
+    if (mutation_audit_json.has_value()) {
+        out["mutation_audit"] = std::move(*mutation_audit_json);
+    }
     out["certificate"] = certificate_to_json(synth_res.certificate);
     out["diagnostics"] = OrderedJson::array();
     return make_tool_result(out, false);
@@ -593,7 +732,8 @@ OrderedJson tool_run_jit(const Json& args) {
     }
     telos::CodegenOptions cg_opts;
     std::string err;
-    if (!parse_opt_level(args, cg_opts.opt_level, err)) {
+    if (!parse_mcp_opt_level(args, cg_opts.opt_level, err) ||
+        !parse_optional_cpu(args, cg_opts.cpu, err)) {
         return make_tool_error(err);
     }
 
@@ -674,7 +814,8 @@ OrderedJson tool_build_native(const Json& args) {
         cg_opts.target_triple = args["target_triple"].get<std::string>();
     }
     std::string opt_err;
-    if (!parse_opt_level(args, cg_opts.opt_level, opt_err)) {
+    if (!parse_mcp_opt_level(args, cg_opts.opt_level, opt_err) ||
+        !parse_optional_cpu(args, cg_opts.cpu, opt_err)) {
         return make_tool_error(opt_err);
     }
     if (!out_path.has_value() && !emit_ir_path.has_value() && !emit_obj_path.has_value() &&
@@ -881,7 +1022,8 @@ OrderedJson tool_run_tests(const Json& args) {
     std::string err;
     if (!parse_optional_bool(args, "require_path_complete", verify_opts.require_path_complete_tests, err) ||
         !parse_optional_bool(args, "strict_overflow_all", verify_opts.verify_all_functions_overflow, err) ||
-        !parse_opt_level(args, cg_opts.opt_level, err)) {
+        !parse_mcp_opt_level(args, cg_opts.opt_level, err) ||
+        !parse_optional_cpu(args, cg_opts.cpu, err)) {
         return make_tool_error(err);
     }
 
@@ -959,7 +1101,8 @@ OrderedJson tool_synth_tests(const Json& args) {
 
     telos::CodegenOptions cg_opts;
     std::string err;
-    if (!parse_opt_level(args, cg_opts.opt_level, err)) {
+    if (!parse_mcp_opt_level(args, cg_opts.opt_level, err) ||
+        !parse_optional_cpu(args, cg_opts.cpu, err)) {
         return make_tool_error(err);
     }
 
@@ -1056,10 +1199,139 @@ OrderedJson tool_synth_tests(const Json& args) {
     return make_tool_result(out, false);
 }
 
+OrderedJson tool_mutate_audit(const Json& args, const SealerConfig& server_sealer_cfg) {
+    if (!args.contains("input") || !args["input"].is_string()) {
+        return make_tool_error("telos_mutate_audit requires string 'input'");
+    }
+    const std::string input = args["input"].get<std::string>();
+
+    telos::MutationAuditOptions mut_opts;
+    if (args.contains("fn_id") && !args["fn_id"].is_null()) {
+        if (!args["fn_id"].is_string()) {
+            return make_tool_error("'fn_id' must be a string");
+        }
+        mut_opts.fn_filter = args["fn_id"].get<std::string>();
+    }
+
+    telos::TelosVerifyOptions verify_opts;
+    telos::CodegenOptions cg_opts;
+    std::string err;
+    if (!parse_optional_max_mutants(args, mut_opts.max_mutants_per_fn, err) ||
+        !parse_optional_bool(args, "fail_on_ambiguity", mut_opts.fail_on_ambiguity, err) ||
+        !parse_mcp_opt_level(args, cg_opts.opt_level, err) ||
+        !parse_optional_cpu(args, cg_opts.cpu, err) ||
+        !parse_optional_bool(args, "strict_taint", verify_opts.strict_taint, err) ||
+        !parse_optional_bool(args, "strict_typestate", verify_opts.strict_typestate, err)) {
+        return make_tool_error(err);
+    }
+
+    SealerConfig effective_sealer = server_sealer_cfg;
+    bool has_override_sealer = false;
+    if (args.contains("key_file") && !args["key_file"].is_null()) {
+        if (!args["key_file"].is_string() || args["key_file"].get<std::string>().empty()) {
+            return make_tool_error("'key_file' must be a non-empty string");
+        }
+        if (!has_override_sealer) {
+            effective_sealer = SealerConfig{};
+            has_override_sealer = true;
+        }
+        effective_sealer.key_file = args["key_file"].get<std::string>();
+    }
+    if (args.contains("key_id") && !args["key_id"].is_null()) {
+        if (!args["key_id"].is_string() || args["key_id"].get<std::string>().empty()) {
+            return make_tool_error("'key_id' must be a non-empty string");
+        }
+        effective_sealer.key_id = args["key_id"].get<std::string>();
+    }
+    if (args.contains("allow_unkeyed") && !args["allow_unkeyed"].is_null()) {
+        if (!args["allow_unkeyed"].is_boolean()) {
+            return make_tool_error("'allow_unkeyed' must be a boolean");
+        }
+        const bool au = args["allow_unkeyed"].get<bool>();
+        if (au && !has_override_sealer) {
+            effective_sealer.key_file.reset();
+        }
+        effective_sealer.allow_unkeyed = au;
+    }
+    if (effective_sealer.key_file.has_value() && effective_sealer.allow_unkeyed) {
+        return make_tool_error("Cannot specify both 'key_file' and 'allow_unkeyed'");
+    }
+
+    std::optional<telos::VerifiedTelosModule> verified;
+    const std::span<const uint8_t> raw_bytes(
+        reinterpret_cast<const uint8_t*>(input.data()), input.size());
+    std::error_code ec;
+    const bool is_inline_text = looks_like_text_telos(raw_bytes);
+    const bool is_file_path =
+        !is_inline_text && !input.empty() && std::filesystem::is_regular_file(input, ec) && !ec;
+
+    if (is_file_path) {
+        LoadedVerifiedModule loaded = load_and_verify_input(input, effective_sealer, verify_opts);
+        if (!loaded.ok) {
+            if (loaded.exit_code == 2) {
+                OrderedJson out = OrderedJson::object();
+                out["ok"] = false;
+                out["diagnostics"] = diagnostics_to_json(loaded.diagnostics);
+                return make_tool_result(out, true);
+            }
+            return make_tool_error(loaded.error);
+        }
+        verified = std::move(loaded.verified);
+    } else {
+        const auto dec = telos::decode_telos_auto(input);
+        if (!dec.ok) {
+            OrderedJson out = OrderedJson::object();
+            out["ok"] = false;
+            out["diagnostics"] = diagnostics_to_json(dec.diagnostics);
+            return make_tool_result(out, true);
+        }
+        auto ver = telos::TelosVerifier::verify(dec.value, verify_opts);
+        if (!ver.ok || !ver.verified.has_value()) {
+            OrderedJson out = OrderedJson::object();
+            out["ok"] = false;
+            out["diagnostics"] = diagnostics_to_json(ver.diagnostics);
+            return make_tool_result(out, true);
+        }
+        verified = std::move(ver.verified);
+    }
+
+    if (!mut_opts.fn_filter.empty() &&
+        !has_matching_function(verified->module(), mut_opts.fn_filter)) {
+        return make_tool_error("Unknown function filter '" + mut_opts.fn_filter +
+                               "' (no matching function id or name in module)");
+    }
+
+    mut_opts.smt_timeout_ms = verify_opts.smt_timeout_ms;
+    const CapturedMutationAuditResult cap =
+        audit_mutations_jit_capturing_stdout(*verified, mut_opts, cg_opts);
+    if (!cap.capture_ok) {
+        return make_tool_error("Failed to capture JIT stdout during mutation audit: " +
+                               cap.capture_error);
+    }
+
+    OrderedJson report_json = mutation_report_to_json(cap.report);
+    OrderedJson out = OrderedJson::object();
+    out["ok"] = report_json["ok"];
+    out["total_mutants"] = report_json["total_mutants"];
+    out["equivalent_mutants"] = report_json["equivalent_mutants"];
+    out["killed_by_contract"] = report_json["killed_by_contract"];
+    out["killed_by_test"] = report_json["killed_by_test"];
+    out["survived_ambiguities"] = report_json["survived_ambiguities"];
+    out["mutation_score_pct"] = report_json["mutation_score_pct"];
+    out["contract_weaknesses"] = std::move(report_json["contract_weaknesses"]);
+    out["spec_ambiguities"] = std::move(report_json["spec_ambiguities"]);
+    out["stdout"] = cap.captured_stdout;
+    out["diagnostics"] = std::move(report_json["diagnostics"]);
+
+    const bool is_err = !cap.report.ok || !cap.capture_ok;
+    return make_tool_result(out, is_err);
+}
+
 OrderedJson handle_tool_call(const std::string& name,
                              const Json& args,
                              const dendron::synth::IBundleSealer* sealer,
                              const std::string& sealer_error,
+                             const SealerConfig& server_sealer_cfg,
                              bool& unknown_tool_out) {
     unknown_tool_out = false;
     if (!args.is_object()) {
@@ -1092,6 +1364,9 @@ OrderedJson handle_tool_call(const std::string& name,
     }
     if (name == "telos_synth_tests") {
         return tool_synth_tests(args);
+    }
+    if (name == "telos_mutate_audit") {
+        return tool_mutate_audit(args, server_sealer_cfg);
     }
 
     unknown_tool_out = true;
@@ -1240,7 +1515,7 @@ int run_mcp_stdio(const SealerConfig& sealer_cfg) {
 
                     bool unknown_tool = false;
                     OrderedJson tool_res = handle_tool_call(
-                        tool_name, tool_args, sr.sealer.get(), sr.error, unknown_tool);
+                        tool_name, tool_args, sr.sealer.get(), sr.error, sealer_cfg, unknown_tool);
                     if (unknown_tool) {
                         write_ok = send_rpc_error(id, -32602, "Unknown tool: " + tool_name);
                     } else {

@@ -12,16 +12,18 @@ Traditional text-based programming languages force humans and AI agents to colla
 
 Project Telos separates **intent** from **implementation**:
 
-1. **Humans and AI collaborate on contracts and effects** (static types, effect capabilities, symbol interfaces, formal `requires`/`ensures` contracts, inductive `while` loop `invariant`/`decreases` clauses, and first-class `test` declarations).
-2. **Implementation is synthesized directly as a canonical Abstract Syntax Tree (AST)** (`TelosModule`, `ir_version: 1 | 2`), represented losslessly in Draft-2020-12 JSON, compact bijective S-expressions, and binary Lite3 buffers.
+1. **Humans and AI collaborate on contracts, types, and security policies** (static algebraic types `struct`/`enum`/`result<T,E>`, bounds-tracked `slice<T>`, affine ownership/borrowing `own`/`ref`/`mut_ref`/`handle`, effect capabilities, taint/typestate annotations, formal `requires`/`ensures` contracts, inductive `while` loop `invariant`/`decreases` clauses, and first-class `test` declarations).
+2. **Implementation is synthesized directly as a canonical Abstract Syntax Tree (AST)** (`TelosModule`, `ir_version: 1 | 2 | 3`), represented losslessly in Draft-2020-12 JSON, compact bijective S-expressions, and binary Lite3 buffers.
 3. **Every module passes a type-enforced pre-commit verification barrier before code generation**:
-   - `TelosTypeChecker` validates scopes, types, definite returns, literal divide-by-zero, contract/loop/test well-formedness, and transitive effect containment (`callee.effects ⊆ caller.effects`), emitting machine-actionable `RepairDiagnostic`s with JSONPath locations and edit-distance candidates.
+   - `TelosTypeChecker` validates scopes, algebraic types, exhaustive `match` arms, definite returns, literal divide-by-zero, contract/loop/test well-formedness, and transitive effect containment (`callee.effects ⊆ caller.effects`), emitting machine-actionable `RepairDiagnostic`s with JSONPath locations and edit-distance candidates.
+   - `TelosBorrowChecker` enforces lexical affine ownership and scoped borrowing (`UseAfterMove`, `UseAfterMoveInLoop`, `BorrowConflict`, `MoveOutOfBorrow`, `EscapingBorrow`), proving aliasing soundness without garbage collection.
    - `GraphLowerer` deterministically lowers `TelosModule` into `project_insight`'s coupled **Control Flow Graph (CFG)** + **Data Flow Graph (DFG)** (`InsightGraph`).
-   - `insight_analysis` runs **Interprocedural Finite Distributive Subset (IFDS)** uninitialized-variable tracking, **Satisfiability Modulo Theories (SMT)** branch-feasibility proofs via the **Z3** theorem prover, and whole-graph dead-code analysis.
-   - `TelosVcProver` runs modular Z3 bitvector (`bv32`/`bv64`/`bv8`) contract verification (`requires`/`ensures`), signed overflow and divide-by-zero safety proofs, and inductive `while`-loop verification (`invariant` base/inductive step + `decreases` termination), returning concrete JSON counterexample witnesses on any failure.
-   - `TelosTestEngine` audits declared tests for contract soundness ($T \models S$: inputs satisfy `requires` and expected outputs do not contradict `ensures`) and enumerates feasible CFG paths via Z3 to measure and enforce path-completeness (`--require-path-complete`).
+   - `insight_analysis` runs **IFDS** uninitialized-variable tracking, **IFDS Taint** (`source` → `sink` / `sanitizer` enforcement), **IDE Typestate** (`open` → `use` → `close` leak/double-close/use-after-close enforcement), **SMT** branch-feasibility proofs via **Z3**, and whole-graph dead-code analysis.
+   - `TelosVcProver` runs modular Z3 bitvector (`bv32`/`bv64`/`bv8`) contract verification (`requires`/`ensures`), aggregate (`struct`/`enum`/`result`) and `slice<T>` bounds proofs (`SliceOutOfBounds`), signed overflow and divide-by-zero safety proofs, and inductive `while`-loop verification (`invariant` + `decreases`), returning concrete JSON counterexample witnesses on any failure.
+   - `TelosTestEngine` audits declared tests for contract soundness ($T \models S$) and enumerates feasible CFG paths via Z3 to measure and enforce path-completeness (`--require-path-complete`).
+   - `TelosMutator` + `audit_mutations_jit` performs deterministic single-site semantic AST mutation with Z3 equivalent-mutant filtering, contract-kill checks, ORC JIT test evaluation, and concrete distinguishing-input **`SpecAmbiguity`** escalation (`--require-zero-spec-ambiguity` / `telos mutate`).
    - Only passing modules can construct a `VerifiedTelosModule` (enforced at C++ compile time via private constructor + `friend class TelosVerifier`) and receive a cryptographically sealed `ExecutableBundle` (HMAC-SHA256 by default).
-4. **Only `VerifiedTelosModule` instances reach LLVM 18**, which compiles them straight to in-process **On-Request Compilation Just-In-Time (ORC JIT)** execution (including native test-suite execution and Z3 path-complete test synthesis), **Ahead-of-Time (AOT)** native **Executable and Linkable Format (ELF)** binaries, relocatable `.o` objects, LLVM IR (`.ll`), and C Application Binary Interface (ABI) headers (`.h`).
+4. **Only `VerifiedTelosModule` instances reach LLVM 18**, which emits **proof-powered IR attributes** (`noalias nonnull` on `mut_ref<T>`, `readonly nonnull` on `ref<T>`, `add`/`sub`/`mul nsw` on overflow-proved arithmetic, `getelementptr inbounds` with zero inner-loop bounds branches on verified `slice<T>`, and `memory(none)` + `willreturn` + `nounwind` on verified `Pure` functions) and compiles straight to in-process **ORC JIT** execution, **AOT** native **ELF** binaries (`-O0`/`-O2`/`-O3`, `--cpu`), relocatable `.o` objects, LLVM IR (`.ll`), and C ABI headers (`.h`).
 5. **Every code modification is a speculative `TelosPatch`**, analyzed with **System Dependence Graph (SDG)** forward/backward slicing (`SDGSlicer`) for blast-radius containment and rolled back automatically on any verification failure.
 
 ---
@@ -32,11 +34,11 @@ Project Telos separates **intent** from **implementation**:
 flowchart TB
     AGENT["AI Agent / Human<br/>(JSON-Schema AST or Bijective S-Expr)"]
 
-    subgraph Telos["project_telos v0.2.0 (Zero Clang Dependency)"]
-        IR["telos_ir<br/>• TelosModule v1/v2, Stmt::While, Extern/Fn Contracts, TestDecl, TelosPatch<br/>• Canonical Lite3 / JSON + Bijective S-Expr Codecs<br/>• TelosTypeChecker (Types, Scope, Contracts, Loops, Tests, Transitive Effects)"]
-        VER["telos_verify<br/>• GraphLowerer: TelosModule → InsightGraph (CFG + DFG)<br/>• Pre-Commit Barrier: IFDS + Z3 SMTPathVerifier + GraphStats + SDGSlicer<br/>• TelosVcProver: Modular Z3 bv32/bv64/bv8 Contracts, Overflow/Div0, While Loops<br/>• TelosTestEngine: T ⊨ S Contract Audit + Z3 CFG Path-Completeness Synthesis<br/>• Speculative apply_and_verify_patch() + Sealed ExecutableBundle ('telos.ir.v1')"]
-        LLVM["telos_llvm (LLVM 18.1)<br/>• Type-Enforced Barrier: Accepts ONLY VerifiedTelosModule<br/>• LLVM 18 IR (incl. Stmt::While) + !telos.node_id Metadata + O0/O2 PassBuilder<br/>• ORC LLJIT (Run, Test Thunks, Path-Complete Synthesis) · AOT ELF/.o/.h"]
-        CLI["telos CLI (8 Subcommands) & --stdio MCP JSON-RPC 2.0 Server (9 Tools)"]
+    subgraph Telos["project_telos v0.3.0 (Zero Clang Dependency)"]
+        IR["telos_ir<br/>• TelosModule v1/v2/v3: Struct/Enum/Result, Slice&lt;T&gt;, Own/Ref/MutRef/Handle, Match<br/>• Canonical Lite3 / JSON + Bijective S-Expr Codecs<br/>• TelosTypeChecker (Algebraic Types, Exhaustive Match, Effects) + TelosBorrowChecker"]
+        VER["telos_verify (Zero LLVM)<br/>• GraphLowerer: TelosModule → InsightGraph (CFG + DFG + Taint/Typestate)<br/>• Pre-Commit Barrier: IFDS Uninit &amp; Taint + IDE Typestate + Z3 SMT + GraphStats + SDGSlicer<br/>• TelosVcProver: Z3 Contracts, Overflow/Div0, While Loops, Aggregates &amp; Slice Bounds<br/>• TelosTestEngine (T ⊨ S + Path Coverage) + TelosMutator (Z3 Equiv Filter &amp; Witness)<br/>• Speculative apply_and_verify_patch() + Sealed ExecutableBundle ('telos.ir.v1')"]
+        LLVM["telos_llvm (LLVM 18.1)<br/>• Type-Enforced Barrier: Accepts ONLY VerifiedTelosModule<br/>• Proof-Powered IR: noalias/nonnull/readonly, nsw, inbounds GEP, willreturn, O0/O2/O3 &amp; --cpu<br/>• ORC LLJIT (Run, Test Thunks, Path Synthesis, Mutation Audit) · AOT ELF/.o/C ABI .h"]
+        CLI["telos CLI (9 Subcommands) &amp; [mcp] --stdio MCP JSON-RPC 2.0 Server (10 Tools)"]
 
         IR --> VER --> LLVM --> CLI
     end
@@ -78,16 +80,19 @@ ctest --test-dir build --output-on-failure
 
 Custom sibling paths can be passed via `-DDENDRON_DIR=/path/to/project_dendron` and `-DINSIGHT_DIR=/path/to/project_insight`.
 
-### Test Suites (`ctest`)
+### Test Suites (`ctest` — 9 Suites)
 
 | Test Target | Coverage |
 |---|---|
-| `test_telos_ir` | Bijective JSON ↔ Lite3 ↔ S-expr round-trips (v1 & v2 `while`/contracts/`test`), nesting depth bounds, `TelosTypeChecker` error matrix & edit-distance candidates |
+| `test_telos_ir` | Bijective JSON ↔ Lite3 ↔ S-expr round-trips (v1, v2, & v3 algebraic types/slices/borrows/taint/typestate), nesting depth bounds, `TelosTypeChecker` error matrix & edit-distance candidates |
+| `test_telos_borrow` | `TelosBorrowChecker` lexical affine ownership & scoped borrow enforcement (`UseAfterMove`, `UseAfterMoveInLoop`, `BorrowConflict`, `MoveOutOfBorrow`, `EscapingBorrow`), Copy vs. Move semantics, `FieldSet`/`DerefAssign`, and exhaustive `Match` checking |
 | `test_telos_verify` | `InsightGraph` CFG+DFG lowering, IFDS uninitialized variable tracking, Z3 SMT dead-branch detection with SSA versioning, `GraphStatsAnalyzer` dead-code gate, speculative `TelosPatch` rollback + `SDGSlicer` blast radius + O(1) rename, `telos.ir.v1` sealed bundle round-trip |
 | `test_telos_vc` | Modular Z3 bitvector (`bv32`/`bv64`/`bv8`) contract verification (`requires`/`ensures`), `SignedOverflow` / `DivByZero` counterexample witnesses, inductive `while` loop `invariant`/`decreases` proofs, tautological postcondition checks, and cyclic contract guards |
-| `test_telos_llvm` | LLVM 18 IR verification, ORC JIT execution, AOT `.o` + C ABI `.h` integration, and the **3-Layer Clang-18 vs. Telos Bit-for-Bit Parity Gate** |
+| `test_telos_security` | Z3 `Struct`/`Enum`/`Result` & `slice<T>` bounds VCs (`SliceOutOfBounds` + witnesses), `insight_analysis` IFDS Taint (`TaintViolation`, multi-hop & sanitizer soundness), and IDE Typestate (`ResourceLeak`, `UseAfterClose`, `DoubleClose`) |
+| `test_telos_llvm` | Proof-powered LLVM 18 IR attributes (`noalias nonnull`, `readonly nonnull`, `nsw`, `inbounds` GEP, `willreturn`), `-O3`, v3 C ABI `.h` header & native C-harness parity vs. `clang-18 -O2`, and the **3-Layer Clang-18 vs. Telos Bit-for-Bit Parity Gate** |
 | `test_telos_tests` | Test-to-contract soundness ($T \models S$), Z3 CFG path-completeness gate, ORC JIT test thunks & test synthesis (`clamp`, `sum_to`), and `Stmt::While` AOT C ABI parity vs. `clang-18 -O2` |
-| `test_telos_e2e` | All 8 `telos` CLI subcommands, fail-closed keyed sealing policy, persistent `--stdio` 9-tool MCP agent self-repair loop, and full Milestone 2 proof-repair + test-synthesis E2E workflows |
+| `test_telos_mutation` | Semantic AST mutation engine, Z3 equivalent-mutant filtering, `KilledByContract` / `KilledByTest` (`ContractWeakness`) / `SpecAmbiguity` escalation with concrete distinguishing inputs and ORC JIT `orig_output` vs. `mutant_output` witnesses |
+| `test_telos_e2e` | All 9 `telos` CLI subcommands (`mutate`, `-O3`/`--cpu`, `--require-zero-spec-ambiguity`, taint/typestate/slice-bounds gates), fail-closed keyed sealing policy, and persistent `[mcp] --stdio` 10-tool MCP agent self-repair & mutation-resolution loops |
 
 ---
 
@@ -209,7 +214,7 @@ All CLI commands enforce strict exit-code semantics: `0` = success, `2` = struct
 
 Sealing (`telos verify`) and unpacking `.l3b` bundles (`telos run` / `telos build` / `telos test`) **fail closed** unless you supply a secret key via `--key-file <path>` (or the `TELOS_HMAC_KEY` environment variable) for HMAC-SHA256 authentication, or explicitly opt into unkeyed SHA-256 integrity sealing with `--allow-unkeyed`. Passing both `--key-file` and `--allow-unkeyed` is rejected.
 
-### Subcommands (8)
+### Subcommands (9)
 
 1. **`telos schema`** — Print the Draft-2020-12 JSON Schema or S-expression grammar spec:
    ```bash
@@ -222,23 +227,26 @@ Sealing (`telos verify`) and unpacking `.l3b` bundles (`telos run` / `telos buil
    ./build/telos fmt --input hello.json --to lite3 --out hello.l3
    ./build/telos fmt --input hello.l3 --to sexpr
    ```
-3. **`telos verify`** — Run type/effect checking, IFDS, Z3 SMT (branches, contracts, overflow, loops, $T \models S$ tests), and GraphStats verification, and seal an `ExecutableBundle` (`.l3b`):
+3. **`telos verify`** — Run type/effect checking, lexical borrow checking, IFDS (uninit + taint), IDE typestate, Z3 SMT (branches, contracts, overflow, loops, aggregates, slice bounds, $T \models S$ tests), optional zero-`SpecAmbiguity` mutation gate, and seal an `ExecutableBundle` (`.l3b`):
    ```bash
    printf 'my-secret-signing-key\n' > telos.key
    ./build/telos verify --input hello.telos --author agent:demo --key-file telos.key --out hello.l3b
+   ./build/telos verify --input abs.telos --require-zero-spec-ambiguity --key-file telos.key
    ```
-   Optional verification flags: `--require-path-complete`, `--strict-overflow-all`, `--no-strict-tautological-ensures`, `--no-strict-dead-branches`, `--no-strict-dead-code`.
+   Optional flags: `--require-path-complete`, `--require-zero-spec-ambiguity`, `--max-mutants <1..128>`, `-O0|-O2|-O3`, `--cpu <name>`, `--strict-overflow-all`, `--no-strict-tautological-ensures`, `--no-strict-taint`, `--no-strict-typestate`, `--no-strict-dead-branches`, `--no-strict-dead-code`.
 4. **`telos patch`** — Apply a speculative `TelosPatch` JSON, report `SDGSlicer` blast radius, and emit the verified updated module:
    ```bash
    ./build/telos patch --base hello.telos --patch add_fn.json --to sexpr --out patched.telos
    ```
 5. **`telos run`** — Verify and execute natively in-process via LLVM 18 ORC JIT (accepts source files or sealed `.l3b` bundles):
    ```bash
-   ./build/telos run --input hello.telos --fn main -O2
+   ./build/telos run --input hello.telos --fn main -O3 --cpu x86-64
    ./build/telos run --input hello.l3b --key-file telos.key
    ```
-6. **`telos build`** — Verify and compile AOT via LLVM 18 to a native ELF executable, LLVM IR, object file, and/or C ABI header:
+6. **`telos build`** — Verify and compile AOT via LLVM 18 to a native ELF executable, LLVM IR, object file, and/or C ABI header (`--emit-header` or `--header`):
    ```bash
+   ./build/telos build --input sum_slice.telos -O3 --cpu x86-64 \
+     --emit-obj sum_slice.o --header sum_slice.h
    ./build/telos build --input hello.l3b --key-file telos.key -O2 \
      --out ./hello --emit-ir hello.ll --emit-obj hello.o --emit-header hello.h
    ./hello
@@ -252,6 +260,11 @@ Sealing (`telos verify`) and unpacking `.l3b` bundles (`telos run` / `telos buil
    ```bash
    ./build/telos synth-tests --input sum_to.telos --out sum_to_tested.telos --to sexpr
    ```
+9. **`telos mutate`** — Audit specification tightness via semantic AST mutation, Z3 equivalent-mutant filtering, contract-kill checks, ORC JIT test evaluation, and concrete `SpecAmbiguity` distinguishing-input synthesis:
+   ```bash
+   ./build/telos mutate --input abs.telos --fail-on-ambiguity --max-mutants 32 -O3 --cpu x86-64
+   ./build/telos mutate --input abs.telos --fn fn:abs_i32 --fail-on-ambiguity
+   ```
 
 ---
 
@@ -260,9 +273,11 @@ Sealing (`telos verify`) and unpacking `.l3b` bundles (`telos run` / `telos buil
 Start the persistent MCP server over `stdin`/`stdout` (1 MiB bounded line framing; JSON-RPC 2.0 strictly on `stdout`; JIT `stdout` captured safely via POSIX pipe redirection so protocol framing is never corrupted):
 
 ```bash
+./build/telos mcp --stdio --key-file telos.key
+# or equivalently:
 ./build/telos --stdio --key-file telos.key
 # or for local unkeyed development:
-./build/telos --stdio --allow-unkeyed
+./build/telos mcp --stdio --allow-unkeyed
 ```
 
 ### MCP Resources
@@ -270,21 +285,22 @@ Start the persistent MCP server over `stdin`/`stdout` (1 MiB bounded line framin
 | URI | MIME Type | Description |
 |---|---|---|
 | `telos://schema` | `application/schema+json` | Canonical Draft-2020-12 JSON Schema for `TelosModule` (`telos.ir.v1`) |
-| `telos://sexpr-grammar` | `text/plain` | Canonical lossless bijective S-expression grammar specification |
+| `telos://sexpr-grammar` | `text/plain` | Canonical lossless bijective S-expression grammar specification (v0.3) |
 
-### MCP Tools (9)
+### MCP Tools (10)
 
 | Tool | Purpose |
 |---|---|
 | `telos_get_schema` | Retrieve JSON Schema (`json-schema`) or S-expression grammar (`sexpr-spec`) |
 | `telos_convert_format` | Convert between `json`, `sexpr`, and `lite3_base64` |
-| `telos_verify` | Run full verification barrier (optional `require_path_complete`, `strict_overflow_all`) and seal an `ExecutableBundle` (`bundle_base64`, `report`, `certificate`, `diagnostics`) |
+| `telos_verify` | Run full M3 verification barrier (borrow, IFDS taint, IDE typestate, Z3 contracts/slices, optional `require_path_complete`, `require_zero_spec_ambiguity`, `strict_taint`, `strict_typestate`, `strict_overflow_all`, `opt_level`, `cpu`) and seal an `ExecutableBundle` |
 | `telos_patch_and_verify` | Speculatively apply a `TelosPatch`, compute `SDGSlicer` blast radius, and verify before returning the updated module |
-| `telos_run_jit` | Verify and run a function in-process via LLVM 18 ORC JIT with captured `stdout` |
-| `telos_build_native` | Verify and compile AOT to native ELF executable, `.ll`, `.o`, and/or C ABI `.h` |
+| `telos_run_jit` | Verify and run a function in-process via LLVM 18 ORC JIT (`O0`/`O2`/`O3`, `cpu`) with captured `stdout` |
+| `telos_build_native` | Verify and compile AOT (`O0`/`O2`/`O3`, `cpu`) to native ELF executable, `.ll`, `.o`, and/or C ABI `.h` |
 | `telos_inspect_graph` | Lower to `InsightGraph` and return node/edge counts, symbols, branches, and verification metrics |
-| `telos_run_tests` | Verify ($T \models S$ + contracts/loops) and run declared tests via LLVM 18 ORC JIT with captured `stdout` and Z3 path-coverage report |
-| `telos_synth_tests` | Synthesize missing Z3 CFG path-complete test cases via ORC JIT, verify the patched module, and return updated coverage and source |
+| `telos_run_tests` | Verify ($T \models S$ + contracts/loops) and run declared tests via LLVM 18 ORC JIT (`O0`/`O2`/`O3`, `cpu`) with captured `stdout` and Z3 path-coverage report |
+| `telos_synth_tests` | Synthesize missing Z3 CFG path-complete test cases via ORC JIT (`O0`/`O2`/`O3`, `cpu`), verify the patched module, and return updated coverage and source |
+| `telos_mutate_audit` | Run stdout-isolated semantic AST mutation auditing with Z3 equivalence filtering, contract-kill checks, ORC JIT witness evaluation, and `SpecAmbiguity` escalation (`fn_id`, `max_mutants`, `fail_on_ambiguity`, `opt_level`, `cpu`, `strict_taint`, `strict_typestate`) |
 
 ---
 
@@ -320,5 +336,5 @@ Milestone 1 is gated by `test_clang_vs_telos_parity` in [tests/test_telos_llvm.c
 - **Milestone 0 (`project_insight`) — Delivered**: Factor `insight_graph` and `insight_analysis` out of monolithic `insight_core` with `INSIGHT_ANALYSIS_ONLY=ON` (zero Clang/LLVM/L3KVG dependency) while preserving 100% backward compatibility.
 - **Milestone 1 (`project_telos` v0.1) — Delivered**: `TelosIR` v0.1 (`JSON` / `Lite3` / bijective S-expr), `TelosTypeChecker`, `InsightGraph` CFG+DFG lowering, IFDS + Z3 + GraphStats pre-commit barrier, speculative `TelosPatch` + `SDGSlicer`, `telos.ir.v1` sealed bundles, LLVM 18 ORC JIT & AOT native ELF / C ABI `.h` backend, `telos` CLI + `--stdio` MCP server, and the passing 3-Layer Clang-18 Bit-for-Bit Parity Gate.
 - **Milestone 2 (`project_telos` v0.2) — Delivered**: First-class modular Z3 bitvector (`bv32`/`bv64`/`bv8`) `requires`/`ensures` contract proofs & overflow/div-by-zero safety with counterexample witnesses, verified inductive `while` loops (`invariant`/`decreases`) with LLVM 18 lowering, test-to-contract soundness ($T \models S$), Z3 CFG path-completeness test synthesis, `telos test` & `telos synth-tests` CLI subcommands, and the 9-tool `--stdio` MCP server.
-- **Milestone 3 (`project_telos` v0.3) — Planned**: Algebraic `struct`/`enum`/`result<T,E>`, bounds-tracked `slice<T>`, ownership/borrowing (`own`/`ref`/`mut_ref`), IFDS taint & typestate enforcement, and semantic AST mutation with `SpecAmbiguity` escalation.
+- **Milestone 3 (`project_telos` v0.3.0) — Delivered**: Additive `TelosIR` v0.3 algebraic `struct`/`enum`/`result<T,E>`, bounds-tracked `slice<T>`, lexical affine ownership & scoped borrowing (`TelosBorrowChecker`), Z3 aggregate & `SliceOutOfBounds` VCs, `insight_analysis` IFDS Taint & IDE Typestate enforcement, proof-powered LLVM 18 lowering (`noalias`/`nsw`/`inbounds`/`willreturn`, `-O3`/`--cpu`, full C ABI `.h` parity), semantic AST mutation engine with Z3 equivalence filtering and `SpecAmbiguity` escalation, `telos mutate` CLI subcommand, and the 10-tool `--stdio` MCP server (`telos_mutate_audit`).
 - **Milestone 4 (`project_telos` v0.4) — Planned**: Persistent content-addressed `l3kvg` multi-module workspace, graph-native refactoring (`extract_function`, `inline_function`, `dead_code_elimination`, `modref_cluster`), `with_lock` concurrency proofs, and the `project_insight` legacy C/C++ → Telos strangler-fig bridge.

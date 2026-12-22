@@ -273,7 +273,7 @@ class McpSession {
 public:
     ~McpSession() { close_session(); }
 
-    bool start(const std::vector<std::string>& extra_args) {
+    bool start(const std::vector<std::string>& extra_args, bool use_mcp_subcommand = false) {
         int in_pipe[2] = {-1, -1};
         int out_pipe[2] = {-1, -1};
         int err_pipe[2] = {-1, -1};
@@ -322,6 +322,9 @@ public:
 
             std::vector<std::string> args;
             args.emplace_back(TELOS_CLI_PATH);
+            if (use_mcp_subcommand) {
+                args.emplace_back("mcp");
+            }
             args.emplace_back("--stdio");
             for (const auto& a : extra_args) {
                 args.push_back(a);
@@ -836,7 +839,7 @@ void test_mcp_stdio_agent_self_repair_loop() {
             CHECK((*resp)["id"] == 1);
             CHECK((*resp)["result"]["protocolVersion"] == "2024-11-05");
             CHECK((*resp)["result"]["serverInfo"]["name"] == "telos");
-            CHECK((*resp)["result"]["serverInfo"]["version"] == "0.2.0");
+            CHECK((*resp)["result"]["serverInfo"]["version"] == "0.3.0");
             CHECK((*resp)["result"]["capabilities"].contains("tools"));
             CHECK((*resp)["result"]["capabilities"].contains("resources"));
         }
@@ -905,7 +908,7 @@ void test_mcp_stdio_agent_self_repair_loop() {
         }
     }
 
-    // 4d. tools/list — assert all 9 tools present
+    // 4d. tools/list — assert all 10 tools present
     {
         const auto resp = mcp.rpc_call({
             {"jsonrpc", "2.0"},
@@ -915,7 +918,7 @@ void test_mcp_stdio_agent_self_repair_loop() {
         CHECK(resp.has_value());
         if (resp.has_value()) {
             const auto& tools = (*resp)["result"]["tools"];
-            CHECK(tools.is_array() && tools.size() == 9);
+            CHECK(tools.is_array() && tools.size() == 10);
             std::vector<std::string> names;
             for (const auto& t : tools) {
                 names.push_back(t["name"].get<std::string>());
@@ -930,6 +933,7 @@ void test_mcp_stdio_agent_self_repair_loop() {
                      "telos_inspect_graph",
                      "telos_run_tests",
                      "telos_synth_tests",
+                     "telos_mutate_audit",
                  }) {
                 CHECK(std::find(names.begin(), names.end(), expected) != names.end());
             }
@@ -1924,6 +1928,591 @@ void test_mcp_m2_agent_proof_repair_and_test_synthesis_loop() {
     CHECK(mcp.close_session() == 0);
 }
 
+// ============================================================================
+// Test 8: CLI Milestone 3 — telos mutate & telos verify --require-zero-spec-ambiguity
+// ============================================================================
+
+const std::string kWeakAbsM3Sexpr = R"sexpr((module "weak_abs_m3"
+  (ir_version 2)
+  (fn "fn:abs_i32" (name "abs_i32") (export_c true) (params (x i32)) (ret i32) (effects pure)
+    (requires (gt (var x) (i32 -2147483648)))
+    (ensures (gte (var result) (i32 0)))
+    (body
+      (if (lt (var x) (i32 0))
+        (then (ret (neg (var x))))
+        (else (ret (var x))))))
+  (test "test:pos" (target "fn:abs_i32") (args (i32 5)) (expect (i32 5))))
+)sexpr";
+
+const std::string kStrongAbsM3Sexpr = R"sexpr((module "strong_abs_m3"
+  (ir_version 2)
+  (fn "fn:abs_i32" (name "abs_i32") (export_c true) (params (x i32)) (ret i32) (effects pure)
+    (requires (gt (var x) (i32 -2147483648)))
+    (ensures
+      (or
+        (and (lt (var x) (i32 0)) (eq (var result) (neg (var x))))
+        (and (gte (var x) (i32 0)) (eq (var result) (var x)))))
+    (body
+      (if (lt (var x) (i32 0))
+        (then (ret (neg (var x))))
+        (else (ret (var x)))))))
+)sexpr";
+
+void test_cli_mutate_and_verify_ambiguity_gate() {
+    TempDirGuard tmp("telos_e2e_m3_mutate");
+
+    // 8a. telos --version reports 0.3.0
+    {
+        const ProcResult r = run_telos({"--version"});
+        CHECK(r.spawned);
+        CHECK(r.exit_code == 0);
+        CHECK(r.stdout_data == "telos 0.3.0\n");
+    }
+
+    const auto weak_path = tmp.dir / "weak_abs.telos";
+    const auto strong_path = tmp.dir / "strong_abs.telos";
+    const auto rejected_bundle = tmp.dir / "rejected.l3b";
+    CHECK(write_text_file(weak_path, kWeakAbsM3Sexpr));
+    CHECK(write_text_file(strong_path, kStrongAbsM3Sexpr));
+
+    // 8b. Weak abs_i32 with --fail-on-ambiguity -> exit 2, survived_ambiguities >= 1,
+    //     distinguishing_args has negative x and orig_output != mutant_output
+    {
+        const ProcResult r =
+            run_telos({"mutate", "--input", weak_path.string(), "--fail-on-ambiguity"});
+        CHECK(r.spawned);
+        CHECK(r.exit_code == 2);
+        const auto j = nlohmann::json::parse(r.stdout_data, nullptr, false);
+        CHECK(!j.is_discarded());
+        if (!j.is_discarded()) {
+            CHECK(j["ok"] == false);
+            CHECK(j["survived_ambiguities"].get<size_t>() >= 1);
+            CHECK(j["spec_ambiguities"].is_array() && !j["spec_ambiguities"].empty());
+            CHECK(j.contains("stdout") && j["stdout"].is_string());
+
+            bool found_neg_distinguishing = false;
+            for (const auto& amb : j["spec_ambiguities"]) {
+                if (amb.contains("distinguishing_args") && amb["distinguishing_args"].is_object() &&
+                    amb["distinguishing_args"].contains("x") &&
+                    amb["distinguishing_args"]["x"].is_number_integer()) {
+                    const int64_t x_val = amb["distinguishing_args"]["x"].get<int64_t>();
+                    if (x_val < 0 && amb["orig_output"].is_string() &&
+                        amb["mutant_output"].is_string() &&
+                        !amb["orig_output"].get<std::string>().empty() &&
+                        !amb["mutant_output"].get<std::string>().empty() &&
+                        amb["orig_output"] != amb["mutant_output"]) {
+                        found_neg_distinguishing = true;
+                    }
+                }
+            }
+            CHECK(found_neg_distinguishing);
+        }
+    }
+
+    // 8c. telos verify --require-zero-spec-ambiguity on weak abs_i32 -> exit 2,
+    //     SpecAmbiguity diagnostic + mutation_audit object, and NO bundle written!
+    {
+        const ProcResult r = run_telos({"verify", "--input", weak_path.string(),
+                                        "--require-zero-spec-ambiguity", "--allow-unkeyed",
+                                        "--out", rejected_bundle.string()});
+        CHECK(r.spawned);
+        CHECK(r.exit_code == 2);
+        CHECK(!std::filesystem::exists(rejected_bundle));
+        const auto j = nlohmann::json::parse(r.stdout_data, nullptr, false);
+        CHECK(!j.is_discarded());
+        CHECK(j["ok"] == false);
+        CHECK(j.contains("mutation_audit") && j["mutation_audit"].is_object());
+        CHECK(j["mutation_audit"]["survived_ambiguities"].get<size_t>() >= 1);
+        bool saw_spec_ambiguity = false;
+        for (const auto& d : j["diagnostics"]) {
+            if (d.contains("code") && d["code"] == "SpecAmbiguity") {
+                saw_spec_ambiguity = true;
+            }
+        }
+        CHECK(saw_spec_ambiguity);
+    }
+
+    // 8d. Strong-contract abs_i32 -> exit 0, survived_ambiguities == 0, 100.0% score
+    {
+        const ProcResult r = run_telos({"mutate", "--input", strong_path.string(),
+                                        "--fail-on-ambiguity", "-O3", "--cpu", "x86-64"});
+        CHECK(r.spawned);
+        CHECK(r.exit_code == 0);
+        const auto j = nlohmann::json::parse(r.stdout_data, nullptr, false);
+        CHECK(!j.is_discarded());
+        CHECK(j["ok"] == true);
+        CHECK(j["survived_ambiguities"] == 0);
+        CHECK(j["killed_by_contract"].get<size_t>() >= 1);
+        CHECK(std::fabs(j["mutation_score_pct"].get<double>() - 100.0) < 1e-9);
+    }
+
+    // 8e. telos verify --require-zero-spec-ambiguity on strong abs_i32 -> exit 0
+    {
+        const ProcResult r = run_telos({"verify", "--input", strong_path.string(),
+                                        "--require-zero-spec-ambiguity", "--allow-unkeyed"});
+        CHECK(r.spawned);
+        CHECK(r.exit_code == 0);
+        const auto j = nlohmann::json::parse(r.stdout_data, nullptr, false);
+        CHECK(!j.is_discarded());
+        CHECK(j["ok"] == true);
+        CHECK(j.contains("mutation_audit") && j["mutation_audit"].is_object());
+        CHECK(j["mutation_audit"]["survived_ambiguities"] == 0);
+        CHECK(std::fabs(j["mutation_audit"]["mutation_score_pct"].get<double>() - 100.0) < 1e-9);
+    }
+
+    // 8f. Fail-closed CLI arg validation for mutate: unknown --fn, bad --max-mutants, bad --cpu
+    {
+        const ProcResult bad_fn =
+            run_telos({"mutate", "--input", strong_path.string(), "--fn", "nonexistent"});
+        CHECK(bad_fn.spawned && bad_fn.exit_code == 1);
+
+        const ProcResult zero_mut =
+            run_telos({"mutate", "--input", strong_path.string(), "--max-mutants", "0"});
+        CHECK(zero_mut.spawned && zero_mut.exit_code == 1);
+
+        const ProcResult huge_mut =
+            run_telos({"mutate", "--input", strong_path.string(), "--max-mutants", "129"});
+        CHECK(huge_mut.spawned && huge_mut.exit_code == 1);
+
+        const ProcResult neg_mut =
+            run_telos({"mutate", "--input", strong_path.string(), "--max-mutants", "-1"});
+        CHECK(neg_mut.spawned && neg_mut.exit_code == 1);
+
+        const ProcResult bad_cpu =
+            run_telos({"mutate", "--input", strong_path.string(), "--cpu", "-bad"});
+        CHECK(bad_cpu.spawned && bad_cpu.exit_code == 1);
+    }
+}
+
+// ============================================================================
+// Test 9: CLI Milestone 3 — IFDS Taint, IDE Typestate, Slice OOB & -O3 Build
+// ============================================================================
+
+void test_cli_verify_v3_security_and_slice_build() {
+    TempDirGuard tmp("telos_e2e_m3_security");
+
+    // 9a. IFDS Taint: read_untrusted -> exec_sql fails with TaintViolation; --no-strict-taint passes
+    {
+        const std::string taint_sexpr = R"sexpr((module "taint_cli_e2e"
+  (ir_version 3)
+  (extern "extern:read_untrusted" (c_name "read_untrusted") (params) (ret str_z) (effects ffi io) (taint source))
+  (extern "extern:exec_sql" (c_name "exec_sql") (params (q str_z)) (ret i32) (effects ffi io) (taint sink))
+  (fn "fn:bad_sql" (name "bad_sql") (export_c true) (params) (ret i32) (effects ffi io)
+    (body
+      (let raw str_z (call "extern:read_untrusted"))
+      (ret (call "extern:exec_sql" (var raw))))))
+)sexpr";
+        const auto p = tmp.dir / "taint.telos";
+        CHECK(write_text_file(p, taint_sexpr));
+
+        const ProcResult fail_r = run_telos({"verify", "--input", p.string(), "--allow-unkeyed"});
+        CHECK(fail_r.spawned);
+        CHECK(fail_r.exit_code == 2);
+        const auto fj = nlohmann::json::parse(fail_r.stdout_data, nullptr, false);
+        CHECK(!fj.is_discarded() && fj["ok"] == false);
+        bool saw_taint = false;
+        for (const auto& d : fj["diagnostics"]) {
+            if (d.contains("code") && d["code"] == "TaintViolation") {
+                saw_taint = true;
+            }
+        }
+        CHECK(saw_taint);
+
+        const ProcResult ok_r =
+            run_telos({"verify", "--input", p.string(), "--no-strict-taint", "--allow-unkeyed"});
+        CHECK(ok_r.spawned);
+        CHECK(ok_r.exit_code == 0);
+        const auto oj = nlohmann::json::parse(ok_r.stdout_data, nullptr, false);
+        CHECK(!oj.is_discarded() && oj["ok"] == true);
+        CHECK(oj["report"]["taint_violations"].get<size_t>() >= 1);
+    }
+
+    // 9b. IDE Typestate: leaked open_file fails with TypestateViolation; --no-strict-typestate passes
+    {
+        const std::string leak_sexpr = R"sexpr((module "typestate_cli_e2e"
+  (ir_version 3)
+  (extern "extern:open_file" (c_name "open_file") (params) (ret (handle "File")) (effects ffi io) (typestate open))
+  (extern "extern:close_file" (c_name "close_file") (params (f (handle "File"))) (ret i32) (effects ffi io) (typestate close))
+  (fn "fn:leak_file" (name "leak_file") (export_c true) (params) (ret i32) (effects ffi io)
+    (body
+      (let f (handle "File") (call "extern:open_file"))
+      (ret (i32 0)))))
+)sexpr";
+        const auto p = tmp.dir / "leak.telos";
+        CHECK(write_text_file(p, leak_sexpr));
+
+        const ProcResult fail_r = run_telos({"verify", "--input", p.string(), "--allow-unkeyed"});
+        CHECK(fail_r.spawned);
+        CHECK(fail_r.exit_code == 2);
+        const auto fj = nlohmann::json::parse(fail_r.stdout_data, nullptr, false);
+        CHECK(!fj.is_discarded() && fj["ok"] == false);
+        bool saw_typestate = false;
+        for (const auto& d : fj["diagnostics"]) {
+            if (d.contains("code") && d["code"] == "TypestateViolation") {
+                saw_typestate = true;
+            }
+        }
+        CHECK(saw_typestate);
+
+        const ProcResult ok_r = run_telos(
+            {"verify", "--input", p.string(), "--no-strict-typestate", "--allow-unkeyed"});
+        CHECK(ok_r.spawned);
+        CHECK(ok_r.exit_code == 0);
+        const auto oj = nlohmann::json::parse(ok_r.stdout_data, nullptr, false);
+        CHECK(!oj.is_discarded() && oj["ok"] == true);
+        CHECK(oj["report"]["typestate_violations"].get<size_t>() >= 1);
+    }
+
+    // 9c. Slice bounds off-by-one -> exit 2 with SliceOutOfBounds + witness_json
+    {
+        const std::string oob_sexpr = R"sexpr((module "slice_oob_cli_e2e"
+  (ir_version 3)
+  (fn "fn:sum_oob" (name "sum_oob") (export_c true) (params (s (slice i32))) (ret i64) (effects pure)
+    (body
+      (let i i64 (i64 0))
+      (let acc i64 (i64 0))
+      (while (lte (var i) (slice_len (var s)))
+        (invariant (and (lte (i64 0) (var i)) (lte (var i) (add (slice_len (var s)) (i64 1)))))
+        (decreases (sub (add (slice_len (var s)) (i64 1)) (var i)))
+        (body
+          (let elem i32 (slice_index (var s) (var i)))
+          (if (gt (var elem) (i32 0))
+            (then (set acc (add (var acc) (i64 1)))))
+          (set i (add (var i) (i64 1)))))
+      (ret (var acc)))))
+)sexpr";
+        const auto p = tmp.dir / "slice_oob.telos";
+        CHECK(write_text_file(p, oob_sexpr));
+
+        const ProcResult r = run_telos({"verify", "--input", p.string(), "--allow-unkeyed"});
+        CHECK(r.spawned);
+        CHECK(r.exit_code == 2);
+        const auto j = nlohmann::json::parse(r.stdout_data, nullptr, false);
+        CHECK(!j.is_discarded() && j["ok"] == false);
+        bool saw_oob_witness = false;
+        for (const auto& d : j["diagnostics"]) {
+            if (d.contains("code") && d["code"] == "SliceOutOfBounds" &&
+                d.contains("witness_json") && d["witness_json"].is_string() &&
+                !d["witness_json"].get<std::string>().empty()) {
+                saw_oob_witness = true;
+            }
+        }
+        CHECK(saw_oob_witness);
+    }
+
+    // 9d. Valid sum_slice.telos -> telos build --emit-obj ... --header ... -O3 --cpu x86-64
+    {
+        const std::string sum_slice_sexpr = R"sexpr((module "sum_slice_cli_e2e"
+  (ir_version 3)
+  (fn "fn:sum_slice" (name "sum_slice") (export_c true) (params (s (slice i32))) (ret i64) (effects pure)
+    (ensures (and (gte (var result) (i64 0)) (lte (var result) (slice_len (var s)))))
+    (body
+      (let i i64 (i64 0))
+      (let acc i64 (i64 0))
+      (while (lt (var i) (slice_len (var s)))
+        (invariant
+          (and
+            (and (lte (i64 0) (var i)) (lte (var i) (slice_len (var s))))
+            (and (lte (i64 0) (var acc)) (lte (var acc) (var i)))))
+        (decreases (sub (slice_len (var s)) (var i)))
+        (body
+          (let elem i32 (slice_index (var s) (var i)))
+          (if (gt (var elem) (i32 0))
+            (then (set acc (add (var acc) (i64 1)))))
+          (set i (add (var i) (i64 1)))))
+      (ret (var acc)))))
+)sexpr";
+        const auto src_path = tmp.dir / "sum_slice.telos";
+        const auto obj_path = tmp.dir / "sum_slice.o";
+        const auto hdr_path = tmp.dir / "sum_slice.h";
+        CHECK(write_text_file(src_path, sum_slice_sexpr));
+
+        const ProcResult r = run_telos({
+            "build",
+            "--input",
+            src_path.string(),
+            "--emit-obj",
+            obj_path.string(),
+            "--header",
+            hdr_path.string(),
+            "-O3",
+            "--cpu",
+            "x86-64",
+        });
+        if (r.exit_code != 0) {
+            std::cerr << "slice build stderr: " << r.stderr_data << "\nstdout: " << r.stdout_data
+                      << "\n";
+        }
+        CHECK(r.spawned);
+        CHECK(r.exit_code == 0);
+        CHECK(std::filesystem::exists(obj_path) && std::filesystem::file_size(obj_path) > 0);
+        CHECK(std::filesystem::exists(hdr_path));
+        const std::string hdr = read_text_file(hdr_path);
+        CHECK(hdr.find("telos_slice_i32") != std::string::npos);
+        CHECK(hdr.find("sum_slice") != std::string::npos);
+    }
+}
+
+// ============================================================================
+// Test 10: MCP Milestone 3 — 10 Tools & telos_mutate_audit Resolution Loop
+// ============================================================================
+
+void test_mcp_ten_tools_and_mutate_audit_loop() {
+    McpSession mcp;
+    CHECK(mcp.start({"--allow-unkeyed"}, /*use_mcp_subcommand=*/true));
+
+    // 10a. initialize -> version 0.3.0
+    {
+        const auto resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 1},
+            {"method", "initialize"},
+            {"params", {{"protocolVersion", "2024-11-05"}, {"clientInfo", {{"name", "m3-e2e"}}}}},
+        });
+        CHECK(resp.has_value());
+        if (resp.has_value()) {
+            CHECK((*resp)["result"]["serverInfo"]["version"] == "0.3.0");
+        }
+    }
+
+    // 10b. tools/list -> 10 tools including telos_mutate_audit
+    {
+        const auto resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 2},
+            {"method", "tools/list"},
+        });
+        CHECK(resp.has_value());
+        if (resp.has_value()) {
+            const auto& tools = (*resp)["result"]["tools"];
+            CHECK(tools.is_array() && tools.size() == 10);
+            bool found_mutate = false;
+            for (const auto& t : tools) {
+                if (t["name"] == "telos_mutate_audit") {
+                    found_mutate = true;
+                }
+            }
+            CHECK(found_mutate);
+        }
+    }
+
+    // 10c. telos_mutate_audit on weak abs_i32 with fail_on_ambiguity: true -> isError: true
+    {
+        const auto resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 3},
+            {"method", "tools/call"},
+            {"params",
+             {
+                 {"name", "telos_mutate_audit"},
+                 {"arguments", {{"input", kWeakAbsM3Sexpr}, {"fail_on_ambiguity", true}}},
+             }},
+        });
+        CHECK(resp.has_value());
+        if (resp.has_value()) {
+            CHECK((*resp)["result"]["isError"] == true);
+            const auto inner = nlohmann::json::parse(
+                (*resp)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+            CHECK(!inner.is_discarded());
+            CHECK(inner["ok"] == false);
+            CHECK(inner["survived_ambiguities"].get<size_t>() >= 1);
+            bool found_neg = false;
+            for (const auto& amb : inner["spec_ambiguities"]) {
+                if (amb.contains("distinguishing_args") && amb["distinguishing_args"].is_object() &&
+                    amb["distinguishing_args"].contains("x") &&
+                    amb["distinguishing_args"]["x"].is_number_integer() &&
+                    amb["distinguishing_args"]["x"].get<int64_t>() < 0 &&
+                    amb["orig_output"] != amb["mutant_output"]) {
+                    found_neg = true;
+                }
+            }
+            CHECK(found_neg);
+        }
+    }
+
+    // 10d. telos_verify with require_zero_spec_ambiguity: true on weak abs_i32 -> isError: true,
+    //      SpecAmbiguity diagnostic!
+    {
+        const auto resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 4},
+            {"method", "tools/call"},
+            {"params",
+             {
+                 {"name", "telos_verify"},
+                 {"arguments",
+                  {{"input", kWeakAbsM3Sexpr}, {"require_zero_spec_ambiguity", true}}},
+             }},
+        });
+        CHECK(resp.has_value());
+        if (resp.has_value()) {
+            CHECK((*resp)["result"]["isError"] == true);
+            const auto inner = nlohmann::json::parse(
+                (*resp)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+            CHECK(!inner.is_discarded());
+            CHECK(inner["ok"] == false);
+            CHECK(inner.contains("mutation_audit") && inner["mutation_audit"].is_object());
+            bool saw_spec_ambiguity = false;
+            for (const auto& d : inner["diagnostics"]) {
+                if (d.contains("code") && d["code"] == "SpecAmbiguity") {
+                    saw_spec_ambiguity = true;
+                }
+            }
+            CHECK(saw_spec_ambiguity);
+        }
+    }
+
+    // 10e. telos_patch_and_verify patching strengthened ensures onto abs_i32 -> ok: true
+    std::string patched_strong_sexpr;
+    {
+        telos::TelosPatch patch;
+        telos::FuncDecl fn;
+        fn.id = "fn:abs_i32";
+        fn.name = "abs_i32";
+        fn.export_c = true;
+        fn.params = {telos::ParamDecl{"x", telos::TelosType{telos::TypeKind::I32}}};
+        fn.ret_type = telos::TelosType{telos::TypeKind::I32};
+        fn.requires_exprs.push_back(telos::Expr::make_binary(
+            telos::BinaryOp::Gt,
+            telos::Expr::make_var("x"),
+            telos::Expr::make_i32(std::numeric_limits<int32_t>::min())));
+        fn.ensures_exprs.push_back(telos::Expr::make_binary(
+            telos::BinaryOp::Or,
+            telos::Expr::make_binary(
+                telos::BinaryOp::And,
+                telos::Expr::make_binary(
+                    telos::BinaryOp::Lt, telos::Expr::make_var("x"), telos::Expr::make_i32(0)),
+                telos::Expr::make_binary(
+                    telos::BinaryOp::Eq,
+                    telos::Expr::make_var("result"),
+                    telos::Expr::make_unary(telos::UnaryOp::Neg, telos::Expr::make_var("x")))),
+            telos::Expr::make_binary(
+                telos::BinaryOp::And,
+                telos::Expr::make_binary(
+                    telos::BinaryOp::Gte, telos::Expr::make_var("x"), telos::Expr::make_i32(0)),
+                telos::Expr::make_binary(
+                    telos::BinaryOp::Eq, telos::Expr::make_var("result"), telos::Expr::make_var("x")))));
+        telos::Stmt::If if_neg;
+        if_neg.cond = telos::Expr::make_binary(
+            telos::BinaryOp::Lt, telos::Expr::make_var("x"), telos::Expr::make_i32(0));
+        if_neg.then_body.push_back(telos::Stmt::Return{
+            telos::Expr::make_unary(telos::UnaryOp::Neg, telos::Expr::make_var("x"))});
+        if_neg.else_body.push_back(telos::Stmt::Return{telos::Expr::make_var("x")});
+        fn.body.push_back(std::move(if_neg));
+        patch.upsert_functions.push_back(std::move(fn));
+
+        const auto patch_obj = nlohmann::json::parse(telos::encode_patch_json(patch));
+        const auto resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 5},
+            {"method", "tools/call"},
+            {"params",
+             {
+                 {"name", "telos_patch_and_verify"},
+                 {"arguments",
+                  {{"base", kWeakAbsM3Sexpr}, {"patch", patch_obj}, {"output_format", "sexpr"}}},
+             }},
+        });
+        CHECK(resp.has_value());
+        if (resp.has_value()) {
+            CHECK((*resp)["result"]["isError"] == false);
+            const auto inner = nlohmann::json::parse(
+                (*resp)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+            CHECK(!inner.is_discarded());
+            CHECK(inner["ok"] == true);
+            patched_strong_sexpr = inner["module"].get<std::string>();
+            CHECK(!patched_strong_sexpr.empty());
+        }
+    }
+
+    // 10f. telos_mutate_audit on patched strong abs_i32 with fail_on_ambiguity: true, O3, x86-64
+    //      -> isError: false, ok: true, survived_ambiguities == 0, mutation_score_pct == 100.0!
+    {
+        const auto resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 6},
+            {"method", "tools/call"},
+            {"params",
+             {
+                 {"name", "telos_mutate_audit"},
+                 {"arguments",
+                  {{"input", patched_strong_sexpr},
+                   {"fail_on_ambiguity", true},
+                   {"opt_level", "O3"},
+                   {"cpu", "x86-64"}}},
+             }},
+        });
+        CHECK(resp.has_value());
+        if (resp.has_value()) {
+            CHECK((*resp)["result"]["isError"] == false);
+            const auto inner = nlohmann::json::parse(
+                (*resp)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+            CHECK(!inner.is_discarded());
+            CHECK(inner["ok"] == true);
+            CHECK(inner["survived_ambiguities"] == 0);
+            CHECK(std::fabs(inner["mutation_score_pct"].get<double>() - 100.0) < 1e-9);
+        }
+    }
+
+    // 10g. Fail-closed validation: unknown fn_id and out-of-range max_mutants -> isError: true
+    {
+        const auto bad_fn = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 7},
+            {"method", "tools/call"},
+            {"params",
+             {
+                 {"name", "telos_mutate_audit"},
+                 {"arguments", {{"input", patched_strong_sexpr}, {"fn_id", "fn:missing"}}},
+             }},
+        });
+        CHECK(bad_fn.has_value());
+        if (bad_fn.has_value()) {
+            CHECK((*bad_fn)["result"]["isError"] == true);
+        }
+
+        const auto bad_max = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 8},
+            {"method", "tools/call"},
+            {"params",
+             {
+                 {"name", "telos_mutate_audit"},
+                 {"arguments", {{"input", patched_strong_sexpr}, {"max_mutants", 0}}},
+             }},
+        });
+        CHECK(bad_max.has_value());
+        if (bad_max.has_value()) {
+            CHECK((*bad_max)["result"]["isError"] == true);
+        }
+
+        const auto bad_cpu = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 81},
+            {"method", "tools/call"},
+            {"params",
+             {
+                 {"name", "telos_mutate_audit"},
+                 {"arguments", {{"input", patched_strong_sexpr}, {"cpu", ""}}},
+             }},
+        });
+        CHECK(bad_cpu.has_value());
+        if (bad_cpu.has_value()) {
+            CHECK((*bad_cpu)["result"]["isError"] == true);
+        }
+
+        // Framing health check
+        const auto ping = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 9},
+            {"method", "ping"},
+        });
+        CHECK(ping.has_value() && (*ping)["id"] == 9 && (*ping).contains("result"));
+    }
+
+    CHECK(mcp.close_session() == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -1937,6 +2526,9 @@ int main() {
     test_mcp_sealing_policy_and_validation();
     test_cli_m2_contracts_loops_test_and_synth();
     test_mcp_m2_agent_proof_repair_and_test_synthesis_loop();
+    test_cli_mutate_and_verify_ambiguity_gate();
+    test_cli_verify_v3_security_and_slice_build();
+    test_mcp_ten_tools_and_mutate_audit_loop();
 
     std::cout << "test_telos_e2e: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

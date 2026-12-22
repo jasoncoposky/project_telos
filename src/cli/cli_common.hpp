@@ -2,6 +2,7 @@
 
 #include "telos/codec.hpp"
 #include "telos/llvm_codegen.hpp"
+#include "telos/mutator.hpp"
 #include "telos/verifier.hpp"
 
 #include "dendron/synth.hpp"
@@ -26,7 +27,8 @@ inline constexpr size_t kMaxMcpLineBytes = 1048576;  // 1 MiB
 inline constexpr size_t kMaxMcpJsonNestingDepth =
     static_cast<size_t>(telos::kMaxIrDepth) * 4 + 64;
 inline constexpr size_t kMaxKeyFileBytes = 65536;
-inline constexpr const char* kTelosVersion = "0.2.0";
+inline constexpr size_t kMaxMutantsUpperBound = 128;
+inline constexpr const char* kTelosVersion = "0.3.0";
 
 bool check_mcp_json_nesting(std::string_view line, size_t max_depth) noexcept;
 int64_t current_time_ms();
@@ -38,6 +40,10 @@ bool has_lite3_module_extension(std::string_view path) noexcept;
 bool looks_like_text_telos(std::span<const uint8_t> bytes) noexcept;
 bool looks_like_sexpr_text(std::string_view text) noexcept;
 bool has_matching_function(const telos::TelosModule& mod, std::string_view fn_filter) noexcept;
+bool parse_opt_level(std::string_view value, telos::OptLevel& out, bool cli_flag = false) noexcept;
+bool is_valid_cpu_name(std::string_view cpu) noexcept;
+bool parse_max_mutants_value(std::string_view sv, size_t& out) noexcept;
+bool has_mutation_jit_infra_error(const telos::MutationAuditReport& report) noexcept;
 
 struct ReadResult {
     bool ok = false;
@@ -83,6 +89,7 @@ OrderedJson blast_radius_to_json(const telos::PatchBlastRadius& br);
 OrderedJson coverage_to_json(const telos::PathCoverageReport& cov);
 OrderedJson test_suite_result_to_json(const telos::TestSuiteRunResult& res);
 OrderedJson test_decls_to_json(const std::vector<telos::TestDecl>& tests);
+OrderedJson mutation_report_to_json(const telos::MutationAuditReport& report);
 
 struct LoadedVerifiedModule {
     bool ok = false;
@@ -128,5 +135,17 @@ CapturedTestSynthResult synthesize_tests_jit_capturing_stdout(
     const telos::VerifiedTelosModule& verified,
     std::string_view fn_filter,
     const telos::CodegenOptions& opts);
+
+struct CapturedMutationAuditResult {
+    telos::MutationAuditReport report;
+    std::string captured_stdout;
+    bool capture_ok = true;
+    std::string capture_error;
+};
+
+CapturedMutationAuditResult audit_mutations_jit_capturing_stdout(
+    const telos::VerifiedTelosModule& verified,
+    const telos::MutationAuditOptions& mut_opts,
+    const telos::CodegenOptions& cg_opts);
 
 }  // namespace telos::cli
