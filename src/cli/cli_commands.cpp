@@ -319,11 +319,15 @@ int cmd_verify(int argc, char** argv) {
                           (has_lite3_module_extension(input) || !looks_like_text_telos(bytes));
 
     telos::TelosVerificationReport report;
+    std::shared_ptr<const telos::VerifiedTelosModule> verified_mod;
     dendron::synth::SynthesisRegistry registry;
     telos::register_telos_synth_profile(
         registry,
         verify_opts,
-        [&report](const telos::TelosVerificationReport& r) { report = r; });
+        [&report](const telos::TelosVerificationReport& r) { report = r; },
+        [&verified_mod](std::shared_ptr<const telos::VerifiedTelosModule> vm) {
+            verified_mod = std::move(vm);
+        });
     dendron::synth::SynthesisPipeline pipeline(registry);
 
     dendron::synth::SynthesisRequest req;
@@ -348,25 +352,9 @@ int cmd_verify(int argc, char** argv) {
 
     std::optional<OrderedJson> mutation_audit_json;
     if (verify_opts.require_zero_spec_ambiguity) {
-        telos::CodecResult<telos::TelosModule> decoded =
-            is_lite3
-                ? telos::decode_lite3(bytes)
-                : telos::decode_telos_auto(
-                      std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
-        if (!decoded.ok) {
-            OrderedJson out = OrderedJson::object();
-            out["ok"] = false;
-            out["diagnostics"] = diagnostics_to_json(decoded.diagnostics);
-            std::cout << out.dump(2) << "\n";
-            return 2;
-        }
-        const auto ver = telos::TelosVerifier::verify(decoded.value, verify_opts);
-        if (!ver.ok || !ver.verified.has_value()) {
-            OrderedJson out = OrderedJson::object();
-            out["ok"] = false;
-            out["diagnostics"] = diagnostics_to_json(ver.diagnostics);
-            std::cout << out.dump(2) << "\n";
-            return 2;
+        if (!verified_mod) {
+            std::cerr << "Error: Internal error: missing VerifiedTelosModule for mutation audit\n";
+            return 1;
         }
 
         telos::MutationAuditOptions mut_opts;
@@ -375,14 +363,15 @@ int cmd_verify(int argc, char** argv) {
         mut_opts.fail_on_ambiguity = true;
 
         const CapturedMutationAuditResult mut_cap =
-            audit_mutations_jit_capturing_stdout(*ver.verified, mut_opts, codegen_opts);
+            audit_mutations_jit_capturing_stdout(*verified_mod, mut_opts, codegen_opts);
         if (!mut_cap.capture_ok) {
             std::cerr << "Error: Failed to capture JIT stdout during mutation audit: "
                       << mut_cap.capture_error << "\n";
             return 1;
         }
         if (has_mutation_jit_infra_error(mut_cap.report)) {
-            std::cerr << "Error: JIT infrastructure error during mutation audit\n";
+            std::cerr << "Error: JIT infrastructure error during mutation audit: "
+                      << format_mutation_jit_infra_errors(mut_cap.report) << "\n";
             return 1;
         }
 
@@ -959,7 +948,12 @@ int cmd_synth_tests(int argc, char** argv) {
                 std::cerr << "Error: --fn requires a function symbol id\n";
                 return 1;
             }
-            fn_filter = argv[++i];
+            const std::string_view fn_val = argv[++i];
+            if (fn_val.empty()) {
+                std::cerr << "Error: --fn must not be empty\n";
+                return 1;
+            }
+            fn_filter = std::string(fn_val);
         } else if (arg == "--out" || arg == "-o") {
             if (i + 1 >= argc) {
                 std::cerr << "Error: --out requires a file path\n";
@@ -1122,7 +1116,12 @@ int cmd_mutate(int argc, char** argv) {
                 std::cerr << "Error: --fn requires a function symbol id\n";
                 return 1;
             }
-            mut_opts.fn_filter = argv[++i];
+            const std::string_view fn_val = argv[++i];
+            if (fn_val.empty()) {
+                std::cerr << "Error: --fn must not be empty\n";
+                return 1;
+            }
+            mut_opts.fn_filter = std::string(fn_val);
         } else if (arg == "--max-mutants") {
             if (i + 1 >= argc) {
                 std::cerr << "Error: --max-mutants requires an integer in [1, "
@@ -1215,23 +1214,13 @@ int cmd_mutate(int argc, char** argv) {
         return 1;
     }
     if (has_mutation_jit_infra_error(cap.report)) {
-        std::cerr << "Error: JIT infrastructure error during mutation audit\n";
+        std::cerr << "Error: JIT infrastructure error during mutation audit: "
+                  << format_mutation_jit_infra_errors(cap.report) << "\n";
         return 1;
     }
 
-    OrderedJson report_json = mutation_report_to_json(cap.report);
-    OrderedJson out = OrderedJson::object();
-    out["ok"] = report_json["ok"];
-    out["total_mutants"] = report_json["total_mutants"];
-    out["equivalent_mutants"] = report_json["equivalent_mutants"];
-    out["killed_by_contract"] = report_json["killed_by_contract"];
-    out["killed_by_test"] = report_json["killed_by_test"];
-    out["survived_ambiguities"] = report_json["survived_ambiguities"];
-    out["mutation_score_pct"] = report_json["mutation_score_pct"];
-    out["contract_weaknesses"] = std::move(report_json["contract_weaknesses"]);
-    out["spec_ambiguities"] = std::move(report_json["spec_ambiguities"]);
-    out["stdout"] = cap.captured_stdout;
-    out["diagnostics"] = std::move(report_json["diagnostics"]);
+    const OrderedJson out =
+        mutation_report_to_json(cap.report, std::string_view(cap.captured_stdout));
     std::cout << out.dump(2) << "\n";
     return cap.report.ok ? 0 : 2;
 }

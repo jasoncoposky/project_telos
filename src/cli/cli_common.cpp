@@ -170,12 +170,18 @@ bool parse_opt_level(std::string_view value, telos::OptLevel& out, bool cli_flag
 }
 
 bool is_valid_cpu_name(std::string_view cpu) noexcept {
-    if (cpu.empty() || cpu.front() == '-') {
+    if (cpu.empty() || cpu.size() > 128) {
         return false;
     }
-    for (const char c : cpu) {
-        const auto uc = static_cast<unsigned char>(c);
-        if (uc <= 0x20 || uc >= 0x7f || std::isspace(uc) != 0) {
+    const auto is_alnum_ascii = [](char c) noexcept {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+    };
+    if (!is_alnum_ascii(cpu.front())) {
+        return false;
+    }
+    for (size_t i = 1; i < cpu.size(); ++i) {
+        const char c = cpu[i];
+        if (!is_alnum_ascii(c) && c != '.' && c != '_' && c != '-') {
             return false;
         }
     }
@@ -209,6 +215,19 @@ bool has_mutation_jit_infra_error(const telos::MutationAuditReport& report) noex
     return false;
 }
 
+std::string format_mutation_jit_infra_errors(const telos::MutationAuditReport& report) {
+    std::string combined;
+    for (const auto& d : report.diagnostics) {
+        if (d.code == "JitExecutionError") {
+            if (!combined.empty()) {
+                combined.append("; ");
+            }
+            combined.append(d.message.empty() ? d.actual : d.message);
+        }
+    }
+    return combined.empty() ? std::string("unknown JIT execution error") : combined;
+}
+
 ReadResult read_stdin_bounded(size_t max_bytes) {
     ReadResult res;
     std::array<char, 8192> chunk{};
@@ -238,8 +257,15 @@ ReadResult read_stdin_bounded(size_t max_bytes) {
     return res;
 }
 
-ReadResult read_file_bounded(const std::string& path_or_dash, size_t max_bytes) {
+ReadResult read_file_bounded(const std::string& path_or_dash,
+                             size_t max_bytes,
+                             bool allow_stdin) {
     if (path_or_dash == "-") {
+        if (!allow_stdin) {
+            ReadResult res;
+            res.error = "Reading from stdin ('-') is not permitted in this context";
+            return res;
+        }
         return read_stdin_bounded(max_bytes);
     }
 
@@ -351,7 +377,8 @@ ResolvedSealer resolve_sealer(const SealerConfig& cfg, bool required) {
     }
 
     if (cfg.key_file.has_value()) {
-        const ReadResult kf = read_file_bounded(*cfg.key_file, kMaxKeyFileBytes);
+        const ReadResult kf =
+            read_file_bounded(*cfg.key_file, kMaxKeyFileBytes, /*allow_stdin=*/false);
         if (!kf.ok) {
             res.error = kf.error;
             return res;
@@ -532,7 +559,8 @@ OrderedJson test_decls_to_json(const std::vector<telos::TestDecl>& tests) {
     return std::move(parsed["upsert_tests"]);
 }
 
-OrderedJson mutation_report_to_json(const telos::MutationAuditReport& report) {
+OrderedJson mutation_report_to_json(const telos::MutationAuditReport& report,
+                                    std::optional<std::string_view> captured_stdout) {
     OrderedJson obj = OrderedJson::object();
     obj["ok"] = report.ok;
     obj["total_mutants"] = report.total_mutants;
@@ -581,6 +609,9 @@ OrderedJson mutation_report_to_json(const telos::MutationAuditReport& report) {
     }
     obj["spec_ambiguities"] = std::move(ambiguities);
 
+    if (captured_stdout.has_value()) {
+        obj["stdout"] = std::string(*captured_stdout);
+    }
     obj["diagnostics"] = diagnostics_to_json(report.diagnostics);
     return obj;
 }
@@ -591,7 +622,8 @@ OrderedJson mutation_report_to_json(const telos::MutationAuditReport& report) {
 
 LoadedVerifiedModule load_and_verify_input(const std::string& input_path,
                                            const SealerConfig& sealer_cfg,
-                                           telos::TelosVerifyOptions verify_opts) {
+                                           telos::TelosVerifyOptions verify_opts,
+                                           bool allow_stdin) {
     LoadedVerifiedModule out;
 
     if (sealer_cfg.key_file.has_value() && sealer_cfg.allow_unkeyed) {
@@ -600,7 +632,7 @@ LoadedVerifiedModule load_and_verify_input(const std::string& input_path,
         return out;
     }
 
-    const ReadResult rr = read_file_bounded(input_path, telos::kMaxWireBytes);
+    const ReadResult rr = read_file_bounded(input_path, telos::kMaxWireBytes, allow_stdin);
     if (!rr.ok) {
         out.exit_code = 1;
         out.error = rr.error;
@@ -736,7 +768,10 @@ bool capture_stdout_during(const std::function<void()>& fn,
             while (dup2(saved_fd, STDOUT_FILENO) < 0 && errno == EINTR) {}
             close(saved_fd);
             if (reader_thread.joinable()) {
-                reader_thread.join();
+                try {
+                    reader_thread.join();
+                } catch (...) {
+                }
             }
             close(read_fd);
         }

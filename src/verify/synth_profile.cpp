@@ -465,7 +465,8 @@ std::shared_ptr<const dendron::Schema> telos_synth_schema() {
 void register_telos_synth_profile(
     dendron::synth::SynthesisRegistry& registry,
     TelosVerifyOptions default_opts,
-    std::function<void(const TelosVerificationReport&)> on_verified_report) {
+    std::function<void(const TelosVerificationReport&)> on_verified_report,
+    std::function<void(std::shared_ptr<const VerifiedTelosModule>)> on_verified_module) {
     using namespace dendron::synth;
 
     SynthesisProfile profile;
@@ -485,7 +486,9 @@ void register_telos_synth_profile(
     };
 
     profile.custom_envelope_codec =
-        [default_opts, on_verified_report = std::move(on_verified_report)](
+        [default_opts,
+         on_verified_report = std::move(on_verified_report),
+         on_verified_module = std::move(on_verified_module)](
             const SynthesisProfile&,
             std::string_view input_json,
             std::span<const uint8_t> input_lite3,
@@ -530,10 +533,15 @@ void register_telos_synth_profile(
             enc_res.value.data(),
             enc_res.value.data() + enc_res.value.size());
 
+        auto verified_ptr = std::make_shared<VerifiedTelosModule>(std::move(*verify_res.verified));
+        if (on_verified_module) {
+            on_verified_module(verified_ptr);
+        }
+
         return CustomEnvelopeDecodeResult{
             true,
             std::move(canonical_bytes),
-            std::make_shared<VerifiedTelosModule>(std::move(*verify_res.verified)),
+            std::move(verified_ptr),
             {},
         };
     };

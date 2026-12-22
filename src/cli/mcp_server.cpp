@@ -14,7 +14,6 @@
 #include <csignal>
 #include <cstring>
 #include <exception>
-#include <filesystem>
 #include <iostream>
 #include <optional>
 #include <span>
@@ -369,9 +368,6 @@ OrderedJson build_tools_list() {
                   {"cpu", {{"type", "string"}, {"description", "Optional target CPU name"}}},
                   {"strict_taint", {{"type", "boolean"}, {"default", true}}},
                   {"strict_typestate", {{"type", "boolean"}, {"default", true}}},
-                  {"key_file", {{"type", "string"}}},
-                  {"key_id", {{"type", "string"}}},
-                  {"allow_unkeyed", {{"type", "boolean"}}},
               }},
              {"required", OrderedJson::array({"input"})},
              {"additionalProperties", false},
@@ -412,7 +408,7 @@ bool parse_optional_bool(const Json& args, const char* key, bool& dst, std::stri
 }
 
 bool parse_mcp_opt_level(const Json& args, telos::OptLevel& dst, std::string& err) {
-    if (!args.contains("opt_level") || args["opt_level"].is_null()) {
+    if (!args.contains("opt_level")) {
         return true;
     }
     if (!args["opt_level"].is_string()) {
@@ -428,7 +424,7 @@ bool parse_mcp_opt_level(const Json& args, telos::OptLevel& dst, std::string& er
 }
 
 bool parse_optional_cpu(const Json& args, std::string& dst, std::string& err) {
-    if (!args.contains("cpu") || args["cpu"].is_null()) {
+    if (!args.contains("cpu")) {
         return true;
     }
     if (!args["cpu"].is_string()) {
@@ -445,13 +441,23 @@ bool parse_optional_cpu(const Json& args, std::string& dst, std::string& err) {
 }
 
 bool parse_optional_max_mutants(const Json& args, size_t& dst, std::string& err) {
-    if (!args.contains("max_mutants") || args["max_mutants"].is_null()) {
+    if (!args.contains("max_mutants")) {
         return true;
     }
     if (!args["max_mutants"].is_number_integer()) {
         err = "'max_mutants' must be an integer in [1, " +
               std::to_string(kMaxMutantsUpperBound) + "]";
         return false;
+    }
+    if (args["max_mutants"].is_number_unsigned()) {
+        const uint64_t uval = args["max_mutants"].get<uint64_t>();
+        if (uval < 1 || uval > kMaxMutantsUpperBound) {
+            err = "'max_mutants' must be an integer in [1, " +
+                  std::to_string(kMaxMutantsUpperBound) + "]";
+            return false;
+        }
+        dst = static_cast<size_t>(uval);
+        return true;
     }
     const int64_t val = args["max_mutants"].get<int64_t>();
     if (val < 1 || static_cast<uint64_t>(val) > kMaxMutantsUpperBound) {
@@ -571,11 +577,15 @@ OrderedJson tool_verify(const Json& args,
     }
 
     telos::TelosVerificationReport report;
+    std::shared_ptr<const telos::VerifiedTelosModule> verified_mod;
     dendron::synth::SynthesisRegistry registry;
     telos::register_telos_synth_profile(
         registry,
         verify_opts,
-        [&report](const telos::TelosVerificationReport& r) { report = r; });
+        [&report](const telos::TelosVerificationReport& r) { report = r; },
+        [&verified_mod](std::shared_ptr<const telos::VerifiedTelosModule> vm) {
+            verified_mod = std::move(vm);
+        });
     dendron::synth::SynthesisPipeline pipeline(registry);
 
     dendron::synth::SynthesisRequest req;
@@ -595,19 +605,9 @@ OrderedJson tool_verify(const Json& args,
 
     std::optional<OrderedJson> mutation_audit_json;
     if (verify_opts.require_zero_spec_ambiguity) {
-        const auto dec = telos::decode_telos_auto(input);
-        if (!dec.ok) {
-            OrderedJson out = OrderedJson::object();
-            out["ok"] = false;
-            out["diagnostics"] = diagnostics_to_json(dec.diagnostics);
-            return make_tool_result(out, true);
-        }
-        const auto ver = telos::TelosVerifier::verify(dec.value, verify_opts);
-        if (!ver.ok || !ver.verified.has_value()) {
-            OrderedJson out = OrderedJson::object();
-            out["ok"] = false;
-            out["diagnostics"] = diagnostics_to_json(ver.diagnostics);
-            return make_tool_result(out, true);
+        if (!verified_mod) {
+            return make_tool_error(
+                "Internal error: missing VerifiedTelosModule for mutation audit");
         }
 
         telos::MutationAuditOptions mut_opts;
@@ -616,7 +616,7 @@ OrderedJson tool_verify(const Json& args,
         mut_opts.fail_on_ambiguity = true;
 
         const CapturedMutationAuditResult mut_cap =
-            audit_mutations_jit_capturing_stdout(*ver.verified, mut_opts, cg_opts);
+            audit_mutations_jit_capturing_stdout(*verified_mod, mut_opts, cg_opts);
         if (!mut_cap.capture_ok) {
             return make_tool_error("Failed to capture JIT stdout during mutation audit: " +
                                    mut_cap.capture_error);
@@ -1081,9 +1081,9 @@ OrderedJson tool_synth_tests(const Json& args) {
     const std::string input = args["input"].get<std::string>();
 
     std::string fn_id;
-    if (args.contains("fn_id") && !args["fn_id"].is_null()) {
-        if (!args["fn_id"].is_string()) {
-            return make_tool_error("'fn_id' must be a string");
+    if (args.contains("fn_id")) {
+        if (!args["fn_id"].is_string() || args["fn_id"].get<std::string>().empty()) {
+            return make_tool_error("'fn_id' must be a non-empty string");
         }
         fn_id = args["fn_id"].get<std::string>();
     }
@@ -1204,11 +1204,15 @@ OrderedJson tool_mutate_audit(const Json& args, const SealerConfig& server_seale
         return make_tool_error("telos_mutate_audit requires string 'input'");
     }
     const std::string input = args["input"].get<std::string>();
+    const std::string trimmed_input = trim_whitespace(input);
+    if (trimmed_input.empty()) {
+        return make_tool_error("telos_mutate_audit requires non-empty 'input'");
+    }
 
     telos::MutationAuditOptions mut_opts;
-    if (args.contains("fn_id") && !args["fn_id"].is_null()) {
-        if (!args["fn_id"].is_string()) {
-            return make_tool_error("'fn_id' must be a string");
+    if (args.contains("fn_id")) {
+        if (!args["fn_id"].is_string() || args["fn_id"].get<std::string>().empty()) {
+            return make_tool_error("'fn_id' must be a non-empty string");
         }
         mut_opts.fn_filter = args["fn_id"].get<std::string>();
     }
@@ -1225,59 +1229,11 @@ OrderedJson tool_mutate_audit(const Json& args, const SealerConfig& server_seale
         return make_tool_error(err);
     }
 
-    SealerConfig effective_sealer = server_sealer_cfg;
-    bool has_override_sealer = false;
-    if (args.contains("key_file") && !args["key_file"].is_null()) {
-        if (!args["key_file"].is_string() || args["key_file"].get<std::string>().empty()) {
-            return make_tool_error("'key_file' must be a non-empty string");
-        }
-        if (!has_override_sealer) {
-            effective_sealer = SealerConfig{};
-            has_override_sealer = true;
-        }
-        effective_sealer.key_file = args["key_file"].get<std::string>();
-    }
-    if (args.contains("key_id") && !args["key_id"].is_null()) {
-        if (!args["key_id"].is_string() || args["key_id"].get<std::string>().empty()) {
-            return make_tool_error("'key_id' must be a non-empty string");
-        }
-        effective_sealer.key_id = args["key_id"].get<std::string>();
-    }
-    if (args.contains("allow_unkeyed") && !args["allow_unkeyed"].is_null()) {
-        if (!args["allow_unkeyed"].is_boolean()) {
-            return make_tool_error("'allow_unkeyed' must be a boolean");
-        }
-        const bool au = args["allow_unkeyed"].get<bool>();
-        if (au && !has_override_sealer) {
-            effective_sealer.key_file.reset();
-        }
-        effective_sealer.allow_unkeyed = au;
-    }
-    if (effective_sealer.key_file.has_value() && effective_sealer.allow_unkeyed) {
-        return make_tool_error("Cannot specify both 'key_file' and 'allow_unkeyed'");
-    }
-
     std::optional<telos::VerifiedTelosModule> verified;
-    const std::span<const uint8_t> raw_bytes(
-        reinterpret_cast<const uint8_t*>(input.data()), input.size());
-    std::error_code ec;
-    const bool is_inline_text = looks_like_text_telos(raw_bytes);
-    const bool is_file_path =
-        !is_inline_text && !input.empty() && std::filesystem::is_regular_file(input, ec) && !ec;
+    const bool is_inline_text =
+        trimmed_input.front() == '(' || trimmed_input.front() == ';' || trimmed_input.front() == '{';
 
-    if (is_file_path) {
-        LoadedVerifiedModule loaded = load_and_verify_input(input, effective_sealer, verify_opts);
-        if (!loaded.ok) {
-            if (loaded.exit_code == 2) {
-                OrderedJson out = OrderedJson::object();
-                out["ok"] = false;
-                out["diagnostics"] = diagnostics_to_json(loaded.diagnostics);
-                return make_tool_result(out, true);
-            }
-            return make_tool_error(loaded.error);
-        }
-        verified = std::move(loaded.verified);
-    } else {
+    if (is_inline_text) {
         const auto dec = telos::decode_telos_auto(input);
         if (!dec.ok) {
             OrderedJson out = OrderedJson::object();
@@ -1293,6 +1249,20 @@ OrderedJson tool_mutate_audit(const Json& args, const SealerConfig& server_seale
             return make_tool_result(out, true);
         }
         verified = std::move(ver.verified);
+    } else {
+        // Strictly inherit server startup SealerConfig and forbid reading stdin ('-') in MCP mode.
+        LoadedVerifiedModule loaded =
+            load_and_verify_input(input, server_sealer_cfg, verify_opts, /*allow_stdin=*/false);
+        if (!loaded.ok) {
+            if (loaded.exit_code == 2) {
+                OrderedJson out = OrderedJson::object();
+                out["ok"] = false;
+                out["diagnostics"] = diagnostics_to_json(loaded.diagnostics);
+                return make_tool_result(out, true);
+            }
+            return make_tool_error(loaded.error);
+        }
+        verified = std::move(loaded.verified);
     }
 
     if (!mut_opts.fn_filter.empty() &&
@@ -1309,22 +1279,9 @@ OrderedJson tool_mutate_audit(const Json& args, const SealerConfig& server_seale
                                cap.capture_error);
     }
 
-    OrderedJson report_json = mutation_report_to_json(cap.report);
-    OrderedJson out = OrderedJson::object();
-    out["ok"] = report_json["ok"];
-    out["total_mutants"] = report_json["total_mutants"];
-    out["equivalent_mutants"] = report_json["equivalent_mutants"];
-    out["killed_by_contract"] = report_json["killed_by_contract"];
-    out["killed_by_test"] = report_json["killed_by_test"];
-    out["survived_ambiguities"] = report_json["survived_ambiguities"];
-    out["mutation_score_pct"] = report_json["mutation_score_pct"];
-    out["contract_weaknesses"] = std::move(report_json["contract_weaknesses"]);
-    out["spec_ambiguities"] = std::move(report_json["spec_ambiguities"]);
-    out["stdout"] = cap.captured_stdout;
-    out["diagnostics"] = std::move(report_json["diagnostics"]);
-
-    const bool is_err = !cap.report.ok || !cap.capture_ok;
-    return make_tool_result(out, is_err);
+    const OrderedJson out =
+        mutation_report_to_json(cap.report, std::string_view(cap.captured_stdout));
+    return make_tool_result(out, !cap.report.ok);
 }
 
 OrderedJson handle_tool_call(const std::string& name,

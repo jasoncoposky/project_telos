@@ -88,7 +88,7 @@ Custom sibling paths can be passed via `-DDENDRON_DIR=/path/to/project_dendron` 
 | `test_telos_borrow` | `TelosBorrowChecker` lexical affine ownership & scoped borrow enforcement (`UseAfterMove`, `UseAfterMoveInLoop`, `BorrowConflict`, `MoveOutOfBorrow`, `EscapingBorrow`), Copy vs. Move semantics, `FieldSet`/`DerefAssign`, and exhaustive `Match` checking |
 | `test_telos_verify` | `InsightGraph` CFG+DFG lowering, IFDS uninitialized variable tracking, Z3 SMT dead-branch detection with SSA versioning, `GraphStatsAnalyzer` dead-code gate, speculative `TelosPatch` rollback + `SDGSlicer` blast radius + O(1) rename, `telos.ir.v1` sealed bundle round-trip |
 | `test_telos_vc` | Modular Z3 bitvector (`bv32`/`bv64`/`bv8`) contract verification (`requires`/`ensures`), `SignedOverflow` / `DivByZero` counterexample witnesses, inductive `while` loop `invariant`/`decreases` proofs, tautological postcondition checks, and cyclic contract guards |
-| `test_telos_security` | Z3 `Struct`/`Enum`/`Result` & `slice<T>` bounds VCs (`SliceOutOfBounds` + witnesses), `insight_analysis` IFDS Taint (`TaintViolation`, multi-hop & sanitizer soundness), and IDE Typestate (`ResourceLeak`, `UseAfterClose`, `DoubleClose`) |
+| `test_telos_security` | Z3 `Struct`/`Enum`/`Result` & `slice<T>` bounds VCs (`SliceOutOfBounds` + witnesses), `insight_analysis` IFDS Taint (`TaintViolation`, multi-hop & sanitizer soundness), and IDE Typestate (`TypestateViolation`: `RESOURCE_LEAK`, `USE_AFTER_CLOSE`, `DOUBLE_CLOSE`) |
 | `test_telos_llvm` | Proof-powered LLVM 18 IR attributes (`noalias nonnull`, `readonly nonnull`, `nsw`, `inbounds` GEP, `willreturn`), `-O3`, v3 C ABI `.h` header & native C-harness parity vs. `clang-18 -O2`, and the **3-Layer Clang-18 vs. Telos Bit-for-Bit Parity Gate** |
 | `test_telos_tests` | Test-to-contract soundness ($T \models S$), Z3 CFG path-completeness gate, ORC JIT test thunks & test synthesis (`clamp`, `sum_to`), and `Stmt::While` AOT C ABI parity vs. `clang-18 -O2` |
 | `test_telos_mutation` | Semantic AST mutation engine, Z3 equivalent-mutant filtering, `KilledByContract` / `KilledByTest` (`ContractWeakness`) / `SpecAmbiguity` escalation with concrete distinguishing inputs and ORC JIT `orig_output` vs. `mutant_output` witnesses |
@@ -212,7 +212,7 @@ All CLI commands enforce strict exit-code semantics: `0` = success, `2` = struct
 
 ### Keyed Sealing Policy (Fail-Closed by Default)
 
-Sealing (`telos verify`) and unpacking `.l3b` bundles (`telos run` / `telos build` / `telos test`) **fail closed** unless you supply a secret key via `--key-file <path>` (or the `TELOS_HMAC_KEY` environment variable) for HMAC-SHA256 authentication, or explicitly opt into unkeyed SHA-256 integrity sealing with `--allow-unkeyed`. Passing both `--key-file` and `--allow-unkeyed` is rejected.
+Sealing (`telos verify`) and unpacking `.l3b` bundles (`telos run` / `telos build` / `telos test` / `telos mutate`) **fail closed** unless you supply a secret key via `--key-file <path>` (or the `TELOS_HMAC_KEY` environment variable) for HMAC-SHA256 authentication, or explicitly opt into unkeyed SHA-256 integrity sealing with `--allow-unkeyed`. Passing both `--key-file` and `--allow-unkeyed` is rejected.
 
 ### Subcommands (9)
 

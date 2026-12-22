@@ -2060,11 +2060,19 @@ void test_cli_mutate_and_verify_ambiguity_gate() {
         CHECK(std::fabs(j["mutation_audit"]["mutation_score_pct"].get<double>() - 100.0) < 1e-9);
     }
 
-    // 8f. Fail-closed CLI arg validation for mutate: unknown --fn, bad --max-mutants, bad --cpu
+    // 8f. Fail-closed CLI arg validation for mutate: unknown --fn, empty --fn "", bad --max-mutants, bad --cpu
     {
         const ProcResult bad_fn =
             run_telos({"mutate", "--input", strong_path.string(), "--fn", "nonexistent"});
         CHECK(bad_fn.spawned && bad_fn.exit_code == 1);
+
+        const ProcResult empty_fn =
+            run_telos({"mutate", "--input", strong_path.string(), "--fn", ""});
+        CHECK(empty_fn.spawned && empty_fn.exit_code == 1);
+
+        const ProcResult empty_synth_fn =
+            run_telos({"synth-tests", "--input", strong_path.string(), "--fn", ""});
+        CHECK(empty_synth_fn.spawned && empty_synth_fn.exit_code == 1);
 
         const ProcResult zero_mut =
             run_telos({"mutate", "--input", strong_path.string(), "--max-mutants", "0"});
@@ -2081,6 +2089,60 @@ void test_cli_mutate_and_verify_ambiguity_gate() {
         const ProcResult bad_cpu =
             run_telos({"mutate", "--input", strong_path.string(), "--cpu", "-bad"});
         CHECK(bad_cpu.spawned && bad_cpu.exit_code == 1);
+
+        const ProcResult bad_cpu_punct =
+            run_telos({"mutate", "--input", strong_path.string(), "--cpu", "x86;rm"});
+        CHECK(bad_cpu_punct.spawned && bad_cpu_punct.exit_code == 1);
+    }
+
+    // 8g. Positive --fn <valid_id>, --max-mutants 1 cap, and sealed .l3b bundle fail-closed policy
+    {
+        const ProcResult fn_ok = run_telos({"mutate", "--input", strong_path.string(),
+                                            "--fn", "fn:abs_i32", "--fail-on-ambiguity"});
+        CHECK(fn_ok.spawned && fn_ok.exit_code == 0);
+        const auto fj = nlohmann::json::parse(fn_ok.stdout_data, nullptr, false);
+        CHECK(!fj.is_discarded());
+        if (!fj.is_discarded()) {
+            CHECK(fj["ok"] == true);
+            CHECK(fj["survived_ambiguities"] == 0);
+        }
+
+        const ProcResult cap1 =
+            run_telos({"mutate", "--input", strong_path.string(), "--max-mutants", "1"});
+        CHECK(cap1.spawned && cap1.exit_code == 0);
+        const auto cj = nlohmann::json::parse(cap1.stdout_data, nullptr, false);
+        CHECK(!cj.is_discarded());
+        if (!cj.is_discarded()) {
+            CHECK(cj["ok"] == true);
+            CHECK(cj["total_mutants"].get<size_t>() == 1);
+        }
+
+        const auto key_path = tmp.dir / "mut_key.txt";
+        const auto bundle_path = tmp.dir / "strong_abs.l3b";
+        CHECK(write_text_file(key_path, "telos-m3-mutate-bundle-key-2026\n"));
+
+        const ProcResult seal_r = run_telos({"verify", "--input", strong_path.string(),
+                                             "--key-file", key_path.string(), "--out",
+                                             bundle_path.string()});
+        CHECK(seal_r.spawned && seal_r.exit_code == 0);
+        CHECK(std::filesystem::exists(bundle_path));
+
+        // Fail-closed without --key-file -> exit 1
+        const ProcResult no_key_r = run_telos({"mutate", "--input", bundle_path.string()});
+        CHECK(no_key_r.spawned && no_key_r.exit_code == 1);
+
+        // Succeeds with --key-file -> exit 0
+        const ProcResult keyed_r = run_telos({"mutate", "--input", bundle_path.string(),
+                                              "--key-file", key_path.string(),
+                                              "--fail-on-ambiguity"});
+        CHECK(keyed_r.spawned && keyed_r.exit_code == 0);
+        const auto kj = nlohmann::json::parse(keyed_r.stdout_data, nullptr, false);
+        CHECK(!kj.is_discarded());
+        if (!kj.is_discarded()) {
+            CHECK(kj["ok"] == true);
+            CHECK(kj["survived_ambiguities"] == 0);
+            CHECK(std::fabs(kj["mutation_score_pct"].get<double>() - 100.0) < 1e-9);
+        }
     }
 }
 
@@ -2454,60 +2516,103 @@ void test_mcp_ten_tools_and_mutate_audit_loop() {
         }
     }
 
-    // 10g. Fail-closed validation: unknown fn_id and out-of-range max_mutants -> isError: true
+    // 10g. Fail-closed validation: unknown/empty fn_id, out-of-range/non-int max_mutants,
+    //      bad opt_level/cpu, nonexistent file path, and '-' stdin deadlock guard -> isError: true
     {
-        const auto bad_fn = mcp.rpc_call({
+        auto expect_tool_error = [&](int id, nlohmann::json args_obj) {
+            const auto resp = mcp.rpc_call({
+                {"jsonrpc", "2.0"},
+                {"id", id},
+                {"method", "tools/call"},
+                {"params", {{"name", "telos_mutate_audit"}, {"arguments", std::move(args_obj)}}},
+            });
+            CHECK(resp.has_value());
+            if (resp.has_value()) {
+                CHECK((*resp)["result"]["isError"] == true);
+            }
+            return resp;
+        };
+
+        (void)expect_tool_error(7, {{"input", patched_strong_sexpr}, {"fn_id", "fn:missing"}});
+        (void)expect_tool_error(70, {{"input", patched_strong_sexpr}, {"fn_id", ""}});
+        (void)expect_tool_error(71, {{"input", patched_strong_sexpr}, {"fn_id", nullptr}});
+        (void)expect_tool_error(8, {{"input", patched_strong_sexpr}, {"max_mutants", 0}});
+        (void)expect_tool_error(80, {{"input", patched_strong_sexpr}, {"max_mutants", 129}});
+        (void)expect_tool_error(81, {{"input", patched_strong_sexpr}, {"max_mutants", 3.5}});
+        (void)expect_tool_error(82, {{"input", patched_strong_sexpr}, {"max_mutants", true}});
+        (void)expect_tool_error(83, {{"input", patched_strong_sexpr}, {"max_mutants", nullptr}});
+        (void)expect_tool_error(84, {{"input", patched_strong_sexpr}, {"opt_level", "O4"}});
+        (void)expect_tool_error(85, {{"input", patched_strong_sexpr}, {"opt_level", nullptr}});
+        (void)expect_tool_error(86, {{"input", patched_strong_sexpr}, {"cpu", ""}});
+        (void)expect_tool_error(87, {{"input", patched_strong_sexpr}, {"cpu", nullptr}});
+
+        // Nonexistent file path returns clean file-not-found error (not decode diagnostics)
+        const auto missing_resp =
+            expect_tool_error(88, {{"input", "/tmp/does_not_exist_telos_e2e.telos"}});
+        if (missing_resp.has_value()) {
+            const auto inner = nlohmann::json::parse(
+                (*missing_resp)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+            CHECK(!inner.is_discarded());
+            if (!inner.is_discarded()) {
+                CHECK(inner.contains("error") && inner["error"].is_string() &&
+                      inner["error"].get<std::string>().find("Failed to open") != std::string::npos);
+            }
+        }
+
+        // '-' MUST fail immediately without reading/hanging MCP --stdio stdin!
+        const auto dash_resp = expect_tool_error(89, {{"input", "-"}});
+        if (dash_resp.has_value()) {
+            const auto inner = nlohmann::json::parse(
+                (*dash_resp)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+            CHECK(!inner.is_discarded());
+            if (!inner.is_discarded()) {
+                CHECK(inner.contains("error") && inner["error"].is_string() &&
+                      inner["error"].get<std::string>().find("stdin") != std::string::npos);
+            }
+        }
+
+        // Impure EffectBits::Io function calling puts() runs cleanly without corrupting MCP framing!
+        const std::string impure_io_sexpr = R"sexpr((module "impure_mut_mcp"
+  (ir_version 2)
+  (extern "extern:puts" (c_name "puts") (params (s str_z)) (ret i32) (effects ffi io))
+  (fn "fn:greet_code" (name "greet_code") (export_c true) (params (x i32)) (ret i32) (effects ffi io)
+    (body
+      (expr (call "extern:puts" (str_z "IMPURE_MUT_STDOUT")))
+      (if (lt (var x) (i32 0))
+        (then (ret (i32 -1)))
+        (else (ret (i32 1)))))))
+)sexpr";
+        const auto io_resp = mcp.rpc_call({
             {"jsonrpc", "2.0"},
-            {"id", 7},
+            {"id", 90},
             {"method", "tools/call"},
             {"params",
              {
                  {"name", "telos_mutate_audit"},
-                 {"arguments", {{"input", patched_strong_sexpr}, {"fn_id", "fn:missing"}}},
+                 {"arguments", {{"input", impure_io_sexpr}, {"fail_on_ambiguity", false}}},
              }},
         });
-        CHECK(bad_fn.has_value());
-        if (bad_fn.has_value()) {
-            CHECK((*bad_fn)["result"]["isError"] == true);
+        CHECK(io_resp.has_value());
+        if (io_resp.has_value()) {
+            CHECK((*io_resp)["id"] == 90);
+            CHECK((*io_resp)["result"]["isError"] == false);
+            const auto inner = nlohmann::json::parse(
+                (*io_resp)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+            CHECK(!inner.is_discarded());
+            if (!inner.is_discarded()) {
+                CHECK(inner["ok"] == true);
+                CHECK(inner["total_mutants"].get<size_t>() >= 1);
+                CHECK(inner.contains("stdout") && inner["stdout"].is_string());
+            }
         }
 
-        const auto bad_max = mcp.rpc_call({
-            {"jsonrpc", "2.0"},
-            {"id", 8},
-            {"method", "tools/call"},
-            {"params",
-             {
-                 {"name", "telos_mutate_audit"},
-                 {"arguments", {{"input", patched_strong_sexpr}, {"max_mutants", 0}}},
-             }},
-        });
-        CHECK(bad_max.has_value());
-        if (bad_max.has_value()) {
-            CHECK((*bad_max)["result"]["isError"] == true);
-        }
-
-        const auto bad_cpu = mcp.rpc_call({
-            {"jsonrpc", "2.0"},
-            {"id", 81},
-            {"method", "tools/call"},
-            {"params",
-             {
-                 {"name", "telos_mutate_audit"},
-                 {"arguments", {{"input", patched_strong_sexpr}, {"cpu", ""}}},
-             }},
-        });
-        CHECK(bad_cpu.has_value());
-        if (bad_cpu.has_value()) {
-            CHECK((*bad_cpu)["result"]["isError"] == true);
-        }
-
-        // Framing health check
+        // Framing health check after all negative & impure-IO calls
         const auto ping = mcp.rpc_call({
             {"jsonrpc", "2.0"},
-            {"id", 9},
+            {"id", 91},
             {"method", "ping"},
         });
-        CHECK(ping.has_value() && (*ping)["id"] == 9 && (*ping).contains("result"));
+        CHECK(ping.has_value() && (*ping)["id"] == 91 && (*ping).contains("result"));
     }
 
     CHECK(mcp.close_session() == 0);

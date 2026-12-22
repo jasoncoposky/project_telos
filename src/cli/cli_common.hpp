@@ -44,6 +44,7 @@ bool parse_opt_level(std::string_view value, telos::OptLevel& out, bool cli_flag
 bool is_valid_cpu_name(std::string_view cpu) noexcept;
 bool parse_max_mutants_value(std::string_view sv, size_t& out) noexcept;
 bool has_mutation_jit_infra_error(const telos::MutationAuditReport& report) noexcept;
+std::string format_mutation_jit_infra_errors(const telos::MutationAuditReport& report);
 
 struct ReadResult {
     bool ok = false;
@@ -52,7 +53,9 @@ struct ReadResult {
 };
 
 ReadResult read_stdin_bounded(size_t max_bytes);
-ReadResult read_file_bounded(const std::string& path_or_dash, size_t max_bytes);
+ReadResult read_file_bounded(const std::string& path_or_dash,
+                             size_t max_bytes,
+                             bool allow_stdin = true);
 bool write_file_bytes(const std::string& path, std::span<const uint8_t> bytes, std::string& err);
 bool write_file_text(const std::string& path, std::string_view text, std::string& err);
 bool write_all_fd(int fd, std::string_view data);
@@ -89,7 +92,9 @@ OrderedJson blast_radius_to_json(const telos::PatchBlastRadius& br);
 OrderedJson coverage_to_json(const telos::PathCoverageReport& cov);
 OrderedJson test_suite_result_to_json(const telos::TestSuiteRunResult& res);
 OrderedJson test_decls_to_json(const std::vector<telos::TestDecl>& tests);
-OrderedJson mutation_report_to_json(const telos::MutationAuditReport& report);
+OrderedJson mutation_report_to_json(
+    const telos::MutationAuditReport& report,
+    std::optional<std::string_view> captured_stdout = std::nullopt);
 
 struct LoadedVerifiedModule {
     bool ok = false;
@@ -101,7 +106,8 @@ struct LoadedVerifiedModule {
 
 LoadedVerifiedModule load_and_verify_input(const std::string& input_path,
                                            const SealerConfig& sealer_cfg,
-                                           telos::TelosVerifyOptions verify_opts);
+                                           telos::TelosVerifyOptions verify_opts,
+                                           bool allow_stdin = true);
 
 struct CapturedJitResult {
     telos::JitRunResult jit;

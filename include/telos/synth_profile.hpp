@@ -19,6 +19,7 @@ inline constexpr std::string_view kTelosSynthProfileName = "telos.ir.v1";
 void register_telos_synth_profile(
     dendron::synth::SynthesisRegistry& registry,
     TelosVerifyOptions default_opts = {},
-    std::function<void(const TelosVerificationReport&)> on_verified_report = {});
+    std::function<void(const TelosVerificationReport&)> on_verified_report = {},
+    std::function<void(std::shared_ptr<const VerifiedTelosModule>)> on_verified_module = {});
 
 }  // namespace telos
