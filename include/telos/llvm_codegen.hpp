@@ -69,6 +69,7 @@ struct TestSynthesisResult {
 struct ImportedModuleProofHints {
     std::unordered_set<std::string> overflow_proved_fn_ids;
     std::unordered_set<std::string> loops_proved_fn_ids;
+    std::unordered_set<std::string> pure_terminating_fn_ids;
 };
 
 // Type-enforced barrier: EVERY codegen entrypoint accepts ONLY const VerifiedTelosModule&
@@ -78,6 +79,9 @@ public:
     [[nodiscard]] static CodegenResult emit_ir(
         const VerifiedTelosModule& verified,
         const CodegenOptions& opts = {});
+
+    [[nodiscard]] static std::unordered_map<std::string, ImportedModuleProofHints>
+    build_workspace_proof_hints(const VerifiedWorkspace& ws);
 
     [[nodiscard]] static CodegenResult emit_module_ir(
         const VerifiedTelosModule& verified,

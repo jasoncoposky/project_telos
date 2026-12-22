@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <optional>
 #include <span>
@@ -337,36 +338,63 @@ bool stmts_touch_mutex(const std::vector<Stmt>& stmts,
     return false;
 }
 
-void compute_call_graph_facts(
+std::string sanitize_for_private_symbol(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '_') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            char hex[8];
+            std::snprintf(hex, sizeof(hex), "_x%02x_", static_cast<unsigned>(c));
+            out.append(hex);
+        }
+    }
+    return out;
+}
+
+std::string mangle_private_module_func_name(std::string_view module_name,
+                                            std::string_view fn_id) {
+    const std::string san_mod = sanitize_for_private_symbol(module_name);
+    const std::string san_id = sanitize_for_private_symbol(fn_id);
+    std::string out = "__telos_priv_";
+    out.append(std::to_string(san_mod.size()));
+    out.push_back('_');
+    out.append(san_mod);
+    out.push_back('_');
+    out.append(std::to_string(san_id.size()));
+    out.push_back('_');
+    out.append(san_id);
+    return out;
+}
+
+}  // namespace
+
+CallGraphFacts compute_module_call_graph_facts(
     const TelosModule& mod,
     const std::unordered_map<std::string, const StructDecl*>& structs,
     const std::unordered_map<std::string, const EnumDecl*>& enums,
     const std::unordered_set<std::string>& loops_proved_fn_ids,
     const ImportedSymbolTable* imports,
-    const std::unordered_map<std::string, ImportedModuleProofHints>* import_hints,
-    std::unordered_set<std::string>& cyclic_fn_ids,
-    std::unordered_set<std::string>& calls_extern_fn_ids,
-    std::unordered_set<std::string>& reaches_unproved_while_fn_ids,
-    std::unordered_set<std::string>& touches_mutex_fn_ids) {
+    const std::unordered_map<std::string, ImportedModuleProofHints>* import_hints) {
+    CallGraphFacts facts;
     std::unordered_set<std::string> extern_ids;
     extern_ids.reserve(mod.externs.size());
     for (const auto& ext : mod.externs) {
         extern_ids.insert(ext.id);
     }
 
-    auto imported_loops_proved = [&](const std::string& owner_mod,
-                                     const std::string& alias,
-                                     const std::string& fn_id) -> bool {
+    auto imported_pure_terminating = [&](const std::string& owner_mod,
+                                         const std::string& fn_id) -> bool {
         if (import_hints == nullptr) {
             return false;
         }
-        if (auto it = import_hints->find(owner_mod); it != import_hints->end()) {
-            return it->second.loops_proved_fn_ids.contains(fn_id);
+        const auto it = import_hints->find(owner_mod);
+        if (it == import_hints->end()) {
+            return false;
         }
-        if (auto it = import_hints->find(alias); it != import_hints->end()) {
-            return it->second.loops_proved_fn_ids.contains(fn_id);
-        }
-        return false;
+        return it->second.pure_terminating_fn_ids.contains(fn_id);
     };
 
     std::unordered_set<std::string> local_while_fn_ids;
@@ -413,12 +441,13 @@ void compute_call_graph_facts(
             if (cur.find("::") != std::string::npos) {
                 if (imports == nullptr) {
                     reaches_extern = true;
+                    reaches_unproved_while = true;
                     return;
                 }
-                const auto q = split_qualified_name(cur);
                 const ImportedFuncView* imp_fn = imports->find_func(cur);
-                if (!q.has_value() || imp_fn == nullptr) {
+                if (imp_fn == nullptr) {
                     reaches_extern = true;
+                    reaches_unproved_while = true;
                     return;
                 }
                 if (imp_fn->effects != EffectBits::Pure) {
@@ -434,8 +463,11 @@ void compute_call_graph_facts(
                         reaches_mutex = true;
                     }
                 }
-                if (!imported_loops_proved(
-                        imp_fn->owner_module, std::string(q->alias), imp_fn->id)) {
+                // Strict fail-closed check: only trust an imported callee as pure & terminating
+                // when its defining module proved it pure_terminating (acyclic, no externs,
+                // no unproved loops, no mutex construction/drop).
+                if (!imported_pure_terminating(imp_fn->owner_module, imp_fn->id)) {
+                    reaches_extern = true;
                     reaches_unproved_while = true;
                 }
                 return;
@@ -464,35 +496,54 @@ void compute_call_graph_facts(
 
         dfs(dfs, fn.id);
         if (reaches_cycle) {
-            cyclic_fn_ids.insert(fn.id);
+            facts.cyclic_fn_ids.insert(fn.id);
         }
         if (reaches_extern) {
-            calls_extern_fn_ids.insert(fn.id);
+            facts.calls_extern_fn_ids.insert(fn.id);
         }
         if (reaches_unproved_while) {
-            reaches_unproved_while_fn_ids.insert(fn.id);
+            facts.reaches_unproved_while_fn_ids.insert(fn.id);
         }
         if (reaches_mutex) {
-            touches_mutex_fn_ids.insert(fn.id);
+            facts.touches_mutex_fn_ids.insert(fn.id);
         }
     }
+    return facts;
 }
 
-}  // namespace
-
-bool ModuleLowerer::is_imported_fn_loops_proved(const std::string& owner_module,
-                                                const std::string& alias,
-                                                const std::string& fn_id) const {
+bool ModuleLowerer::is_imported_fn_pure_terminating(const std::string& owner_module,
+                                                    const std::string& fn_id) const {
     if (import_hints_ == nullptr) {
         return false;
     }
-    if (auto it = import_hints_->find(owner_module); it != import_hints_->end()) {
-        return it->second.loops_proved_fn_ids.contains(fn_id);
+    const auto it = import_hints_->find(owner_module);
+    if (it == import_hints_->end()) {
+        return false;
     }
-    if (auto it = import_hints_->find(alias); it != import_hints_->end()) {
-        return it->second.loops_proved_fn_ids.contains(fn_id);
+    return it->second.pure_terminating_fn_ids.contains(fn_id);
+}
+
+bool ModuleLowerer::claim_llvm_symbol(const std::string& llvm_sym_name,
+                                      const std::string& owner_key,
+                                      bool& already_declared_out) {
+    already_declared_out = false;
+    if (const auto it = claimed_llvm_symbols_.find(llvm_sym_name);
+        it != claimed_llvm_symbols_.end()) {
+        if (it->second == owner_key) {
+            already_declared_out = true;
+            return true;
+        }
+        set_error("LLVM symbol name collision on '" + llvm_sym_name + "' between '" +
+                  it->second + "' and '" + owner_key + "'");
+        return false;
     }
-    return false;
+    if (llvm_mod_->getNamedValue(llvm_sym_name) != nullptr) {
+        set_error("LLVM symbol name collision: '" + llvm_sym_name +
+                  "' already exists in LLVM module while declaring '" + owner_key + "'");
+        return false;
+    }
+    claimed_llvm_symbols_.emplace(llvm_sym_name, owner_key);
+    return true;
 }
 
 ModuleLowerer::ModuleLowerer(
@@ -505,11 +556,13 @@ ModuleLowerer::ModuleLowerer(
     std::optional<std::string_view> force_external_fn_id,
     std::span<const ThunkSpec> thunks,
     const ImportedSymbolTable* imports,
-    const std::unordered_map<std::string, ImportedModuleProofHints>* import_hints)
+    const std::unordered_map<std::string, ImportedModuleProofHints>* import_hints,
+    bool multimodule_mode)
     : verified_(verified),
       mod_ir_(verified.module()),
       imports_(imports),
       import_hints_(import_hints),
+      multimodule_mode_(multimodule_mode),
       ctx_(ctx),
       builder_(ctx),
       cpu_(cpu),
@@ -577,17 +630,17 @@ ModuleLowerer::ModuleLowerer(
         loops_proved_fn_ids_.insert(id);
     }
 
-    compute_call_graph_facts(
+    CallGraphFacts cg_facts = compute_module_call_graph_facts(
         mod_ir_,
         struct_decls_,
         enum_decls_,
         loops_proved_fn_ids_,
         imports_,
-        import_hints_,
-        cyclic_fn_ids_,
-        calls_extern_fn_ids_,
-        reaches_unproved_while_fn_ids_,
-        touches_mutex_fn_ids_);
+        import_hints_);
+    cyclic_fn_ids_ = std::move(cg_facts.cyclic_fn_ids);
+    calls_extern_fn_ids_ = std::move(cg_facts.calls_extern_fn_ids);
+    reaches_unproved_while_fn_ids_ = std::move(cg_facts.reaches_unproved_while_fn_ids);
+    touches_mutex_fn_ids_ = std::move(cg_facts.touches_mutex_fn_ids);
 
     if (emit_node_metadata_) {
         telos_node_md_kind_ = ctx_.getMDKindID("telos.node_id");
@@ -665,6 +718,14 @@ bool ModuleLowerer::declare_globals() {
         const std::string llvm_name =
             multi ? mangle_module_global_name(mod_ir_.module_name, g.name)
                   : ("__telos_global_" + g.name);
+        bool already = false;
+        if (!claim_llvm_symbol(llvm_name, "global::" + mod_ir_.module_name + "::" + g.id, already) ||
+            already) {
+            if (already) {
+                set_error("Duplicate local global LLVM symbol '" + llvm_name + "'");
+            }
+            return false;
+        }
         const auto linkage = (multi && g.visibility == Visibility::Public)
                                  ? llvm::GlobalValue::ExternalLinkage
                                  : llvm::GlobalValue::InternalLinkage;
@@ -754,8 +815,19 @@ bool ModuleLowerer::declare_globals() {
                     return false;
                 }
 
-                llvm::GlobalVariable* gv = llvm_mod_->getNamedGlobal(llvm_name);
-                if (gv == nullptr) {
+                bool already = false;
+                if (!claim_llvm_symbol(
+                        llvm_name, "global::" + view.module_name + "::" + g.id, already)) {
+                    return false;
+                }
+                llvm::GlobalVariable* gv = nullptr;
+                if (already) {
+                    gv = llvm_mod_->getNamedGlobal(llvm_name);
+                    if (gv == nullptr) {
+                        set_error("Internal error: claimed global '" + llvm_name + "' missing");
+                        return false;
+                    }
+                } else {
                     gv = new llvm::GlobalVariable(
                         *llvm_mod_,
                         gv_ty,
@@ -786,6 +858,13 @@ bool ModuleLowerer::declare_externs() {
             return false;
         }
         const FnAbi& abi = *abi_opt;
+        bool already = false;
+        if (!claim_llvm_symbol(ext.c_name, "extern::" + ext.id, already) || already) {
+            if (already) {
+                set_error("Duplicate extern LLVM symbol '" + ext.c_name + "'");
+            }
+            return false;
+        }
         auto* fty = make_llvm_fn_type(abi);
         auto* fn = llvm::Function::Create(
             fty, llvm::Function::ExternalLinkage, ext.c_name, llvm_mod_.get());
@@ -805,7 +884,11 @@ bool ModuleLowerer::declare_functions() {
     llvm_functions_.resize(mod_ir_.functions.size(), nullptr);
     for (size_t i = 0; i < mod_ir_.functions.size(); ++i) {
         const auto& fn_decl = mod_ir_.functions[i];
-        const bool is_c_boundary = fn_decl.export_c || fn_decl.name == "main";
+        const bool is_c_boundary =
+            multi
+                ? (fn_decl.export_c ||
+                   (fn_decl.name == "main" && fn_decl.visibility == Visibility::Public))
+                : (fn_decl.export_c || fn_decl.name == "main");
         auto abi_opt =
             compute_fn_abi(fn_decl.params, fn_decl.ret_type, is_c_boundary, fn_decl.name);
         if (!abi_opt.has_value()) {
@@ -837,8 +920,18 @@ bool ModuleLowerer::declare_functions() {
                 linkage = forced_ext ? llvm::Function::ExternalLinkage
                                      : llvm::Function::InternalLinkage;
                 llvm_sym_name =
-                    mangle_module_func_name(mod_ir_.module_name, fn_decl.name, /*export_c=*/false);
+                    mangle_private_module_func_name(mod_ir_.module_name, fn_decl.id);
             }
+        }
+
+        bool already = false;
+        if (!claim_llvm_symbol(
+                llvm_sym_name, "fn::" + mod_ir_.module_name + "::" + fn_decl.id, already) ||
+            already) {
+            if (already) {
+                set_error("Duplicate local function LLVM symbol '" + llvm_sym_name + "'");
+            }
+            return false;
         }
 
         auto* fty = make_llvm_fn_type(abi);
@@ -861,8 +954,9 @@ bool ModuleLowerer::declare_functions() {
             fn->addFnAttr(llvm::Attribute::WillReturn);
             if (abi.ret.kind != AbiKind::SRet) {
                 bool touches_arg_mem = false;
-                bool has_mut_or_drop = false;
-                for (size_t pi = 0; pi < fn_decl.params.size(); ++pi) {
+                bool has_mut_or_drop =
+                    type_contains_mutable_or_drop(fn_decl.ret_type, struct_decls_, enum_decls_);
+                for (size_t pi = 0; !has_mut_or_drop && pi < fn_decl.params.size(); ++pi) {
                     if (type_contains_mutable_or_drop(
                             fn_decl.params[pi].type, struct_decls_, enum_decls_)) {
                         has_mut_or_drop = true;
@@ -921,7 +1015,9 @@ bool ModuleLowerer::declare_functions() {
                 if (fn_view.visibility != Visibility::Public) {
                     continue;
                 }
-                const bool is_c_boundary = fn_view.export_c || fn_view.name == "main";
+                const bool is_c_boundary =
+                    fn_view.export_c ||
+                    (fn_view.name == "main" && fn_view.visibility == Visibility::Public);
                 auto abi_opt =
                     compute_fn_abi(fn_view.params, fn_view.ret_type, is_c_boundary, fn_view.name);
                 if (!abi_opt.has_value()) {
@@ -936,8 +1032,21 @@ bool ModuleLowerer::declare_functions() {
                                : mangle_module_func_name(
                                      view.module_name, fn_view.name, /*export_c=*/false));
 
-                llvm::Function* fn = llvm_mod_->getFunction(llvm_sym_name);
-                if (fn == nullptr) {
+                bool already = false;
+                if (!claim_llvm_symbol(
+                        llvm_sym_name, "fn::" + view.module_name + "::" + fn_view.id, already)) {
+                    return false;
+                }
+
+                llvm::Function* fn = nullptr;
+                if (already) {
+                    fn = llvm_mod_->getFunction(llvm_sym_name);
+                    if (fn == nullptr) {
+                        set_error("Internal error: claimed imported function '" + llvm_sym_name +
+                                  "' missing");
+                        return false;
+                    }
+                } else {
                     auto* fty = make_llvm_fn_type(abi);
                     fn = llvm::Function::Create(
                         fty, llvm::Function::ExternalLinkage, llvm_sym_name, llvm_mod_.get());
@@ -960,17 +1069,21 @@ bool ModuleLowerer::declare_functions() {
                         }
                     }
 
+                    // Strict sound gate: only attach willreturn/memory(none)/memory(read) when
+                    // defining module explicitly proved the function pure_terminating!
                     const bool is_pure_proved =
                         (fn_view.effects == EffectBits::Pure) &&
                         !has_interior_mut &&
-                        is_imported_fn_loops_proved(view.module_name, alias, fn_view.id);
+                        is_imported_fn_pure_terminating(view.module_name, fn_view.id);
 
                     if (is_pure_proved) {
                         fn->addFnAttr(llvm::Attribute::WillReturn);
                         if (abi.ret.kind != AbiKind::SRet) {
                             bool touches_arg_mem = false;
-                            bool has_mut_or_drop = false;
-                            for (size_t pi = 0; pi < fn_view.params.size(); ++pi) {
+                            bool has_mut_or_drop = type_contains_mutable_or_drop(
+                                fn_view.ret_type, struct_decls_, enum_decls_);
+                            for (size_t pi = 0; !has_mut_or_drop && pi < fn_view.params.size();
+                                 ++pi) {
                                 if (type_contains_mutable_or_drop(
                                         fn_view.params[pi].type, struct_decls_, enum_decls_)) {
                                     has_mut_or_drop = true;

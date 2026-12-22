@@ -94,6 +94,22 @@ bool type_contains_interior_mutability(
     const std::unordered_map<std::string, const EnumDecl*>& enums);
 llvm::AtomicOrdering to_llvm_ordering(MemoryOrder ord) noexcept;
 
+struct CallGraphFacts {
+    std::unordered_set<std::string> cyclic_fn_ids;
+    std::unordered_set<std::string> calls_extern_fn_ids;
+    std::unordered_set<std::string> reaches_unproved_while_fn_ids;
+    std::unordered_set<std::string> touches_mutex_fn_ids;
+};
+
+// Implemented in llvm_lower.cpp
+CallGraphFacts compute_module_call_graph_facts(
+    const TelosModule& mod,
+    const std::unordered_map<std::string, const StructDecl*>& structs,
+    const std::unordered_map<std::string, const EnumDecl*>& enums,
+    const std::unordered_set<std::string>& loops_proved_fn_ids,
+    const ImportedSymbolTable* imports,
+    const std::unordered_map<std::string, ImportedModuleProofHints>* import_hints);
+
 // ============================================================================
 // ModuleLowerer (methods partitioned across llvm_abi.cpp & llvm_lower.cpp)
 // ============================================================================
@@ -117,7 +133,8 @@ public:
                   std::span<const ThunkSpec> thunks = {},
                   const ImportedSymbolTable* imports = nullptr,
                   const std::unordered_map<std::string, ImportedModuleProofHints>* import_hints =
-                      nullptr);
+                      nullptr,
+                  bool multimodule_mode = false);
 
     LowerResult run();
 
@@ -287,14 +304,16 @@ private:
 
     // --- Type Lowering, System V ABI & Const Initializers (llvm_abi.cpp) ---
     bool is_multimodule_mode() const noexcept {
-        return mod_ir_.ir_version >= 5 || imports_ != nullptr;
+        return multimodule_mode_ || mod_ir_.ir_version >= 5 || imports_ != nullptr;
     }
     std::string canonical_struct_key(const std::string& name) const;
     std::string canonical_enum_key(const std::string& name) const;
     TelosType canonicalize_type(const TelosType& t, uint32_t depth = 0) const;
-    bool is_imported_fn_loops_proved(const std::string& owner_module,
-                                     const std::string& alias,
-                                     const std::string& fn_id) const;
+    bool is_imported_fn_pure_terminating(const std::string& owner_module,
+                                         const std::string& fn_id) const;
+    bool claim_llvm_symbol(const std::string& llvm_sym_name,
+                           const std::string& owner_key,
+                           bool& already_declared_out);
     llvm::StructType* build_tagged_union_type(const std::string& llvm_name,
                                               const std::vector<llvm::Type*>& payload_tys);
     llvm::StructType* lower_struct_type(const std::string& name, uint32_t depth = 0);
@@ -444,6 +463,7 @@ private:
     const TelosModule& mod_ir_;
     const ImportedSymbolTable* imports_ = nullptr;
     const std::unordered_map<std::string, ImportedModuleProofHints>* import_hints_ = nullptr;
+    bool multimodule_mode_ = false;
     llvm::LLVMContext& ctx_;
     llvm::IRBuilder<> builder_;
     std::string cpu_;
@@ -492,6 +512,7 @@ private:
     std::unordered_map<std::string, llvm::Function*> callee_map_;
     std::unordered_map<std::string, FnAbi> callee_abi_;
     std::unordered_map<std::string, std::string> fn_id_to_llvm_name_;
+    std::unordered_map<std::string, std::string> claimed_llvm_symbols_;
     std::map<std::string, llvm::GlobalVariable*> string_pool_;
     std::string error_;
 };

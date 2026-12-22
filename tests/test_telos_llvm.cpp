@@ -5335,17 +5335,7 @@ void test_v5_multimodule_pthread_elf_and_relink() {
         return;
     }
 
-    std::unordered_map<std::string, ImportedModuleProofHints> hints;
-    for (const auto& vm : ws.verified->ordered_modules()) {
-        ImportedModuleProofHints h;
-        for (const auto& id : vm.report().overflow_proved_fn_ids) {
-            h.overflow_proved_fn_ids.insert(id);
-        }
-        for (const auto& id : vm.report().loops_proved_fn_ids) {
-            h.loops_proved_fn_ids.insert(id);
-        }
-        hints.emplace(vm.module().module_name, std::move(h));
-    }
+    const auto hints = TelosLlvmBackend::build_workspace_proof_hints(*ws.verified);
 
     const auto lookup_imports = [&](const std::string& mod_name) -> const ImportedSymbolTable* {
         const auto it = ws.verified->import_tables().find(mod_name);
@@ -5608,17 +5598,7 @@ void test_v5_static_lib_and_unified_c11_cpp20_header() {
         return;
     }
 
-    std::unordered_map<std::string, ImportedModuleProofHints> hints;
-    for (const auto& vm : ws.verified->ordered_modules()) {
-        ImportedModuleProofHints h;
-        for (const auto& id : vm.report().overflow_proved_fn_ids) {
-            h.overflow_proved_fn_ids.insert(id);
-        }
-        for (const auto& id : vm.report().loops_proved_fn_ids) {
-            h.loops_proved_fn_ids.insert(id);
-        }
-        hints.emplace(vm.module().module_name, std::move(h));
-    }
+    const auto hints = TelosLlvmBackend::build_workspace_proof_hints(*ws.verified);
 
     const VerifiedTelosModule* vm_geom = ws.verified->find_module("geometry");
     const VerifiedTelosModule* vm_met = ws.verified->find_module("metrics");
@@ -6124,6 +6104,919 @@ void test_v5_transitive_3_module_struct_abi_layout() {
     CHECK(rr.spawned && rr.exit_code == 0);
 }
 
+// ============================================================================
+// Test 17: Negative Cross-Module Attribute Propagation & Strict owner_module Key
+// ============================================================================
+
+void test_v5_negative_cross_module_attr_propagation() {
+    using namespace telos;
+
+    auto extract_fn_attrs = [](const std::string& ir, const std::string& sym) -> std::string {
+        const std::string needle = "@" + sym + "(";
+        std::string decl_line;
+        size_t start = 0;
+        while (start < ir.size()) {
+            const size_t nl = ir.find('\n', start);
+            const std::string line = ir.substr(start, nl == std::string::npos ? std::string::npos : nl - start);
+            if ((line.rfind("declare ", 0) == 0 || line.rfind("define ", 0) == 0) &&
+                line.find(needle) != std::string::npos) {
+                decl_line = line;
+                break;
+            }
+            if (nl == std::string::npos) {
+                break;
+            }
+            start = nl + 1;
+        }
+        if (decl_line.empty()) {
+            return {};
+        }
+        std::string combined = decl_line;
+        const size_t hash_pos = decl_line.rfind('#');
+        if (hash_pos != std::string::npos) {
+            size_t end_digits = hash_pos + 1;
+            while (end_digits < decl_line.size() &&
+                   std::isdigit(static_cast<unsigned char>(decl_line[end_digits]))) {
+                ++end_digits;
+            }
+            const std::string attr_id = decl_line.substr(hash_pos, end_digits - hash_pos);
+            const std::string attr_needle = "attributes " + attr_id + " = {";
+            const size_t apos = ir.find(attr_needle);
+            if (apos != std::string::npos) {
+                const size_t aend = ir.find('}', apos);
+                combined += " || " + ir.substr(apos, aend - apos + 1);
+            }
+        }
+        return combined;
+    };
+
+    TelosModule provider;
+    provider.ir_version = 5;
+    provider.module_name = "impure_pure";
+    {
+        ExternFuncDecl ext_abs;
+        ext_abs.id = "extern:abs";
+        ext_abs.c_name = "abs";
+        ext_abs.params = {ParamDecl{"x", TelosType{TypeKind::I32}}};
+        ext_abs.ret_type = TelosType{TypeKind::I32};
+        ext_abs.effects = EffectBits::Pure;
+        provider.externs.push_back(std::move(ext_abs));
+
+        // 1. Pure fn calling Pure extern -> MUST NOT get willreturn / memory(none) / memory(read)
+        FuncDecl f_ext;
+        f_ext.id = "fn:calls_pure_extern";
+        f_ext.name = "calls_pure_extern";
+        f_ext.visibility = Visibility::Public;
+        f_ext.visibility_explicit = true;
+        f_ext.params = {ParamDecl{"x", TelosType{TypeKind::I32}}};
+        f_ext.ret_type = TelosType{TypeKind::I32};
+        f_ext.effects = EffectBits::Pure;
+        f_ext.body.push_back(Stmt::Return{Expr::make_call("extern:abs", {Expr::make_var("x")})});
+        provider.functions.push_back(std::move(f_ext));
+
+        // 2. Pure fn constructing & dropping a local Mutex<i64> -> calls pthread_mutex_destroy!
+        FuncDecl f_mtx;
+        f_mtx.id = "fn:local_mutex_fn";
+        f_mtx.name = "local_mutex_fn";
+        f_mtx.visibility = Visibility::Public;
+        f_mtx.visibility_explicit = true;
+        f_mtx.params = {ParamDecl{"x", TelosType{TypeKind::I64}}};
+        f_mtx.ret_type = TelosType{TypeKind::I64};
+        f_mtx.effects = EffectBits::Pure;
+        f_mtx.body.push_back(Stmt::Let{
+            "m",
+            TelosType::make_mutex(TelosType{TypeKind::I64}),
+            Expr::make_mutex_new(TelosType{TypeKind::I64}, Expr::make_var("x")),
+        });
+        f_mtx.body.push_back(
+            Stmt::Return{Expr::make_binary(BinaryOp::Add, Expr::make_var("x"), Expr::make_i64(1))});
+        provider.functions.push_back(std::move(f_mtx));
+
+        // 3. Truly pure terminating fn -> SHOULD get willreturn + memory(none)!
+        FuncDecl f_pure;
+        f_pure.id = "fn:truly_pure";
+        f_pure.name = "truly_pure";
+        f_pure.visibility = Visibility::Public;
+        f_pure.visibility_explicit = true;
+        f_pure.params = {ParamDecl{"x", TelosType{TypeKind::I32}}};
+        f_pure.ret_type = TelosType{TypeKind::I32};
+        f_pure.effects = EffectBits::Pure;
+        f_pure.body.push_back(
+            Stmt::Return{Expr::make_binary(BinaryOp::Add, Expr::make_var("x"), Expr::make_i32(1))});
+        provider.functions.push_back(std::move(f_pure));
+    }
+
+    TelosModule caller;
+    caller.ir_version = 5;
+    caller.module_name = "caller";
+    caller.imports.push_back(ImportDecl{"impure_pure", "ip", {}});
+    {
+        FuncDecl use_all;
+        use_all.id = "fn:use_all";
+        use_all.name = "use_all";
+        use_all.visibility = Visibility::Public;
+        use_all.visibility_explicit = true;
+        use_all.params = {ParamDecl{"x", TelosType{TypeKind::I32}}};
+        use_all.ret_type = TelosType{TypeKind::I64};
+        use_all.effects = EffectBits::Pure;
+        use_all.body.push_back(Stmt::Let{
+            "a", TelosType{TypeKind::I32}, Expr::make_call("ip::fn:calls_pure_extern", {Expr::make_var("x")})});
+        use_all.body.push_back(Stmt::Let{
+            "b", TelosType{TypeKind::I64},
+            Expr::make_call("ip::fn:local_mutex_fn", {Expr::make_cast(TelosType{TypeKind::I64}, Expr::make_var("a"))})});
+        use_all.body.push_back(Stmt::Let{
+            "d", TelosType{TypeKind::I32}, Expr::make_call("ip::fn:truly_pure", {Expr::make_var("a")})});
+        use_all.body.push_back(Stmt::Return{Expr::make_binary(
+            BinaryOp::Add, Expr::make_var("b"), Expr::make_cast(TelosType{TypeKind::I64}, Expr::make_var("d")))});
+        caller.functions.push_back(std::move(use_all));
+
+        FuncDecl use_pure_only;
+        use_pure_only.id = "fn:use_pure_only";
+        use_pure_only.name = "use_pure_only";
+        use_pure_only.visibility = Visibility::Public;
+        use_pure_only.visibility_explicit = true;
+        use_pure_only.params = {ParamDecl{"x", TelosType{TypeKind::I32}}};
+        use_pure_only.ret_type = TelosType{TypeKind::I32};
+        use_pure_only.effects = EffectBits::Pure;
+        use_pure_only.body.push_back(
+            Stmt::Return{Expr::make_call("ip::fn:truly_pure", {Expr::make_var("x")})});
+        caller.functions.push_back(std::move(use_pure_only));
+    }
+
+    TelosVerifyOptions vopts;
+    vopts.strict_dead_code = false;
+    const auto ws = TelosVerifier::verify_workspace({provider, caller}, vopts);
+    if (!ws.ok) {
+        for (const auto& d : ws.diagnostics) {
+            std::cerr << "v5 neg attr verify diag: " << d.code << " @ " << d.json_path << ": "
+                      << d.message << "\n";
+        }
+    }
+    CHECK(ws.ok && ws.verified.has_value());
+    if (!ws.verified.has_value()) {
+        return;
+    }
+
+    const auto hints = TelosLlvmBackend::build_workspace_proof_hints(*ws.verified);
+    CHECK(hints.contains("impure_pure"));
+    const auto& ph = hints.at("impure_pure").pure_terminating_fn_ids;
+    CHECK(ph.contains("fn:truly_pure"));
+    CHECK(!ph.contains("fn:calls_pure_extern"));
+    CHECK(!ph.contains("fn:local_mutex_fn"));
+
+    const VerifiedTelosModule* vm_caller = ws.verified->find_module("caller");
+    CHECK(vm_caller != nullptr);
+    if (!vm_caller) {
+        return;
+    }
+    const auto imp_it = ws.verified->import_tables().find("caller");
+    const ImportedSymbolTable* imp =
+        (imp_it == ws.verified->import_tables().end()) ? nullptr : &imp_it->second;
+
+    const CodegenResult ir_res = TelosLlvmBackend::emit_module_ir(
+        *vm_caller, imp, &hints, CodegenOptions{.opt_level = OptLevel::O0});
+    CHECK(ir_res.ok);
+
+    const std::string a_pure = extract_fn_attrs(ir_res.llvm_ir, "__telos_m_11_impure_pure_truly_pure");
+    const std::string a_ext = extract_fn_attrs(ir_res.llvm_ir, "__telos_m_11_impure_pure_calls_pure_extern");
+    const std::string a_mtx = extract_fn_attrs(ir_res.llvm_ir, "__telos_m_11_impure_pure_local_mutex_fn");
+    const std::string a_caller_all = extract_fn_attrs(ir_res.llvm_ir, "__telos_m_6_caller_use_all");
+    const std::string a_caller_pure = extract_fn_attrs(ir_res.llvm_ir, "__telos_m_6_caller_use_pure_only");
+
+    CHECK(!a_pure.empty() && a_pure.find("willreturn") != std::string::npos &&
+          a_pure.find("memory(none)") != std::string::npos);
+    CHECK(!a_caller_pure.empty() && a_caller_pure.find("willreturn") != std::string::npos &&
+          a_caller_pure.find("memory(none)") != std::string::npos);
+
+    for (const std::string& bad_attrs : {a_ext, a_mtx, a_caller_all}) {
+        CHECK(!bad_attrs.empty());
+        CHECK(bad_attrs.find("willreturn") == std::string::npos);
+        CHECK(bad_attrs.find("memory(none)") == std::string::npos);
+        CHECK(bad_attrs.find("memory(read)") == std::string::npos);
+    }
+
+    // Strict owner_module lookup: keying import_hints ONLY by alias "ip" MUST fail closed!
+    std::unordered_map<std::string, ImportedModuleProofHints> alias_only_hints;
+    alias_only_hints.emplace("ip", hints.at("impure_pure"));
+    const CodegenResult ir_alias = TelosLlvmBackend::emit_module_ir(
+        *vm_caller, imp, &alias_only_hints, CodegenOptions{.opt_level = OptLevel::O0});
+    CHECK(ir_alias.ok);
+    const std::string a_pure_alias =
+        extract_fn_attrs(ir_alias.llvm_ir, "__telos_m_11_impure_pure_truly_pure");
+    CHECK(!a_pure_alias.empty());
+    CHECK(a_pure_alias.find("willreturn") == std::string::npos);
+    CHECK(a_pure_alias.find("memory(none)") == std::string::npos);
+
+    // Also verify recursive Pure fn (when verify_contracts=false) is NEVER marked pure_terminating
+    {
+        TelosModule rec_mod;
+        rec_mod.ir_version = 5;
+        rec_mod.module_name = "rec_mod";
+        FuncDecl f_rec;
+        f_rec.id = "fn:pure_recursive";
+        f_rec.name = "pure_recursive";
+        f_rec.visibility = Visibility::Public;
+        f_rec.visibility_explicit = true;
+        f_rec.params = {ParamDecl{"n", TelosType{TypeKind::I32}}};
+        f_rec.ret_type = TelosType{TypeKind::I32};
+        f_rec.effects = EffectBits::Pure;
+        Stmt::If base_if;
+        base_if.cond = Expr::make_binary(BinaryOp::Lte, Expr::make_var("n"), Expr::make_i32(0));
+        base_if.then_body.push_back(Stmt::Return{Expr::make_i32(0)});
+        base_if.else_body.push_back(Stmt::Return{Expr::make_call(
+            "fn:pure_recursive",
+            {Expr::make_binary(BinaryOp::Sub, Expr::make_var("n"), Expr::make_i32(1))})});
+        f_rec.body.push_back(std::move(base_if));
+        rec_mod.functions.push_back(std::move(f_rec));
+
+        TelosVerifyOptions nvc_opts;
+        nvc_opts.strict_dead_code = false;
+        nvc_opts.verify_contracts = false;
+        const auto rec_ws = TelosVerifier::verify_workspace({rec_mod}, nvc_opts);
+        CHECK(rec_ws.ok && rec_ws.verified.has_value());
+        if (rec_ws.verified.has_value()) {
+            const auto rec_hints = TelosLlvmBackend::build_workspace_proof_hints(*rec_ws.verified);
+            CHECK(!rec_hints.at("rec_mod").pure_terminating_fn_ids.contains("fn:pure_recursive"));
+        }
+    }
+}
+
+// ============================================================================
+// Test 18: Workspace C Header Edge Cases (Digit Module, Dup Structs, Enum/Result/Box)
+// ============================================================================
+
+void test_v5_workspace_c_header_edge_cases_and_hygiene() {
+    using namespace telos;
+
+    TempDirGuard tmp("telos_v5_hdr_hygiene");
+
+    // Digit-prefixed module name "2d_math" + duplicate struct "Point" + Private type + non-export_c Public fn
+    TelosModule m2d;
+    m2d.ir_version = 5;
+    m2d.module_name = "2d_math";
+    {
+        StructDecl pt;
+        pt.name = "Point";
+        pt.visibility = Visibility::Public;
+        pt.fields = {
+            FieldDecl{"x", TelosType{TypeKind::I64}},
+            FieldDecl{"y", TelosType{TypeKind::I64}},
+        };
+        m2d.structs.push_back(std::move(pt));
+
+        StructDecl secret;
+        secret.name = "Secret2D";
+        secret.visibility = Visibility::Private;
+        secret.fields = {FieldDecl{"k", TelosType{TypeKind::I32}}};
+        m2d.structs.push_back(std::move(secret));
+
+        EnumDecl axis;
+        axis.name = "Axis";
+        axis.visibility = Visibility::Public;
+        axis.variants = {
+            VariantDecl{"X", TelosType{TypeKind::I64}},
+            VariantDecl{"Y", TelosType{TypeKind::I64}},
+            VariantDecl{"Zero", std::nullopt},
+        };
+        m2d.enums.push_back(std::move(axis));
+
+        FuncDecl pub_non_c;
+        pub_non_c.id = "fn:internal_2d_pub";
+        pub_non_c.name = "internal_2d_pub";
+        pub_non_c.visibility = Visibility::Public;
+        pub_non_c.visibility_explicit = true;
+        pub_non_c.params = {ParamDecl{"p", TelosType::make_struct("Point")}};
+        pub_non_c.ret_type = TelosType{TypeKind::I64};
+        pub_non_c.body.push_back(Stmt::Return{Expr::make_binary(
+            BinaryOp::Add,
+            Expr::make_field_get(Expr::make_var("p"), "x"),
+            Expr::make_field_get(Expr::make_var("p"), "y"))});
+        m2d.functions.push_back(std::move(pub_non_c));
+
+        FuncDecl c_mk;
+        c_mk.id = "fn:make_2d_pt";
+        c_mk.name = "make_2d_pt";
+        c_mk.export_c = true;
+        c_mk.visibility = Visibility::Public;
+        c_mk.visibility_explicit = true;
+        c_mk.params = {
+            ParamDecl{"x", TelosType{TypeKind::I64}},
+            ParamDecl{"y", TelosType{TypeKind::I64}},
+        };
+        c_mk.ret_type = TelosType::make_struct("Point");
+        c_mk.body.push_back(
+            Stmt::Return{Expr::make_struct_init("Point", {Expr::make_var("x"), Expr::make_var("y")})});
+        m2d.functions.push_back(std::move(c_mk));
+
+        FuncDecl c_ax;
+        c_ax.id = "fn:axis_val";
+        c_ax.name = "axis_val";
+        c_ax.export_c = true;
+        c_ax.visibility = Visibility::Public;
+        c_ax.visibility_explicit = true;
+        c_ax.params = {ParamDecl{"a", TelosType::make_enum("Axis")}};
+        c_ax.ret_type = TelosType{TypeKind::I64};
+        {
+            Stmt::Match m;
+            m.scrutinee = Expr::make_var("a");
+            m.arms.push_back(MatchArm{"X", "v", {Stmt::Return{Expr::make_var("v")}}});
+            m.arms.push_back(MatchArm{
+                "Y", "v",
+                {Stmt::Return{Expr::make_binary(BinaryOp::Mul, Expr::make_var("v"), Expr::make_i64(2))}}});
+            m.arms.push_back(MatchArm{"Zero", std::nullopt, {Stmt::Return{Expr::make_i64(0)}}});
+            c_ax.body.push_back(std::move(m));
+        }
+        m2d.functions.push_back(std::move(c_ax));
+    }
+
+    // Second digit-prefixed module "3d_math" ALSO defining Public struct "Point" + Box/Result across modules!
+    TelosModule m3d;
+    m3d.ir_version = 5;
+    m3d.module_name = "3d_math";
+    m3d.imports.push_back(ImportDecl{"2d_math", "m2d", {}});
+    {
+        StructDecl pt3;
+        pt3.name = "Point";
+        pt3.visibility = Visibility::Public;
+        pt3.fields = {
+            FieldDecl{"x", TelosType{TypeKind::I64}},
+            FieldDecl{"y", TelosType{TypeKind::I64}},
+            FieldDecl{"z", TelosType{TypeKind::I64}},
+        };
+        m3d.structs.push_back(std::move(pt3));
+
+        FuncDecl proj;
+        proj.id = "fn:project_3d_to_2d";
+        proj.name = "project_3d_to_2d";
+        proj.export_c = true;
+        proj.visibility = Visibility::Public;
+        proj.visibility_explicit = true;
+        proj.params = {ParamDecl{"p", TelosType::make_struct("Point")}};
+        proj.ret_type = TelosType::make_struct("m2d::Point");
+        proj.body.push_back(Stmt::Return{Expr::make_struct_init(
+            "m2d::Point",
+            {Expr::make_field_get(Expr::make_var("p"), "x"),
+             Expr::make_field_get(Expr::make_var("p"), "y")})});
+        m3d.functions.push_back(std::move(proj));
+
+        FuncDecl box_pt;
+        box_pt.id = "fn:box_2d_pt";
+        box_pt.name = "box_2d_pt";
+        box_pt.export_c = true;
+        box_pt.visibility = Visibility::Public;
+        box_pt.visibility_explicit = true;
+        box_pt.params = {ParamDecl{"p", TelosType::make_struct("m2d::Point")}};
+        box_pt.ret_type = TelosType::make_result(
+            TelosType::make_box(TelosType::make_struct("m2d::Point")), TelosType{TypeKind::I32});
+        box_pt.effects = EffectBits::Alloc;
+        box_pt.body.push_back(Stmt::Return{
+            Expr::make_box_new(TelosType::make_struct("m2d::Point"), Expr::make_var("p"))});
+        m3d.functions.push_back(std::move(box_pt));
+
+        FuncDecl consume_box;
+        consume_box.id = "fn:consume_box_2d";
+        consume_box.name = "consume_box_2d";
+        consume_box.export_c = true;
+        consume_box.visibility = Visibility::Public;
+        consume_box.visibility_explicit = true;
+        consume_box.params = {
+            ParamDecl{"b", TelosType::make_box(TelosType::make_struct("m2d::Point"))},
+        };
+        consume_box.ret_type = TelosType{TypeKind::I64};
+        consume_box.body.push_back(Stmt::Return{
+            Expr::make_call("m2d::fn:internal_2d_pub", {Expr::make_deref(Expr::make_var("b"))})});
+        m3d.functions.push_back(std::move(consume_box));
+    }
+
+    TelosVerifyOptions vopts;
+    vopts.strict_dead_code = false;
+    const auto ws = TelosVerifier::verify_workspace({m2d, m3d}, vopts);
+    if (!ws.ok) {
+        for (const auto& d : ws.diagnostics) {
+            std::cerr << "v5 hdr hygiene verify diag: " << d.code << " @ " << d.json_path << ": "
+                      << d.message << "\n";
+        }
+    }
+    CHECK(ws.ok && ws.verified.has_value());
+    if (!ws.verified.has_value()) {
+        return;
+    }
+
+    const std::string hdr = TelosLlvmBackend::emit_workspace_c_header(*ws.verified);
+    CHECK(hdr.find("#ifndef TELOS_WS_M_2D_MATH_M_3D_MATH_H") != std::string::npos);
+    CHECK(hdr.find("__H") == std::string::npos);
+    CHECK(hdr.find("typedef struct m_2d_math_Point") != std::string::npos);
+    CHECK(hdr.find("typedef struct m_3d_math_Point") != std::string::npos);
+    CHECK(hdr.find("enum Axis_Tag") != std::string::npos);
+    CHECK(hdr.find("Secret2D") == std::string::npos);
+    CHECK(hdr.find("internal_2d_pub") == std::string::npos);
+    CHECK(hdr.find("::") == std::string::npos);
+
+    const auto hints = TelosLlvmBackend::build_workspace_proof_hints(*ws.verified);
+    std::vector<std::string> objs;
+    for (const auto& vm : ws.verified->ordered_modules()) {
+        const auto obj_path = tmp.dir / (vm.module().module_name + ".o");
+        const auto it = ws.verified->import_tables().find(vm.module().module_name);
+        const ImportedSymbolTable* imp =
+            (it == ws.verified->import_tables().end()) ? nullptr : &it->second;
+        CHECK(TelosLlvmBackend::emit_module_object(
+                  vm, imp, &hints, obj_path.string(), CodegenOptions{.opt_level = OptLevel::O2})
+                  .ok);
+        objs.push_back(obj_path.string());
+    }
+
+    const auto lib_a = tmp.dir / "libmath_edge.a";
+    const auto hdr_h = tmp.dir / "math_edge.h";
+    CHECK(TelosLlvmBackend::link_objects_to_static_lib(objs, lib_a.string()).ok);
+    CHECK(write_text_file(hdr_h, hdr));
+
+    const char* harness_src =
+        "#include \"math_edge.h\"\n"
+        "#include <stdio.h>\n"
+        "int main(void) {\n"
+        "    m_2d_math_Point p2 = make_2d_pt(10, 20);\n"
+        "    m_3d_math_Point p3 = { 5, 7, 99 };\n"
+        "    m_2d_math_Point proj = project_3d_to_2d(p3);\n"
+        "    if (p2.x != 10 || p2.y != 20) return 1;\n"
+        "    if (proj.x != 5 || proj.y != 7) return 2;\n"
+        "    Axis ax;\n"
+        "    ax.tag = Axis_Y;\n"
+        "    ax.payload.Y = 21;\n"
+        "    if (axis_val(ax) != 42) return 3;\n"
+        "    telos_result_B_S15_m_2d_math_Point_i32 boxed = box_2d_pt(proj);\n"
+        "    if (boxed.tag != 0) return 4;\n"
+        "    int64_t sum = consume_box_2d(boxed.payload.ok);\n"
+        "    if (sum != 12) return 5;\n"
+        "    printf(\"EDGE_OK %lld\\n\", (long long)sum);\n"
+        "    return 0;\n"
+        "}\n";
+    const auto c11_path = tmp.dir / "edge_c11.c";
+    const auto cpp20_path = tmp.dir / "edge_cpp20.cpp";
+    const auto exe_c11 = tmp.dir / "edge_c11";
+    const auto exe_cpp20 = tmp.dir / "edge_cpp20";
+    CHECK(write_text_file(c11_path, harness_src));
+    CHECK(write_text_file(cpp20_path, harness_src));
+
+    const ProcResult cc_c11 = spawn_process(
+        {"cc", "-std=c11", "-Wall", "-Wextra", "-Werror", c11_path.string(), lib_a.string(),
+         "-pthread", "-o", exe_c11.string()},
+        true);
+    if (cc_c11.exit_code != 0) {
+        std::cerr << "edge C11 stderr:\n" << cc_c11.stderr_data << "\nHeader:\n" << hdr << "\n";
+    }
+    CHECK(cc_c11.spawned && cc_c11.exit_code == 0);
+
+    const ProcResult cc_cpp20 = spawn_process(
+        {"c++", "-std=c++20", "-Wall", "-Wextra", "-Werror", cpp20_path.string(), lib_a.string(),
+         "-pthread", "-o", exe_cpp20.string()},
+        true);
+    if (cc_cpp20.exit_code != 0) {
+        std::cerr << "edge C++20 stderr:\n" << cc_cpp20.stderr_data << "\n";
+    }
+    CHECK(cc_cpp20.spawned && cc_cpp20.exit_code == 0);
+
+    const ProcResult r1 = spawn_process({exe_c11.string()}, false);
+    const ProcResult r2 = spawn_process({exe_cpp20.string()}, false);
+    CHECK(r1.spawned && r1.exit_code == 0 && r1.stdout_data == "EDGE_OK 12\n");
+    CHECK(r2.spawned && r2.exit_code == 0 && r2.stdout_data == "EDGE_OK 12\n");
+}
+
+// ============================================================================
+// Test 19: Cross-Module Atomic<i64> Global & Box/Buf RAII Balance (-Wl,--wrap)
+// ============================================================================
+
+void test_v5_cross_module_atomic_and_raii_box_buf_balance() {
+    using namespace telos;
+
+    TempDirGuard tmp("telos_v5_atomic_raii");
+
+    TelosModule mem_sync;
+    mem_sync.ir_version = 5;
+    mem_sync.module_name = "mem_sync";
+    {
+        GlobalDecl ctr;
+        ctr.id = "g:counter";
+        ctr.name = "counter";
+        ctr.type = TelosType::make_atomic(TelosType{TypeKind::I64});
+        ctr.init = Expr::make_i64(10);
+        ctr.visibility = Visibility::Public;
+        mem_sync.globals.push_back(std::move(ctr));
+
+        FuncDecl bump;
+        bump.id = "fn:bump_atomic";
+        bump.name = "bump_atomic";
+        bump.visibility = Visibility::Public;
+        bump.visibility_explicit = true;
+        bump.params = {ParamDecl{"delta", TelosType{TypeKind::I64}}};
+        bump.ret_type = TelosType{TypeKind::I64};
+        bump.effects = EffectBits::Lock;
+        bump.body.push_back(Stmt::Return{Expr::make_atomic_fetch_add(
+            Expr::make_var("counter"), Expr::make_var("delta"), MemoryOrder::AcqRel)});
+        mem_sync.functions.push_back(std::move(bump));
+
+        FuncDecl mk_box;
+        mk_box.id = "fn:make_box_i64";
+        mk_box.name = "make_box_i64";
+        mk_box.visibility = Visibility::Public;
+        mk_box.visibility_explicit = true;
+        mk_box.params = {ParamDecl{"v", TelosType{TypeKind::I64}}};
+        mk_box.ret_type =
+            TelosType::make_result(TelosType::make_box(TelosType{TypeKind::I64}),
+                                   TelosType{TypeKind::I32});
+        mk_box.effects = EffectBits::Alloc;
+        mk_box.body.push_back(
+            Stmt::Return{Expr::make_box_new(TelosType{TypeKind::I64}, Expr::make_var("v"))});
+        mem_sync.functions.push_back(std::move(mk_box));
+
+        FuncDecl mk_buf;
+        mk_buf.id = "fn:make_buf_i32";
+        mk_buf.name = "make_buf_i32";
+        mk_buf.visibility = Visibility::Public;
+        mk_buf.visibility_explicit = true;
+        mk_buf.params = {ParamDecl{"n", TelosType{TypeKind::I64}}};
+        mk_buf.ret_type =
+            TelosType::make_result(TelosType::make_buf(TelosType{TypeKind::I32}),
+                                   TelosType{TypeKind::I32});
+        mk_buf.effects = EffectBits::Alloc;
+        mk_buf.requires_exprs = {
+            Expr::make_binary(BinaryOp::Gte, Expr::make_var("n"), Expr::make_i64(1)),
+            Expr::make_binary(BinaryOp::Lte, Expr::make_var("n"), Expr::make_i64(1024)),
+        };
+        mk_buf.body.push_back(
+            Stmt::Return{Expr::make_buf_alloc(TelosType{TypeKind::I32}, Expr::make_var("n"))});
+        mem_sync.functions.push_back(std::move(mk_buf));
+    }
+
+    TelosModule consumer;
+    consumer.ir_version = 5;
+    consumer.module_name = "consumer";
+    consumer.imports.push_back(ImportDecl{"mem_sync", "ms", {}});
+    {
+        FuncDecl run_fn;
+        run_fn.id = "fn:run_cross_atomic_raii";
+        run_fn.name = "run_cross_atomic_raii";
+        run_fn.export_c = true;
+        run_fn.visibility = Visibility::Public;
+        run_fn.visibility_explicit = true;
+        run_fn.ret_type = TelosType{TypeKind::I64};
+        run_fn.effects = EffectBits::Lock | EffectBits::Alloc;
+
+        // Cross-module Atomic<i64> store, load, fetch_add, cas
+        run_fn.body.push_back(
+            Stmt::AtomicStore{Expr::make_var("ms::counter"), Expr::make_i64(100), MemoryOrder::Release});
+        run_fn.body.push_back(Stmt::Let{
+            "v0", TelosType{TypeKind::I64},
+            Expr::make_atomic_load(Expr::make_var("ms::counter"), MemoryOrder::Acquire)});
+        run_fn.body.push_back(Stmt::Let{
+            "prev", TelosType{TypeKind::I64},
+            Expr::make_call("ms::fn:bump_atomic", {Expr::make_i64(25)})});
+        run_fn.body.push_back(Stmt::Let{
+            "cas_ok", TelosType{TypeKind::Bool},
+            Expr::make_atomic_cas(Expr::make_var("ms::counter"), Expr::make_i64(125),
+                                  Expr::make_i64(200), MemoryOrder::AcqRel, MemoryOrder::Acquire)});
+        run_fn.body.push_back(Stmt::Let{
+            "v1", TelosType{TypeKind::I64},
+            Expr::make_atomic_load(Expr::make_var("ms::counter"), MemoryOrder::SeqCst)});
+
+        run_fn.body.push_back(Stmt::Let{"total", TelosType{TypeKind::I64}, Expr::make_i64(0)});
+        {
+            Stmt::If ok_at;
+            ok_at.cond = Expr::make_binary(
+                BinaryOp::And,
+                Expr::make_binary(
+                    BinaryOp::And,
+                    Expr::make_binary(BinaryOp::Eq, Expr::make_var("v0"), Expr::make_i64(100)),
+                    Expr::make_binary(BinaryOp::Eq, Expr::make_var("prev"), Expr::make_i64(100))),
+                Expr::make_binary(
+                    BinaryOp::And, Expr::make_var("cas_ok"),
+                    Expr::make_binary(BinaryOp::Eq, Expr::make_var("v1"), Expr::make_i64(200))));
+            ok_at.then_body.push_back(Stmt::Assign{"total", Expr::make_var("v1")});
+            run_fn.body.push_back(std::move(ok_at));
+        }
+
+        // Cross-module Box<i64> return & drop in consumer
+        {
+            Stmt::Match mb;
+            mb.scrutinee = Expr::make_call("ms::fn:make_box_i64", {Expr::make_i64(42)});
+            mb.arms.push_back(MatchArm{
+                "Ok", "bx",
+                {Stmt::Assign{"total", Expr::make_binary(BinaryOp::Add, Expr::make_var("total"),
+                                                         Expr::make_deref(Expr::make_var("bx")))}}});
+            mb.arms.push_back(MatchArm{"Err", "e", {Stmt::Assign{"total", Expr::make_i64(-1)}}});
+            run_fn.body.push_back(std::move(mb));
+        }
+
+        // Cross-module Buf<i32> return, mutate, index & drop in consumer
+        {
+            Stmt::Match mf;
+            mf.scrutinee = Expr::make_call("ms::fn:make_buf_i32", {Expr::make_i64(4)});
+            Stmt::If len_ok;
+            len_ok.cond =
+                Expr::make_binary(BinaryOp::Gte, Expr::make_buf_len(Expr::make_var("buf")),
+                                  Expr::make_i64(4));
+            len_ok.then_body.push_back(Stmt::SliceSet{"buf", Expr::make_i64(0), Expr::make_i32(7)});
+            len_ok.then_body.push_back(Stmt::SliceSet{"buf", Expr::make_i64(3), Expr::make_i32(11)});
+            len_ok.then_body.push_back(Stmt::Let{
+                "bsum", TelosType{TypeKind::I32},
+                Expr::make_binary(
+                    BinaryOp::Add,
+                    Expr::make_slice_index(Expr::make_var("buf"), Expr::make_i64(0)),
+                    Expr::make_slice_index(Expr::make_var("buf"), Expr::make_i64(3)))});
+            len_ok.then_body.push_back(Stmt::Assign{
+                "total",
+                Expr::make_binary(
+                    BinaryOp::Add, Expr::make_var("total"),
+                    Expr::make_cast(TelosType{TypeKind::I64}, Expr::make_var("bsum")))});
+            mf.arms.push_back(MatchArm{"Ok", "buf", {std::move(len_ok)}});
+            mf.arms.push_back(MatchArm{"Err", "e", {Stmt::Assign{"total", Expr::make_i64(-2)}}});
+            run_fn.body.push_back(std::move(mf));
+        }
+
+        run_fn.body.push_back(Stmt::Return{Expr::make_var("total")});
+        consumer.functions.push_back(std::move(run_fn));
+    }
+
+    TelosVerifyOptions vopts;
+    vopts.strict_dead_code = false;
+    const auto ws = TelosVerifier::verify_workspace({mem_sync, consumer}, vopts);
+    if (!ws.ok) {
+        for (const auto& d : ws.diagnostics) {
+            std::cerr << "v5 atomic/raii verify diag: " << d.code << " @ " << d.json_path << ": "
+                      << d.message << "\n";
+        }
+    }
+    CHECK(ws.ok && ws.verified.has_value());
+    if (!ws.verified.has_value()) {
+        return;
+    }
+
+    const auto hints = TelosLlvmBackend::build_workspace_proof_hints(*ws.verified);
+    const auto o_ms = tmp.dir / "mem_sync.o";
+    const auto o_cons = tmp.dir / "consumer.o";
+    const auto hdr_h = tmp.dir / "atomic_raii.h";
+    const auto c_path = tmp.dir / "wrap_harness.c";
+    const auto exe_path = tmp.dir / "wrap_harness";
+
+    const auto lookup_imp = [&](const std::string& n) -> const ImportedSymbolTable* {
+        const auto it = ws.verified->import_tables().find(n);
+        return (it == ws.verified->import_tables().end()) ? nullptr : &it->second;
+    };
+    CHECK(TelosLlvmBackend::emit_module_object(
+              *ws.verified->find_module("mem_sync"), lookup_imp("mem_sync"), &hints, o_ms.string(),
+              CodegenOptions{.opt_level = OptLevel::O0})
+              .ok);
+    CHECK(TelosLlvmBackend::emit_module_object(
+              *ws.verified->find_module("consumer"), lookup_imp("consumer"), &hints, o_cons.string(),
+              CodegenOptions{.opt_level = OptLevel::O0})
+              .ok);
+    CHECK(write_text_file(hdr_h, TelosLlvmBackend::emit_workspace_c_header(*ws.verified)));
+
+    const char* wrap_src =
+        "#include \"atomic_raii.h\"\n"
+        "#include <stddef.h>\n"
+        "#include <stdint.h>\n"
+        "#include <stdio.h>\n"
+        "void* __real_malloc(size_t n);\n"
+        "void __real_free(void* p);\n"
+        "static void* g_live[64];\n"
+        "static int g_live_cnt = 0;\n"
+        "static int g_mallocs = 0;\n"
+        "static int g_frees = 0;\n"
+        "static int g_bad_frees = 0;\n"
+        "void* __wrap_malloc(size_t n) {\n"
+        "    void* p = __real_malloc(n);\n"
+        "    if (p && g_live_cnt < 64) { g_live[g_live_cnt++] = p; }\n"
+        "    ++g_mallocs;\n"
+        "    return p;\n"
+        "}\n"
+        "void __wrap_free(void* p) {\n"
+        "    if (!p) return;\n"
+        "    int found = 0;\n"
+        "    for (int i = 0; i < g_live_cnt; ++i) {\n"
+        "        if (g_live[i] == p) {\n"
+        "            g_live[i] = g_live[--g_live_cnt];\n"
+        "            found = 1;\n"
+        "            break;\n"
+        "        }\n"
+        "    }\n"
+        "    if (!found) ++g_bad_frees;\n"
+        "    ++g_frees;\n"
+        "    __real_free(p);\n"
+        "}\n"
+        "int main(void) {\n"
+        "    int64_t r = run_cross_atomic_raii();\n"
+        "    if (r != 260) return 1;\n"
+        "    if (g_mallocs < 2) return 2;\n"
+        "    if (g_frees != g_mallocs) return 3;\n"
+        "    if (g_live_cnt != 0) return 4;\n"
+        "    if (g_bad_frees != 0) return 5;\n"
+        "    printf(\"BALANCED %lld %d %d\\n\", (long long)r, g_mallocs, g_frees);\n"
+        "    return 0;\n"
+        "}\n";
+    CHECK(write_text_file(c_path, wrap_src));
+
+    const ProcResult cc_res = spawn_process(
+        {"cc", "-std=c11", "-Wall", "-Wextra", "-Werror", c_path.string(), o_ms.string(),
+         o_cons.string(), "-Wl,--wrap=malloc", "-Wl,--wrap=free", "-pthread", "-o",
+         exe_path.string()},
+        true);
+    if (cc_res.exit_code != 0) {
+        std::cerr << "v5 atomic/raii cc stderr:\n" << cc_res.stderr_data << "\n";
+    }
+    CHECK(cc_res.spawned && cc_res.exit_code == 0);
+
+    const ProcResult run_res = spawn_process({exe_path.string()}, false);
+    CHECK(run_res.spawned && run_res.exit_code == 0);
+    CHECK(run_res.stdout_data == "BALANCED 260 2 2\n");
+}
+
+// ============================================================================
+// Test 20: Multi-Module Symbol Isolation, Private Mangling & Collision Fail-Closed
+// ============================================================================
+
+void test_v5_symbol_isolation_and_collision_fail_closed() {
+    using namespace telos;
+
+    TempDirGuard tmp("telos_v5_sym_isolation");
+
+    auto make_ext_puts = []() {
+        ExternFuncDecl ext;
+        ext.id = "extern:puts";
+        ext.c_name = "puts";
+        ext.params = {ParamDecl{"s", TelosType{TypeKind::StrZ}}};
+        ext.ret_type = TelosType{TypeKind::I32};
+        ext.effects = EffectBits::Io | EffectBits::Ffi;
+        return ext;
+    };
+
+    // Module A: extern puts, Private "helper", Public "helper" (same name!), Private "main", spawns thread
+    TelosModule mod_a;
+    mod_a.ir_version = 5;
+    mod_a.module_name = "mod_a";
+    mod_a.externs.push_back(make_ext_puts());
+    {
+        FuncDecl priv_h;
+        priv_h.id = "fn:priv_helper";
+        priv_h.name = "helper";
+        priv_h.visibility = Visibility::Private;
+        priv_h.visibility_explicit = true;
+        priv_h.ret_type = TelosType{TypeKind::I32};
+        priv_h.body.push_back(Stmt::Return{Expr::make_i32(10)});
+        mod_a.functions.push_back(std::move(priv_h));
+
+        FuncDecl priv_main;
+        priv_main.id = "fn:priv_main";
+        priv_main.name = "main";
+        priv_main.visibility = Visibility::Private;
+        priv_main.visibility_explicit = true;
+        priv_main.ret_type = TelosType{TypeKind::I32};
+        priv_main.body.push_back(Stmt::Return{Expr::make_i32(1)});
+        mod_a.functions.push_back(std::move(priv_main));
+
+        FuncDecl pub_h;
+        pub_h.id = "fn:pub_helper";
+        pub_h.name = "helper";
+        pub_h.visibility = Visibility::Public;
+        pub_h.visibility_explicit = true;
+        pub_h.ret_type = TelosType{TypeKind::I32};
+        pub_h.effects = EffectBits::Io | EffectBits::Ffi | EffectBits::Thread;
+        pub_h.body.push_back(Stmt::Let{
+            "t", TelosType::make_thread_handle(TelosType{TypeKind::I32}),
+            Expr::make_spawn("fn:priv_helper", {})});
+        pub_h.body.push_back(Stmt::Let{"r", TelosType{TypeKind::I32}, Expr::make_join("t")});
+        pub_h.body.push_back(Stmt::ExprStmt{Expr::make_call("extern:puts", {Expr::make_str_z("A")})});
+        pub_h.body.push_back(Stmt::Return{Expr::make_binary(
+            BinaryOp::Add, Expr::make_var("r"), Expr::make_call("fn:priv_main", {}))});
+        mod_a.functions.push_back(std::move(pub_h));
+    }
+
+    // Module B: ALSO declares extern puts, Private "helper", spawns thread!
+    TelosModule mod_b;
+    mod_b.ir_version = 5;
+    mod_b.module_name = "mod_b";
+    mod_b.externs.push_back(make_ext_puts());
+    {
+        FuncDecl priv_h;
+        priv_h.id = "fn:priv_helper";
+        priv_h.name = "helper";
+        priv_h.visibility = Visibility::Private;
+        priv_h.visibility_explicit = true;
+        priv_h.ret_type = TelosType{TypeKind::I32};
+        priv_h.body.push_back(Stmt::Return{Expr::make_i32(31)});
+        mod_b.functions.push_back(std::move(priv_h));
+
+        FuncDecl pub_run;
+        pub_run.id = "fn:run_b";
+        pub_run.name = "run_b";
+        pub_run.visibility = Visibility::Public;
+        pub_run.visibility_explicit = true;
+        pub_run.ret_type = TelosType{TypeKind::I32};
+        pub_run.effects = EffectBits::Io | EffectBits::Ffi | EffectBits::Thread;
+        pub_run.body.push_back(Stmt::Let{
+            "t", TelosType::make_thread_handle(TelosType{TypeKind::I32}),
+            Expr::make_spawn("fn:priv_helper", {})});
+        pub_run.body.push_back(Stmt::Let{"r", TelosType{TypeKind::I32}, Expr::make_join("t")});
+        pub_run.body.push_back(Stmt::ExprStmt{Expr::make_call("extern:puts", {Expr::make_str_z("B")})});
+        pub_run.body.push_back(Stmt::Return{Expr::make_var("r")});
+        mod_b.functions.push_back(std::move(pub_run));
+    }
+
+    // Driver: imports mod_a & mod_b, defines export_c main
+    TelosModule driver;
+    driver.ir_version = 5;
+    driver.module_name = "driver";
+    driver.imports.push_back(ImportDecl{"mod_a", "", {}});
+    driver.imports.push_back(ImportDecl{"mod_b", "", {}});
+    {
+        FuncDecl main_fn;
+        main_fn.id = "fn:main";
+        main_fn.name = "main";
+        main_fn.export_c = true;
+        main_fn.visibility = Visibility::Public;
+        main_fn.visibility_explicit = true;
+        main_fn.ret_type = TelosType{TypeKind::I32};
+        main_fn.effects = EffectBits::Io | EffectBits::Ffi | EffectBits::Thread;
+        main_fn.body.push_back(Stmt::Let{
+            "s", TelosType{TypeKind::I32},
+            Expr::make_binary(
+                BinaryOp::Add,
+                Expr::make_call("mod_a::fn:pub_helper", {}),
+                Expr::make_call("mod_b::fn:run_b", {}))});
+        Stmt::If chk;
+        chk.cond = Expr::make_binary(BinaryOp::Eq, Expr::make_var("s"), Expr::make_i32(42));
+        chk.then_body.push_back(Stmt::Return{Expr::make_i32(0)});
+        chk.else_body.push_back(Stmt::Return{Expr::make_i32(1)});
+        main_fn.body.push_back(std::move(chk));
+        driver.functions.push_back(std::move(main_fn));
+    }
+
+    TelosVerifyOptions vopts;
+    vopts.strict_dead_code = false;
+    const auto ws = TelosVerifier::verify_workspace({mod_a, mod_b, driver}, vopts);
+    if (!ws.ok) {
+        for (const auto& d : ws.diagnostics) {
+            std::cerr << "v5 sym iso verify diag: " << d.code << " @ " << d.json_path << ": "
+                      << d.message << "\n";
+        }
+    }
+    CHECK(ws.ok && ws.verified.has_value());
+    if (ws.verified.has_value()) {
+        const auto hints = TelosLlvmBackend::build_workspace_proof_hints(*ws.verified);
+        std::vector<std::string> objs;
+        for (const auto& vm : ws.verified->ordered_modules()) {
+            const auto obj_path = tmp.dir / (vm.module().module_name + ".o");
+            const auto it = ws.verified->import_tables().find(vm.module().module_name);
+            const ImportedSymbolTable* imp =
+                (it == ws.verified->import_tables().end()) ? nullptr : &it->second;
+            const CodegenResult cr = TelosLlvmBackend::emit_module_object(
+                vm, imp, &hints, obj_path.string(), CodegenOptions{.opt_level = OptLevel::O2});
+            if (!cr.ok) {
+                std::cerr << "v5 sym iso emit(" << vm.module().module_name << ") error: "
+                          << cr.error << "\n";
+            }
+            CHECK(cr.ok);
+            objs.push_back(obj_path.string());
+        }
+        const auto exe = tmp.dir / "sym_iso_app";
+        CHECK(TelosLlvmBackend::link_objects_to_executable(objs, exe.string()).ok);
+        const ProcResult r = spawn_process({exe.string()}, false);
+        CHECK(r.spawned && r.exit_code == 0);
+        CHECK(r.stdout_data == "A\nB\n");
+    }
+
+    // Fail-closed test: two Public functions with distinct IDs sharing the same name "dup"
+    TelosModule dup_mod;
+    dup_mod.ir_version = 5;
+    dup_mod.module_name = "dup_mod";
+    {
+        FuncDecl f1;
+        f1.id = "fn:dup_one";
+        f1.name = "dup";
+        f1.visibility = Visibility::Public;
+        f1.visibility_explicit = true;
+        f1.ret_type = TelosType{TypeKind::I32};
+        f1.body.push_back(Stmt::Return{Expr::make_i32(1)});
+        dup_mod.functions.push_back(std::move(f1));
+
+        FuncDecl f2;
+        f2.id = "fn:dup_two";
+        f2.name = "dup";
+        f2.visibility = Visibility::Public;
+        f2.visibility_explicit = true;
+        f2.ret_type = TelosType{TypeKind::I32};
+        f2.body.push_back(Stmt::Return{Expr::make_i32(2)});
+        dup_mod.functions.push_back(std::move(f2));
+    }
+    const auto dup_ver = TelosVerifier::verify(dup_mod, vopts);
+    CHECK(dup_ver.ok && dup_ver.verified.has_value());
+    if (dup_ver.verified.has_value()) {
+        const CodegenResult col = TelosLlvmBackend::emit_module_ir(
+            *dup_ver.verified, nullptr, nullptr, CodegenOptions{.opt_level = OptLevel::O0});
+        CHECK(!col.ok);
+        CHECK(col.error.find("collision") != std::string::npos);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -6143,6 +7036,10 @@ int main() {
     test_v5_static_lib_and_unified_c11_cpp20_header();
     test_v5_workspace_orc_lljit_tests_and_entry();
     test_v5_transitive_3_module_struct_abi_layout();
+    test_v5_negative_cross_module_attr_propagation();
+    test_v5_workspace_c_header_edge_cases_and_hygiene();
+    test_v5_cross_module_atomic_and_raii_box_buf_balance();
+    test_v5_symbol_isolation_and_collision_fail_closed();
 
     std::cout << "test_telos_llvm: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

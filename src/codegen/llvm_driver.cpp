@@ -28,6 +28,7 @@
 #include <cerrno>
 #include <charconv>
 #include <cstdio>
+#include <fcntl.h>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -373,8 +374,17 @@ std::optional<std::string> validate_link_path(const std::string& path, std::stri
 }
 
 LinkResult run_linker_tool(const std::string& tool, const std::vector<std::string>& args) {
+    // Build argv vector strictly BEFORE fork() so child only calls async-signal-safe functions.
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 1);
+    for (const auto& a : args) {
+        argv.push_back(const_cast<char*>(a.c_str()));
+    }
+    argv.push_back(nullptr);
+    const char* tool_cstr = tool.c_str();
+
     int err_pipe[2] = {-1, -1};
-    if (pipe(err_pipe) != 0) {
+    if (pipe2(err_pipe, O_CLOEXEC) != 0) {
         return LinkResult{false, "Failed to create pipe for linker output capture"};
     }
 
@@ -389,26 +399,33 @@ LinkResult run_linker_tool(const std::string& tool, const std::vector<std::strin
         close(err_pipe[0]);
         while (dup2(err_pipe[1], STDOUT_FILENO) < 0 && errno == EINTR) {}
         while (dup2(err_pipe[1], STDERR_FILENO) < 0 && errno == EINTR) {}
-        close(err_pipe[1]);
-
-        std::vector<char*> argv;
-        argv.reserve(args.size() + 1);
-        for (const auto& a : args) {
-            argv.push_back(const_cast<char*>(a.c_str()));
+        if (err_pipe[1] != STDOUT_FILENO && err_pipe[1] != STDERR_FILENO) {
+            close(err_pipe[1]);
         }
-        argv.push_back(nullptr);
 
-        execvp(tool.c_str(), argv.data());
+        execvp(tool_cstr, argv.data());
         _exit(127);
     }
 
     close(err_pipe[1]);
+    constexpr size_t kMaxLinkerErrorBytes = 256u * 1024u;
     std::string err_buf;
+    bool truncated = false;
     char chunk[4096];
     for (;;) {
         const ssize_t n = read(err_pipe[0], chunk, sizeof(chunk));
         if (n > 0) {
-            err_buf.append(chunk, static_cast<size_t>(n));
+            const size_t n_sz = static_cast<size_t>(n);
+            if (err_buf.size() < kMaxLinkerErrorBytes) {
+                const size_t avail = kMaxLinkerErrorBytes - err_buf.size();
+                const size_t to_copy = std::min(n_sz, avail);
+                err_buf.append(chunk, to_copy);
+                if (to_copy < n_sz) {
+                    truncated = true;
+                }
+            } else {
+                truncated = true;
+            }
         } else if (n == 0) {
             break;
         } else if (errno == EINTR) {
@@ -418,6 +435,9 @@ LinkResult run_linker_tool(const std::string& tool, const std::vector<std::strin
         }
     }
     close(err_pipe[0]);
+    if (truncated) {
+        err_buf += "\n... [linker output truncated]";
+    }
 
     int status = 0;
     while (waitpid(pid, &status, 0) < 0) {
@@ -442,24 +462,114 @@ LinkResult run_linker_tool(const std::string& tool, const std::vector<std::strin
     return LinkResult{false, std::move(msg)};
 }
 
-std::unordered_map<std::string, ImportedModuleProofHints> build_workspace_proof_hints(
-    const VerifiedWorkspace& ws) {
-    std::unordered_map<std::string, ImportedModuleProofHints> hints;
-    hints.reserve(ws.ordered_modules().size());
-    for (const auto& vm : ws.ordered_modules()) {
-        ImportedModuleProofHints h;
-        const auto& rep = vm.report();
-        h.overflow_proved_fn_ids.reserve(rep.overflow_proved_fn_ids.size());
-        for (const auto& id : rep.overflow_proved_fn_ids) {
-            h.overflow_proved_fn_ids.insert(id);
-        }
-        h.loops_proved_fn_ids.reserve(rep.loops_proved_fn_ids.size());
-        for (const auto& id : rep.loops_proved_fn_ids) {
-            h.loops_proved_fn_ids.insert(id);
-        }
-        hints.emplace(vm.module().module_name, std::move(h));
+CodegenResult emit_ir_impl(
+    const VerifiedTelosModule& verified,
+    const ImportedSymbolTable* imports,
+    const std::unordered_map<std::string, ImportedModuleProofHints>* import_hints,
+    const CodegenOptions& opts,
+    bool multimodule_mode) {
+    TargetSetup ts = create_target_machine(opts);
+    if (!ts.ok) {
+        return CodegenResult{false, {}, std::move(ts.error)};
     }
-    return hints;
+
+    llvm::LLVMContext ctx;
+    ModuleLowerer lowerer(verified,
+                          ctx,
+                          ts.triple,
+                          ts.cpu,
+                          ts.tm->createDataLayout(),
+                          opts.emit_node_metadata,
+                          std::nullopt,
+                          {},
+                          imports,
+                          import_hints,
+                          multimodule_mode);
+    auto lowered = lowerer.run();
+    if (!lowered.ok) {
+        return CodegenResult{false, {}, std::move(lowered.error)};
+    }
+
+    std::string opt_err;
+    if (!run_optimization_pipeline(*lowered.module, *ts.tm, opts.opt_level, opt_err)) {
+        return CodegenResult{false, {}, std::move(opt_err)};
+    }
+
+    std::string ir_str;
+    llvm::raw_string_ostream ir_os(ir_str);
+    lowered.module->print(ir_os, nullptr);
+    ir_os.flush();
+    return CodegenResult{true, std::move(ir_str), {}};
+}
+
+CodegenResult emit_object_impl(
+    const VerifiedTelosModule& verified,
+    const ImportedSymbolTable* imports,
+    const std::unordered_map<std::string, ImportedModuleProofHints>* import_hints,
+    const std::string& obj_path,
+    const CodegenOptions& opts,
+    bool multimodule_mode) {
+    if (obj_path.empty()) {
+        return CodegenResult{false, {}, "Object output path must not be empty"};
+    }
+
+    TargetSetup ts = create_target_machine(opts);
+    if (!ts.ok) {
+        return CodegenResult{false, {}, std::move(ts.error)};
+    }
+
+    llvm::LLVMContext ctx;
+    ModuleLowerer lowerer(verified,
+                          ctx,
+                          ts.triple,
+                          ts.cpu,
+                          ts.tm->createDataLayout(),
+                          opts.emit_node_metadata,
+                          std::nullopt,
+                          {},
+                          imports,
+                          import_hints,
+                          multimodule_mode);
+    auto lowered = lowerer.run();
+    if (!lowered.ok) {
+        return CodegenResult{false, {}, std::move(lowered.error)};
+    }
+
+    std::string opt_err;
+    if (!run_optimization_pipeline(*lowered.module, *ts.tm, opts.opt_level, opt_err)) {
+        return CodegenResult{false, {}, std::move(opt_err)};
+    }
+
+    std::string ir_str;
+    llvm::raw_string_ostream ir_os(ir_str);
+    lowered.module->print(ir_os, nullptr);
+    ir_os.flush();
+
+    std::error_code ec;
+    llvm::raw_fd_ostream dest(obj_path, ec, llvm::sys::fs::OF_None);
+    if (ec) {
+        return CodegenResult{
+            false, {}, "Failed to open object file '" + obj_path + "': " + ec.message()};
+    }
+
+    llvm::legacy::PassManager emit_pm;
+    if (ts.tm->addPassesToEmitFile(emit_pm, dest, nullptr, llvm::CodeGenFileType::ObjectFile)) {
+        return CodegenResult{
+            false,
+            {},
+            "TargetMachine cannot emit an object file for target '" + ts.triple + "'"};
+    }
+
+    emit_pm.run(*lowered.module);
+    dest.flush();
+    if (dest.has_error()) {
+        const std::string err_msg = dest.error().message();
+        dest.clear_error();
+        return CodegenResult{
+            false, {}, "Failed writing object file '" + obj_path + "': " + err_msg};
+    }
+
+    return CodegenResult{true, std::move(ir_str), {}};
 }
 
 bool invoke_jit_entry_addr(llvm::orc::ExecutorAddr addr,
@@ -566,9 +676,105 @@ bool invoke_jit_thunk_addr(llvm::orc::ExecutorAddr addr,
 
 }  // namespace
 
+std::unordered_map<std::string, ImportedModuleProofHints>
+TelosLlvmBackend::build_workspace_proof_hints(const VerifiedWorkspace& ws) {
+    std::unordered_map<std::string, ImportedModuleProofHints> hints;
+    hints.reserve(ws.ordered_modules().size());
+
+    // Iterate in topological order (dependencies first) so transitive pure_terminating facts
+    // propagate soundly from callees to callers across module boundaries.
+    for (const auto& vm : ws.ordered_modules()) {
+        const TelosModule& mod = vm.module();
+        const auto imp_it = ws.import_tables().find(mod.module_name);
+        const ImportedSymbolTable* imports =
+            (imp_it == ws.import_tables().end()) ? nullptr : &imp_it->second;
+
+        ImportedModuleProofHints h;
+        const auto& rep = vm.report();
+        h.overflow_proved_fn_ids.reserve(rep.overflow_proved_fn_ids.size());
+        for (const auto& id : rep.overflow_proved_fn_ids) {
+            h.overflow_proved_fn_ids.insert(id);
+        }
+        h.loops_proved_fn_ids.reserve(rep.loops_proved_fn_ids.size());
+        for (const auto& id : rep.loops_proved_fn_ids) {
+            h.loops_proved_fn_ids.insert(id);
+        }
+
+        std::unordered_map<std::string, const StructDecl*> structs;
+        std::unordered_map<std::string, const EnumDecl*> enums;
+        structs.reserve(mod.structs.size() +
+                        (imports != nullptr ? imports->canonical_structs.size() * 2 : 0));
+        enums.reserve(mod.enums.size() +
+                      (imports != nullptr ? imports->canonical_enums.size() * 2 : 0));
+        for (const auto& sd : mod.structs) {
+            structs.emplace(sd.name, &sd);
+        }
+        for (const auto& ed : mod.enums) {
+            enums.emplace(ed.name, &ed);
+        }
+        if (imports != nullptr) {
+            for (const auto& [k, sd] : imports->canonical_structs) {
+                structs.emplace(k, &sd);
+            }
+            for (const auto& [k, ed] : imports->canonical_enums) {
+                enums.emplace(k, &ed);
+            }
+            for (const auto& [alias, view] : imports->modules_by_alias) {
+                for (const auto& sd : view.structs) {
+                    const std::string ckey = view.module_name + "::" + sd.name;
+                    const auto cit = imports->canonical_structs.find(ckey);
+                    structs.emplace(alias + "::" + sd.name,
+                                    (cit != imports->canonical_structs.end()) ? &cit->second : &sd);
+                }
+                for (const auto& ed : view.enums) {
+                    const std::string ckey = view.module_name + "::" + ed.name;
+                    const auto cit = imports->canonical_enums.find(ckey);
+                    enums.emplace(alias + "::" + ed.name,
+                                  (cit != imports->canonical_enums.end()) ? &cit->second : &ed);
+                }
+            }
+        }
+
+        const codegen_detail::CallGraphFacts facts =
+            codegen_detail::compute_module_call_graph_facts(
+                mod, structs, enums, h.loops_proved_fn_ids, imports, &hints);
+
+        for (const auto& fn : mod.functions) {
+            if (fn.effects != EffectBits::Pure) {
+                continue;
+            }
+            if (!h.loops_proved_fn_ids.contains(fn.id)) {
+                continue;
+            }
+            if (facts.cyclic_fn_ids.contains(fn.id) ||
+                facts.calls_extern_fn_ids.contains(fn.id) ||
+                facts.reaches_unproved_while_fn_ids.contains(fn.id) ||
+                facts.touches_mutex_fn_ids.contains(fn.id)) {
+                continue;
+            }
+            bool has_interior_mut =
+                codegen_detail::type_contains_interior_mutability(fn.ret_type, structs, enums);
+            for (const auto& p : fn.params) {
+                if (has_interior_mut) {
+                    break;
+                }
+                if (codegen_detail::type_contains_interior_mutability(p.type, structs, enums)) {
+                    has_interior_mut = true;
+                }
+            }
+            if (!has_interior_mut) {
+                h.pure_terminating_fn_ids.insert(fn.id);
+            }
+        }
+
+        hints.emplace(mod.module_name, std::move(h));
+    }
+    return hints;
+}
+
 CodegenResult TelosLlvmBackend::emit_ir(const VerifiedTelosModule& verified,
                                         const CodegenOptions& opts) {
-    return emit_module_ir(verified, nullptr, nullptr, opts);
+    return emit_ir_impl(verified, nullptr, nullptr, opts, /*multimodule_mode=*/false);
 }
 
 CodegenResult TelosLlvmBackend::emit_module_ir(
@@ -576,43 +782,13 @@ CodegenResult TelosLlvmBackend::emit_module_ir(
     const ImportedSymbolTable* imports,
     const std::unordered_map<std::string, ImportedModuleProofHints>* import_hints,
     const CodegenOptions& opts) {
-    TargetSetup ts = create_target_machine(opts);
-    if (!ts.ok) {
-        return CodegenResult{false, {}, std::move(ts.error)};
-    }
-
-    llvm::LLVMContext ctx;
-    ModuleLowerer lowerer(verified,
-                          ctx,
-                          ts.triple,
-                          ts.cpu,
-                          ts.tm->createDataLayout(),
-                          opts.emit_node_metadata,
-                          std::nullopt,
-                          {},
-                          imports,
-                          import_hints);
-    auto lowered = lowerer.run();
-    if (!lowered.ok) {
-        return CodegenResult{false, {}, std::move(lowered.error)};
-    }
-
-    std::string opt_err;
-    if (!run_optimization_pipeline(*lowered.module, *ts.tm, opts.opt_level, opt_err)) {
-        return CodegenResult{false, {}, std::move(opt_err)};
-    }
-
-    std::string ir_str;
-    llvm::raw_string_ostream ir_os(ir_str);
-    lowered.module->print(ir_os, nullptr);
-    ir_os.flush();
-    return CodegenResult{true, std::move(ir_str), {}};
+    return emit_ir_impl(verified, imports, import_hints, opts, /*multimodule_mode=*/true);
 }
 
 CodegenResult TelosLlvmBackend::emit_object(const VerifiedTelosModule& verified,
                                             const std::string& obj_path,
                                             const CodegenOptions& opts) {
-    return emit_module_object(verified, nullptr, nullptr, obj_path, opts);
+    return emit_object_impl(verified, nullptr, nullptr, obj_path, opts, /*multimodule_mode=*/false);
 }
 
 CodegenResult TelosLlvmBackend::emit_module_object(
@@ -621,66 +797,8 @@ CodegenResult TelosLlvmBackend::emit_module_object(
     const std::unordered_map<std::string, ImportedModuleProofHints>* import_hints,
     const std::string& obj_path,
     const CodegenOptions& opts) {
-    if (obj_path.empty()) {
-        return CodegenResult{false, {}, "Object output path must not be empty"};
-    }
-
-    TargetSetup ts = create_target_machine(opts);
-    if (!ts.ok) {
-        return CodegenResult{false, {}, std::move(ts.error)};
-    }
-
-    llvm::LLVMContext ctx;
-    ModuleLowerer lowerer(verified,
-                          ctx,
-                          ts.triple,
-                          ts.cpu,
-                          ts.tm->createDataLayout(),
-                          opts.emit_node_metadata,
-                          std::nullopt,
-                          {},
-                          imports,
-                          import_hints);
-    auto lowered = lowerer.run();
-    if (!lowered.ok) {
-        return CodegenResult{false, {}, std::move(lowered.error)};
-    }
-
-    std::string opt_err;
-    if (!run_optimization_pipeline(*lowered.module, *ts.tm, opts.opt_level, opt_err)) {
-        return CodegenResult{false, {}, std::move(opt_err)};
-    }
-
-    std::string ir_str;
-    llvm::raw_string_ostream ir_os(ir_str);
-    lowered.module->print(ir_os, nullptr);
-    ir_os.flush();
-
-    std::error_code ec;
-    llvm::raw_fd_ostream dest(obj_path, ec, llvm::sys::fs::OF_None);
-    if (ec) {
-        return CodegenResult{
-            false, {}, "Failed to open object file '" + obj_path + "': " + ec.message()};
-    }
-
-    llvm::legacy::PassManager emit_pm;
-    if (ts.tm->addPassesToEmitFile(emit_pm, dest, nullptr, llvm::CodeGenFileType::ObjectFile)) {
-        return CodegenResult{
-            false,
-            {},
-            "TargetMachine cannot emit an object file for target '" + ts.triple + "'"};
-    }
-
-    emit_pm.run(*lowered.module);
-    dest.flush();
-    if (dest.has_error()) {
-        const std::string err_msg = dest.error().message();
-        dest.clear_error();
-        return CodegenResult{
-            false, {}, "Failed writing object file '" + obj_path + "': " + err_msg};
-    }
-
-    return CodegenResult{true, std::move(ir_str), {}};
+    return emit_object_impl(verified, imports, import_hints, obj_path, opts,
+                            /*multimodule_mode=*/true);
 }
 
 LinkResult TelosLlvmBackend::link_executable(const std::string& obj_path,
@@ -731,7 +849,13 @@ LinkResult TelosLlvmBackend::link_objects_to_static_lib(const std::vector<std::s
     // Remove stale archive if present so removed objects never linger inside lib_path
     std::error_code rm_ec;
     std::filesystem::remove(lib_path, rm_ec);
-    if (rm_ec && std::filesystem::exists(lib_path)) {
+    std::error_code exists_ec;
+    const bool still_exists = std::filesystem::exists(lib_path, exists_ec);
+    if (exists_ec) {
+        return LinkResult{
+            false, "Failed checking static library path '" + lib_path + "': " + exists_ec.message()};
+    }
+    if (rm_ec && still_exists) {
         return LinkResult{
             false, "Failed to remove stale static library '" + lib_path + "': " + rm_ec.message()};
     }
@@ -980,7 +1104,8 @@ JitRunResult TelosLlvmBackend::run_workspace_jit(const VerifiedWorkspace& ws,
                                   force_ext,
                                   {},
                                   imports,
-                                  &all_hints);
+                                  &all_hints,
+                                  /*multimodule_mode=*/true);
             lowered = lowerer.run();
         }
         if (!lowered.ok) {
@@ -1397,7 +1522,8 @@ TestSuiteRunResult TelosLlvmBackend::run_workspace_tests_jit(const VerifiedWorks
                                   std::nullopt,
                                   std::span<const ThunkSpec>(per_mod_thunks[m_idx]),
                                   imports,
-                                  &all_hints);
+                                  &all_hints,
+                                  /*multimodule_mode=*/true);
             lowered = lowerer.run();
         }
         if (!lowered.ok) {

@@ -648,7 +648,7 @@ private:
 
 std::string sanitize_c_ident_part(std::string_view s, bool uppercase) {
     std::string out;
-    out.reserve(s.size());
+    out.reserve(s.size() + 2);
     for (unsigned char c : s) {
         if (std::isalnum(c)) {
             out.push_back(uppercase ? static_cast<char>(std::toupper(c)) : static_cast<char>(c));
@@ -657,27 +657,44 @@ std::string sanitize_c_ident_part(std::string_view s, bool uppercase) {
         }
     }
     if (out.empty()) {
-        out = uppercase ? "WORKSPACE" : "mod";
+        return uppercase ? "WORKSPACE" : "mod";
+    }
+    if (std::isdigit(static_cast<unsigned char>(out.front()))) {
+        out.insert(0, uppercase ? "M_" : "m_");
     }
     return out;
 }
 
 std::string make_workspace_include_guard(const VerifiedWorkspace& ws) {
-    std::string guard = "TELOS_WS_";
+    std::string raw = "TELOS_WS_";
     const auto& mods = ws.ordered_modules();
     if (mods.empty()) {
-        guard += "WORKSPACE";
+        raw += "WORKSPACE";
     } else {
         for (size_t i = 0; i < mods.size(); ++i) {
             if (i > 0) {
-                guard.push_back('_');
+                raw.push_back('_');
             }
-            guard += sanitize_c_ident_part(mods[i].module().module_name, /*uppercase=*/true);
-            if (guard.size() > 72) {
-                guard.resize(72);
-                break;
-            }
+            raw += sanitize_c_ident_part(mods[i].module().module_name, /*uppercase=*/true);
         }
+    }
+    // Collapse consecutive underscores to avoid reserved `__` identifiers in C/C++.
+    std::string guard;
+    guard.reserve(std::min<size_t>(raw.size(), 72) + 2);
+    for (char c : raw) {
+        if (c == '_' && !guard.empty() && guard.back() == '_') {
+            continue;
+        }
+        guard.push_back(c);
+        if (guard.size() >= 72) {
+            break;
+        }
+    }
+    while (!guard.empty() && guard.back() == '_') {
+        guard.pop_back();
+    }
+    if (guard.empty()) {
+        guard = "TELOS_WS";
     }
     guard += "_H";
     return guard;
@@ -962,15 +979,49 @@ std::string emit_c_header_for_workspace(const VerifiedWorkspace& ws) {
         }
         merged.enums.push_back(std::move(ed));
     }
+    auto same_c_fn_sig = [](const FuncDecl& a, const FuncDecl& b) -> bool {
+        if (a.ret_type != b.ret_type || a.params.size() != b.params.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < a.params.size(); ++i) {
+            if (a.params[i].type != b.params[i].type) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    std::unordered_map<std::string, size_t> seen_export_c_idx;
+    std::vector<std::string> conflicting_exports;
     for (auto& fn : exported_fns) {
         fn.ret_type = rewrite_canonical_to_c_names(fn.ret_type, canon_to_c_name);
         for (auto& p : fn.params) {
             p.type = rewrite_canonical_to_c_names(p.type, canon_to_c_name);
         }
+        if (const auto it = seen_export_c_idx.find(fn.name); it != seen_export_c_idx.end()) {
+            if (!same_c_fn_sig(merged.functions[it->second], fn)) {
+                conflicting_exports.push_back(fn.name);
+            }
+            continue;
+        }
+        seen_export_c_idx.emplace(fn.name, merged.functions.size());
         merged.functions.push_back(std::move(fn));
     }
 
-    CHeaderEmitter emitter(merged, make_workspace_include_guard(ws));
+    const std::string guard = make_workspace_include_guard(ws);
+    if (!conflicting_exports.empty()) {
+        std::ostringstream err_hdr;
+        err_hdr << "#ifndef " << guard << "\n"
+                << "#define " << guard << "\n";
+        for (const auto& cname : conflicting_exports) {
+            err_hdr << "#error \"Conflicting export_c declaration for '" << cname
+                    << "' across workspace modules\"\n";
+        }
+        err_hdr << "#endif /* " << guard << " */\n";
+        return err_hdr.str();
+    }
+
+    CHeaderEmitter emitter(merged, guard);
     return emitter.emit();
 }
 

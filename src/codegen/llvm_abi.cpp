@@ -204,8 +204,9 @@ bool type_contains_interior_mutability_impl(
                 return false;
             }
             auto it = structs.find(t.name);
-            bool res = false;
+            bool res = true;  // fail closed on unknown struct
             if (it != structs.end()) {
+                res = false;
                 for (const auto& f : it->second->fields) {
                     if (type_contains_interior_mutability_impl(f.type, structs, enums, visited)) {
                         res = true;
@@ -221,8 +222,9 @@ bool type_contains_interior_mutability_impl(
                 return false;
             }
             auto it = enums.find(t.name);
-            bool res = false;
+            bool res = true;  // fail closed on unknown enum
             if (it != enums.end()) {
+                res = false;
                 for (const auto& v : it->second->variants) {
                     if (v.payload.has_value() &&
                         type_contains_interior_mutability_impl(
