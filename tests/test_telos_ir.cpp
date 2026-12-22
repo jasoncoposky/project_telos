@@ -2810,6 +2810,54 @@ void test_v3_tri_format_bijection_and_type_depth_limit() {
     }
 }
 
+void test_typecheck_deep_struct_chain_and_cycle() {
+    using namespace telos;
+
+    constexpr size_t kChainLen = 200;
+    TelosModule mod;
+    mod.ir_version = 3;
+    mod.module_name = "deep_struct_chain";
+
+    for (size_t i = 0; i < kChainLen; ++i) {
+        StructDecl s;
+        s.name = "S" + std::to_string(i);
+        if (i + 1 < kChainLen) {
+            s.fields.push_back(
+                FieldDecl{"next", TelosType::make_struct("S" + std::to_string(i + 1))});
+        } else {
+            s.fields.push_back(FieldDecl{"val", TelosType{TypeKind::I32}});
+        }
+        mod.structs.push_back(std::move(s));
+    }
+
+    FuncDecl fn;
+    fn.id = "fn:main";
+    fn.name = "main";
+    fn.export_c = true;
+    fn.ret_type = TelosType{TypeKind::I32};
+    fn.body.push_back(Stmt::Return{Expr::make_i32(0)});
+    mod.functions.push_back(std::move(fn));
+
+    // Acyclic 200-struct chain S0 -> S1 -> ... -> S199 must pass cleanly without stack overflow
+    const auto res_ok = TelosTypeChecker{}.check(mod);
+    CHECK(res_ok.ok);
+    CHECK(res_ok.diagnostics.empty());
+
+    // Closing the cycle S199 -> S0 must be caught as RecursiveType
+    mod.structs.back().fields.push_back(FieldDecl{"back", TelosType::make_struct("S0")});
+    const auto res_cycle = TelosTypeChecker{}.check(mod);
+    CHECK(!res_cycle.ok);
+    bool saw_recursive_type = false;
+    for (const auto& d : res_cycle.diagnostics) {
+        if (d.code == "RecursiveType") {
+            saw_recursive_type = true;
+            CHECK(d.json_path == "$.structs[199]");
+            CHECK(d.actual == "S199 -> S0");
+        }
+    }
+    CHECK(saw_recursive_type);
+}
+
 }  // namespace
 
 int main() {
@@ -2838,6 +2886,7 @@ int main() {
     test_v2_patch_tests_json_roundtrip();
     test_typecheck_while_and_tests();
     test_v3_tri_format_bijection_and_type_depth_limit();
+    test_typecheck_deep_struct_chain_and_cycle();
 
     std::cout << "test_telos_ir: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

@@ -127,7 +127,7 @@ OrderedJson build_tools_list() {
     tools.push_back(OrderedJson{
         {"name", "telos_get_schema"},
         {"description",
-         "Return the canonical Telos IR v1 JSON Schema or lossless S-expression grammar specification."},
+         "Return the canonical Telos IR v1/v2/v3 JSON Schema (telos.ir.v1) or lossless S-expression grammar specification."},
         {"inputSchema",
          {
              {"type", "object"},
@@ -381,7 +381,7 @@ OrderedJson build_resources_list() {
     OrderedJson resources = OrderedJson::array({
         OrderedJson{
             {"uri", "telos://schema"},
-            {"name", "Telos IR v1 JSON Schema"},
+            {"name", "Telos IR v1/v2/v3 JSON Schema (telos.ir.v1)"},
             {"description", "Draft-2020-12 JSON Schema for canonical TelosModule (telos.ir.v1)"},
             {"mimeType", "application/schema+json"},
         },

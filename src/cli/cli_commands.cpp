@@ -37,6 +37,7 @@ void print_usage(std::ostream& os) {
        << "               [--no-strict-taint] [--no-strict-typestate]\n"
        << "               [--no-strict-dead-branches] [--no-strict-dead-code]\n"
        << "  telos patch --base <file> --patch <file> [--to json|sexpr] [--out <file>]\n"
+       << "              [--no-strict-taint] [--no-strict-typestate]\n"
        << "              [--no-strict-dead-branches] [--no-strict-dead-code]\n"
        << "  telos run --input <file|bundle.l3b> [--fn main] [--key-file <path> | --allow-unkeyed]\n"
        << "            [--key-id <id>] [-O0|-O2|-O3] [--cpu <name>]\n"
@@ -447,6 +448,10 @@ int cmd_patch(int argc, char** argv) {
                 return 1;
             }
             out_path = argv[++i];
+        } else if (arg == "--no-strict-taint") {
+            verify_opts.strict_taint = false;
+        } else if (arg == "--no-strict-typestate") {
+            verify_opts.strict_typestate = false;
         } else if (arg == "--no-strict-dead-branches") {
             verify_opts.strict_dead_branches = false;
         } else if (arg == "--no-strict-dead-code") {

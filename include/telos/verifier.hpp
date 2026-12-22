@@ -26,6 +26,8 @@ struct TelosVerifyOptions {
     bool require_path_complete_tests = false;
     bool strict_taint = true;
     bool strict_typestate = true;
+    // NOTE: TelosVerifier::verify (in zero-LLVM telos_verify) does not enforce this flag directly;
+    // enforcement runs at the CLI/MCP/LLVM layer via TelosLlvmBackend::audit_mutations_jit.
     bool require_zero_spec_ambiguity = false;
 };
 
@@ -43,6 +45,7 @@ struct TelosVerificationReport {
     size_t tests_audited = 0;
     size_t feasible_paths = 0;
     size_t covered_paths = 0;
+    bool paths_truncated = false;
     size_t taint_violations = 0;
     size_t typestate_violations = 0;
     size_t slice_bounds_proved = 0;

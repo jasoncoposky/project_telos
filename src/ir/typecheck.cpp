@@ -532,12 +532,18 @@ private:
             }
         }
 
-        // 3-color DFS cycle detection over value-containment edges (0=White, 1=Gray, 2=Black)
+        // Iterative 3-color DFS cycle detection over value-containment edges
+        // (0 = unvisited, 1 = on-stack, 2 = done)
         std::unordered_map<std::string, uint8_t> color;
         std::unordered_set<std::string> reported_cycle;
 
-        auto dfs = [&](auto&& self, const std::string& type_name) -> void {
-            color[type_name] = 1;  // Gray
+        struct DfsFrame {
+            std::string type_name;
+            std::vector<std::string> deps;
+            size_t next_dep = 0;
+        };
+
+        auto collect_deps_for = [&](const std::string& type_name) -> std::vector<std::string> {
             std::vector<std::string> deps;
             if (auto sit = structs_.find(type_name); sit != structs_.end()) {
                 for (const auto& f : sit->second->fields) {
@@ -550,36 +556,52 @@ private:
                     }
                 }
             }
-            for (const auto& dep : deps) {
+            return deps;
+        };
+
+        auto run_dfs = [&](const std::string& root) {
+            std::vector<DfsFrame> stack;
+            color[root] = 1;  // On-stack
+            stack.push_back(DfsFrame{root, collect_deps_for(root), 0});
+
+            while (!stack.empty()) {
+                DfsFrame& frame = stack.back();
+                if (frame.next_dep >= frame.deps.size()) {
+                    color[frame.type_name] = 2;  // Done
+                    stack.pop_back();
+                    continue;
+                }
+                const std::string dep = frame.deps[frame.next_dep++];
                 const uint8_t c = color[dep];
                 if (c == 1) {
-                    if (reported_cycle.insert(type_name).second) {
-                        const std::string tpath =
-                            all_type_paths.contains(type_name) ? all_type_paths.at(type_name) : "$";
+                    if (reported_cycle.insert(frame.type_name).second) {
+                        const std::string tpath = all_type_paths.contains(frame.type_name)
+                                                      ? all_type_paths.at(frame.type_name)
+                                                      : "$";
                         diags_.push_back(make_diag(
                             ErrorCode::DomainValidationFailed,
                             "RecursiveType",
                             tpath,
-                            "Recursive value type cycle detected involving '" + type_name +
+                            "Recursive value type cycle detected involving '" + frame.type_name +
                                 "' and '" + dep + "'",
                             "acyclic value type definition",
-                            type_name + " -> " + dep));
+                            frame.type_name + " -> " + dep));
                     }
                 } else if (c == 0) {
-                    self(self, dep);
+                    color[dep] = 1;  // On-stack
+                    stack.push_back(DfsFrame{dep, collect_deps_for(dep), 0});
                 }
             }
-            color[type_name] = 2;  // Black
         };
 
         for (const auto& s : mod_.structs) {
             if (!s.name.empty() && structs_.contains(s.name) && color[s.name] == 0) {
-                dfs(dfs, s.name);
+                run_dfs(s.name);
             }
         }
         for (const auto& e : mod_.enums) {
             if (!e.name.empty() && enums_.contains(e.name) && color[e.name] == 0) {
-                dfs(dfs, e.name);
+                run_dfs(e.name);
             }
         }
     }

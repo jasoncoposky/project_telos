@@ -910,6 +910,7 @@ TelosVerifyOutcome TelosVerifier::verify(const TelosModule& mod, TelosVerifyOpti
         outcome.report.tests_audited = test_audit.tests_audited;
         outcome.report.feasible_paths = test_audit.coverage.total_feasible_paths;
         outcome.report.covered_paths = test_audit.coverage.covered_paths;
+        outcome.report.paths_truncated = test_audit.coverage.truncated;
 
         bool test_saw_cex = false;
         bool test_saw_unknown = false;

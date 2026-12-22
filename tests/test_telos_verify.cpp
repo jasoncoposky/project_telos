@@ -1444,6 +1444,94 @@ void test_graph_lower_while_and_ifds_uninit_across_loop() {
     }
 }
 
+// ============================================================================
+// Test 8: TelosVerificationReport::paths_truncated Propagation
+// ============================================================================
+
+void test_paths_truncated_reporting() {
+    using namespace telos;
+
+    // 8a. Small function (2 feasible paths <= kMaxSynthPathsPerFn = 64) -> paths_truncated == false
+    {
+        FuncDecl fn;
+        fn.id = "fn:small_branch";
+        fn.name = "small_branch";
+        fn.export_c = true;
+        fn.params = {ParamDecl{"flag", TelosType{TypeKind::Bool}}};
+        fn.ret_type = TelosType{TypeKind::I32};
+
+        Stmt::If br;
+        br.cond = Expr::make_var("flag");
+        br.then_body.push_back(Stmt::Return{Expr::make_i32(1)});
+        br.else_body.push_back(Stmt::Return{Expr::make_i32(2)});
+        fn.body.push_back(std::move(br));
+
+        TelosModule mod = make_single_fn_module(std::move(fn));
+        mod.ir_version = 2;
+        mod.tests.push_back(TestDecl{
+            "test:small_true",
+            "fn:small_branch",
+            {Expr::make_bool(true)},
+            Expr::make_i32(1),
+            false,
+        });
+
+        const TelosVerifyOutcome res = TelosVerifier::verify(mod);
+        CHECK(res.ok);
+        CHECK(res.verified.has_value());
+        CHECK(res.report.feasible_paths == 2);
+        CHECK(!res.report.paths_truncated);
+        if (res.verified.has_value()) {
+            CHECK(!res.verified->report().paths_truncated);
+        }
+    }
+
+    // 8b. 7 independent boolean branches (2^7 = 128 > kMaxSynthPathsPerFn = 64) -> paths_truncated == true
+    {
+        FuncDecl fn;
+        fn.id = "fn:seven_branches";
+        fn.name = "seven_branches";
+        fn.export_c = true;
+        fn.ret_type = TelosType{TypeKind::I32};
+
+        std::vector<Expr> test_args;
+        fn.body.push_back(Stmt::Let{"acc", TelosType{TypeKind::I32}, Expr::make_i32(0)});
+        for (int k = 0; k < 7; ++k) {
+            const std::string pname = "b" + std::to_string(k);
+            fn.params.push_back(ParamDecl{pname, TelosType{TypeKind::Bool}});
+            test_args.push_back(Expr::make_bool(false));
+
+            Stmt::If br;
+            br.cond = Expr::make_var(pname);
+            br.then_body.push_back(Stmt::Assign{
+                "acc",
+                Expr::make_binary(BinaryOp::Add, Expr::make_var("acc"), Expr::make_i32(1 << k)),
+            });
+            fn.body.push_back(std::move(br));
+        }
+        fn.body.push_back(Stmt::Return{Expr::make_var("acc")});
+
+        TelosModule mod = make_single_fn_module(std::move(fn));
+        mod.ir_version = 2;
+        mod.tests.push_back(TestDecl{
+            "test:all_false",
+            "fn:seven_branches",
+            std::move(test_args),
+            Expr::make_i32(0),
+            false,
+        });
+
+        const TelosVerifyOutcome res = TelosVerifier::verify(mod);
+        CHECK(res.ok);
+        CHECK(res.verified.has_value());
+        CHECK(res.report.feasible_paths == 64);
+        CHECK(res.report.paths_truncated);
+        if (res.verified.has_value()) {
+            CHECK(res.verified->report().paths_truncated);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1454,6 +1542,7 @@ int main() {
     test_speculative_patch_rollback_and_blast_radius();
     test_dendron_synth_profile_sealed_bundle();
     test_graph_lower_while_and_ifds_uninit_across_loop();
+    test_paths_truncated_reporting();
 
     std::cout << "test_telos_verify: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;
