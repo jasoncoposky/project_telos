@@ -11,7 +11,7 @@
 
 namespace telos {
 
-enum class OptLevel : uint8_t { O0, O2 };
+enum class OptLevel : uint8_t { O0, O2, O3 };
 
 struct CodegenOptions {
     std::string target_triple = {};   // empty -> host default target triple
