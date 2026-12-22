@@ -243,11 +243,14 @@ struct SymbolInfo {
     TelosType ret_type{};
     uint32_t effects = EffectBits::Pure;
     bool is_extern = false;
+    Visibility visibility = Visibility::Public;
+    bool is_imported = false;
 };
 
 class TypeCheckerImpl {
 public:
-    explicit TypeCheckerImpl(const TelosModule& mod) : mod_(mod) {}
+    TypeCheckerImpl(const TelosModule& mod, const ImportedSymbolTable* imports)
+        : mod_(mod), imports_(imports) {}
 
     TypeCheckResult run() {
         validate_module_and_build_symbols();
@@ -437,32 +440,34 @@ private:
             case TypeKind::F64:
             case TypeKind::StrZ:
                 return true;
-            case TypeKind::Struct:
+            case TypeKind::Struct: {
                 if (t.name.empty() || !structs_.contains(t.name)) {
+                    emit_unknown_type_diag(t.name, path, "struct", struct_name_vocab_);
+                    return false;
+                }
+                if (imported_private_structs_.contains(t.name)) {
                     diags_.push_back(make_diag(
-                        ErrorCode::UnknownOp,
-                        "UnknownType",
-                        path,
-                        "Reference to undeclared struct type '" + t.name + "'",
-                        "declared struct name",
-                        t.name,
-                        dendron::synth::rank_candidates(t.name, struct_name_vocab_, 5)));
+                        ErrorCode::DomainValidationFailed, "VisibilityViolation", path,
+                        "Cannot reference private imported struct '" + t.name + "'",
+                        "public struct", t.name));
                     return false;
                 }
                 return true;
-            case TypeKind::Enum:
+            }
+            case TypeKind::Enum: {
                 if (t.name.empty() || !enums_.contains(t.name)) {
+                    emit_unknown_type_diag(t.name, path, "enum", enum_name_vocab_);
+                    return false;
+                }
+                if (imported_private_enums_.contains(t.name)) {
                     diags_.push_back(make_diag(
-                        ErrorCode::UnknownOp,
-                        "UnknownType",
-                        path,
-                        "Reference to undeclared enum type '" + t.name + "'",
-                        "declared enum name",
-                        t.name,
-                        dendron::synth::rank_candidates(t.name, enum_name_vocab_, 5)));
+                        ErrorCode::DomainValidationFailed, "VisibilityViolation", path,
+                        "Cannot reference private imported enum '" + t.name + "'",
+                        "public enum", t.name));
                     return false;
                 }
                 return true;
+            }
             case TypeKind::Handle:
                 if (t.name.empty() || !is_valid_identifier(t.name)) {
                     diags_.push_back(make_diag(
@@ -672,8 +677,135 @@ private:
         }
     }
 
+    void emit_unknown_type_diag(const std::string& name,
+                                const std::string& path,
+                                const char* kind_label,
+                                std::span<const std::string_view> vocab) {
+        if (name.find("::") != std::string::npos) {
+            if (!split_qualified_name(name).has_value()) {
+                diags_.push_back(make_diag(
+                    ErrorCode::DomainValidationFailed, "InvalidQualifiedName", path,
+                    "Malformed qualified " + std::string(kind_label) + " name '" + name + "'",
+                    "<alias>::<TypeName>", name));
+            } else {
+                diags_.push_back(make_diag(
+                    ErrorCode::UnknownOp, "UnknownImportedSymbol", path,
+                    "Reference to unknown imported " + std::string(kind_label) + " '" + name + "'",
+                    "imported public " + std::string(kind_label) + " name",
+                    name, dendron::synth::rank_candidates(name, vocab, 5)));
+            }
+        } else {
+            diags_.push_back(make_diag(
+                ErrorCode::UnknownOp, "UnknownType", path,
+                "Reference to undeclared " + std::string(kind_label) + " type '" + name + "'",
+                "declared " + std::string(kind_label) + " name",
+                name, dendron::synth::rank_candidates(name, vocab, 5)));
+        }
+    }
+
+    void check_public_signature_visibility(const TelosType& t,
+                                           const std::string& path,
+                                           const std::string& owner_desc,
+                                           uint32_t depth = 0) {
+        if (mod_.ir_version < 5 || depth > kMaxTypeDepth) {
+            return;
+        }
+        if (t.kind == TypeKind::Struct && t.name.find("::") == std::string::npos) {
+            if (const auto it = local_struct_vis_.find(t.name);
+                it != local_struct_vis_.end() && it->second == Visibility::Private) {
+                diags_.push_back(make_diag(
+                    ErrorCode::DomainValidationFailed, "VisibilityViolation", path,
+                    "Public " + owner_desc + " cannot expose private struct '" + t.name + "'",
+                    "public struct type", t.name));
+            }
+        } else if (t.kind == TypeKind::Enum && t.name.find("::") == std::string::npos) {
+            if (const auto it = local_enum_vis_.find(t.name);
+                it != local_enum_vis_.end() && it->second == Visibility::Private) {
+                diags_.push_back(make_diag(
+                    ErrorCode::DomainValidationFailed, "VisibilityViolation", path,
+                    "Public " + owner_desc + " cannot expose private enum '" + t.name + "'",
+                    "public enum type", t.name));
+            }
+        }
+        if (t.elem) {
+            check_public_signature_visibility(*t.elem, path, owner_desc, depth + 1);
+        }
+        if (t.err_type) {
+            check_public_signature_visibility(*t.err_type, path, owner_desc, depth + 1);
+        }
+    }
+
+    void validate_imports_and_load_imported_types() {
+        std::unordered_map<std::string, size_t> seen_aliases;
+        for (size_t i = 0; i < mod_.imports.size(); ++i) {
+            const auto& imp = mod_.imports[i];
+            const std::string ipath = "$.imports[" + std::to_string(i) + "]";
+            if (imp.module_name.empty()) {
+                diags_.push_back(make_diag(
+                    ErrorCode::MissingRequiredAttr, "UnknownImportModule", ipath + ".module_name",
+                    "Import module_name must not be empty", "module name", ""));
+                continue;
+            }
+            if (imp.module_name == mod_.module_name) {
+                const std::string cyc = mod_.module_name + " -> " + mod_.module_name;
+                diags_.push_back(make_diag(
+                    ErrorCode::DomainValidationFailed, "CircularModuleImport", ipath + ".module_name",
+                    "Module '" + mod_.module_name + "' cannot import itself: " + cyc,
+                    "acyclic module import", cyc));
+                continue;
+            }
+            const std::string alias(imp.effective_alias());
+            if (!is_valid_identifier(alias)) {
+                diags_.push_back(make_diag(
+                    ErrorCode::DomainValidationFailed, "InvalidIdentifier",
+                    ipath + (imp.alias.empty() ? ".module_name" : ".alias"),
+                    "Import alias '" + alias + "' is not a valid identifier",
+                    "[A-Za-z_][A-Za-z0-9_]*", alias));
+                continue;
+            }
+            if (seen_aliases.contains(alias)) {
+                diags_.push_back(make_diag(
+                    ErrorCode::DuplicateDefinition, "DuplicateImportAlias", ipath + ".alias",
+                    "Duplicate import alias '" + alias + "'", "unique import alias", alias));
+                continue;
+            }
+            seen_aliases.emplace(alias, i);
+            if (imports_ != nullptr && !imports_->has_alias(alias)) {
+                diags_.push_back(make_diag(
+                    ErrorCode::UnknownOp, "UnknownImportModule", ipath + ".module_name",
+                    "Imported module '" + imp.module_name + "' (alias '" + alias +
+                        "') not found in ImportedSymbolTable",
+                    "resolved imported module", imp.module_name));
+            }
+        }
+
+        if (imports_ == nullptr) {
+            return;
+        }
+
+        for (const auto& [alias, view] : imports_->modules_by_alias) {
+            for (const auto& s : view.structs) {
+                const std::string qname = alias + "::" + s.name;
+                structs_.emplace(qname, &s);
+                struct_name_order_.push_back(qname);
+                if (s.visibility != Visibility::Public) {
+                    imported_private_structs_.insert(qname);
+                }
+            }
+            for (const auto& e : view.enums) {
+                const std::string qname = alias + "::" + e.name;
+                enums_.emplace(qname, &e);
+                enum_name_order_.push_back(qname);
+                if (e.visibility != Visibility::Public) {
+                    imported_private_enums_.insert(qname);
+                }
+            }
+        }
+    }
+
     void validate_type_decls() {
         std::unordered_map<std::string, std::string> all_type_paths;
+        validate_imports_and_load_imported_types();
 
         for (size_t i = 0; i < mod_.structs.size(); ++i) {
             const auto& s = mod_.structs[i];
@@ -698,6 +830,7 @@ private:
                 } else {
                     all_type_paths.emplace(s.name, path);
                     structs_.emplace(s.name, &s);
+                    local_struct_vis_.emplace(s.name, s.visibility);
                     struct_name_order_.push_back(s.name);
                 }
             }
@@ -726,6 +859,7 @@ private:
                 } else {
                     all_type_paths.emplace(e.name, path);
                     enums_.emplace(e.name, &e);
+                    local_enum_vis_.emplace(e.name, e.visibility);
                     enum_name_order_.push_back(e.name);
                 }
             }
@@ -769,6 +903,10 @@ private:
                     }
                 }
                 (void)validate_type(f.type, fpath + ".type", /*allow_void=*/false, /*forbid_borrow=*/true);
+                if (s.visibility == Visibility::Public) {
+                    check_public_signature_visibility(
+                        f.type, fpath + ".type", "struct '" + s.name + "'");
+                }
             }
         }
 
@@ -807,6 +945,10 @@ private:
                 if (v.payload.has_value()) {
                     (void)validate_type(
                         *v.payload, vpath + ".payload", /*allow_void=*/false, /*forbid_borrow=*/true);
+                    if (e.visibility == Visibility::Public) {
+                        check_public_signature_visibility(
+                            *v.payload, vpath + ".payload", "enum '" + e.name + "'");
+                    }
                 }
             }
         }
@@ -925,13 +1067,14 @@ private:
 
     void validate_module_and_build_symbols() {
         if (mod_.ir_version != 1 && mod_.ir_version != 2 &&
-            mod_.ir_version != 3 && mod_.ir_version != 4) {
+            mod_.ir_version != 3 && mod_.ir_version != 4 &&
+            mod_.ir_version != 5) {
             diags_.push_back(make_diag(
                 ErrorCode::EnumConstraintViolation,
                 "InvalidIrVersion",
                 "$.ir_version",
                 "Unsupported Telos IR version " + std::to_string(mod_.ir_version),
-                "1 | 2 | 3 | 4",
+                "1 | 2 | 3 | 4 | 5",
                 std::to_string(mod_.ir_version)));
         }
         if (mod_.module_name.empty()) {
@@ -945,6 +1088,44 @@ private:
         }
 
         validate_type_decls();
+
+        // Register imported globals and functions from ImportedSymbolTable.
+        if (imports_ != nullptr) {
+            for (const auto& [alias, view] : imports_->modules_by_alias) {
+                for (const auto& g : view.globals) {
+                    if (!g.name.empty()) {
+                        const std::string qname = alias + "::" + g.name;
+                        globals_by_name_.emplace(qname, g.type);
+                        if (g.visibility != Visibility::Public) {
+                            imported_private_globals_.insert(qname);
+                        }
+                    }
+                    if (!g.id.empty() && g.id != g.name) {
+                        const std::string qid = alias + "::" + g.id;
+                        globals_by_name_.emplace(qid, g.type);
+                        if (g.visibility != Visibility::Public) {
+                            imported_private_globals_.insert(qid);
+                        }
+                    }
+                }
+                for (const auto& fn : view.functions) {
+                    const std::string qid = alias + "::" + fn.id;
+                    symbols_.emplace(qid,
+                                     SymbolInfo{
+                                         qid,
+                                         fn.params,
+                                         fn.ret_type,
+                                         fn.effects & EffectBits::AllKnown,
+                                         false,
+                                         fn.visibility,
+                                         true,
+                                     });
+                    symbol_id_order_.push_back(qid);
+                    fn_id_order_.push_back(qid);
+                    imported_funcs_.emplace(qid, &fn);
+                }
+            }
+        }
 
         std::unordered_set<std::string> all_decl_ids;
         for (size_t i = 0; i < mod_.globals.size(); ++i) {
@@ -1013,6 +1194,10 @@ private:
 
             if (name_ok && type_ok) {
                 globals_by_name_.emplace(g.name, g.type);
+            }
+            if (g.visibility == Visibility::Public) {
+                check_public_signature_visibility(
+                    g.type, path + ".type", "global '" + g.name + "'");
             }
         }
 
@@ -1167,6 +1352,27 @@ private:
             }
 
             validate_params(fn.params, path);
+            if ((mod_.ir_version >= 5 || fn.visibility_explicit) &&
+                fn.export_c && fn.visibility == Visibility::Private) {
+                diags_.push_back(make_diag(
+                    ErrorCode::DomainValidationFailed,
+                    "VisibilityViolation",
+                    path + ".visibility",
+                    "Function '" + fn.name +
+                        "' with export_c=true cannot have private visibility",
+                    "public",
+                    "private"));
+            }
+            if (fn.visibility == Visibility::Public) {
+                for (size_t k = 0; k < fn.params.size(); ++k) {
+                    check_public_signature_visibility(
+                        fn.params[k].type,
+                        path + ".params[" + std::to_string(k) + "].type",
+                        "function '" + fn.name + "'");
+                }
+                check_public_signature_visibility(
+                    fn.ret_type, path + ".ret_type", "function '" + fn.name + "'");
+            }
             if (is_borrow_kind(fn.ret_type.kind) || contains_slice_type(fn.ret_type)) {
                 diags_.push_back(make_diag(
                     ErrorCode::DomainValidationFailed,
@@ -1343,31 +1549,60 @@ private:
                     test.id));
             }
 
-            const auto fn_it = fn_index_by_id_.find(test.target_fn_id);
-            if (fn_it == fn_index_by_id_.end()) {
+            const std::vector<ParamDecl>* target_params = nullptr;
+            const TelosType* target_ret_type = nullptr;
+            std::string target_id;
+            std::string target_name;
+            if (const auto fn_it = fn_index_by_id_.find(test.target_fn_id);
+                fn_it != fn_index_by_id_.end()) {
+                const FuncDecl& local_target = mod_.functions[fn_it->second];
+                target_params = &local_target.params;
+                target_ret_type = &local_target.ret_type;
+                target_id = local_target.id;
+                target_name = local_target.name;
+            } else if (const auto imp_it = imported_funcs_.find(test.target_fn_id);
+                       imp_it != imported_funcs_.end()) {
+                const ImportedFuncView& imp_target = *imp_it->second;
+                if (imp_target.visibility != Visibility::Public) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::DomainValidationFailed, "VisibilityViolation",
+                        t_path + ".target_fn_id",
+                        "Test '" + test.id + "' cannot target private imported function '" +
+                            test.target_fn_id + "'",
+                        "public function", test.target_fn_id));
+                    continue;
+                }
+                target_params = &imp_target.params;
+                target_ret_type = &imp_target.ret_type;
+                target_id = test.target_fn_id;
+                target_name = imp_target.name;
+            } else {
+                const bool is_qual = (test.target_fn_id.find("::") != std::string::npos);
+                const bool bad_qual = is_qual && !split_qualified_name(test.target_fn_id).has_value();
                 diags_.push_back(make_diag(
-                    ErrorCode::UnknownOp,
-                    "UnknownTestTarget",
+                    bad_qual ? ErrorCode::DomainValidationFailed : ErrorCode::UnknownOp,
+                    bad_qual ? "InvalidQualifiedName"
+                             : (is_qual ? "UnknownImportedSymbol" : "UnknownTestTarget"),
                     t_path + ".target_fn_id",
                     "Test '" + test.id + "' targets unknown function symbol '" + test.target_fn_id + "'",
                     "declared function symbol id",
                     test.target_fn_id,
-                    dendron::synth::rank_candidates(test.target_fn_id, fn_id_vocab_, 5)));
+                    bad_qual ? std::vector<std::string>{}
+                             : dendron::synth::rank_candidates(test.target_fn_id, fn_id_vocab_, 5)));
                 continue;
             }
 
-            const FuncDecl& target = mod_.functions[fn_it->second];
             clear_scopes();
 
-            if (test.args.size() != target.params.size()) {
+            if (test.args.size() != target_params->size()) {
                 diags_.push_back(make_diag(
                     ErrorCode::ArityMismatch,
                     "ArgCountMismatch",
                     t_path + ".args",
-                    "Test '" + test.id + "' for '" + target.id + "' expects " +
-                        std::to_string(target.params.size()) + " argument(s), got " +
+                    "Test '" + test.id + "' for '" + target_id + "' expects " +
+                        std::to_string(target_params->size()) + " argument(s), got " +
                         std::to_string(test.args.size()),
-                    std::to_string(target.params.size()),
+                    std::to_string(target_params->size()),
                     std::to_string(test.args.size())));
             }
 
@@ -1423,19 +1658,19 @@ private:
                         "literal (bool, i32, i64, u32, u64, f32, f64, str_z, or negated numeric literal)"));
                     continue;
                 }
-                if (k < target.params.size() && is_valid_value_type(target.params[k].type)) {
+                if (k < target_params->size() && is_valid_value_type((*target_params)[k].type)) {
                     check_test_literal_type(
                         test.args[k],
-                        target.params[k].type,
+                        (*target_params)[k].type,
                         arg_path,
-                        "Test argument " + std::to_string(k) + " ('" + target.params[k].name +
+                        "Test argument " + std::to_string(k) + " ('" + (*target_params)[k].name +
                             "') does not match parameter type");
                 } else {
                     (void)check_expr(test.args[k], arg_path, 1, EffectBits::Pure);
                 }
             }
 
-            if (target.ret_type.kind == TypeKind::Void) {
+            if (target_ret_type->kind == TypeKind::Void) {
                 if (test.expected_ret.has_value()) {
                     std::string actual_desc = "expression";
                     if (is_test_literal(*test.expected_ret)) {
@@ -1449,20 +1684,20 @@ private:
                         ErrorCode::TypeMismatch,
                         "TypeMismatch",
                         t_path + ".expected_ret",
-                        "Test '" + test.id + "' targeting void function '" + target.name +
+                        "Test '" + test.id + "' targeting void function '" + target_name +
                             "' must not specify expected_ret",
                         "no expected_ret for void function",
                         actual_desc));
                 }
-            } else if (is_valid_value_type(target.ret_type)) {
+            } else if (is_valid_value_type(*target_ret_type)) {
                 if (!test.expected_ret.has_value()) {
                     diags_.push_back(make_diag(
                         ErrorCode::TypeMismatch,
                         "TypeMismatch",
                         t_path + ".expected_ret",
-                        "Test '" + test.id + "' targeting non-void function '" + target.name +
+                        "Test '" + test.id + "' targeting non-void function '" + target_name +
                             "' must specify expected_ret",
-                        std::string(type_to_string(target.ret_type)),
+                        std::string(type_to_string(*target_ret_type)),
                         "missing"));
                 } else if (!is_test_literal(*test.expected_ret)) {
                     diags_.push_back(make_diag(
@@ -1474,9 +1709,9 @@ private:
                 } else {
                     check_test_literal_type(
                         *test.expected_ret,
-                        target.ret_type,
+                        *target_ret_type,
                         t_path + ".expected_ret",
-                        "Test expected_ret type does not match function '" + target.name +
+                        "Test expected_ret type does not match function '" + target_name +
                             "' return type");
                 }
             }
@@ -2221,14 +2456,25 @@ private:
                 } else if constexpr (std::is_same_v<T, Expr::Var>) {
                     const auto var_ty = lookup_var(node.name);
                     if (!var_ty.has_value()) {
+                        const bool is_qual = (node.name.find("::") != std::string::npos);
+                        const bool bad_qual = is_qual && !split_qualified_name(node.name).has_value();
                         diags_.push_back(make_diag(
-                            ErrorCode::UnboundVariable,
-                            "UnknownVariable",
+                            bad_qual ? ErrorCode::DomainValidationFailed : ErrorCode::UnboundVariable,
+                            bad_qual ? "InvalidQualifiedName"
+                                     : (is_qual ? "UnknownImportedSymbol" : "UnknownVariable"),
                             path + ".name",
                             "Reference to undeclared variable '" + node.name + "'",
                             "declared variable",
                             node.name,
-                            rank_visible_var_candidates(node.name)));
+                            bad_qual ? std::vector<std::string>{}
+                                     : rank_visible_var_candidates(node.name)));
+                        return std::nullopt;
+                    }
+                    if (imported_private_globals_.contains(node.name)) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "VisibilityViolation", path + ".name",
+                            "Cannot reference private imported global '" + node.name + "'",
+                            "public global", node.name));
                         return std::nullopt;
                     }
                     return *var_ty;
@@ -2564,18 +2810,30 @@ private:
 
                     const auto sym_it = symbols_.find(node.callee_id);
                     if (sym_it == symbols_.end()) {
+                        const bool is_qual = (node.callee_id.find("::") != std::string::npos);
+                        const bool bad_qual = is_qual && !split_qualified_name(node.callee_id).has_value();
                         diags_.push_back(make_diag(
-                            ErrorCode::UnknownOp,
-                            "UnknownCallee",
+                            bad_qual ? ErrorCode::DomainValidationFailed : ErrorCode::UnknownOp,
+                            bad_qual ? "InvalidQualifiedName"
+                                     : (is_qual ? "UnknownImportedSymbol" : "UnknownCallee"),
                             path + ".callee_id",
                             "Call to undeclared symbol '" + node.callee_id + "'",
                             "declared function or extern symbol id",
                             node.callee_id,
-                            dendron::synth::rank_candidates(node.callee_id, symbol_id_vocab_, 5)));
+                            bad_qual ? std::vector<std::string>{}
+                                     : dendron::synth::rank_candidates(node.callee_id, symbol_id_vocab_, 5)));
                         return std::nullopt;
                     }
 
                     const SymbolInfo& callee = sym_it->second;
+                    if (callee.is_imported && callee.visibility != Visibility::Public) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "VisibilityViolation",
+                            path + ".callee_id",
+                            "Cannot call private imported function '" + node.callee_id + "'",
+                            "public function", node.callee_id));
+                        return std::nullopt;
+                    }
                     if (node.args.size() != callee.params.size()) {
                         diags_.push_back(make_diag(
                             ErrorCode::ArityMismatch,
@@ -2634,18 +2892,23 @@ private:
                     }
                     const auto sit = structs_.find(node.type_name);
                     if (sit == structs_.end()) {
+                        emit_unknown_type_diag(node.type_name, path + ".type_name", "struct",
+                                               struct_name_vocab_);
+                        return std::nullopt;
+                    }
+                    if (imported_private_structs_.contains(node.type_name)) {
                         diags_.push_back(make_diag(
-                            ErrorCode::UnknownOp, "UnknownType", path + ".type_name",
-                            "StructInit references undeclared struct '" + node.type_name + "'",
-                            "declared struct name", node.type_name,
-                            dendron::synth::rank_candidates(node.type_name, struct_name_vocab_, 5)));
+                            ErrorCode::DomainValidationFailed, "VisibilityViolation",
+                            path + ".type_name",
+                            "Cannot construct private imported struct '" + node.type_name + "'",
+                            "public struct", node.type_name));
                         return std::nullopt;
                     }
                     const StructDecl& sd = *sit->second;
                     if (node.field_values.size() != sd.fields.size()) {
                         diags_.push_back(make_diag(
                             ErrorCode::ArityMismatch, "ArgCountMismatch", path + ".field_values",
-                            "Struct '" + sd.name + "' expects " + std::to_string(sd.fields.size()) +
+                            "Struct '" + node.type_name + "' expects " + std::to_string(sd.fields.size()) +
                                 " field value(s), got " + std::to_string(node.field_values.size()),
                             std::to_string(sd.fields.size()),
                             std::to_string(node.field_values.size())));
@@ -2662,7 +2925,7 @@ private:
                                 type_to_string(*val_types[i])));
                         }
                     }
-                    return TelosType::make_struct(sd.name);
+                    return TelosType::make_struct(node.type_name);
                 } else if constexpr (std::is_same_v<T, Expr::FieldGet>) {
                     if (!node.base) {
                         diags_.push_back(make_diag(
@@ -2718,11 +2981,16 @@ private:
                     }
                     const auto eit = enums_.find(node.enum_name);
                     if (eit == enums_.end()) {
+                        emit_unknown_type_diag(node.enum_name, path + ".enum_name", "enum",
+                                               enum_name_vocab_);
+                        return std::nullopt;
+                    }
+                    if (imported_private_enums_.contains(node.enum_name)) {
                         diags_.push_back(make_diag(
-                            ErrorCode::UnknownOp, "UnknownType", path + ".enum_name",
-                            "EnumInit references undeclared enum '" + node.enum_name + "'",
-                            "declared enum name", node.enum_name,
-                            dendron::synth::rank_candidates(node.enum_name, enum_name_vocab_, 5)));
+                            ErrorCode::DomainValidationFailed, "VisibilityViolation",
+                            path + ".enum_name",
+                            "Cannot construct private imported enum '" + node.enum_name + "'",
+                            "public enum", node.enum_name));
                         return std::nullopt;
                     }
                     const VariantDecl* found_var = nullptr;
@@ -2894,11 +3162,25 @@ private:
                 } else if constexpr (std::is_same_v<T, Expr::Borrow>) {
                     const auto var_ty = lookup_var(node.var_name);
                     if (!var_ty.has_value()) {
+                        const bool is_qual = (node.var_name.find("::") != std::string::npos);
+                        const bool bad_qual = is_qual && !split_qualified_name(node.var_name).has_value();
                         diags_.push_back(make_diag(
-                            ErrorCode::UnboundVariable, "UnknownVariable", path + ".var_name",
+                            bad_qual ? ErrorCode::DomainValidationFailed : ErrorCode::UnboundVariable,
+                            bad_qual ? "InvalidQualifiedName"
+                                     : (is_qual ? "UnknownImportedSymbol" : "UnknownVariable"),
+                            path + ".var_name",
                             "Borrow of undeclared variable '" + node.var_name + "'",
                             "declared variable", node.var_name,
-                            rank_visible_var_candidates(node.var_name)));
+                            bad_qual ? std::vector<std::string>{}
+                                     : rank_visible_var_candidates(node.var_name)));
+                        return std::nullopt;
+                    }
+                    if (imported_private_globals_.contains(node.var_name)) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "VisibilityViolation",
+                            path + ".var_name",
+                            "Cannot borrow private imported global '" + node.var_name + "'",
+                            "public global", node.var_name));
                         return std::nullopt;
                     }
                     if (is_borrow_kind(var_ty->kind)) {
@@ -2921,11 +3203,25 @@ private:
                 } else if constexpr (std::is_same_v<T, Expr::BorrowMut>) {
                     const auto var_ty = lookup_var(node.var_name);
                     if (!var_ty.has_value()) {
+                        const bool is_qual = (node.var_name.find("::") != std::string::npos);
+                        const bool bad_qual = is_qual && !split_qualified_name(node.var_name).has_value();
                         diags_.push_back(make_diag(
-                            ErrorCode::UnboundVariable, "UnknownVariable", path + ".var_name",
+                            bad_qual ? ErrorCode::DomainValidationFailed : ErrorCode::UnboundVariable,
+                            bad_qual ? "InvalidQualifiedName"
+                                     : (is_qual ? "UnknownImportedSymbol" : "UnknownVariable"),
+                            path + ".var_name",
                             "Mutable borrow of undeclared variable '" + node.var_name + "'",
                             "declared variable", node.var_name,
-                            rank_visible_var_candidates(node.var_name)));
+                            bad_qual ? std::vector<std::string>{}
+                                     : rank_visible_var_candidates(node.var_name)));
+                        return std::nullopt;
+                    }
+                    if (imported_private_globals_.contains(node.var_name)) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "VisibilityViolation",
+                            path + ".var_name",
+                            "Cannot mutably borrow private imported global '" + node.var_name + "'",
+                            "public global", node.var_name));
                         return std::nullopt;
                     }
                     if (is_borrow_kind(var_ty->kind)) {
@@ -3391,14 +3687,28 @@ private:
 
                     const auto sym_it = symbols_.find(node.callee_id);
                     if (sym_it == symbols_.end()) {
+                        const bool is_qual = (node.callee_id.find("::") != std::string::npos);
+                        const bool bad_qual = is_qual && !split_qualified_name(node.callee_id).has_value();
                         diags_.push_back(make_diag(
-                            ErrorCode::UnknownOp, "UnknownCallee", path + ".callee_id",
+                            bad_qual ? ErrorCode::DomainValidationFailed : ErrorCode::UnknownOp,
+                            bad_qual ? "InvalidQualifiedName"
+                                     : (is_qual ? "UnknownImportedSymbol" : "UnknownCallee"),
+                            path + ".callee_id",
                             "spawn references undeclared symbol '" + node.callee_id + "'",
                             "declared internal function symbol id", node.callee_id,
-                            dendron::synth::rank_candidates(node.callee_id, fn_id_vocab_, 5)));
+                            bad_qual ? std::vector<std::string>{}
+                                     : dendron::synth::rank_candidates(node.callee_id, fn_id_vocab_, 5)));
                         return std::nullopt;
                     }
                     const SymbolInfo& callee = sym_it->second;
+                    if (callee.is_imported && callee.visibility != Visibility::Public) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "VisibilityViolation",
+                            path + ".callee_id",
+                            "Cannot spawn private imported function '" + node.callee_id + "'",
+                            "public function", node.callee_id));
+                        return std::nullopt;
+                    }
                     if (callee.is_extern) {
                         diags_.push_back(make_diag(
                             ErrorCode::DomainValidationFailed, "SpawnExternForbidden",
@@ -3475,18 +3785,25 @@ private:
     }
 
     const TelosModule& mod_;
+    const ImportedSymbolTable* imports_ = nullptr;
     std::vector<RepairDiagnostic> diags_;
     std::unordered_map<std::string, const StructDecl*> structs_;
+    std::unordered_map<std::string, Visibility> local_struct_vis_;
+    std::unordered_set<std::string> imported_private_structs_;
     std::vector<std::string> struct_name_order_;
     std::vector<std::string_view> struct_name_vocab_;
     std::unordered_map<std::string, const EnumDecl*> enums_;
+    std::unordered_map<std::string, Visibility> local_enum_vis_;
+    std::unordered_set<std::string> imported_private_enums_;
     std::vector<std::string> enum_name_order_;
     std::vector<std::string_view> enum_name_vocab_;
     std::unordered_map<std::string, TelosType> globals_by_name_;
+    std::unordered_set<std::string> imported_private_globals_;
     std::unordered_map<std::string, SymbolInfo> symbols_;
     std::vector<std::string> symbol_id_order_;
     std::vector<std::string_view> symbol_id_vocab_;
     std::unordered_map<std::string, size_t> fn_index_by_id_;
+    std::unordered_map<std::string, const ImportedFuncView*> imported_funcs_;
     std::vector<std::string> fn_id_order_;
     std::vector<std::string_view> fn_id_vocab_;
     std::unordered_map<std::string, std::string> c_symbols_;
@@ -3496,8 +3813,9 @@ private:
 
 }  // namespace
 
-TypeCheckResult TelosTypeChecker::check(const TelosModule& mod) const {
-    TypeCheckerImpl impl(mod);
+TypeCheckResult TelosTypeChecker::check(const TelosModule& mod,
+                                        const ImportedSymbolTable* imports) const {
+    TypeCheckerImpl impl(mod, imports);
     return impl.run();
 }
 

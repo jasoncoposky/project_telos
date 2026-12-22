@@ -88,6 +88,30 @@ enum class TypestateOp : uint8_t {
     Close,
 };
 
+enum class Visibility : uint8_t {
+    Private = 0,
+    Public  = 1,
+};
+
+struct ImportDecl {
+    std::string module_name;           // Target module name in workspace
+    std::string alias;                 // Local qualifier (defaults to module_name if empty)
+    std::vector<std::string> symbols;  // Empty => import all Public declarations
+
+    [[nodiscard]] std::string_view effective_alias() const noexcept {
+        return alias.empty() ? std::string_view(module_name) : std::string_view(alias);
+    }
+
+    bool operator==(const ImportDecl&) const = default;
+};
+
+struct QualifiedName {
+    std::string_view alias;
+    std::string_view local;
+
+    bool operator==(const QualifiedName&) const = default;
+};
+
 struct FieldDecl {
     std::string name;
     TelosType type{};
@@ -98,6 +122,7 @@ struct FieldDecl {
 struct StructDecl {
     std::string name;
     std::vector<FieldDecl> fields;
+    Visibility visibility = Visibility::Private;
 
     bool operator==(const StructDecl&) const = default;
 };
@@ -112,6 +137,7 @@ struct VariantDecl {
 struct EnumDecl {
     std::string name;
     std::vector<VariantDecl> variants;
+    Visibility visibility = Visibility::Private;
 
     bool operator==(const EnumDecl&) const = default;
 };
@@ -702,6 +728,7 @@ struct GlobalDecl {
     std::string name;
     TelosType type{};
     Expr init;
+    Visibility visibility = Visibility::Private;
 
     bool operator==(const GlobalDecl&) const = default;
 };
@@ -740,8 +767,17 @@ struct FuncDecl {
     std::vector<Stmt> body;
     TaintRole taint_role = TaintRole::None;
     TypestateOp typestate_op = TypestateOp::None;
+    Visibility visibility = Visibility::Private;
+    bool visibility_explicit = false;
 
-    bool operator==(const FuncDecl&) const = default;
+    bool operator==(const FuncDecl& other) const {
+        return id == other.id && name == other.name && export_c == other.export_c &&
+               params == other.params && ret_type == other.ret_type && effects == other.effects &&
+               origin == other.origin && requires_exprs == other.requires_exprs &&
+               ensures_exprs == other.ensures_exprs && body == other.body &&
+               taint_role == other.taint_role && typestate_op == other.typestate_op &&
+               visibility == other.visibility;
+    }
 };
 
 struct TestDecl {
@@ -763,6 +799,7 @@ struct TelosModule {
     std::vector<StructDecl> structs{};
     std::vector<EnumDecl> enums{};
     std::vector<GlobalDecl> globals{};
+    std::vector<ImportDecl> imports{};
 
     bool operator==(const TelosModule&) const = default;
 };
@@ -787,6 +824,8 @@ struct TelosPatch {
     std::vector<std::string> remove_enum_names{};
     std::vector<GlobalDecl> upsert_globals{};
     std::vector<std::string> remove_global_ids{};
+    std::vector<ImportDecl> upsert_imports{};
+    std::vector<std::string> remove_import_modules{};
 
     bool operator==(const TelosPatch&) const = default;
 };
@@ -805,6 +844,11 @@ struct TelosPatch {
 [[nodiscard]] std::string_view memory_order_to_string(MemoryOrder order) noexcept;
 [[nodiscard]] std::optional<MemoryOrder> string_to_memory_order(std::string_view s) noexcept;
 
+[[nodiscard]] std::string_view visibility_to_string(Visibility vis) noexcept;
+[[nodiscard]] std::optional<Visibility> string_to_visibility(std::string_view s) noexcept;
+
+[[nodiscard]] std::optional<QualifiedName> split_qualified_name(std::string_view s) noexcept;
+
 [[nodiscard]] std::vector<std::string> effects_to_names(uint32_t effects);
 [[nodiscard]] std::optional<uint32_t> name_to_effect_bit(std::string_view name) noexcept;
 [[nodiscard]] std::optional<uint32_t> names_to_effects(std::span<const std::string_view> names) noexcept;
@@ -818,6 +862,7 @@ struct TelosPatch {
 [[nodiscard]] bool uses_v2_features(const TelosModule& mod) noexcept;
 [[nodiscard]] bool uses_v3_features(const TelosModule& mod) noexcept;
 [[nodiscard]] bool uses_v4_features(const TelosModule& mod) noexcept;
+[[nodiscard]] bool uses_v5_features(const TelosModule& mod) noexcept;
 
 [[nodiscard]] TelosModule make_hello_world_module();
 

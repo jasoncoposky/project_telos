@@ -32,6 +32,7 @@ add_library(telos_ir STATIC
     src/ir/ir.cpp
     src/ir/codec_lite3.cpp
     src/ir/codec_sexpr.cpp
+    src/ir/module_index.cpp
     src/ir/typecheck.cpp
     src/ir/borrow_check.cpp
 )

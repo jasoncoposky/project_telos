@@ -53,6 +53,10 @@ inline constexpr std::array<std::string_view, 5> kMemoryOrderVocab = {{
     "relaxed", "acquire", "release", "acq_rel", "seq_cst",
 }};
 
+inline constexpr std::array<std::string_view, 2> kVisibilityVocab = {{
+    "private", "public",
+}};
+
 inline constexpr std::array<std::string_view, 8> kEffectVocab = {{
     "alloc", "ffi", "io", "lock", "pure", "read_mem", "thread", "write_mem",
 }};
@@ -179,6 +183,23 @@ RepairDiagnostic make_diag(ErrorCode err_code,
     return d;
 }
 
+bool check_qualified_name_format(std::string_view s,
+                                 const std::string& path,
+                                 std::vector<RepairDiagnostic>& diags) {
+    if (s.find("::") != std::string_view::npos && !split_qualified_name(s).has_value()) {
+        diags.push_back(make_diag(
+            ErrorCode::DomainValidationFailed,
+            "InvalidQualifiedName",
+            path,
+            "Malformed qualified identifier '" + std::string(s) +
+                "' (expected single '<alias>::<local>' without nested '::')",
+            "<alias>::<local>",
+            std::string(s)));
+        return false;
+    }
+    return true;
+}
+
 // Lightweight O(N) pre-parse bracket/brace nesting check so adversarial JSON
 // cannot stack-overflow nlohmann::json::parse before IR depth enforcement.
 bool check_raw_json_nesting(std::string_view input,
@@ -261,9 +282,28 @@ OrderedJson encode_type_json(const TelosType& t) {
     return obj;
 }
 
-OrderedJson encode_struct_json(const StructDecl& s) {
+OrderedJson encode_import_json(const ImportDecl& imp) {
+    OrderedJson obj = OrderedJson::object();
+    obj["module_name"] = imp.module_name;
+    if (!imp.alias.empty()) {
+        obj["alias"] = imp.alias;
+    }
+    if (!imp.symbols.empty()) {
+        OrderedJson syms = OrderedJson::array();
+        for (const auto& s : imp.symbols) {
+            syms.push_back(s);
+        }
+        obj["symbols"] = std::move(syms);
+    }
+    return obj;
+}
+
+OrderedJson encode_struct_json(const StructDecl& s, bool emit_vis = false) {
     OrderedJson obj = OrderedJson::object();
     obj["name"] = s.name;
+    if (emit_vis || s.visibility != Visibility::Private) {
+        obj["visibility"] = std::string(visibility_to_string(s.visibility));
+    }
     OrderedJson fields = OrderedJson::array();
     for (const auto& f : s.fields) {
         OrderedJson fobj = OrderedJson::object();
@@ -275,9 +315,12 @@ OrderedJson encode_struct_json(const StructDecl& s) {
     return obj;
 }
 
-OrderedJson encode_enum_json(const EnumDecl& e) {
+OrderedJson encode_enum_json(const EnumDecl& e, bool emit_vis = false) {
     OrderedJson obj = OrderedJson::object();
     obj["name"] = e.name;
+    if (emit_vis || e.visibility != Visibility::Private) {
+        obj["visibility"] = std::string(visibility_to_string(e.visibility));
+    }
     OrderedJson variants = OrderedJson::array();
     for (const auto& v : e.variants) {
         OrderedJson vobj = OrderedJson::object();
@@ -560,10 +603,13 @@ OrderedJson encode_stmt_json(const Stmt& stmt) {
         stmt.node);
 }
 
-OrderedJson encode_global_json(const GlobalDecl& g) {
+OrderedJson encode_global_json(const GlobalDecl& g, bool emit_vis = false) {
     OrderedJson obj = OrderedJson::object();
     obj["id"] = g.id;
     obj["name"] = g.name;
+    if (emit_vis || g.visibility != Visibility::Private) {
+        obj["visibility"] = std::string(visibility_to_string(g.visibility));
+    }
     obj["type"] = encode_type_json(g.type);
     obj["init"] = encode_expr_json(g.init);
     return obj;
@@ -634,11 +680,15 @@ OrderedJson encode_test_json(const TestDecl& test) {
     return obj;
 }
 
-OrderedJson encode_func_json(const FuncDecl& fn) {
+OrderedJson encode_func_json(const FuncDecl& fn, bool emit_vis = false) {
     OrderedJson obj = OrderedJson::object();
     obj["id"] = fn.id;
     obj["name"] = fn.name;
     obj["export_c"] = fn.export_c;
+    if (emit_vis || fn.visibility != Visibility::Private ||
+        (fn.export_c && fn.visibility_explicit)) {
+        obj["visibility"] = std::string(visibility_to_string(fn.visibility));
+    }
     OrderedJson params = OrderedJson::array();
     for (const auto& p : fn.params) {
         params.push_back(encode_param_json(p));
@@ -787,6 +837,9 @@ bool decode_type_value(const Json& val,
         bool ok = reject_unknown_keys(val, kKeys, path, diags);
         std::string name;
         ok = decode_required_string(val, "name", path, name, diags) && ok;
+        if (ok && (kind == "struct" || kind == "enum")) {
+            ok = check_qualified_name_format(name, path + ".name", diags) && ok;
+        }
         if (!ok) return false;
         if (kind == "struct") {
             out = TelosType::make_struct(std::move(name));
@@ -956,6 +1009,88 @@ bool decode_typestate_op_field(const Json& obj,
     return true;
 }
 
+bool decode_visibility_field(const Json& obj,
+                             const std::string& path,
+                             Visibility& out,
+                             bool* out_explicit,
+                             std::vector<RepairDiagnostic>& diags) {
+    out = Visibility::Private;
+    if (out_explicit != nullptr) {
+        *out_explicit = false;
+    }
+    auto it = obj.find("visibility");
+    if (it == obj.end() || it->is_null()) {
+        return true;
+    }
+    const std::string field_path = path + ".visibility";
+    if (!it->is_string()) {
+        diags.push_back(make_diag(
+            ErrorCode::AttrTypeMismatch, "TypeMismatch", field_path,
+            "Field 'visibility' must be a string", "private | public", it->type_name()));
+        return false;
+    }
+    const std::string s = it->get<std::string>();
+    const auto parsed = string_to_visibility(s);
+    if (!parsed.has_value()) {
+        diags.push_back(make_diag(
+            ErrorCode::EnumConstraintViolation, "UnknownVisibility", field_path,
+            "Unknown visibility '" + s + "'", "private | public", s, kVisibilityVocab));
+        return false;
+    }
+    out = *parsed;
+    if (out_explicit != nullptr) {
+        *out_explicit = true;
+    }
+    return true;
+}
+
+bool decode_import_json(const Json& j,
+                        const std::string& path,
+                        ImportDecl& out,
+                        std::vector<RepairDiagnostic>& diags) {
+    if (!j.is_object()) {
+        diags.push_back(make_diag(
+            ErrorCode::AttrTypeMismatch, "TypeMismatch", path,
+            "ImportDecl must be a JSON object", "object", j.type_name()));
+        return false;
+    }
+    static constexpr std::array<std::string_view, 3> kKeys = {{"module_name", "alias", "symbols"}};
+    bool ok = reject_unknown_keys(j, kKeys, path, diags);
+    ok = decode_required_string(j, "module_name", path, out.module_name, diags) && ok;
+    if (auto ait = j.find("alias"); ait != j.end() && !ait->is_null()) {
+        if (!ait->is_string()) {
+            diags.push_back(make_diag(
+                ErrorCode::AttrTypeMismatch, "TypeMismatch", path + ".alias",
+                "Field 'alias' must be a string", "string", ait->type_name()));
+            ok = false;
+        } else {
+            out.alias = ait->get<std::string>();
+        }
+    }
+    if (auto sit = j.find("symbols"); sit != j.end() && !sit->is_null()) {
+        if (!sit->is_array()) {
+            diags.push_back(make_diag(
+                ErrorCode::AttrTypeMismatch, "TypeMismatch", path + ".symbols",
+                "Field 'symbols' must be an array of strings", "array<string>", sit->type_name()));
+            ok = false;
+        } else {
+            out.symbols.reserve(sit->size());
+            for (size_t i = 0; i < sit->size(); ++i) {
+                if (!(*sit)[i].is_string()) {
+                    diags.push_back(make_diag(
+                        ErrorCode::AttrTypeMismatch, "TypeMismatch",
+                        path + ".symbols[" + std::to_string(i) + "]",
+                        "Imported symbol entry must be a string", "string", (*sit)[i].type_name()));
+                    ok = false;
+                } else {
+                    out.symbols.push_back((*sit)[i].get<std::string>());
+                }
+            }
+        }
+    }
+    return ok;
+}
+
 bool decode_struct_json(const Json& j,
                         const std::string& path,
                         StructDecl& out,
@@ -966,9 +1101,10 @@ bool decode_struct_json(const Json& j,
             "StructDecl must be a JSON object", "object", j.type_name()));
         return false;
     }
-    static constexpr std::array<std::string_view, 2> kKeys = {{"name", "fields"}};
+    static constexpr std::array<std::string_view, 3> kKeys = {{"name", "fields", "visibility"}};
     bool ok = reject_unknown_keys(j, kKeys, path, diags);
     ok = decode_required_string(j, "name", path, out.name, diags) && ok;
+    ok = decode_visibility_field(j, path, out.visibility, nullptr, diags) && ok;
     auto fit = j.find("fields");
     if (fit == j.end() || !fit->is_array()) {
         diags.push_back(make_diag(
@@ -1021,9 +1157,10 @@ bool decode_enum_json(const Json& j,
             "EnumDecl must be a JSON object", "object", j.type_name()));
         return false;
     }
-    static constexpr std::array<std::string_view, 2> kKeys = {{"name", "variants"}};
+    static constexpr std::array<std::string_view, 3> kKeys = {{"name", "variants", "visibility"}};
     bool ok = reject_unknown_keys(j, kKeys, path, diags);
     ok = decode_required_string(j, "name", path, out.name, diags) && ok;
+    ok = decode_visibility_field(j, path, out.visibility, nullptr, diags) && ok;
     auto vit = j.find("variants");
     if (vit == j.end() || !vit->is_array()) {
         diags.push_back(make_diag(
@@ -1418,11 +1555,12 @@ bool decode_expr_json(const Json& j,
 
     if (kind == "var") {
         static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "name"}};
-        const bool keys_ok = reject_unknown_keys(j, kKeys, path, diags);
+        bool keys_ok = reject_unknown_keys(j, kKeys, path, diags);
         std::string name;
         if (!decode_required_string(j, "name", path, name, diags)) {
             return false;
         }
+        keys_ok = check_qualified_name_format(name, path + ".name", diags) && keys_ok;
         out = Expr::make_var(std::move(name));
         return keys_ok;
     }
@@ -1517,6 +1655,7 @@ bool decode_expr_json(const Json& j,
         if (!decode_required_string(j, "callee_id", path, callee_id, diags)) {
             return false;
         }
+        ok = check_qualified_name_format(callee_id, path + ".callee_id", diags) && ok;
         std::vector<Expr> args;
         auto it = j.find("args");
         if (it != j.end()) {
@@ -1553,6 +1692,7 @@ bool decode_expr_json(const Json& j,
         bool ok = reject_unknown_keys(j, kKeys, path, diags);
         std::string type_name;
         ok = decode_required_string(j, "type_name", path, type_name, diags) && ok;
+        ok = check_qualified_name_format(type_name, path + ".type_name", diags) && ok;
         std::vector<Expr> vals;
         auto it = j.find("field_values");
         if (it != j.end()) {
@@ -1605,6 +1745,7 @@ bool decode_expr_json(const Json& j,
         std::string enum_name;
         std::string variant_name;
         ok = decode_required_string(j, "enum_name", path, enum_name, diags) && ok;
+        ok = check_qualified_name_format(enum_name, path + ".enum_name", diags) && ok;
         ok = decode_required_string(j, "variant_name", path, variant_name, diags) && ok;
         std::optional<Expr> payload;
         auto pit = j.find("payload");
@@ -1708,11 +1849,12 @@ bool decode_expr_json(const Json& j,
 
     if (kind == "borrow" || kind == "borrow_mut") {
         static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "var_name"}};
-        const bool keys_ok = reject_unknown_keys(j, kKeys, path, diags);
+        bool keys_ok = reject_unknown_keys(j, kKeys, path, diags);
         std::string var_name;
         if (!decode_required_string(j, "var_name", path, var_name, diags)) {
             return false;
         }
+        keys_ok = check_qualified_name_format(var_name, path + ".var_name", diags) && keys_ok;
         out = (kind == "borrow") ? Expr::make_borrow(std::move(var_name))
                                  : Expr::make_borrow_mut(std::move(var_name));
         return keys_ok;
@@ -2038,6 +2180,7 @@ bool decode_expr_json(const Json& j,
         bool ok = reject_unknown_keys(j, kKeys, path, diags);
         std::string callee_id;
         if (!decode_required_string(j, "callee_id", path, callee_id, diags)) return false;
+        ok = check_qualified_name_format(callee_id, path + ".callee_id", diags) && ok;
         std::vector<Expr> args;
         auto it = j.find("args");
         if (it != j.end()) {
@@ -2611,10 +2754,11 @@ bool decode_global_json(const Json& j,
             "GlobalDecl must be a JSON object", "object", j.type_name()));
         return false;
     }
-    static constexpr std::array<std::string_view, 4> kKeys = {{"id", "name", "type", "init"}};
+    static constexpr std::array<std::string_view, 5> kKeys = {{"id", "name", "type", "init", "visibility"}};
     bool ok = reject_unknown_keys(j, kKeys, path, diags);
     ok = decode_required_string(j, "id", path, out.id, diags) && ok;
     ok = decode_required_string(j, "name", path, out.name, diags) && ok;
+    ok = decode_visibility_field(j, path, out.visibility, nullptr, diags) && ok;
     auto t_it = j.find("type");
     if (t_it == j.end()) {
         diags.push_back(make_diag(
@@ -2788,6 +2932,7 @@ bool decode_test_json(const Json& j,
     bool ok = reject_unknown_keys(j, kKeys, path, diags);
     ok = decode_required_string(j, "id", path, out.id, diags) && ok;
     ok = decode_required_string(j, "target_fn_id", path, out.target_fn_id, diags) && ok;
+    ok = check_qualified_name_format(out.target_fn_id, path + ".target_fn_id", diags) && ok;
     ok = decode_expr_list_json(j, "args", path, out.args, 1, diags) && ok;
 
     auto exp_it = j.find("expected_ret");
@@ -2833,14 +2978,15 @@ bool decode_func_json(const Json& j,
             j.type_name()));
         return false;
     }
-    static constexpr std::array<std::string_view, 12> kKeys = {{
-        "id", "name", "export_c", "params", "ret_type",
+    static constexpr std::array<std::string_view, 13> kKeys = {{
+        "id", "name", "export_c", "visibility", "params", "ret_type",
         "effects", "origin", "requires", "ensures", "body",
         "taint_role", "typestate_op",
     }};
     bool ok = reject_unknown_keys(j, kKeys, path, diags);
     ok = decode_required_string(j, "id", path, out.id, diags) && ok;
     ok = decode_required_string(j, "name", path, out.name, diags) && ok;
+    ok = decode_visibility_field(j, path, out.visibility, &out.visibility_explicit, diags) && ok;
 
     auto exp_it = j.find("export_c");
     if (exp_it != j.end()) {
@@ -3014,6 +3160,10 @@ inline constexpr lite3cpp::HashedKey kL3FailureOrder("failure_order");
 inline constexpr lite3cpp::HashedKey kL3HandleVar("handle_var");
 inline constexpr lite3cpp::HashedKey kL3MutexExpr("mutex_expr");
 inline constexpr lite3cpp::HashedKey kL3GuardName("guard_name");
+inline constexpr lite3cpp::HashedKey kL3Imports("imports");
+inline constexpr lite3cpp::HashedKey kL3Alias("alias");
+inline constexpr lite3cpp::HashedKey kL3Symbols("symbols");
+inline constexpr lite3cpp::HashedKey kL3Visibility("visibility");
 
 std::string_view l3_type_name(lite3cpp::Type t) noexcept {
     switch (t) {
@@ -3109,15 +3259,43 @@ bool encode_type_l3(lite3cpp::Buffer& buf,
     }
 }
 
+bool encode_import_l3(lite3cpp::Buffer& buf,
+                      size_t obj_ofs,
+                      const ImportDecl& imp,
+                      const std::string& path,
+                      std::vector<RepairDiagnostic>& diags) {
+    if (!check_encode_size_l3(buf, imp.module_name.size() + imp.alias.size(), path, diags)) {
+        return false;
+    }
+    buf.set_str(obj_ofs, kL3ModuleName, imp.module_name);
+    if (!imp.alias.empty()) {
+        buf.set_str(obj_ofs, kL3Alias, imp.alias);
+    }
+    if (!imp.symbols.empty()) {
+        const size_t syms_ofs = buf.set_arr(obj_ofs, kL3Symbols);
+        for (const auto& s : imp.symbols) {
+            if (!check_encode_size_l3(buf, s.size(), path + ".symbols", diags)) {
+                return false;
+            }
+            buf.arr_append_str(syms_ofs, s);
+        }
+    }
+    return check_encode_size_l3(buf, 0, path, diags);
+}
+
 bool encode_struct_l3(lite3cpp::Buffer& buf,
                       size_t obj_ofs,
                       const StructDecl& s,
                       const std::string& path,
-                      std::vector<RepairDiagnostic>& diags) {
+                      std::vector<RepairDiagnostic>& diags,
+                      bool emit_vis = false) {
     if (!check_encode_size_l3(buf, s.name.size(), path + ".name", diags)) {
         return false;
     }
     buf.set_str(obj_ofs, kL3Name, s.name);
+    if (emit_vis || s.visibility != Visibility::Private) {
+        buf.set_str(obj_ofs, kL3Visibility, visibility_to_string(s.visibility));
+    }
     const size_t arr_ofs = buf.set_arr(obj_ofs, kL3Fields);
     for (size_t i = 0; i < s.fields.size(); ++i) {
         const std::string fpath = path + ".fields[" + std::to_string(i) + "]";
@@ -3137,11 +3315,15 @@ bool encode_enum_l3(lite3cpp::Buffer& buf,
                     size_t obj_ofs,
                     const EnumDecl& e,
                     const std::string& path,
-                    std::vector<RepairDiagnostic>& diags) {
+                    std::vector<RepairDiagnostic>& diags,
+                    bool emit_vis = false) {
     if (!check_encode_size_l3(buf, e.name.size(), path + ".name", diags)) {
         return false;
     }
     buf.set_str(obj_ofs, kL3Name, e.name);
+    if (emit_vis || e.visibility != Visibility::Private) {
+        buf.set_str(obj_ofs, kL3Visibility, visibility_to_string(e.visibility));
+    }
     const size_t arr_ofs = buf.set_arr(obj_ofs, kL3Variants);
     for (size_t i = 0; i < e.variants.size(); ++i) {
         const std::string vpath = path + ".variants[" + std::to_string(i) + "]";
@@ -3791,12 +3973,16 @@ bool encode_global_l3(lite3cpp::Buffer& buf,
                       size_t obj_ofs,
                       const GlobalDecl& g,
                       const std::string& path,
-                      std::vector<RepairDiagnostic>& diags) {
+                      std::vector<RepairDiagnostic>& diags,
+                      bool emit_vis = false) {
     if (!check_encode_size_l3(buf, g.id.size() + g.name.size(), path, diags)) {
         return false;
     }
     buf.set_str(obj_ofs, kL3Id, g.id);
     buf.set_str(obj_ofs, kL3Name, g.name);
+    if (emit_vis || g.visibility != Visibility::Private) {
+        buf.set_str(obj_ofs, kL3Visibility, visibility_to_string(g.visibility));
+    }
     if (!encode_type_l3(buf, obj_ofs, kL3Type, g.type, path + ".type", 0, diags)) {
         return false;
     }
@@ -3918,10 +4104,15 @@ bool encode_func_l3(lite3cpp::Buffer& buf,
                     size_t obj_ofs,
                     const FuncDecl& fn,
                     const std::string& path,
-                    std::vector<RepairDiagnostic>& diags) {
+                    std::vector<RepairDiagnostic>& diags,
+                    bool emit_vis = false) {
     buf.set_str(obj_ofs, kL3Id, fn.id);
     buf.set_str(obj_ofs, kL3Name, fn.name);
     buf.set_bool(obj_ofs, kL3ExportC, fn.export_c);
+    if (emit_vis || fn.visibility != Visibility::Private ||
+        (fn.export_c && fn.visibility_explicit)) {
+        buf.set_str(obj_ofs, kL3Visibility, visibility_to_string(fn.visibility));
+    }
     if (!encode_params_l3(buf, obj_ofs, fn.params, path, diags)) {
         return false;
     }
@@ -4160,6 +4351,9 @@ bool decode_type_field_l3(Lite3DecodeCtx& ctx,
         bool ok = reject_unknown_keys_l3(view, *t_ofs, kKeys, field_path, diags);
         std::string name;
         ok = decode_required_string_l3(view, *t_ofs, kL3Name, field_path, name, diags) && ok;
+        if (ok && (kind == "struct" || kind == "enum")) {
+            ok = check_qualified_name_format(name, field_path + ".name", diags) && ok;
+        }
         if (!ok) return false;
         if (kind == "struct") {
             out = TelosType::make_struct(std::move(name));
@@ -4297,6 +4491,88 @@ bool decode_typestate_op_l3(Lite3DecodeCtx& ctx,
     return true;
 }
 
+bool decode_visibility_l3(Lite3DecodeCtx& ctx,
+                          size_t obj_ofs,
+                          const std::string& path,
+                          Visibility& out,
+                          bool* out_explicit = nullptr) {
+    out = Visibility::Private;
+    if (out_explicit != nullptr) {
+        *out_explicit = false;
+    }
+    const lite3cpp::Type t = ctx.view.get_type_noexcept(obj_ofs, kL3Visibility);
+    if (t == lite3cpp::Type::Invalid || t == lite3cpp::Type::Null) {
+        return true;
+    }
+    std::string s;
+    if (!decode_required_string_l3(ctx.view, obj_ofs, kL3Visibility, path, s, ctx.diags)) {
+        return false;
+    }
+    const auto parsed = string_to_visibility(s);
+    if (!parsed.has_value()) {
+        ctx.diags.push_back(make_diag(
+            ErrorCode::EnumConstraintViolation, "UnknownVisibility", path + ".visibility",
+            "Unknown visibility '" + s + "'", "private | public", s, kVisibilityVocab));
+        return false;
+    }
+    out = *parsed;
+    if (out_explicit != nullptr) {
+        *out_explicit = true;
+    }
+    return true;
+}
+
+bool decode_import_l3(Lite3DecodeCtx& ctx,
+                      size_t obj_ofs,
+                      const std::string& path,
+                      ImportDecl& out) {
+    const auto& view = ctx.view;
+    auto& diags = ctx.diags;
+    if (!ctx.consume_node(path)) return false;
+    static constexpr std::array<std::string_view, 3> kKeys = {{"module_name", "alias", "symbols"}};
+    bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+    ok = decode_required_string_l3(view, obj_ofs, kL3ModuleName, path, out.module_name, diags) && ok;
+    const lite3cpp::Type at = view.get_type_noexcept(obj_ofs, kL3Alias);
+    if (at != lite3cpp::Type::Invalid && at != lite3cpp::Type::Null) {
+        ok = decode_required_string_l3(view, obj_ofs, kL3Alias, path, out.alias, diags) && ok;
+    }
+    const lite3cpp::Type st = view.get_type_noexcept(obj_ofs, kL3Symbols);
+    if (st != lite3cpp::Type::Invalid && st != lite3cpp::Type::Null) {
+        const auto syms_ofs = view.try_get_arr(obj_ofs, kL3Symbols);
+        if (!syms_ofs.has_value()) {
+            diags.push_back(make_diag(
+                ErrorCode::AttrTypeMismatch, "TypeMismatch", path + ".symbols",
+                "Field 'symbols' must be an array of strings", "array<string>",
+                std::string(l3_type_name(st))));
+            ok = false;
+        } else {
+            const uint32_t count = view.arr_size(*syms_ofs);
+            if (count > ctx.max_obj_array_elems) {
+                diags.push_back(make_diag(
+                    ErrorCode::WireDecodeError, "MalformedLite3", path + ".symbols",
+                    "Corrupted Lite3 'symbols' array length"));
+                ok = false;
+            } else {
+                out.symbols.reserve(std::min<size_t>(count, 64));
+                for (uint32_t i = 0; i < count; ++i) {
+                    if (ctx.diag_limit_reached()) return false;
+                    const auto sv = view.arr_try_get_str(*syms_ofs, i);
+                    if (!sv.has_value()) {
+                        diags.push_back(make_diag(
+                            ErrorCode::AttrTypeMismatch, "TypeMismatch",
+                            path + ".symbols[" + std::to_string(i) + "]",
+                            "Imported symbol entry must be a string", "string"));
+                        ok = false;
+                    } else {
+                        out.symbols.emplace_back(*sv);
+                    }
+                }
+            }
+        }
+    }
+    return ok;
+}
+
 bool decode_struct_l3(Lite3DecodeCtx& ctx,
                       size_t obj_ofs,
                       const std::string& path,
@@ -4304,9 +4580,10 @@ bool decode_struct_l3(Lite3DecodeCtx& ctx,
     const auto& view = ctx.view;
     auto& diags = ctx.diags;
     if (!ctx.consume_node(path)) return false;
-    static constexpr std::array<std::string_view, 2> kKeys = {{"name", "fields"}};
+    static constexpr std::array<std::string_view, 3> kKeys = {{"name", "fields", "visibility"}};
     bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
     ok = decode_required_string_l3(view, obj_ofs, kL3Name, path, out.name, diags) && ok;
+    ok = decode_visibility_l3(ctx, obj_ofs, path, out.visibility) && ok;
     const auto arr_ofs = view.try_get_arr(obj_ofs, kL3Fields);
     if (!arr_ofs.has_value()) {
         diags.push_back(make_diag(
@@ -4355,9 +4632,10 @@ bool decode_enum_l3(Lite3DecodeCtx& ctx,
     const auto& view = ctx.view;
     auto& diags = ctx.diags;
     if (!ctx.consume_node(path)) return false;
-    static constexpr std::array<std::string_view, 2> kKeys = {{"name", "variants"}};
+    static constexpr std::array<std::string_view, 3> kKeys = {{"name", "variants", "visibility"}};
     bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
     ok = decode_required_string_l3(view, obj_ofs, kL3Name, path, out.name, diags) && ok;
+    ok = decode_visibility_l3(ctx, obj_ofs, path, out.visibility) && ok;
     const auto arr_ofs = view.try_get_arr(obj_ofs, kL3Variants);
     if (!arr_ofs.has_value()) {
         diags.push_back(make_diag(
@@ -4638,11 +4916,12 @@ bool decode_expr_l3(Lite3DecodeCtx& ctx,
 
     if (kind == "var") {
         static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "name"}};
-        const bool keys_ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        bool keys_ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
         std::string name;
         if (!decode_required_string_l3(view, obj_ofs, kL3Name, path, name, diags)) {
             return false;
         }
+        keys_ok = check_qualified_name_format(name, path + ".name", diags) && keys_ok;
         out = Expr::make_var(std::move(name));
         return keys_ok;
     }
@@ -4725,6 +5004,7 @@ bool decode_expr_l3(Lite3DecodeCtx& ctx,
         if (!decode_required_string_l3(view, obj_ofs, kL3CalleeId, path, callee_id, diags)) {
             return false;
         }
+        ok = check_qualified_name_format(callee_id, path + ".callee_id", diags) && ok;
         std::vector<Expr> args;
         const lite3cpp::Type args_t = view.get_type_noexcept(obj_ofs, kL3Args);
         if (args_t != lite3cpp::Type::Invalid) {
@@ -4783,6 +5063,7 @@ bool decode_expr_l3(Lite3DecodeCtx& ctx,
         bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
         std::string type_name;
         ok = decode_required_string_l3(view, obj_ofs, kL3TypeName, path, type_name, diags) && ok;
+        ok = check_qualified_name_format(type_name, path + ".type_name", diags) && ok;
         std::vector<Expr> vals;
         const lite3cpp::Type fv_t = view.get_type_noexcept(obj_ofs, kL3FieldValues);
         if (fv_t != lite3cpp::Type::Invalid) {
@@ -4853,6 +5134,7 @@ bool decode_expr_l3(Lite3DecodeCtx& ctx,
         std::string enum_name;
         std::string variant_name;
         ok = decode_required_string_l3(view, obj_ofs, kL3EnumName, path, enum_name, diags) && ok;
+        ok = check_qualified_name_format(enum_name, path + ".enum_name", diags) && ok;
         ok = decode_required_string_l3(view, obj_ofs, kL3VariantName, path, variant_name, diags) && ok;
         std::optional<Expr> payload;
         const lite3cpp::Type pt = view.get_type_noexcept(obj_ofs, kL3Payload);
@@ -4949,11 +5231,12 @@ bool decode_expr_l3(Lite3DecodeCtx& ctx,
 
     if (kind == "borrow" || kind == "borrow_mut") {
         static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "var_name"}};
-        const bool keys_ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        bool keys_ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
         std::string var_name;
         if (!decode_required_string_l3(view, obj_ofs, kL3VarName, path, var_name, diags)) {
             return false;
         }
+        keys_ok = check_qualified_name_format(var_name, path + ".var_name", diags) && keys_ok;
         out = (kind == "borrow") ? Expr::make_borrow(std::move(var_name))
                                  : Expr::make_borrow_mut(std::move(var_name));
         return keys_ok;
@@ -5293,6 +5576,7 @@ bool decode_expr_l3(Lite3DecodeCtx& ctx,
         if (!decode_required_string_l3(view, obj_ofs, kL3CalleeId, path, callee_id, diags)) {
             return false;
         }
+        ok = check_qualified_name_format(callee_id, path + ".callee_id", diags) && ok;
         std::vector<Expr> args;
         const lite3cpp::Type args_t = view.get_type_noexcept(obj_ofs, kL3Args);
         if (args_t != lite3cpp::Type::Invalid) {
@@ -5975,10 +6259,11 @@ bool decode_global_l3(Lite3DecodeCtx& ctx,
     const auto& view = ctx.view;
     auto& diags = ctx.diags;
     if (!ctx.consume_node(path)) return false;
-    static constexpr std::array<std::string_view, 4> kKeys = {{"id", "name", "type", "init"}};
+    static constexpr std::array<std::string_view, 5> kKeys = {{"id", "name", "type", "init", "visibility"}};
     bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
     ok = decode_required_string_l3(view, obj_ofs, kL3Id, path, out.id, diags) && ok;
     ok = decode_required_string_l3(view, obj_ofs, kL3Name, path, out.name, diags) && ok;
+    ok = decode_visibility_l3(ctx, obj_ofs, path, out.visibility) && ok;
     ok = decode_type_field_l3(ctx, obj_ofs, kL3Type, path, out.type) && ok;
     const auto init_ofs = view.try_get_obj(obj_ofs, kL3Init);
     if (!init_ofs.has_value()) {
@@ -6083,6 +6368,7 @@ bool decode_test_l3(Lite3DecodeCtx& ctx,
     bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
     ok = decode_required_string_l3(view, obj_ofs, kL3Id, path, out.id, diags) && ok;
     ok = decode_required_string_l3(view, obj_ofs, kL3TargetFnId, path, out.target_fn_id, diags) && ok;
+    ok = check_qualified_name_format(out.target_fn_id, path + ".target_fn_id", diags) && ok;
     ok = decode_expr_list_l3(ctx, obj_ofs, kL3Args, path, out.args) && ok;
 
     const lite3cpp::Type exp_t = view.get_type_noexcept(obj_ofs, kL3ExpectedRet);
@@ -6129,14 +6415,15 @@ bool decode_func_l3(Lite3DecodeCtx& ctx,
     if (!ctx.consume_node(path)) {
         return false;
     }
-    static constexpr std::array<std::string_view, 12> kKeys = {{
-        "id", "name", "export_c", "params", "ret_type",
+    static constexpr std::array<std::string_view, 13> kKeys = {{
+        "id", "name", "export_c", "visibility", "params", "ret_type",
         "effects", "origin", "requires", "ensures", "body",
         "taint_role", "typestate_op",
     }};
     bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
     ok = decode_required_string_l3(view, obj_ofs, kL3Id, path, out.id, diags) && ok;
     ok = decode_required_string_l3(view, obj_ofs, kL3Name, path, out.name, diags) && ok;
+    ok = decode_visibility_l3(ctx, obj_ofs, path, out.visibility, &out.visibility_explicit) && ok;
 
     const lite3cpp::Type exp_t = view.get_type_noexcept(obj_ofs, kL3ExportC);
     if (exp_t != lite3cpp::Type::Invalid) {
@@ -6273,21 +6560,21 @@ CodecResult<TelosModule> decode_lite3_view(const lite3cpp::BufferView& view) {
         return res;
     }
 
-    static constexpr std::array<std::string_view, 8> kRootKeys = {
-        {"ir_version", "module_name", "structs", "enums", "globals", "externs", "functions", "tests"}};
+    static constexpr std::array<std::string_view, 9> kRootKeys = {
+        {"ir_version", "module_name", "imports", "structs", "enums", "globals", "externs", "functions", "tests"}};
     reject_unknown_keys_l3(view, 0, kRootKeys, "$", res.diagnostics);
 
     const lite3cpp::Type ver_t = view.get_type_noexcept(0, kL3IrVersion);
     if (ver_t == lite3cpp::Type::Invalid) {
         res.diagnostics.push_back(make_diag(
             ErrorCode::MissingRequiredAttr, "MissingField", "$.ir_version",
-            "Missing required field 'ir_version'", "1 | 2 | 3 | 4"));
+            "Missing required field 'ir_version'", "1 | 2 | 3 | 4 | 5"));
     } else {
         const auto ver = view.try_get_i64(0, kL3IrVersion);
-        if (!ver.has_value() || (*ver != 1 && *ver != 2 && *ver != 3 && *ver != 4)) {
+        if (!ver.has_value() || (*ver != 1 && *ver != 2 && *ver != 3 && *ver != 4 && *ver != 5)) {
             res.diagnostics.push_back(make_diag(
                 ErrorCode::EnumConstraintViolation, "UnsupportedIrVersion", "$.ir_version",
-                "Unsupported TelosIR version; expected 1, 2, 3, or 4", "1 | 2 | 3 | 4",
+                "Unsupported TelosIR version; expected 1, 2, 3, 4, or 5", "1 | 2 | 3 | 4 | 5",
                 ver.has_value() ? std::to_string(*ver) : std::string(l3_type_name(ver_t))));
         } else {
             res.value.ir_version = static_cast<uint32_t>(*ver);
@@ -6295,6 +6582,41 @@ CodecResult<TelosModule> decode_lite3_view(const lite3cpp::BufferView& view) {
     }
 
     decode_required_string_l3(view, 0, kL3ModuleName, "$", res.value.module_name, res.diagnostics);
+
+    const lite3cpp::Type imp_t = view.get_type_noexcept(0, kL3Imports);
+    if (imp_t != lite3cpp::Type::Invalid && imp_t != lite3cpp::Type::Null) {
+        const auto imp_ofs = view.try_get_arr(0, kL3Imports);
+        if (!imp_ofs.has_value()) {
+            res.diagnostics.push_back(make_diag(
+                ErrorCode::AttrTypeMismatch, "TypeMismatch", "$.imports",
+                "Field 'imports' must be an array", "array<ImportDecl>",
+                std::string(l3_type_name(imp_t))));
+        } else {
+            const uint32_t count = view.arr_size(*imp_ofs);
+            if (count > ctx.max_obj_array_elems) {
+                res.diagnostics.push_back(make_diag(
+                    ErrorCode::WireDecodeError, "MalformedLite3", "$.imports",
+                    "Corrupted Lite3 'imports' array length"));
+            } else {
+                res.value.imports.reserve(std::min<size_t>(count, 64));
+                for (uint32_t i = 0; i < count; ++i) {
+                    if (ctx.diag_limit_reached()) break;
+                    const std::string ipath = "$.imports[" + std::to_string(i) + "]";
+                    const auto elem_ofs = view.arr_try_get_obj(*imp_ofs, i);
+                    if (!elem_ofs.has_value()) {
+                        res.diagnostics.push_back(make_diag(
+                            ErrorCode::AttrTypeMismatch, "TypeMismatch", ipath,
+                            "ImportDecl must be an object", "object"));
+                        continue;
+                    }
+                    ImportDecl imp;
+                    if (decode_import_l3(ctx, *elem_ofs, ipath, imp)) {
+                        res.value.imports.push_back(std::move(imp));
+                    }
+                }
+            }
+        }
+    }
 
     const lite3cpp::Type st_t = view.get_type_noexcept(0, kL3Structs);
     if (st_t != lite3cpp::Type::Invalid && st_t != lite3cpp::Type::Null) {
@@ -6512,6 +6834,14 @@ CodecResult<TelosModule> decode_lite3_view(const lite3cpp::BufferView& view) {
         }
     }
 
+    if (res.value.ir_version >= 5) {
+        for (auto& fn : res.value.functions) {
+            if (fn.export_c && !fn.visibility_explicit) {
+                fn.visibility = Visibility::Public;
+            }
+        }
+    }
+
     res.ok = res.diagnostics.empty();
     if (!res.ok) {
         res.value = TelosModule{};
@@ -6526,14 +6856,23 @@ CodecResult<TelosModule> decode_lite3_view(const lite3cpp::BufferView& view) {
 // ============================================================================
 
 std::string encode_json(const TelosModule& mod) {
+    const bool emit_vis = (mod.ir_version >= 5);
     OrderedJson root = OrderedJson::object();
     root["ir_version"] = mod.ir_version;
     root["module_name"] = mod.module_name;
 
+    if (!mod.imports.empty()) {
+        OrderedJson imports = OrderedJson::array();
+        for (const auto& imp : mod.imports) {
+            imports.push_back(encode_import_json(imp));
+        }
+        root["imports"] = std::move(imports);
+    }
+
     if (!mod.structs.empty()) {
         OrderedJson structs = OrderedJson::array();
         for (const auto& s : mod.structs) {
-            structs.push_back(encode_struct_json(s));
+            structs.push_back(encode_struct_json(s, emit_vis));
         }
         root["structs"] = std::move(structs);
     }
@@ -6541,7 +6880,7 @@ std::string encode_json(const TelosModule& mod) {
     if (!mod.enums.empty()) {
         OrderedJson enums = OrderedJson::array();
         for (const auto& e : mod.enums) {
-            enums.push_back(encode_enum_json(e));
+            enums.push_back(encode_enum_json(e, emit_vis));
         }
         root["enums"] = std::move(enums);
     }
@@ -6549,7 +6888,7 @@ std::string encode_json(const TelosModule& mod) {
     if (!mod.globals.empty()) {
         OrderedJson globals = OrderedJson::array();
         for (const auto& g : mod.globals) {
-            globals.push_back(encode_global_json(g));
+            globals.push_back(encode_global_json(g, emit_vis));
         }
         root["globals"] = std::move(globals);
     }
@@ -6562,7 +6901,7 @@ std::string encode_json(const TelosModule& mod) {
 
     OrderedJson functions = OrderedJson::array();
     for (const auto& fn : mod.functions) {
-        functions.push_back(encode_func_json(fn));
+        functions.push_back(encode_func_json(fn, emit_vis));
     }
     root["functions"] = std::move(functions);
 
@@ -6617,8 +6956,8 @@ CodecResult<TelosModule> decode_json(std::string_view json) {
         return res;
     }
 
-    static constexpr std::array<std::string_view, 8> kRootKeys = {
-        {"ir_version", "module_name", "structs", "enums", "globals", "externs", "functions", "tests"}};
+    static constexpr std::array<std::string_view, 9> kRootKeys = {
+        {"ir_version", "module_name", "imports", "structs", "enums", "globals", "externs", "functions", "tests"}};
     reject_unknown_keys(root, kRootKeys, "$", res.diagnostics);
 
     auto ver_it = root.find("ir_version");
@@ -6628,14 +6967,14 @@ CodecResult<TelosModule> decode_json(std::string_view json) {
             "MissingField",
             "$.ir_version",
             "Missing required field 'ir_version'",
-            "1 | 2 | 3 | 4"));
+            "1 | 2 | 3 | 4 | 5"));
     } else if (!ver_it->is_number_integer()) {
         res.diagnostics.push_back(make_diag(
             ErrorCode::EnumConstraintViolation,
             "UnsupportedIrVersion",
             "$.ir_version",
-            "Unsupported TelosIR version; expected 1, 2, 3, or 4",
-            "1 | 2 | 3 | 4",
+            "Unsupported TelosIR version; expected 1, 2, 3, 4, or 5",
+            "1 | 2 | 3 | 4 | 5",
             ver_it->dump()));
     } else {
         const auto check_ver = [&](int64_t expected) {
@@ -6651,18 +6990,37 @@ CodecResult<TelosModule> decode_json(std::string_view json) {
             res.value.ir_version = 3U;
         } else if (check_ver(4)) {
             res.value.ir_version = 4U;
+        } else if (check_ver(5)) {
+            res.value.ir_version = 5U;
         } else {
             res.diagnostics.push_back(make_diag(
                 ErrorCode::EnumConstraintViolation,
                 "UnsupportedIrVersion",
                 "$.ir_version",
-                "Unsupported TelosIR version; expected 1, 2, 3, or 4",
-                "1 | 2 | 3 | 4",
+                "Unsupported TelosIR version; expected 1, 2, 3, 4, or 5",
+                "1 | 2 | 3 | 4 | 5",
                 ver_it->dump()));
         }
     }
 
     decode_required_string(root, "module_name", "$", res.value.module_name, res.diagnostics);
+
+    if (auto imp_it = root.find("imports"); imp_it != root.end() && !imp_it->is_null()) {
+        if (!imp_it->is_array()) {
+            res.diagnostics.push_back(make_diag(
+                ErrorCode::AttrTypeMismatch, "TypeMismatch", "$.imports",
+                "Field 'imports' must be an array", "array<ImportDecl>", imp_it->type_name()));
+        } else {
+            res.value.imports.reserve(imp_it->size());
+            for (size_t i = 0; i < imp_it->size(); ++i) {
+                ImportDecl imp;
+                if (decode_import_json(
+                        (*imp_it)[i], "$.imports[" + std::to_string(i) + "]", imp, res.diagnostics)) {
+                    res.value.imports.push_back(std::move(imp));
+                }
+            }
+        }
+    }
 
     if (auto st_it = root.find("structs"); st_it != root.end() && !st_it->is_null()) {
         if (!st_it->is_array()) {
@@ -6781,6 +7139,14 @@ CodecResult<TelosModule> decode_json(std::string_view json) {
         }
     }
 
+    if (res.value.ir_version >= 5) {
+        for (auto& fn : res.value.functions) {
+            if (fn.export_c && !fn.visibility_explicit) {
+                fn.visibility = Visibility::Public;
+            }
+        }
+    }
+
     res.ok = res.diagnostics.empty();
     if (!res.ok) {
         res.value = TelosModule{};
@@ -6791,17 +7157,29 @@ CodecResult<TelosModule> decode_json(std::string_view json) {
 CodecResult<lite3cpp::Buffer> encode_lite3(const TelosModule& mod) {
     CodecResult<lite3cpp::Buffer> res;
     try {
+        const bool emit_vis = (mod.ir_version >= 5);
         lite3cpp::Buffer buf(1024);
         buf.init_object();
         buf.set_i64(0, kL3IrVersion, static_cast<int64_t>(mod.ir_version));
         buf.set_str(0, kL3ModuleName, mod.module_name);
+
+        if (!mod.imports.empty()) {
+            const size_t imp_arr = buf.set_arr(0, kL3Imports);
+            for (size_t i = 0; i < mod.imports.size(); ++i) {
+                const size_t imp_ofs = buf.arr_append_obj(imp_arr);
+                if (!encode_import_l3(buf, imp_ofs, mod.imports[i],
+                                      "$.imports[" + std::to_string(i) + "]", res.diagnostics)) {
+                    return res;
+                }
+            }
+        }
 
         if (!mod.structs.empty()) {
             const size_t st_arr = buf.set_arr(0, kL3Structs);
             for (size_t i = 0; i < mod.structs.size(); ++i) {
                 const size_t st_ofs = buf.arr_append_obj(st_arr);
                 if (!encode_struct_l3(buf, st_ofs, mod.structs[i],
-                                      "$.structs[" + std::to_string(i) + "]", res.diagnostics)) {
+                                      "$.structs[" + std::to_string(i) + "]", res.diagnostics, emit_vis)) {
                     return res;
                 }
             }
@@ -6812,7 +7190,7 @@ CodecResult<lite3cpp::Buffer> encode_lite3(const TelosModule& mod) {
             for (size_t i = 0; i < mod.enums.size(); ++i) {
                 const size_t en_ofs = buf.arr_append_obj(en_arr);
                 if (!encode_enum_l3(buf, en_ofs, mod.enums[i],
-                                    "$.enums[" + std::to_string(i) + "]", res.diagnostics)) {
+                                    "$.enums[" + std::to_string(i) + "]", res.diagnostics, emit_vis)) {
                     return res;
                 }
             }
@@ -6823,7 +7201,7 @@ CodecResult<lite3cpp::Buffer> encode_lite3(const TelosModule& mod) {
             for (size_t i = 0; i < mod.globals.size(); ++i) {
                 const size_t gl_ofs = buf.arr_append_obj(gl_arr);
                 if (!encode_global_l3(buf, gl_ofs, mod.globals[i],
-                                      "$.globals[" + std::to_string(i) + "]", res.diagnostics)) {
+                                      "$.globals[" + std::to_string(i) + "]", res.diagnostics, emit_vis)) {
                     return res;
                 }
             }
@@ -6848,7 +7226,8 @@ CodecResult<lite3cpp::Buffer> encode_lite3(const TelosModule& mod) {
                                 fn_ofs,
                                 mod.functions[i],
                                 "$.functions[" + std::to_string(i) + "]",
-                                res.diagnostics)) {
+                                res.diagnostics,
+                                emit_vis)) {
                 return res;
             }
         }
@@ -6984,6 +7363,22 @@ std::string encode_patch_json(const TelosPatch& patch) {
         root["remove_global_ids"] = std::move(rm_g);
     }
 
+    if (!patch.upsert_imports.empty()) {
+        OrderedJson up_imp = OrderedJson::array();
+        for (const auto& imp : patch.upsert_imports) {
+            up_imp.push_back(encode_import_json(imp));
+        }
+        root["upsert_imports"] = std::move(up_imp);
+    }
+
+    if (!patch.remove_import_modules.empty()) {
+        OrderedJson rm_imp = OrderedJson::array();
+        for (const auto& m : patch.remove_import_modules) {
+            rm_imp.push_back(m);
+        }
+        root["remove_import_modules"] = std::move(rm_imp);
+    }
+
     return root.dump();
 }
 
@@ -7027,11 +7422,11 @@ CodecResult<TelosPatch> decode_patch_json(std::string_view json) {
         return res;
     }
 
-    static constexpr std::array<std::string_view, 12> kPatchKeys = {
+    static constexpr std::array<std::string_view, 14> kPatchKeys = {
         {"upsert_externs", "upsert_functions", "remove_symbol_ids", "rename_symbols",
          "upsert_tests", "remove_test_ids",
          "upsert_structs", "remove_struct_names", "upsert_enums", "remove_enum_names",
-         "upsert_globals", "remove_global_ids"}};
+         "upsert_globals", "remove_global_ids", "upsert_imports", "remove_import_modules"}};
     reject_unknown_keys(root, kPatchKeys, "$", res.diagnostics);
 
     if (auto it = root.find("upsert_externs"); it != root.end()) {
@@ -7305,6 +7700,44 @@ CodecResult<TelosPatch> decode_patch_json(std::string_view json) {
                         "Global ID must be a string", "string", (*it)[i].type_name()));
                 } else {
                     res.value.remove_global_ids.push_back((*it)[i].get<std::string>());
+                }
+            }
+        }
+    }
+
+    if (auto it = root.find("upsert_imports"); it != root.end() && !it->is_null()) {
+        if (!it->is_array()) {
+            res.diagnostics.push_back(make_diag(
+                ErrorCode::AttrTypeMismatch, "TypeMismatch", "$.upsert_imports",
+                "Field 'upsert_imports' must be an array", "array<ImportDecl>", it->type_name()));
+        } else {
+            res.value.upsert_imports.reserve(it->size());
+            for (size_t i = 0; i < it->size(); ++i) {
+                ImportDecl imp;
+                if (decode_import_json((*it)[i], "$.upsert_imports[" + std::to_string(i) + "]",
+                                       imp, res.diagnostics)) {
+                    res.value.upsert_imports.push_back(std::move(imp));
+                }
+            }
+        }
+    }
+
+    if (auto it = root.find("remove_import_modules"); it != root.end() && !it->is_null()) {
+        if (!it->is_array()) {
+            res.diagnostics.push_back(make_diag(
+                ErrorCode::AttrTypeMismatch, "TypeMismatch", "$.remove_import_modules",
+                "Field 'remove_import_modules' must be an array of strings", "array<string>",
+                it->type_name()));
+        } else {
+            res.value.remove_import_modules.reserve(it->size());
+            for (size_t i = 0; i < it->size(); ++i) {
+                if (!(*it)[i].is_string()) {
+                    res.diagnostics.push_back(make_diag(
+                        ErrorCode::AttrTypeMismatch, "TypeMismatch",
+                        "$.remove_import_modules[" + std::to_string(i) + "]",
+                        "Module name must be a string", "string", (*it)[i].type_name()));
+                } else {
+                    res.value.remove_import_modules.push_back((*it)[i].get<std::string>());
                 }
             }
         }

@@ -40,6 +40,10 @@ inline constexpr std::array<std::string_view, 5> kMemoryOrderVocab = {{
     "relaxed", "acquire", "release", "acq_rel", "seq_cst",
 }};
 
+inline constexpr std::array<std::string_view, 2> kVisibilityVocab = {{
+    "private", "public",
+}};
+
 inline constexpr std::array<std::string_view, 8> kEffectVocab = {{
     "alloc", "ffi", "io", "lock", "pure", "read_mem", "thread", "write_mem",
 }};
@@ -66,8 +70,8 @@ inline constexpr std::array<std::string_view, 8> kExternClauseVocab = {{
     "c_name", "params", "ret", "effects", "taint", "typestate", "requires", "ensures",
 }};
 
-inline constexpr std::array<std::string_view, 11> kFnClauseVocab = {{
-    "name", "export_c", "origin", "params", "ret", "effects", "taint", "typestate",
+inline constexpr std::array<std::string_view, 12> kFnClauseVocab = {{
+    "name", "export_c", "vis", "origin", "params", "ret", "effects", "taint", "typestate",
     "requires", "ensures", "body",
 }};
 
@@ -79,8 +83,8 @@ inline constexpr std::array<std::string_view, 4> kTestClauseVocab = {{
     "target", "synthesized", "args", "expect",
 }};
 
-inline constexpr std::array<std::string_view, 7> kTopLevelDeclVocab = {{
-    "ir_version", "struct", "enum", "global", "extern", "fn", "test",
+inline constexpr std::array<std::string_view, 8> kTopLevelDeclVocab = {{
+    "ir_version", "import", "struct", "enum", "global", "extern", "fn", "test",
 }};
 
 bool is_primitive_kind(TypeKind k) noexcept {
@@ -208,6 +212,23 @@ RepairDiagnostic make_diag(ErrorCode err_code,
         d.candidates = dendron::synth::rank_candidates(d.actual, vocab, 5);
     }
     return d;
+}
+
+bool check_qualified_name_format(std::string_view s,
+                                 const std::string& path,
+                                 std::vector<RepairDiagnostic>& diags) {
+    if (s.find("::") != std::string_view::npos && !split_qualified_name(s).has_value()) {
+        diags.push_back(make_diag(
+            ErrorCode::DomainValidationFailed,
+            "InvalidQualifiedName",
+            path,
+            "Malformed qualified identifier '" + std::string(s) +
+                "' (expected single '<alias>::<local>' without nested '::')",
+            "<alias>::<local>",
+            std::string(s)));
+        return false;
+    }
+    return true;
 }
 
 bool is_ws(char c) noexcept {
@@ -1091,6 +1112,10 @@ bool decode_type_sexpr(const SExpr& node,
         if (!expect_string(node.items[1], path + ".name", name, diags)) {
             return false;
         }
+        if ((head == "struct" || head == "enum") &&
+            !check_qualified_name_format(name, path + ".name", diags)) {
+            return false;
+        }
         if (head == "struct") {
             out = TelosType::make_struct(std::move(name));
         } else if (head == "enum") {
@@ -1186,6 +1211,98 @@ bool expect_memory_order(const SExpr& node,
     return true;
 }
 
+bool decode_vis_clause(const SExpr& clause,
+                       const std::string& path,
+                       Visibility& out,
+                       std::vector<RepairDiagnostic>& diags) {
+    if (clause.kind != SExpr::Kind::List || clause.items.size() != 2 ||
+        clause.items[0].kind != SExpr::Kind::Atom || clause.items[0].text != "vis") {
+        diags.push_back(make_diag(
+            ErrorCode::WireDecodeError, "InvalidClause", path + ".visibility",
+            "(vis public|private) expects exactly 1 visibility atom", "(vis public|private)"));
+        return false;
+    }
+    std::string atom;
+    if (!expect_atom(clause.items[1], path + ".visibility", atom, diags)) {
+        return false;
+    }
+    const auto parsed = string_to_visibility(atom);
+    if (!parsed.has_value()) {
+        diags.push_back(make_diag(
+            ErrorCode::EnumConstraintViolation, "UnknownVisibility", path + ".visibility",
+            "Unknown visibility '" + atom + "'", "private | public", atom, kVisibilityVocab));
+        return false;
+    }
+    out = *parsed;
+    return true;
+}
+
+bool decode_import_sexpr(const SExpr& node,
+                         const std::string& path,
+                         ImportDecl& out,
+                         std::vector<RepairDiagnostic>& diags) {
+    if (node.items.size() < 2) {
+        diags.push_back(make_diag(
+            ErrorCode::MissingRequiredAttr, "MissingField", path + ".module_name",
+            "(import \"<module>\" [(as \"<alias>\")] [(symbols \"<sym>\"...)]) requires module name string",
+            "string"));
+        return false;
+    }
+    bool ok = expect_string(node.items[1], path + ".module_name", out.module_name, diags);
+    bool seen_as = false;
+    bool seen_symbols = false;
+    static constexpr std::array<std::string_view, 2> kImportClauseVocab = {{"as", "symbols"}};
+    for (size_t i = 2; i < node.items.size(); ++i) {
+        const auto& clause = node.items[i];
+        if (clause.kind != SExpr::Kind::List || clause.items.empty() ||
+            clause.items[0].kind != SExpr::Kind::Atom) {
+            diags.push_back(make_diag(
+                ErrorCode::WireDecodeError, "InvalidClause", path,
+                "Import clause must be (as \"<alias>\") or (symbols \"<sym>\"...)"));
+            ok = false;
+            continue;
+        }
+        const std::string& cname = clause.items[0].text;
+        if (cname == "as") {
+            if (seen_as || clause.items.size() != 2) {
+                diags.push_back(make_diag(
+                    ErrorCode::WireDecodeError, "InvalidClause", path + ".alias",
+                    "(as \"<alias>\") must appear at most once with 1 string argument"));
+                ok = false;
+            } else {
+                seen_as = true;
+                ok = expect_string(clause.items[1], path + ".alias", out.alias, diags) && ok;
+            }
+        } else if (cname == "symbols") {
+            if (seen_symbols) {
+                diags.push_back(make_diag(
+                    ErrorCode::DuplicateDefinition, "DuplicateClause", path + ".symbols",
+                    "Duplicate (symbols ...) clause in import"));
+                ok = false;
+            } else {
+                seen_symbols = true;
+                out.symbols.reserve(clause.items.size() - 1);
+                for (size_t j = 1; j < clause.items.size(); ++j) {
+                    std::string sym;
+                    if (expect_string(clause.items[j],
+                                      path + ".symbols[" + std::to_string(j - 1) + "]",
+                                      sym, diags)) {
+                        out.symbols.push_back(std::move(sym));
+                    } else {
+                        ok = false;
+                    }
+                }
+            }
+        } else {
+            diags.push_back(make_diag(
+                ErrorCode::UnknownOp, "UnknownClause", path,
+                "Unknown import clause '" + cname + "'", "as | symbols", cname, kImportClauseVocab));
+            ok = false;
+        }
+    }
+    return ok;
+}
+
 bool decode_struct_sexpr(const SExpr& node,
                          const std::string& path,
                          StructDecl& out,
@@ -1193,14 +1310,28 @@ bool decode_struct_sexpr(const SExpr& node,
     if (node.items.size() < 2) {
         diags.push_back(make_diag(
             ErrorCode::MissingRequiredAttr, "MissingField", path + ".name",
-            "(struct \"<name>\" (field ...)...) requires struct name string", "string"));
+            "(struct \"<name>\" [(vis public|private)] (field ...)...) requires struct name string", "string"));
         return false;
     }
     bool ok = expect_string(node.items[1], path + ".name", out.name, diags);
+    bool seen_vis = false;
     out.fields.reserve(node.items.size() - 2);
     for (size_t i = 2; i < node.items.size(); ++i) {
         const auto& f = node.items[i];
-        const std::string fpath = path + ".fields[" + std::to_string(i - 2) + "]";
+        if (f.kind == SExpr::Kind::List && !f.items.empty() &&
+            f.items[0].kind == SExpr::Kind::Atom && f.items[0].text == "vis") {
+            if (seen_vis) {
+                diags.push_back(make_diag(
+                    ErrorCode::DuplicateDefinition, "DuplicateClause", path + ".visibility",
+                    "Duplicate (vis ...) clause in struct"));
+                ok = false;
+            } else {
+                seen_vis = true;
+                ok = decode_vis_clause(f, path, out.visibility, diags) && ok;
+            }
+            continue;
+        }
+        const std::string fpath = path + ".fields[" + std::to_string(out.fields.size()) + "]";
         if (f.kind != SExpr::Kind::List || f.items.size() != 3 ||
             f.items[0].kind != SExpr::Kind::Atom || f.items[0].text != "field") {
             diags.push_back(make_diag(
@@ -1228,14 +1359,28 @@ bool decode_enum_sexpr(const SExpr& node,
     if (node.items.size() < 2) {
         diags.push_back(make_diag(
             ErrorCode::MissingRequiredAttr, "MissingField", path + ".name",
-            "(enum \"<name>\" (variant ...)...) requires enum name string", "string"));
+            "(enum \"<name>\" [(vis public|private)] (variant ...)...) requires enum name string", "string"));
         return false;
     }
     bool ok = expect_string(node.items[1], path + ".name", out.name, diags);
+    bool seen_vis = false;
     out.variants.reserve(node.items.size() - 2);
     for (size_t i = 2; i < node.items.size(); ++i) {
         const auto& v = node.items[i];
-        const std::string vpath = path + ".variants[" + std::to_string(i - 2) + "]";
+        if (v.kind == SExpr::Kind::List && !v.items.empty() &&
+            v.items[0].kind == SExpr::Kind::Atom && v.items[0].text == "vis") {
+            if (seen_vis) {
+                diags.push_back(make_diag(
+                    ErrorCode::DuplicateDefinition, "DuplicateClause", path + ".visibility",
+                    "Duplicate (vis ...) clause in enum"));
+                ok = false;
+            } else {
+                seen_vis = true;
+                ok = decode_vis_clause(v, path, out.visibility, diags) && ok;
+            }
+            continue;
+        }
+        const std::string vpath = path + ".variants[" + std::to_string(out.variants.size()) + "]";
         if (v.kind != SExpr::Kind::List || (v.items.size() != 2 && v.items.size() != 3) ||
             v.items[0].kind != SExpr::Kind::Atom || v.items[0].text != "variant") {
             diags.push_back(make_diag(
@@ -1521,6 +1666,9 @@ bool decode_expr_sexpr(const SExpr& node,
         if (!expect_atom(node.items[1], path + ".name", name, diags)) {
             return false;
         }
+        if (!check_qualified_name_format(name, path + ".name", diags)) {
+            return false;
+        }
         out = Expr::make_var(std::move(name));
         return true;
     }
@@ -1571,6 +1719,9 @@ bool decode_expr_sexpr(const SExpr& node,
         if (!expect_string(node.items[1], path + ".callee_id", callee_id, diags)) {
             return false;
         }
+        if (!check_qualified_name_format(callee_id, path + ".callee_id", diags)) {
+            return false;
+        }
         std::vector<Expr> args;
         args.reserve(node.items.size() - 2);
         bool ok = true;
@@ -1602,6 +1753,9 @@ bool decode_expr_sexpr(const SExpr& node,
         }
         std::string type_name;
         if (!expect_string(node.items[1], path + ".type_name", type_name, diags)) {
+            return false;
+        }
+        if (!check_qualified_name_format(type_name, path + ".type_name", diags)) {
             return false;
         }
         std::vector<Expr> vals;
@@ -1650,6 +1804,7 @@ bool decode_expr_sexpr(const SExpr& node,
         std::string ename;
         std::string vname;
         bool ok = expect_string(node.items[1], path + ".enum_name", ename, diags);
+        ok = check_qualified_name_format(ename, path + ".enum_name", diags) && ok;
         ok = expect_string(node.items[2], path + ".variant_name", vname, diags) && ok;
         std::optional<Expr> payload;
         if (node.items.size() == 4) {
@@ -1728,6 +1883,9 @@ bool decode_expr_sexpr(const SExpr& node,
         }
         std::string vname;
         if (!expect_atom(node.items[1], path + ".var_name", vname, diags)) {
+            return false;
+        }
+        if (!check_qualified_name_format(vname, path + ".var_name", diags)) {
             return false;
         }
         out = (head == "borrow") ? Expr::make_borrow(std::move(vname))
@@ -1969,6 +2127,7 @@ bool decode_expr_sexpr(const SExpr& node,
         }
         std::string callee_id;
         if (!expect_string(node.items[1], path + ".callee_id", callee_id, diags)) return false;
+        if (!check_qualified_name_format(callee_id, path + ".callee_id", diags)) return false;
         std::vector<Expr> args;
         args.reserve(node.items.size() - 2);
         bool ok = true;
@@ -2473,17 +2632,39 @@ bool decode_global_sexpr(const SExpr& node,
                          const std::string& path,
                          GlobalDecl& out,
                          std::vector<RepairDiagnostic>& diags) {
-    if (node.items.size() != 5) {
+    if (node.items.size() != 5 && node.items.size() != 6) {
         diags.push_back(make_diag(
             ErrorCode::ArityMismatch, "ArityMismatch", path,
-            "(global \"<id>\" \"<name>\" <type> <init>) expects exactly 4 arguments",
-            "4", std::to_string(node.items.size() - 1)));
+            "(global \"<id>\" \"<name>\" [(vis public|private)] <type> <init>) expects 4 or 5 arguments",
+            "4 | 5", std::to_string(node.items.size() - 1)));
         return false;
     }
     bool ok = expect_string(node.items[1], path + ".id", out.id, diags);
     ok = expect_string(node.items[2], path + ".name", out.name, diags) && ok;
-    ok = decode_type_sexpr(node.items[3], path + ".type", out.type, diags) && ok;
-    ok = decode_expr_sexpr(node.items[4], path + ".init", 1, out.init, diags) && ok;
+    if (node.items.size() == 5) {
+        ok = decode_type_sexpr(node.items[3], path + ".type", out.type, diags) && ok;
+        ok = decode_expr_sexpr(node.items[4], path + ".init", 1, out.init, diags) && ok;
+    } else {
+        const auto is_vis_list = [](const SExpr& s) {
+            return s.kind == SExpr::Kind::List && !s.items.empty() &&
+                   s.items[0].kind == SExpr::Kind::Atom && s.items[0].text == "vis";
+        };
+        if (is_vis_list(node.items[3])) {
+            ok = decode_vis_clause(node.items[3], path, out.visibility, diags) && ok;
+            ok = decode_type_sexpr(node.items[4], path + ".type", out.type, diags) && ok;
+            ok = decode_expr_sexpr(node.items[5], path + ".init", 1, out.init, diags) && ok;
+        } else if (is_vis_list(node.items[5])) {
+            ok = decode_type_sexpr(node.items[3], path + ".type", out.type, diags) && ok;
+            ok = decode_expr_sexpr(node.items[4], path + ".init", 1, out.init, diags) && ok;
+            ok = decode_vis_clause(node.items[5], path, out.visibility, diags) && ok;
+        } else {
+            diags.push_back(make_diag(
+                ErrorCode::WireDecodeError, "InvalidClause", path,
+                "5-argument (global ...) must contain a (vis public|private) clause",
+                "(vis public|private)"));
+            ok = false;
+        }
+    }
     return ok;
 }
 
@@ -2747,6 +2928,7 @@ bool decode_fn_sexpr(const SExpr& node,
     bool ok = expect_string(node.items[1], path + ".id", out.id, diags);
     bool seen_name = false;
     bool seen_export_c = false;
+    bool seen_vis = false;
     bool seen_origin = false;
     bool seen_params = false;
     bool seen_ret = false;
@@ -2800,6 +2982,20 @@ bool decode_fn_sexpr(const SExpr& node,
                             "Expected 'true' or 'false' in export_c", "true | false", b, kBoolVocab));
                         ok = false;
                     }
+                } else {
+                    ok = false;
+                }
+            }
+        } else if (cname == "vis") {
+            if (seen_vis) {
+                diags.push_back(make_diag(
+                    ErrorCode::DuplicateDefinition, "DuplicateClause", path + ".visibility",
+                    "Duplicate (vis ...) clause in fn"));
+                ok = false;
+            } else {
+                seen_vis = true;
+                if (decode_vis_clause(clause, path, out.visibility, diags)) {
+                    out.visibility_explicit = true;
                 } else {
                     ok = false;
                 }
@@ -3035,6 +3231,7 @@ bool decode_test_sexpr(const SExpr& node,
             } else {
                 seen_target = true;
                 ok = expect_string(clause.items[1], path + ".target_fn_id", out.target_fn_id, diags) && ok;
+                ok = check_qualified_name_format(out.target_fn_id, path + ".target_fn_id", diags) && ok;
             }
         } else if (cname == "synthesized") {
             if (seen_synthesized || clause.items.size() != 2) {
@@ -3137,19 +3334,45 @@ std::string encode_sexpr(const TelosModule& mod) {
     out.append("(module ");
     append_escaped_string(out, mod.module_name);
 
+    const bool has_v5 = uses_v5_features(mod);
     const bool has_v4 = uses_v4_features(mod);
     const bool has_v3 = uses_v3_features(mod);
     const bool has_v2 = uses_v2_features(mod);
-    const uint32_t inferred_ver = has_v4 ? 4U : (has_v3 ? 3U : (has_v2 ? 2U : 1U));
+    const uint32_t inferred_ver =
+        has_v5 ? 5U : (has_v4 ? 4U : (has_v3 ? 3U : (has_v2 ? 2U : 1U)));
     if (mod.ir_version != inferred_ver) {
         out.append("\n  (ir_version ");
         out.append(std::to_string(mod.ir_version));
         out.push_back(')');
     }
 
+    for (const auto& imp : mod.imports) {
+        out.append("\n  (import ");
+        append_escaped_string(out, imp.module_name);
+        if (!imp.alias.empty()) {
+            out.append(" (as ");
+            append_escaped_string(out, imp.alias);
+            out.push_back(')');
+        }
+        if (!imp.symbols.empty()) {
+            out.append(" (symbols");
+            for (const auto& sym : imp.symbols) {
+                out.push_back(' ');
+                append_escaped_string(out, sym);
+            }
+            out.push_back(')');
+        }
+        out.push_back(')');
+    }
+
     for (const auto& s : mod.structs) {
         out.append("\n  (struct ");
         append_escaped_string(out, s.name);
+        if (s.visibility != Visibility::Private) {
+            out.append(" (vis ");
+            out.append(visibility_to_string(s.visibility));
+            out.push_back(')');
+        }
         for (const auto& f : s.fields) {
             out.append(" (field ");
             out.append(f.name);
@@ -3163,6 +3386,11 @@ std::string encode_sexpr(const TelosModule& mod) {
     for (const auto& e : mod.enums) {
         out.append("\n  (enum ");
         append_escaped_string(out, e.name);
+        if (e.visibility != Visibility::Private) {
+            out.append(" (vis ");
+            out.append(visibility_to_string(e.visibility));
+            out.push_back(')');
+        }
         for (const auto& v : e.variants) {
             out.append(" (variant ");
             out.append(v.name);
@@ -3180,6 +3408,11 @@ std::string encode_sexpr(const TelosModule& mod) {
         append_escaped_string(out, g.id);
         out.push_back(' ');
         append_escaped_string(out, g.name);
+        if (g.visibility != Visibility::Private) {
+            out.append(" (vis ");
+            out.append(visibility_to_string(g.visibility));
+            out.push_back(')');
+        }
         out.push_back(' ');
         encode_type_sexpr(g.type, out);
         out.push_back(' ');
@@ -3235,6 +3468,12 @@ std::string encode_sexpr(const TelosModule& mod) {
         out.append(") (export_c ");
         out.append(fn.export_c ? "true" : "false");
         out.append(") ");
+        if (fn.visibility != Visibility::Private ||
+            (mod.ir_version >= 5 && fn.export_c && fn.visibility == Visibility::Private)) {
+            out.append("(vis ");
+            out.append(visibility_to_string(fn.visibility));
+            out.append(") ");
+        }
         if (fn.origin.has_value()) {
             out.append("(origin ");
             append_escaped_string(out, fn.origin->repo);
@@ -3366,8 +3605,8 @@ CodecResult<TelosModule> decode_sexpr(std::string_view sexpr) {
                 ErrorCode::WireDecodeError,
                 "InvalidTopLevelDecl",
                 "$",
-                "Top-level module entry must be (ir_version ...), (struct ...), (enum ...), (global ...), (extern ...), (fn ...), or (test ...)",
-                "(ir_version ...) | (struct ...) | (enum ...) | (global ...) | (extern ...) | (fn ...) | (test ...)"));
+                "Top-level module entry must be (ir_version ...), (import ...), (struct ...), (enum ...), (global ...), (extern ...), (fn ...), or (test ...)",
+                "(ir_version ...) | (import ...) | (struct ...) | (enum ...) | (global ...) | (extern ...) | (fn ...) | (test ...)"));
             continue;
         }
         const std::string& head = decl.items[0].text;
@@ -3385,7 +3624,7 @@ CodecResult<TelosModule> decode_sexpr(std::string_view sexpr) {
                     ErrorCode::ArityMismatch,
                     "ArityMismatch",
                     "$.ir_version",
-                    "(ir_version <1|2|3|4>) expects exactly 1 integer argument",
+                    "(ir_version <1|2|3|4|5>) expects exactly 1 integer argument",
                     "1",
                     std::to_string(decl.items.size() - 1)));
                 continue;
@@ -3394,17 +3633,24 @@ CodecResult<TelosModule> decode_sexpr(std::string_view sexpr) {
             if (!parse_signed_int_atom(decl.items[1], "$.ir_version", "ir_version", v, res.diagnostics)) {
                 continue;
             }
-            if (v != 1 && v != 2 && v != 3 && v != 4) {
+            if (v != 1 && v != 2 && v != 3 && v != 4 && v != 5) {
                 res.diagnostics.push_back(make_diag(
                     ErrorCode::EnumConstraintViolation,
                     "UnsupportedIrVersion",
                     "$.ir_version",
-                    "Unsupported TelosIR version; expected 1, 2, 3, or 4",
-                    "1 | 2 | 3 | 4",
+                    "Unsupported TelosIR version; expected 1, 2, 3, 4, or 5",
+                    "1 | 2 | 3 | 4 | 5",
                     std::to_string(v)));
                 continue;
             }
             explicit_ir_version = static_cast<uint32_t>(v);
+        } else if (head == "import") {
+            ImportDecl imp;
+            const std::string ipath =
+                "$.imports[" + std::to_string(res.value.imports.size()) + "]";
+            if (decode_import_sexpr(decl, ipath, imp, res.diagnostics)) {
+                res.value.imports.push_back(std::move(imp));
+            }
         } else if (head == "struct") {
             StructDecl sd;
             const std::string spath =
@@ -3453,7 +3699,7 @@ CodecResult<TelosModule> decode_sexpr(std::string_view sexpr) {
                 "UnknownTopLevelDecl",
                 "$",
                 "Unknown top-level declaration '" + head + "'",
-                "ir_version | struct | enum | global | extern | fn | test",
+                "ir_version | import | struct | enum | global | extern | fn | test",
                 head,
                 kTopLevelDeclVocab));
         }
@@ -3463,9 +3709,20 @@ CodecResult<TelosModule> decode_sexpr(std::string_view sexpr) {
         res.value.ir_version = *explicit_ir_version;
     } else {
         res.value.ir_version =
-            uses_v4_features(res.value)
-                ? 4U
-                : (uses_v3_features(res.value) ? 3U : (uses_v2_features(res.value) ? 2U : 1U));
+            uses_v5_features(res.value)
+                ? 5U
+                : (uses_v4_features(res.value)
+                       ? 4U
+                       : (uses_v3_features(res.value) ? 3U
+                                                      : (uses_v2_features(res.value) ? 2U : 1U)));
+    }
+
+    if (res.value.ir_version >= 5) {
+        for (auto& fn : res.value.functions) {
+            if (fn.export_c && !fn.visibility_explicit) {
+                fn.visibility = Visibility::Public;
+            }
+        }
     }
 
     res.ok = res.diagnostics.empty();
@@ -3520,16 +3777,18 @@ CodecResult<TelosModule> decode_telos_auto(std::string_view text) {
 }
 
 std::string sexpr_grammar_spec() {
-    return R"spec(TelosIR v0.4 Canonical S-Expression Grammar
+    return R"spec(TelosIR v0.5 Canonical S-Expression Grammar
 ===========================================
 
 module   := "(module" STRING ir_ver? decl* ")"
-ir_ver   := "(ir_version" ("1" | "2" | "3" | "4") ")"
-decl     := struct | enum | global | extern | fn | test
+ir_ver   := "(ir_version" ("1" | "2" | "3" | "4" | "5") ")"
+decl     := import | struct | enum | global | extern | fn | test
 
-struct   := "(struct" STRING ("(field" IDENT type ")")* ")"
-enum     := "(enum" STRING ("(variant" IDENT type? ")")* ")"
-global   := "(global" STRING STRING type expr ")"
+import   := "(import" STRING ("(as" STRING ")")? ("(symbols" STRING* ")")? ")"
+vis      := "(vis" ("public" | "private") ")"
+struct   := "(struct" STRING vis? ("(field" IDENT type ")")* ")"
+enum     := "(enum" STRING vis? ("(variant" IDENT type? ")")* ")"
+global   := "(global" STRING STRING vis? type expr ")"
 
 extern   := "(extern" STRING
               "(c_name" STRING ")"
@@ -3545,6 +3804,7 @@ extern   := "(extern" STRING
 fn       := "(fn" STRING
               "(name" STRING ")"
               "(export_c" BOOL ")"
+              vis?
               origin?
               "(params" param* ")"
               "(ret" type ")"

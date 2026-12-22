@@ -1,6 +1,7 @@
 #pragma once
 
 #include "telos/ir.hpp"
+#include "telos/module_index.hpp"
 
 #include "dendron/synth.hpp"
 
@@ -13,11 +14,14 @@ struct BorrowCheckResult {
     std::vector<dendron::synth::RepairDiagnostic> diagnostics;
 };
 
-[[nodiscard]] bool is_copy_type(const TelosType& t, const TelosModule& mod);
+[[nodiscard]] bool is_copy_type(const TelosType& t,
+                                const TelosModule& mod,
+                                const ImportedSymbolTable* imports = nullptr);
 
 class TelosBorrowChecker {
 public:
-    [[nodiscard]] BorrowCheckResult check(const TelosModule& mod) const;
+    [[nodiscard]] BorrowCheckResult check(const TelosModule& mod,
+                                          const ImportedSymbolTable* imports = nullptr) const;
 };
 
 }  // namespace telos

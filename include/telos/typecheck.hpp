@@ -1,6 +1,7 @@
 #pragma once
 
 #include "telos/ir.hpp"
+#include "telos/module_index.hpp"
 
 #include "dendron/synth.hpp"
 
@@ -15,7 +16,8 @@ struct TypeCheckResult {
 
 class TelosTypeChecker {
 public:
-    [[nodiscard]] TypeCheckResult check(const TelosModule& mod) const;
+    [[nodiscard]] TypeCheckResult check(const TelosModule& mod,
+                                        const ImportedSymbolTable* imports = nullptr) const;
 };
 
 }  // namespace telos

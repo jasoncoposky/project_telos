@@ -1,6 +1,7 @@
 #include "telos/borrow_check.hpp"
 #include "telos/codec.hpp"
 #include "telos/ir.hpp"
+#include "telos/module_index.hpp"
 #include "telos/typecheck.hpp"
 #include "telos/verifier.hpp"
 
@@ -1986,6 +1987,203 @@ void test_v4_soundness_review_regressions() {
     }
 }
 
+void test_v5_cross_module_borrow_checks() {
+    TelosModule lib;
+    lib.ir_version = 5;
+    lib.module_name = "lib";
+
+    StructDecl copy_s;
+    copy_s.name = "CopyPair";
+    copy_s.fields = {FieldDecl{"a", TelosType{TypeKind::I32}}, FieldDecl{"b", TelosType{TypeKind::I32}}};
+    copy_s.visibility = Visibility::Public;
+    lib.structs.push_back(copy_s);
+
+    StructDecl affine_s;
+    affine_s.name = "OwnedBox";
+    affine_s.fields = {FieldDecl{"ptr", TelosType::make_box(TelosType{TypeKind::I32})}};
+    affine_s.visibility = Visibility::Public;
+    lib.structs.push_back(affine_s);
+
+    GlobalDecl g_mtx;
+    g_mtx.id = "g:mtx";
+    g_mtx.name = "shared_mtx";
+    g_mtx.type = TelosType::make_mutex(TelosType{TypeKind::I64});
+    g_mtx.init = Expr::make_i64(0);
+    g_mtx.visibility = Visibility::Public;
+    lib.globals.push_back(g_mtx);
+
+    FuncDecl consume_box;
+    consume_box.id = "fn:consume";
+    consume_box.name = "consume";
+    consume_box.visibility = Visibility::Public;
+    consume_box.params = {ParamDecl{"b", TelosType::make_struct("OwnedBox")}};
+    consume_box.ret_type = TelosType{TypeKind::I32};
+    consume_box.body.push_back(Stmt::Return{Expr::make_deref(Expr::make_field_get(Expr::make_var("b"), "ptr"))});
+    lib.functions.push_back(consume_box);
+
+    FuncDecl take_mtx;
+    take_mtx.id = "fn:take_mtx";
+    take_mtx.name = "take_mtx";
+    take_mtx.visibility = Visibility::Public;
+    take_mtx.params = {ParamDecl{"m", TelosType::make_mutex(TelosType{TypeKind::I64})}};
+    take_mtx.ret_type = TelosType{TypeKind::Void};
+    take_mtx.body.push_back(Stmt::Return{std::nullopt});
+    lib.functions.push_back(take_mtx);
+
+    std::unordered_map<std::string, const TelosModule*> avail = {{"lib", &lib}};
+
+    // 1. Cross-module is_copy_type
+    {
+        TelosModule app;
+        app.ir_version = 5;
+        app.module_name = "app_copy";
+        app.imports.push_back({"lib", "l", {}});
+        StructDecl wrap;
+        wrap.name = "Wrap";
+        wrap.fields = {FieldDecl{"inner", TelosType::make_struct("l::OwnedBox")}};
+        app.structs.push_back(wrap);
+
+        const auto imp = build_imported_symbol_table(app, avail);
+        CHECK(imp.ok);
+        CHECK(is_copy_type(TelosType::make_struct("l::CopyPair"), app, &imp.table));
+        CHECK(!is_copy_type(TelosType::make_struct("l::OwnedBox"), app, &imp.table));
+        CHECK(!is_copy_type(TelosType::make_struct("Wrap"), app, &imp.table));
+    }
+
+    // 2. Moving an imported Public GlobalDecl -> CannotMoveGlobal
+    {
+        TelosModule app;
+        app.ir_version = 5;
+        app.module_name = "app_move_global";
+        app.imports.push_back({"lib", "l", {}});
+
+        FuncDecl fn;
+        fn.id = "fn:bad_move";
+        fn.name = "bad_move";
+        fn.ret_type = TelosType{TypeKind::Void};
+        fn.body.push_back(Stmt::ExprStmt{
+            Expr::make_call("l::fn:take_mtx", {Expr::make_var("l::shared_mtx")})});
+        fn.body.push_back(Stmt::Return{std::nullopt});
+        app.functions.push_back(fn);
+
+        const auto imp = build_imported_symbol_table(app, avail);
+        CHECK(imp.ok);
+        CHECK(TelosTypeChecker{}.check(app, &imp.table).ok);
+        const auto bc = TelosBorrowChecker{}.check(app, &imp.table);
+        CHECK(!bc.ok);
+        CHECK(has_diag_code(bc.diagnostics, "CannotMoveGlobal"));
+    }
+
+    // 3. Re-entrant nested WithLock on imported Public GlobalDecl mutex -> BorrowConflict
+    {
+        TelosModule app;
+        app.ir_version = 5;
+        app.module_name = "app_reentrant_lock";
+        app.imports.push_back({"lib", "l", {}});
+
+        FuncDecl fn;
+        fn.id = "fn:reentrant";
+        fn.name = "reentrant";
+        fn.ret_type = TelosType{TypeKind::Void};
+        fn.effects = EffectBits::Lock;
+        fn.body.push_back(Stmt::make_with_lock(
+            Expr::make_var("l::shared_mtx"), "g1",
+            {Stmt::make_with_lock(
+                Expr::make_var("l::g:mtx"), "g2",
+                {Stmt::make_deref_assign("g2", Expr::make_i64(1))})}));
+        fn.body.push_back(Stmt::Return{std::nullopt});
+        app.functions.push_back(fn);
+
+        const auto imp = build_imported_symbol_table(app, avail);
+        CHECK(imp.ok);
+        CHECK(TelosTypeChecker{}.check(app, &imp.table).ok);
+        const auto bc = TelosBorrowChecker{}.check(app, &imp.table);
+        CHECK(!bc.ok);
+        CHECK(has_diag_code(bc.diagnostics, "BorrowConflict"));
+    }
+
+    // 4. Moving an affine imported struct twice -> UseAfterMove
+    {
+        TelosModule app;
+        app.ir_version = 5;
+        app.module_name = "app_uam";
+        app.imports.push_back({"lib", "l", {}});
+
+        FuncDecl fn;
+        fn.id = "fn:double_move";
+        fn.name = "double_move";
+        fn.params = {ParamDecl{"b", TelosType::make_struct("l::OwnedBox")}};
+        fn.ret_type = TelosType{TypeKind::I32};
+        fn.body.push_back(Stmt::Let{
+            "r1", TelosType{TypeKind::I32},
+            Expr::make_call("l::fn:consume", {Expr::make_var("b")})});
+        fn.body.push_back(Stmt::Let{
+            "r2", TelosType{TypeKind::I32},
+            Expr::make_call("l::fn:consume", {Expr::make_var("b")})});
+        fn.body.push_back(Stmt::Return{Expr::make_binary(BinaryOp::Add, Expr::make_var("r1"), Expr::make_var("r2"))});
+        app.functions.push_back(fn);
+
+        const auto imp = build_imported_symbol_table(app, avail);
+        CHECK(imp.ok);
+        CHECK(TelosTypeChecker{}.check(app, &imp.table).ok);
+        const auto bc = TelosBorrowChecker{}.check(app, &imp.table);
+        CHECK(!bc.ok);
+        CHECK(has_diag_code(bc.diagnostics, "UseAfterMove"));
+    }
+
+    // 5. Cross-module Spawn pinned borrow conflict + dual-alias reentrant WithLock conflict
+    {
+        FuncDecl read_ref;
+        read_ref.id = "fn:read_ref";
+        read_ref.name = "read_ref";
+        read_ref.visibility = Visibility::Public;
+        read_ref.params = {ParamDecl{"r", TelosType::make_ref(TelosType{TypeKind::I32})}};
+        read_ref.ret_type = TelosType{TypeKind::I32};
+        read_ref.body.push_back(Stmt::Return{Expr::make_deref(Expr::make_var("r"))});
+        lib.functions.push_back(read_ref);
+
+        TelosModule app;
+        app.ir_version = 5;
+        app.module_name = "app_spawn_and_dual_alias";
+        app.imports.push_back({"lib", "a", {}});
+        app.imports.push_back({"lib", "b", {}});
+
+        FuncDecl fn_pin;
+        fn_pin.id = "fn:bad_pin";
+        fn_pin.name = "bad_pin";
+        fn_pin.ret_type = TelosType{TypeKind::I32};
+        fn_pin.effects = EffectBits::Thread;
+        fn_pin.body.push_back(Stmt::Let{"x", TelosType{TypeKind::I32}, Expr::make_i32(1)});
+        fn_pin.body.push_back(Stmt::Let{
+            "th", TelosType::make_thread_handle(TelosType{TypeKind::I32}),
+            Expr::make_spawn("a::fn:read_ref", {Expr::make_borrow("x")})});
+        fn_pin.body.push_back(Stmt::Assign{"x", Expr::make_i32(2)});
+        fn_pin.body.push_back(Stmt::Return{Expr::make_join("th")});
+        app.functions.push_back(fn_pin);
+
+        FuncDecl fn_dual;
+        fn_dual.id = "fn:dual_lock";
+        fn_dual.name = "dual_lock";
+        fn_dual.ret_type = TelosType{TypeKind::Void};
+        fn_dual.effects = EffectBits::Lock;
+        fn_dual.body.push_back(Stmt::make_with_lock(
+            Expr::make_var("a::shared_mtx"), "g1",
+            {Stmt::make_with_lock(
+                Expr::make_var("b::shared_mtx"), "g2",
+                {Stmt::make_deref_assign("g2", Expr::make_i64(5))})}));
+        fn_dual.body.push_back(Stmt::Return{std::nullopt});
+        app.functions.push_back(fn_dual);
+
+        const auto imp = build_imported_symbol_table(app, avail);
+        CHECK(imp.ok);
+        CHECK(TelosTypeChecker{}.check(app, &imp.table).ok);
+        const auto bc = TelosBorrowChecker{}.check(app, &imp.table);
+        CHECK(!bc.ok);
+        CHECK(has_diag_code(bc.diagnostics, "SpawnedBorrowConflict"));
+        CHECK(has_diag_code(bc.diagnostics, "BorrowConflict"));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2003,6 +2201,7 @@ int main() {
     test_rhs_move_branch_joins_while_reinit_slice_and_shadowing();
     test_v4_must_join_pinned_borrows_mut_slice_and_globals();
     test_v4_soundness_review_regressions();
+    test_v5_cross_module_borrow_checks();
 
     std::cout << "test_telos_borrow: " << g_pass << " passed, " << g_fail << " failed\n";
     return g_fail == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

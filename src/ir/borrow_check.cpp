@@ -177,7 +177,8 @@ struct ExprCheckInfo {
 
 class BorrowCheckerImpl {
 public:
-    explicit BorrowCheckerImpl(const TelosModule& mod) : mod_(mod) {
+    BorrowCheckerImpl(const TelosModule& mod, const ImportedSymbolTable* imports)
+        : mod_(mod), imports_(imports) {
         for (const auto& s : mod.structs) {
             if (!s.name.empty()) {
                 structs_.emplace(s.name, &s);
@@ -196,6 +197,34 @@ public:
         for (const auto& fn : mod.functions) {
             if (!fn.id.empty()) {
                 callee_ret_types_.emplace(fn.id, fn.ret_type);
+            }
+        }
+        if (imports_ != nullptr) {
+            for (const auto& [alias, view] : imports_->modules_by_alias) {
+                for (const auto& s : view.structs) {
+                    if (!s.name.empty()) {
+                        structs_.emplace(alias + "::" + s.name, &s);
+                    }
+                }
+                for (const auto& e : view.enums) {
+                    if (!e.name.empty()) {
+                        enums_.emplace(alias + "::" + e.name, &e);
+                    }
+                }
+                for (const auto& fn : view.functions) {
+                    if (!fn.id.empty()) {
+                        callee_ret_types_.emplace(alias + "::" + fn.id, fn.ret_type);
+                    }
+                }
+                for (const auto& g : view.globals) {
+                    const std::string canon = g.owner_module + "::" + g.id;
+                    if (!g.name.empty()) {
+                        global_canonical_key_.emplace(alias + "::" + g.name, canon);
+                    }
+                    if (!g.id.empty()) {
+                        global_canonical_key_.emplace(alias + "::" + g.id, canon);
+                    }
+                }
             }
         }
     }
@@ -545,6 +574,15 @@ private:
             expr.node);
     }
 
+    VarKey canonical_lock_key(size_t scope_idx, const std::string& name) const {
+        if (scope_idx == 0) {
+            if (const auto it = global_canonical_key_.find(name); it != global_canonical_key_.end()) {
+                return VarKey{0, it->second};
+            }
+        }
+        return VarKey{scope_idx, name};
+    }
+
     std::optional<VarKey> resolve_root_var_key(const Expr& expr,
                                                const ScopeStack& scopes,
                                                uint32_t depth = 0) const {
@@ -557,7 +595,7 @@ private:
                 if constexpr (std::is_same_v<T, Expr::Var>) {
                     for (size_t s = scopes.size(); s-- > 0;) {
                         if (scopes[s].contains(node.name)) {
-                            return VarKey{s, node.name};
+                            return canonical_lock_key(s, node.name);
                         }
                     }
                     return std::nullopt;
@@ -565,7 +603,7 @@ private:
                                      std::is_same_v<T, Expr::BorrowMut>) {
                     for (size_t s = scopes.size(); s-- > 0;) {
                         if (scopes[s].contains(node.var_name)) {
-                            return VarKey{s, node.var_name};
+                            return canonical_lock_key(s, node.var_name);
                         }
                     }
                     return std::nullopt;
@@ -591,7 +629,7 @@ private:
                           const std::string& var_name,
                           const std::string& path,
                           std::string_view action) {
-        if (active_locked_vars_.contains(VarKey{scope_idx, var_name})) {
+        if (active_locked_vars_.contains(canonical_lock_key(scope_idx, var_name))) {
             diags_.push_back(make_diag(
                 "BorrowConflict",
                 path,
@@ -956,7 +994,7 @@ private:
         }
 
         ScopeStack scopes;
-        scopes.emplace_back();  // Scope 0: module globals
+        scopes.emplace_back();  // Scope 0: module globals (local + imported)
         for (const auto& g : mod_.globals) {
             if (!g.name.empty() && !scopes.back().contains(g.name)) {
                 VarSlot gs;
@@ -965,6 +1003,28 @@ private:
                 gs.state = MoveState::Owned;
                 gs.is_global = true;
                 scopes.back().emplace(g.name, std::move(gs));
+            }
+        }
+        if (imports_ != nullptr) {
+            for (const auto& [alias, view] : imports_->modules_by_alias) {
+                for (const auto& g : view.globals) {
+                    auto insert_imported_global = [&](const std::string& key) {
+                        if (!key.empty() && !scopes.back().contains(key)) {
+                            VarSlot gs;
+                            gs.type = g.type;
+                            gs.is_copy = false;
+                            gs.state = MoveState::Owned;
+                            gs.is_global = true;
+                            scopes.back().emplace(key, std::move(gs));
+                        }
+                    };
+                    if (!g.name.empty()) {
+                        insert_imported_global(alias + "::" + g.name);
+                    }
+                    if (!g.id.empty() && g.id != g.name) {
+                        insert_imported_global(alias + "::" + g.id);
+                    }
+                }
             }
         }
         scopes.emplace_back();  // Scope 1: function params & root locals
@@ -2084,16 +2144,20 @@ private:
     }
 
     const TelosModule& mod_;
+    const ImportedSymbolTable* imports_ = nullptr;
     std::unordered_map<std::string, const StructDecl*> structs_;
     std::unordered_map<std::string, const EnumDecl*> enums_;
     std::unordered_map<std::string, TelosType> callee_ret_types_;
+    std::unordered_map<std::string, std::string> global_canonical_key_;
     std::set<VarKey> active_locked_vars_;
     std::vector<RepairDiagnostic> diags_;
 };
 
 }  // namespace
 
-bool is_copy_type(const TelosType& t, const TelosModule& mod) {
+bool is_copy_type(const TelosType& t,
+                  const TelosModule& mod,
+                  const ImportedSymbolTable* imports) {
     std::unordered_map<std::string, const StructDecl*> structs;
     for (const auto& s : mod.structs) {
         if (!s.name.empty()) {
@@ -2106,12 +2170,27 @@ bool is_copy_type(const TelosType& t, const TelosModule& mod) {
             enums.emplace(e.name, &e);
         }
     }
+    if (imports != nullptr) {
+        for (const auto& [alias, view] : imports->modules_by_alias) {
+            for (const auto& s : view.structs) {
+                if (!s.name.empty()) {
+                    structs.emplace(alias + "::" + s.name, &s);
+                }
+            }
+            for (const auto& e : view.enums) {
+                if (!e.name.empty()) {
+                    enums.emplace(alias + "::" + e.name, &e);
+                }
+            }
+        }
+    }
     std::unordered_set<std::string> visited;
     return is_copy_type_impl(t, structs, enums, visited, 0);
 }
 
-BorrowCheckResult TelosBorrowChecker::check(const TelosModule& mod) const {
-    BorrowCheckerImpl impl(mod);
+BorrowCheckResult TelosBorrowChecker::check(const TelosModule& mod,
+                                            const ImportedSymbolTable* imports) const {
+    BorrowCheckerImpl impl(mod, imports);
     return impl.run();
 }
 

@@ -558,6 +558,304 @@ bool stmts_contain_while(const std::vector<Stmt>& stmts) noexcept {
     return false;
 }
 
+constexpr bool is_ident_start_char(char c) noexcept {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
+}
+
+constexpr bool is_ident_cont_char(char c) noexcept {
+    return is_ident_start_char(c) || (c >= '0' && c <= '9');
+}
+
+constexpr bool is_simple_ident(std::string_view s) noexcept {
+    if (s.empty() || !is_ident_start_char(s[0])) {
+        return false;
+    }
+    for (size_t i = 1; i < s.size(); ++i) {
+        if (!is_ident_cont_char(s[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_valid_type_name_token(std::string_view s) noexcept {
+    if (s.find("::") != std::string_view::npos) {
+        const auto q = split_qualified_name(s);
+        return q.has_value() && is_simple_ident(q->alias) && is_simple_ident(q->local);
+    }
+    return is_simple_ident(s);
+}
+
+std::string_view trim_ws(std::string_view s) noexcept {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\n' || s.front() == '\r')) {
+        s.remove_prefix(1);
+    }
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\n' || s.back() == '\r')) {
+        s.remove_suffix(1);
+    }
+    return s;
+}
+
+std::optional<TelosType> parse_type_string_impl(std::string_view raw, uint32_t depth) noexcept {
+    if (depth > kMaxTypeDepth) {
+        return std::nullopt;
+    }
+    const std::string_view s = trim_ws(raw);
+    if (s.empty()) {
+        return std::nullopt;
+    }
+    if (s == "void")          return TelosType{TypeKind::Void};
+    if (s == "bool")          return TelosType{TypeKind::Bool};
+    if (s == "i32")           return TelosType{TypeKind::I32};
+    if (s == "i64")           return TelosType{TypeKind::I64};
+    if (s == "u8")            return TelosType{TypeKind::U8};
+    if (s == "str_z")         return TelosType{TypeKind::StrZ};
+    if (s == "u32")           return TelosType{TypeKind::U32};
+    if (s == "u64")           return TelosType{TypeKind::U64};
+    if (s == "f32")           return TelosType{TypeKind::F32};
+    if (s == "f64")           return TelosType{TypeKind::F64};
+    if (s == "struct")        return TelosType{TypeKind::Struct};
+    if (s == "enum")          return TelosType{TypeKind::Enum};
+    if (s == "result")        return TelosType{TypeKind::Result};
+    if (s == "slice")         return TelosType{TypeKind::Slice};
+    if (s == "own")           return TelosType{TypeKind::Own};
+    if (s == "ref")           return TelosType{TypeKind::Ref};
+    if (s == "mut_ref")       return TelosType{TypeKind::MutRef};
+    if (s == "handle")        return TelosType{TypeKind::Handle};
+    if (s == "mut_slice")     return TelosType{TypeKind::MutSlice};
+    if (s == "box")           return TelosType{TypeKind::Box};
+    if (s == "buf")           return TelosType{TypeKind::Buf};
+    if (s == "mutex")         return TelosType{TypeKind::Mutex};
+    if (s == "atomic")        return TelosType{TypeKind::Atomic};
+    if (s == "thread_handle") return TelosType{TypeKind::ThreadHandle};
+
+    if (s.starts_with("struct:")) {
+        const std::string_view name = s.substr(7);
+        if (!is_valid_type_name_token(name)) {
+            return std::nullopt;
+        }
+        return TelosType::make_struct(std::string(name));
+    }
+    if (s.starts_with("enum:")) {
+        const std::string_view name = s.substr(5);
+        if (!is_valid_type_name_token(name)) {
+            return std::nullopt;
+        }
+        return TelosType::make_enum(std::string(name));
+    }
+
+    const size_t lt = s.find('<');
+    if (lt != std::string_view::npos) {
+        if (s.back() != '>') {
+            return std::nullopt;
+        }
+        const std::string_view head = trim_ws(s.substr(0, lt));
+        const std::string_view inner = trim_ws(s.substr(lt + 1, s.size() - lt - 2));
+        if (inner.empty()) {
+            return std::nullopt;
+        }
+        if (head == "handle") {
+            if (!is_simple_ident(inner)) {
+                return std::nullopt;
+            }
+            return TelosType::make_handle(std::string(inner));
+        }
+        if (head == "result") {
+            uint32_t angle_depth = 0;
+            size_t comma_pos = std::string_view::npos;
+            for (size_t i = 0; i < inner.size(); ++i) {
+                if (inner[i] == '<') {
+                    ++angle_depth;
+                } else if (inner[i] == '>') {
+                    if (angle_depth == 0) return std::nullopt;
+                    --angle_depth;
+                } else if (inner[i] == ',' && angle_depth == 0) {
+                    if (comma_pos != std::string_view::npos) return std::nullopt;
+                    comma_pos = i;
+                }
+            }
+            if (angle_depth != 0 || comma_pos == std::string_view::npos) {
+                return std::nullopt;
+            }
+            const auto ok_t = parse_type_string_impl(inner.substr(0, comma_pos), depth + 1);
+            const auto err_t = parse_type_string_impl(inner.substr(comma_pos + 1), depth + 1);
+            if (!ok_t.has_value() || !err_t.has_value()) {
+                return std::nullopt;
+            }
+            return TelosType::make_result(*ok_t, *err_t);
+        }
+        const auto elem = parse_type_string_impl(inner, depth + 1);
+        if (!elem.has_value()) {
+            return std::nullopt;
+        }
+        if (head == "slice")         return TelosType::make_slice(*elem);
+        if (head == "mut_slice")     return TelosType::make_mut_slice(*elem);
+        if (head == "own")           return TelosType::make_own(*elem);
+        if (head == "ref")           return TelosType::make_ref(*elem);
+        if (head == "mut_ref")       return TelosType::make_mut_ref(*elem);
+        if (head == "box")           return TelosType::make_box(*elem);
+        if (head == "buf")           return TelosType::make_buf(*elem);
+        if (head == "mutex")         return TelosType::make_mutex(*elem);
+        if (head == "atomic")        return TelosType::make_atomic(*elem);
+        if (head == "thread_handle") return TelosType::make_thread_handle(*elem);
+        return std::nullopt;
+    }
+
+    // Qualified named type shorthand (e.g. "alias::Bar" inside slice<alias::Bar>)
+    if (s.find("::") != std::string_view::npos) {
+        const auto q = split_qualified_name(s);
+        if (q.has_value() && is_simple_ident(q->alias) && is_simple_ident(q->local)) {
+            return TelosType::make_struct(std::string(s));
+        }
+        return std::nullopt;
+    }
+
+    return std::nullopt;
+}
+
+bool has_qualified_ref_type(const TelosType& t, uint32_t depth = 0) noexcept {
+    if (depth > kMaxTypeDepth) {
+        return false;
+    }
+    if ((t.kind == TypeKind::Struct || t.kind == TypeKind::Enum) &&
+        t.name.find("::") != std::string::npos) {
+        return true;
+    }
+    if (t.elem && has_qualified_ref_type(*t.elem, depth + 1)) {
+        return true;
+    }
+    if (t.err_type && has_qualified_ref_type(*t.err_type, depth + 1)) {
+        return true;
+    }
+    return false;
+}
+
+bool expr_uses_v5(const Expr& expr) noexcept {
+    return std::visit(
+        [](const auto& node) -> bool {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, Expr::Var>) {
+                return node.name.find("::") != std::string::npos;
+            } else if constexpr (std::is_same_v<T, Expr::Call> || std::is_same_v<T, Expr::Spawn>) {
+                if (node.callee_id.find("::") != std::string::npos) return true;
+                for (const auto& a : node.args) {
+                    if (expr_uses_v5(a)) return true;
+                }
+                return false;
+            } else if constexpr (std::is_same_v<T, Expr::StructInit>) {
+                if (node.type_name.find("::") != std::string::npos) return true;
+                for (const auto& fv : node.field_values) {
+                    if (expr_uses_v5(fv)) return true;
+                }
+                return false;
+            } else if constexpr (std::is_same_v<T, Expr::EnumInit>) {
+                if (node.enum_name.find("::") != std::string::npos) return true;
+                return node.payload && expr_uses_v5(*node.payload);
+            } else if constexpr (std::is_same_v<T, Expr::Borrow> ||
+                                 std::is_same_v<T, Expr::BorrowMut> ||
+                                 std::is_same_v<T, Expr::BufAsSlice> ||
+                                 std::is_same_v<T, Expr::BufAsMutSlice>) {
+                return node.var_name.find("::") != std::string::npos;
+            } else if constexpr (std::is_same_v<T, Expr::Unary>) {
+                return node.operand && expr_uses_v5(*node.operand);
+            } else if constexpr (std::is_same_v<T, Expr::Binary>) {
+                return (node.lhs && expr_uses_v5(*node.lhs)) ||
+                       (node.rhs && expr_uses_v5(*node.rhs));
+            } else if constexpr (std::is_same_v<T, Expr::FieldGet>) {
+                return node.base && expr_uses_v5(*node.base);
+            } else if constexpr (std::is_same_v<T, Expr::OkExpr> ||
+                                 std::is_same_v<T, Expr::ErrExpr>) {
+                return has_qualified_ref_type(node.ok_type) || has_qualified_ref_type(node.err_type) ||
+                       (node.value && expr_uses_v5(*node.value));
+            } else if constexpr (std::is_same_v<T, Expr::SliceLen>) {
+                return node.slice && expr_uses_v5(*node.slice);
+            } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
+                return (node.slice && expr_uses_v5(*node.slice)) ||
+                       (node.index && expr_uses_v5(*node.index));
+            } else if constexpr (std::is_same_v<T, Expr::Deref>) {
+                return node.operand && expr_uses_v5(*node.operand);
+            } else if constexpr (std::is_same_v<T, Expr::Cast>) {
+                return has_qualified_ref_type(node.target_type) ||
+                       (node.operand && expr_uses_v5(*node.operand));
+            } else if constexpr (std::is_same_v<T, Expr::BoxNew>) {
+                return has_qualified_ref_type(node.elem_type) ||
+                       (node.value && expr_uses_v5(*node.value));
+            } else if constexpr (std::is_same_v<T, Expr::BufAlloc>) {
+                return has_qualified_ref_type(node.elem_type) ||
+                       (node.len && expr_uses_v5(*node.len));
+            } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
+                return node.buf && expr_uses_v5(*node.buf);
+            } else if constexpr (std::is_same_v<T, Expr::MutexNew> ||
+                                 std::is_same_v<T, Expr::AtomicNew>) {
+                return has_qualified_ref_type(node.elem_type) ||
+                       (node.init && expr_uses_v5(*node.init));
+            } else if constexpr (std::is_same_v<T, Expr::AtomicLoad>) {
+                return node.target && expr_uses_v5(*node.target);
+            } else if constexpr (std::is_same_v<T, Expr::AtomicFetchAdd>) {
+                return (node.target && expr_uses_v5(*node.target)) ||
+                       (node.delta && expr_uses_v5(*node.delta));
+            } else if constexpr (std::is_same_v<T, Expr::AtomicCas>) {
+                return (node.target && expr_uses_v5(*node.target)) ||
+                       (node.expected && expr_uses_v5(*node.expected)) ||
+                       (node.desired && expr_uses_v5(*node.desired));
+            } else {
+                return false;
+            }
+        },
+        expr.node);
+}
+
+bool stmts_use_v5(const std::vector<Stmt>& stmts) noexcept {
+    for (const auto& s : stmts) {
+        const bool found = std::visit(
+            [](const auto& node) -> bool {
+                using T = std::decay_t<decltype(node)>;
+                if constexpr (std::is_same_v<T, Stmt::Let>) {
+                    return has_qualified_ref_type(node.type) ||
+                           (node.init.has_value() && expr_uses_v5(*node.init));
+                } else if constexpr (std::is_same_v<T, Stmt::Assign>) {
+                    return node.name.find("::") != std::string::npos || expr_uses_v5(node.value);
+                } else if constexpr (std::is_same_v<T, Stmt::If>) {
+                    return expr_uses_v5(node.cond) || stmts_use_v5(node.then_body) ||
+                           stmts_use_v5(node.else_body);
+                } else if constexpr (std::is_same_v<T, Stmt::While>) {
+                    if (expr_uses_v5(node.cond)) return true;
+                    for (const auto& inv : node.invariants) {
+                        if (expr_uses_v5(inv)) return true;
+                    }
+                    if (node.decreases.has_value() && expr_uses_v5(*node.decreases)) return true;
+                    return stmts_use_v5(node.body);
+                } else if constexpr (std::is_same_v<T, Stmt::Return>) {
+                    return node.value.has_value() && expr_uses_v5(*node.value);
+                } else if constexpr (std::is_same_v<T, Stmt::ExprStmt>) {
+                    return expr_uses_v5(node.expr);
+                } else if constexpr (std::is_same_v<T, Stmt::FieldSet> ||
+                                     std::is_same_v<T, Stmt::DerefAssign>) {
+                    return node.var_name.find("::") != std::string::npos || expr_uses_v5(node.value);
+                } else if constexpr (std::is_same_v<T, Stmt::Match>) {
+                    if (expr_uses_v5(node.scrutinee)) return true;
+                    for (const auto& arm : node.arms) {
+                        if (stmts_use_v5(arm.body)) return true;
+                    }
+                    return false;
+                } else if constexpr (std::is_same_v<T, Stmt::SliceSet>) {
+                    return expr_uses_v5(node.index) || expr_uses_v5(node.value);
+                } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
+                    return expr_uses_v5(node.target) || expr_uses_v5(node.value);
+                } else if constexpr (std::is_same_v<T, Stmt::WithLock>) {
+                    return expr_uses_v5(node.mutex_expr) || stmts_use_v5(node.body);
+                } else {
+                    return false;
+                }
+            },
+            s.node);
+        if (found) {
+            return true;
+        }
+    }
+    return false;
+}
+
 }  // namespace
 
 // ============================================================================
@@ -1213,31 +1511,11 @@ std::string type_to_string(const TelosType& t) {
 }
 
 std::optional<TelosType> string_to_type(std::string_view s) noexcept {
-    if (s == "void")          return TelosType{TypeKind::Void};
-    if (s == "bool")          return TelosType{TypeKind::Bool};
-    if (s == "i32")           return TelosType{TypeKind::I32};
-    if (s == "i64")           return TelosType{TypeKind::I64};
-    if (s == "u8")            return TelosType{TypeKind::U8};
-    if (s == "str_z")         return TelosType{TypeKind::StrZ};
-    if (s == "u32")           return TelosType{TypeKind::U32};
-    if (s == "u64")           return TelosType{TypeKind::U64};
-    if (s == "f32")           return TelosType{TypeKind::F32};
-    if (s == "f64")           return TelosType{TypeKind::F64};
-    if (s == "struct")        return TelosType{TypeKind::Struct};
-    if (s == "enum")          return TelosType{TypeKind::Enum};
-    if (s == "result")        return TelosType{TypeKind::Result};
-    if (s == "slice")         return TelosType{TypeKind::Slice};
-    if (s == "own")           return TelosType{TypeKind::Own};
-    if (s == "ref")           return TelosType{TypeKind::Ref};
-    if (s == "mut_ref")       return TelosType{TypeKind::MutRef};
-    if (s == "handle")        return TelosType{TypeKind::Handle};
-    if (s == "mut_slice")     return TelosType{TypeKind::MutSlice};
-    if (s == "box")           return TelosType{TypeKind::Box};
-    if (s == "buf")           return TelosType{TypeKind::Buf};
-    if (s == "mutex")         return TelosType{TypeKind::Mutex};
-    if (s == "atomic")        return TelosType{TypeKind::Atomic};
-    if (s == "thread_handle") return TelosType{TypeKind::ThreadHandle};
-    return std::nullopt;
+    try {
+        return parse_type_string_impl(s, 0);
+    } catch (...) {
+        return std::nullopt;
+    }
 }
 
 std::string_view taint_role_to_string(TaintRole role) noexcept {
@@ -1294,6 +1572,39 @@ std::optional<MemoryOrder> string_to_memory_order(std::string_view s) noexcept {
     if (s == "acq_rel") return MemoryOrder::AcqRel;
     if (s == "seq_cst") return MemoryOrder::SeqCst;
     return std::nullopt;
+}
+
+std::string_view visibility_to_string(Visibility vis) noexcept {
+    switch (vis) {
+        case Visibility::Private: return "private";
+        case Visibility::Public:  return "public";
+    }
+    return "private";
+}
+
+std::optional<Visibility> string_to_visibility(std::string_view s) noexcept {
+    if (s == "private") return Visibility::Private;
+    if (s == "public")  return Visibility::Public;
+    return std::nullopt;
+}
+
+std::optional<QualifiedName> split_qualified_name(std::string_view s) noexcept {
+    const size_t sep = s.find("::");
+    if (sep == std::string_view::npos) {
+        return std::nullopt;
+    }
+    const std::string_view alias = s.substr(0, sep);
+    const std::string_view local = s.substr(sep + 2);
+    if (alias.empty() || local.empty()) {
+        return std::nullopt;
+    }
+    if (local.find("::") != std::string_view::npos) {
+        return std::nullopt;
+    }
+    if (alias.find(':') != std::string_view::npos) {
+        return std::nullopt;
+    }
+    return QualifiedName{alias, local};
 }
 
 std::vector<std::string> effects_to_names(uint32_t effects) {
@@ -1516,6 +1827,62 @@ bool uses_v4_features(const TelosModule& mod) noexcept {
         if (t.expected_ret.has_value() && expr_uses_v4(*t.expected_ret)) {
             return true;
         }
+    }
+    return false;
+}
+
+bool uses_v5_features(const TelosModule& mod) noexcept {
+    if (!mod.imports.empty()) {
+        return true;
+    }
+    for (const auto& s : mod.structs) {
+        if (s.visibility != Visibility::Private) return true;
+        for (const auto& f : s.fields) {
+            if (has_qualified_ref_type(f.type)) return true;
+        }
+    }
+    for (const auto& e : mod.enums) {
+        if (e.visibility != Visibility::Private) return true;
+        for (const auto& v : e.variants) {
+            if (v.payload.has_value() && has_qualified_ref_type(*v.payload)) return true;
+        }
+    }
+    for (const auto& g : mod.globals) {
+        if (g.visibility != Visibility::Private) return true;
+        if (has_qualified_ref_type(g.type) || expr_uses_v5(g.init)) return true;
+    }
+    for (const auto& ext : mod.externs) {
+        if (has_qualified_ref_type(ext.ret_type)) return true;
+        for (const auto& p : ext.params) {
+            if (has_qualified_ref_type(p.type)) return true;
+        }
+        for (const auto& e : ext.requires_exprs) {
+            if (expr_uses_v5(e)) return true;
+        }
+        for (const auto& e : ext.ensures_exprs) {
+            if (expr_uses_v5(e)) return true;
+        }
+    }
+    for (const auto& fn : mod.functions) {
+        if (fn.visibility != Visibility::Private || fn.visibility_explicit) return true;
+        if (has_qualified_ref_type(fn.ret_type)) return true;
+        for (const auto& p : fn.params) {
+            if (has_qualified_ref_type(p.type)) return true;
+        }
+        for (const auto& e : fn.requires_exprs) {
+            if (expr_uses_v5(e)) return true;
+        }
+        for (const auto& e : fn.ensures_exprs) {
+            if (expr_uses_v5(e)) return true;
+        }
+        if (stmts_use_v5(fn.body)) return true;
+    }
+    for (const auto& t : mod.tests) {
+        if (t.target_fn_id.find("::") != std::string::npos) return true;
+        for (const auto& a : t.args) {
+            if (expr_uses_v5(a)) return true;
+        }
+        if (t.expected_ret.has_value() && expr_uses_v5(*t.expected_ret)) return true;
     }
     return false;
 }

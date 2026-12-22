@@ -1,5 +1,6 @@
 #include "telos/codec.hpp"
 #include "telos/ir.hpp"
+#include "telos/module_index.hpp"
 #include "telos/typecheck.hpp"
 
 #include "buffer.hpp"
@@ -30,6 +31,16 @@ void check(bool cond, std::string_view expr, const char* file, int line) {
 }
 
 #define CHECK(expr) check(static_cast<bool>(expr), #expr, __FILE__, __LINE__)
+
+bool has_diag_code(const std::vector<dendron::synth::RepairDiagnostic>& diags,
+                   std::string_view code) {
+    for (const auto& d : diags) {
+        if (d.code == code) {
+            return true;
+        }
+    }
+    return false;
+}
 
 telos::TelosModule make_complex_module() {
     using namespace telos;
@@ -2025,20 +2036,20 @@ void test_v2_while_extern_contracts_and_tests_bijection() {
         check_bijection(deep_while);
     }
 
-    // 5. Invalid ir_version (0, 5) & duplicate (ir_version ...) rejected
+    // 5. Invalid ir_version (0, 6) & duplicate (ir_version ...) rejected
     {
-        const auto rj = decode_json(R"({"ir_version":5,"module_name":"bad","externs":[],"functions":[]})");
+        const auto rj = decode_json(R"({"ir_version":6,"module_name":"bad","externs":[],"functions":[]})");
         CHECK(!rj.ok);
         CHECK(!rj.diagnostics.empty());
         if (!rj.diagnostics.empty()) {
             CHECK(rj.diagnostics[0].code == "UnsupportedIrVersion");
         }
 
-        const auto rs5 = decode_sexpr(R"lisp((module "bad" (ir_version 5)))lisp");
-        CHECK(!rs5.ok);
-        CHECK(!rs5.diagnostics.empty());
-        if (!rs5.diagnostics.empty()) {
-            CHECK(rs5.diagnostics[0].code == "UnsupportedIrVersion");
+        const auto rs6 = decode_sexpr(R"lisp((module "bad" (ir_version 6)))lisp");
+        CHECK(!rs6.ok);
+        CHECK(!rs6.diagnostics.empty());
+        if (!rs6.diagnostics.empty()) {
+            CHECK(rs6.diagnostics[0].code == "UnsupportedIrVersion");
         }
 
         const auto rs_dup = decode_sexpr(R"lisp((module "bad" (ir_version 2) (ir_version 2)))lisp");
@@ -3693,6 +3704,594 @@ void test_v4_review_regressions() {
     }
 }
 
+void test_v5_tri_format_bijection_and_backward_compat() {
+    using namespace telos;
+
+    // 1. Visibility & QualifiedName helpers
+    CHECK(visibility_to_string(Visibility::Private) == "private");
+    CHECK(visibility_to_string(Visibility::Public) == "public");
+    CHECK(string_to_visibility("private") == Visibility::Private);
+    CHECK(string_to_visibility("public") == Visibility::Public);
+    CHECK(!string_to_visibility("internal").has_value());
+
+    {
+        const auto q1 = split_qualified_name("m::fn:add_i32");
+        CHECK(q1.has_value());
+        if (q1.has_value()) {
+            CHECK(q1->alias == "m");
+            CHECK(q1->local == "fn:add_i32");
+        }
+        const auto q2 = split_qualified_name("math::Pair");
+        CHECK(q2.has_value() && q2->alias == "math" && q2->local == "Pair");
+        const auto q3 = split_qualified_name("m::g:mtx");
+        CHECK(q3.has_value() && q3->alias == "m" && q3->local == "g:mtx");
+        CHECK(!split_qualified_name("plain").has_value());
+        CHECK(!split_qualified_name("::Foo").has_value());
+        CHECK(!split_qualified_name("m::").has_value());
+        CHECK(!split_qualified_name("a::b::c").has_value());
+        CHECK(!split_qualified_name("a::b::fn:c").has_value());
+    }
+
+    // 2. Qualified type string_to_type / type_to_string
+    {
+        const auto t_s = string_to_type("struct:m::Pair");
+        CHECK(t_s.has_value() && t_s->kind == TypeKind::Struct && t_s->name == "m::Pair");
+        if (t_s.has_value()) {
+            CHECK(type_to_string(*t_s) == "struct:m::Pair");
+        }
+        const auto t_e = string_to_type("enum:m::Status");
+        CHECK(t_e.has_value() && t_e->kind == TypeKind::Enum && t_e->name == "m::Status");
+        if (t_e.has_value()) {
+            CHECK(type_to_string(*t_e) == "enum:m::Status");
+        }
+        const auto t_sl = string_to_type("slice<m::Bar>");
+        CHECK(t_sl.has_value() && t_sl->kind == TypeKind::Slice && t_sl->elem &&
+              t_sl->elem->kind == TypeKind::Struct && t_sl->elem->name == "m::Bar");
+        const auto t_ref = string_to_type("ref<m::Bar>");
+        CHECK(t_ref.has_value() && t_ref->kind == TypeKind::Ref && t_ref->elem &&
+              t_ref->elem->name == "m::Bar");
+        const auto t_res = string_to_type("result<m::Bar, i32>");
+        CHECK(t_res.has_value() && t_res->kind == TypeKind::Result && t_res->elem &&
+              t_res->elem->name == "m::Bar" && t_res->err_type &&
+              t_res->err_type->kind == TypeKind::I32);
+        CHECK(!string_to_type("a::b::c").has_value());
+        CHECK(!string_to_type("struct:a::b::c").has_value());
+        CHECK(!string_to_type("slice<a::b::c>").has_value());
+    }
+
+    // 3. v1-v4 byte-identical backward compatibility (no vis / imports emitted)
+    {
+        const TelosModule hello = make_hello_world_module();
+        CHECK(!uses_v5_features(hello));
+        const std::string j = encode_json(hello);
+        const std::string sx = encode_sexpr(hello);
+        CHECK(j.find("visibility") == std::string::npos);
+        CHECK(j.find("imports") == std::string::npos);
+        CHECK(sx.find("(vis ") == std::string::npos);
+        CHECK(sx.find("(import ") == std::string::npos);
+    }
+
+    // 4. Full v0.5 tri-format JSON <-> Lite3 <-> S-expr round-trip
+    {
+        TelosModule mod;
+        mod.ir_version = 5;
+        mod.module_name = "app_v5";
+        mod.imports.push_back(ImportDecl{"core", "", {}});
+        mod.imports.push_back(ImportDecl{"math", "m", {"fn:add_i32", "struct:Pair", "g:mtx"}});
+
+        StructDecl s_pub;
+        s_pub.name = "LocalPub";
+        s_pub.fields = {FieldDecl{"p", TelosType::make_struct("m::Pair")}};
+        s_pub.visibility = Visibility::Public;
+        mod.structs.push_back(std::move(s_pub));
+
+        StructDecl s_priv;
+        s_priv.name = "LocalPriv";
+        s_priv.fields = {FieldDecl{"x", TelosType{TypeKind::I32}}};
+        s_priv.visibility = Visibility::Private;
+        mod.structs.push_back(std::move(s_priv));
+
+        EnumDecl e_pub;
+        e_pub.name = "AppState";
+        e_pub.variants = {VariantDecl{"Idle", std::nullopt}, VariantDecl{"Busy", TelosType{TypeKind::I32}}};
+        e_pub.visibility = Visibility::Public;
+        mod.enums.push_back(std::move(e_pub));
+
+        GlobalDecl g_pub;
+        g_pub.id = "g:app_lock";
+        g_pub.name = "app_lock";
+        g_pub.type = TelosType::make_mutex(TelosType{TypeKind::I64});
+        g_pub.init = Expr::make_i64(0);
+        g_pub.visibility = Visibility::Public;
+        mod.globals.push_back(std::move(g_pub));
+
+        FuncDecl fn_pub;
+        fn_pub.id = "fn:compute";
+        fn_pub.name = "compute";
+        fn_pub.export_c = true;
+        fn_pub.visibility = Visibility::Public;
+        fn_pub.params = {ParamDecl{"p", TelosType::make_struct("m::Pair")}};
+        fn_pub.ret_type = TelosType{TypeKind::I32};
+        fn_pub.effects = EffectBits::Lock;
+        fn_pub.body.push_back(Stmt::make_with_lock(
+            Expr::make_var("m::g:mtx"), "g",
+            {Stmt::make_deref_assign("g", Expr::make_i64(1))}));
+        fn_pub.body.push_back(Stmt::Return{
+            Expr::make_call("m::fn:add_i32", {
+                Expr::make_field_get(Expr::make_var("p"), "a"),
+                Expr::make_field_get(Expr::make_var("p"), "b"),
+            }),
+        });
+        mod.functions.push_back(std::move(fn_pub));
+
+        FuncDecl fn_priv;
+        fn_priv.id = "fn:helper";
+        fn_priv.name = "helper";
+        fn_priv.export_c = false;
+        fn_priv.visibility = Visibility::Private;
+        fn_priv.ret_type = TelosType{TypeKind::I32};
+        fn_priv.body.push_back(Stmt::Return{Expr::make_i32(7)});
+        mod.functions.push_back(std::move(fn_priv));
+
+        CHECK(uses_v5_features(mod));
+
+        const std::string json = encode_json(mod);
+        const auto dec_json = decode_json(json);
+        CHECK(dec_json.ok);
+        CHECK(dec_json.value == mod);
+
+        const auto enc_l3 = encode_lite3(mod);
+        CHECK(enc_l3.ok);
+        const auto dec_l3 = decode_lite3(enc_l3.value);
+        CHECK(dec_l3.ok);
+        CHECK(dec_l3.value == mod);
+
+        const std::string sexpr = encode_sexpr(mod);
+        CHECK(sexpr.find("(import \"core\")") != std::string::npos);
+        CHECK(sexpr.find("(import \"math\" (as \"m\") (symbols \"fn:add_i32\" \"struct:Pair\" \"g:mtx\"))") != std::string::npos);
+        CHECK(sexpr.find("(vis public)") != std::string::npos);
+        const auto dec_sexpr = decode_sexpr(sexpr);
+        CHECK(dec_sexpr.ok);
+        CHECK(dec_sexpr.value == mod);
+        CHECK(encode_sexpr(dec_sexpr.value) == sexpr);
+    }
+
+    // 5. export_c visibility default vs explicit Private in v5 S-expr and JSON
+    {
+        const std::string sx_default_pub = R"((module "v5_exp_default"
+  (ir_version 5)
+  (fn "fn:api" (name "api") (export_c true) (params) (ret i32) (effects)
+    (body (ret (i32 1))))))";
+        const auto d1 = decode_sexpr(sx_default_pub);
+        CHECK(d1.ok);
+        CHECK(d1.value.functions.size() == 1);
+        if (d1.value.functions.size() == 1) {
+            CHECK(d1.value.functions[0].visibility == Visibility::Public);
+        }
+
+        const std::string sx_explicit_priv = R"((module "v5_exp_priv"
+  (ir_version 5)
+  (fn "fn:api" (name "api") (export_c true) (vis private) (params) (ret i32) (effects)
+    (body (ret (i32 1))))))";
+        const auto d2 = decode_sexpr(sx_explicit_priv);
+        CHECK(d2.ok);
+        if (d2.value.functions.size() == 1) {
+            CHECK(d2.value.functions[0].visibility == Visibility::Private);
+        }
+        const auto tc2 = TelosTypeChecker{}.check(d2.value);
+        CHECK(!tc2.ok);
+        CHECK(has_diag_code(tc2.diagnostics, "VisibilityViolation"));
+
+        // JSON export_c=true with omitted visibility defaults to Public in v5
+        const std::string j_default_pub = R"({
+            "ir_version": 5, "module_name": "v5_j",
+            "externs": [],
+            "functions": [{
+                "id": "fn:api", "name": "api", "export_c": true,
+                "params": [], "ret_type": "i32", "effects": [],
+                "requires": [], "ensures": [],
+                "body": [{"kind": "return", "value": {"kind": "lit_i32", "value": 1}}]
+            }]
+        })";
+        const auto dj1 = decode_json(j_default_pub);
+        CHECK(dj1.ok);
+        if (dj1.value.functions.size() == 1) {
+            CHECK(dj1.value.functions[0].visibility == Visibility::Public);
+        }
+    }
+
+    // 6. Reject nested a::b::c in codecs
+    {
+        const std::string bad_sx = R"((module "bad_qual"
+  (ir_version 5)
+  (fn "fn:f" (name "f") (export_c false) (params (x (struct "a::b::C"))) (ret i32) (effects)
+    (body (ret (i32 0))))))";
+        const auto d = decode_sexpr(bad_sx);
+        CHECK(!d.ok);
+        CHECK(has_diag_code(d.diagnostics, "InvalidQualifiedName"));
+    }
+
+    // 7. TelosPatch upsert_imports / remove_import_modules JSON round-trip
+    {
+        TelosPatch p;
+        p.upsert_imports.push_back(ImportDecl{"math", "m", {"fn:add"}});
+        p.remove_import_modules.push_back("legacy_mod");
+        const std::string pj = encode_patch_json(p);
+        const auto dp = decode_patch_json(pj);
+        CHECK(dp.ok);
+        CHECK(dp.value == p);
+    }
+}
+
+void test_v5_module_index_hashing_and_toposort() {
+    using namespace telos;
+
+    // 1. interface_sha256 invariants
+    {
+        TelosModule m;
+        m.ir_version = 5;
+        m.module_name = "math";
+
+        StructDecl pair;
+        pair.name = "Pair";
+        pair.fields = {FieldDecl{"a", TelosType{TypeKind::I32}}, FieldDecl{"b", TelosType{TypeKind::I32}}};
+        pair.visibility = Visibility::Public;
+        m.structs.push_back(pair);
+
+        FuncDecl pub_fn;
+        pub_fn.id = "fn:add";
+        pub_fn.name = "add";
+        pub_fn.visibility = Visibility::Public;
+        pub_fn.params = {ParamDecl{"x", TelosType{TypeKind::I32}}, ParamDecl{"y", TelosType{TypeKind::I32}}};
+        pub_fn.ret_type = TelosType{TypeKind::I32};
+        pub_fn.requires_exprs.push_back(Expr::make_binary(BinaryOp::Gt, Expr::make_var("x"), Expr::make_i32(0)));
+        pub_fn.body.push_back(Stmt::Return{Expr::make_binary(BinaryOp::Add, Expr::make_var("x"), Expr::make_var("y"))});
+        m.functions.push_back(pub_fn);
+
+        FuncDecl priv_fn;
+        priv_fn.id = "fn:secret";
+        priv_fn.name = "secret";
+        priv_fn.visibility = Visibility::Private;
+        priv_fn.ret_type = TelosType{TypeKind::I32};
+        priv_fn.body.push_back(Stmt::Return{Expr::make_i32(1)});
+        m.functions.push_back(priv_fn);
+
+        const std::string iface_0 = compute_interface_sha256(m);
+        const std::string mod_0 = compute_module_sha256(m);
+        CHECK(iface_0.size() == 64);
+        CHECK(mod_0.size() == 64);
+
+        // Editing Public function body MUST NOT change interface_sha256, MUST change module_sha256
+        TelosModule m_body_edit = m;
+        m_body_edit.functions[0].body.clear();
+        m_body_edit.functions[0].body.push_back(Stmt::Return{Expr::make_i32(42)});
+        CHECK(compute_interface_sha256(m_body_edit) == iface_0);
+        CHECK(compute_module_sha256(m_body_edit) != mod_0);
+
+        // Editing Private function MUST NOT change interface_sha256
+        TelosModule m_priv_edit = m;
+        m_priv_edit.functions[1].ret_type = TelosType{TypeKind::I64};
+        CHECK(compute_interface_sha256(m_priv_edit) == iface_0);
+
+        // Changing Public requires MUST change interface_sha256
+        TelosModule m_req_edit = m;
+        m_req_edit.functions[0].requires_exprs.clear();
+        CHECK(compute_interface_sha256(m_req_edit) != iface_0);
+
+        // Changing Public effects MUST change interface_sha256
+        TelosModule m_eff_edit = m;
+        m_eff_edit.functions[0].effects = EffectBits::Io;
+        CHECK(compute_interface_sha256(m_eff_edit) != iface_0);
+
+        // Changing Public -> Private MUST change interface_sha256
+        TelosModule m_vis_edit = m;
+        m_vis_edit.functions[0].visibility = Visibility::Private;
+        CHECK(compute_interface_sha256(m_vis_edit) != iface_0);
+    }
+
+    // 2. resolve_topological_order: diamond DAG & cycles
+    {
+        TelosModule core; core.ir_version = 5; core.module_name = "core";
+        TelosModule a; a.ir_version = 5; a.module_name = "a"; a.imports.push_back({"core", "", {}});
+        TelosModule b; b.ir_version = 5; b.module_name = "b"; b.imports.push_back({"core", "", {}});
+        TelosModule app; app.ir_version = 5; app.module_name = "app";
+        app.imports.push_back({"a", "", {}});
+        app.imports.push_back({"b", "", {}});
+
+        const auto topo = resolve_topological_order({app, b, a, core});
+        CHECK(topo.ok);
+        CHECK(topo.ordered_module_names.size() == 4);
+        if (topo.ordered_module_names.size() == 4) {
+            CHECK(topo.ordered_module_names.front() == "core");
+            CHECK(topo.ordered_module_names.back() == "app");
+        }
+
+        // Cycle a -> b -> a
+        TelosModule cyc_a; cyc_a.ir_version = 5; cyc_a.module_name = "a";
+        cyc_a.imports.push_back({"b", "", {}});
+        TelosModule cyc_b; cyc_b.ir_version = 5; cyc_b.module_name = "b";
+        cyc_b.imports.push_back({"a", "", {}});
+        const auto bad_topo = resolve_topological_order({cyc_a, cyc_b});
+        CHECK(!bad_topo.ok);
+        CHECK(has_diag_code(bad_topo.diagnostics, "CircularModuleImport"));
+        bool has_cycle_str = false;
+        for (const auto& d : bad_topo.diagnostics) {
+            if (d.code == "CircularModuleImport" &&
+                (d.message.find("a -> b -> a") != std::string::npos ||
+                 d.message.find("b -> a -> b") != std::string::npos)) {
+                has_cycle_str = true;
+            }
+        }
+        CHECK(has_cycle_str);
+
+        // UnknownImportModule
+        TelosModule orphan; orphan.ir_version = 5; orphan.module_name = "orphan";
+        orphan.imports.push_back({"missing_mod", "", {}});
+        const auto unk_topo = resolve_topological_order({orphan, core});
+        CHECK(!unk_topo.ok);
+        CHECK(has_diag_code(unk_topo.diagnostics, "UnknownImportModule"));
+    }
+
+    // 3. build_imported_symbol_table error diagnostics
+    {
+        TelosModule math;
+        math.ir_version = 5;
+        math.module_name = "math";
+        FuncDecl pub_add;
+        pub_add.id = "fn:add_i32"; pub_add.name = "add_i32"; pub_add.visibility = Visibility::Public;
+        pub_add.ret_type = TelosType{TypeKind::I32};
+        pub_add.body.push_back(Stmt::Return{Expr::make_i32(0)});
+        math.functions.push_back(pub_add);
+
+        FuncDecl priv_sub;
+        priv_sub.id = "fn:sub_priv"; priv_sub.name = "sub_priv"; priv_sub.visibility = Visibility::Private;
+        priv_sub.ret_type = TelosType{TypeKind::I32};
+        priv_sub.body.push_back(Stmt::Return{Expr::make_i32(0)});
+        math.functions.push_back(priv_sub);
+
+        std::unordered_map<std::string, const TelosModule*> avail = {{"math", &math}};
+
+        // Private symbol import -> VisibilityViolation
+        TelosModule c1; c1.ir_version = 5; c1.module_name = "c1";
+        c1.imports.push_back({"math", "m", {"fn:sub_priv"}});
+        const auto r1 = build_imported_symbol_table(c1, avail);
+        CHECK(!r1.ok);
+        CHECK(has_diag_code(r1.diagnostics, "VisibilityViolation"));
+
+        // Unknown symbol -> UnknownImportedSymbol with edit-distance suggestion
+        TelosModule c2; c2.ir_version = 5; c2.module_name = "c2";
+        c2.imports.push_back({"math", "m", {"fn:add_i3"}});
+        const auto r2 = build_imported_symbol_table(c2, avail);
+        CHECK(!r2.ok);
+        CHECK(has_diag_code(r2.diagnostics, "UnknownImportedSymbol"));
+        bool has_cand = false;
+        for (const auto& d : r2.diagnostics) {
+            if (d.code == "UnknownImportedSymbol") {
+                for (const auto& c : d.candidates) {
+                    if (c == "fn:add_i32") has_cand = true;
+                }
+            }
+        }
+        CHECK(has_cand);
+
+        // DuplicateImportAlias
+        TelosModule c3; c3.ir_version = 5; c3.module_name = "c3";
+        c3.imports.push_back({"math", "m", {}});
+        c3.imports.push_back({"math", "m", {}});
+        const auto r3 = build_imported_symbol_table(c3, avail);
+        CHECK(!r3.ok);
+        CHECK(has_diag_code(r3.diagnostics, "DuplicateImportAlias"));
+
+        // UnknownImportModule
+        TelosModule c4; c4.ir_version = 5; c4.module_name = "c4";
+        c4.imports.push_back({"nope", "n", {}});
+        const auto r4 = build_imported_symbol_table(c4, avail);
+        CHECK(!r4.ok);
+        CHECK(has_diag_code(r4.diagnostics, "UnknownImportModule"));
+    }
+}
+
+void test_v5_cross_module_typecheck() {
+    using namespace telos;
+
+    // Build shared library module `lib`
+    TelosModule lib;
+    lib.ir_version = 5;
+    lib.module_name = "lib";
+
+    StructDecl pair;
+    pair.name = "Pair";
+    pair.fields = {FieldDecl{"a", TelosType{TypeKind::I32}}, FieldDecl{"b", TelosType{TypeKind::I32}}};
+    pair.visibility = Visibility::Public;
+    lib.structs.push_back(pair);
+
+    EnumDecl color;
+    color.name = "Color";
+    color.variants = {VariantDecl{"Red", std::nullopt}, VariantDecl{"Rgb", TelosType{TypeKind::I32}}};
+    color.visibility = Visibility::Public;
+    lib.enums.push_back(color);
+
+    GlobalDecl mtx;
+    mtx.id = "g:mtx";
+    mtx.name = "g_mtx";
+    mtx.type = TelosType::make_mutex(TelosType{TypeKind::I64});
+    mtx.init = Expr::make_i64(0);
+    mtx.visibility = Visibility::Public;
+    lib.globals.push_back(mtx);
+
+    FuncDecl make_pair;
+    make_pair.id = "fn:make_pair";
+    make_pair.name = "make_pair";
+    make_pair.visibility = Visibility::Public;
+    make_pair.params = {ParamDecl{"x", TelosType{TypeKind::I32}}, ParamDecl{"y", TelosType{TypeKind::I32}}};
+    make_pair.ret_type = TelosType::make_struct("Pair");
+    make_pair.body.push_back(Stmt::Return{Expr::make_struct_init("Pair", {Expr::make_var("x"), Expr::make_var("y")})});
+    lib.functions.push_back(make_pair);
+
+    FuncDecl io_fn;
+    io_fn.id = "fn:log_val";
+    io_fn.name = "log_val";
+    io_fn.visibility = Visibility::Public;
+    io_fn.params = {ParamDecl{"v", TelosType{TypeKind::I32}}};
+    io_fn.ret_type = TelosType{TypeKind::Void};
+    io_fn.effects = EffectBits::Io;
+    io_fn.body.push_back(Stmt::Return{std::nullopt});
+    lib.functions.push_back(io_fn);
+
+    FuncDecl worker;
+    worker.id = "fn:worker";
+    worker.name = "worker";
+    worker.visibility = Visibility::Public;
+    worker.params = {ParamDecl{"p", TelosType::make_mut_ref(TelosType{TypeKind::I32})}};
+    worker.ret_type = TelosType{TypeKind::I32};
+    worker.effects = EffectBits::WriteMem;
+    worker.body.push_back(Stmt::Return{Expr::make_deref(Expr::make_var("p"))});
+    lib.functions.push_back(worker);
+
+    CHECK(TelosTypeChecker{}.check(lib).ok);
+
+    std::unordered_map<std::string, const TelosModule*> avail = {{"lib", &lib}};
+
+    // 1. Valid cross-module calls, structs, enums, globals -> PASS
+    {
+        TelosModule app;
+        app.ir_version = 5;
+        app.module_name = "app";
+        app.imports.push_back({"lib", "l", {}});
+
+        FuncDecl main_fn;
+        main_fn.id = "fn:main";
+        main_fn.name = "main";
+        main_fn.export_c = true;
+        main_fn.visibility = Visibility::Public;
+        main_fn.ret_type = TelosType{TypeKind::I32};
+        main_fn.effects = EffectBits::Lock | EffectBits::Io;
+        main_fn.body.push_back(Stmt::Let{
+            "p", TelosType::make_struct("l::Pair"),
+            Expr::make_call("l::fn:make_pair", {Expr::make_i32(3), Expr::make_i32(4)})});
+        main_fn.body.push_back(Stmt::Let{
+            "c", TelosType::make_enum("l::Color"),
+            Expr::make_enum_init("l::Color", "Rgb", Expr::make_i32(255))});
+        main_fn.body.push_back(Stmt::make_with_lock(
+            Expr::make_var("l::g_mtx"), "g",
+            {Stmt::make_deref_assign("g", Expr::make_i64(9))}));
+        main_fn.body.push_back(Stmt::ExprStmt{
+            Expr::make_call("l::fn:log_val", {Expr::make_field_get(Expr::make_var("p"), "a")})});
+        main_fn.body.push_back(Stmt::Return{Expr::make_field_get(Expr::make_var("p"), "b")});
+        app.functions.push_back(std::move(main_fn));
+
+        const auto imp = build_imported_symbol_table(app, avail);
+        CHECK(imp.ok);
+        const auto tc = TelosTypeChecker{}.check(app, &imp.table);
+        CHECK(tc.ok);
+    }
+
+    // 2. Public function exposing Private local struct -> VisibilityViolation
+    {
+        TelosModule bad_vis;
+        bad_vis.ir_version = 5;
+        bad_vis.module_name = "bad_vis";
+        StructDecl secret;
+        secret.name = "Secret";
+        secret.fields = {FieldDecl{"k", TelosType{TypeKind::I32}}};
+        secret.visibility = Visibility::Private;
+        bad_vis.structs.push_back(secret);
+
+        FuncDecl leaky;
+        leaky.id = "fn:leak";
+        leaky.name = "leak";
+        leaky.visibility = Visibility::Public;
+        leaky.params = {ParamDecl{"s", TelosType::make_struct("Secret")}};
+        leaky.ret_type = TelosType{TypeKind::I32};
+        leaky.body.push_back(Stmt::Return{Expr::make_field_get(Expr::make_var("s"), "k")});
+        bad_vis.functions.push_back(leaky);
+
+        const auto tc = TelosTypeChecker{}.check(bad_vis);
+        CHECK(!tc.ok);
+        CHECK(has_diag_code(tc.diagnostics, "VisibilityViolation"));
+    }
+
+    // 3. Cross-module EffectViolation & Spawn DataRaceHazard & UnknownImportedSymbol
+    {
+        TelosModule app;
+        app.ir_version = 5;
+        app.module_name = "bad_app";
+        app.imports.push_back({"lib", "l", {}});
+
+        FuncDecl pure_caller;
+        pure_caller.id = "fn:pure_caller";
+        pure_caller.name = "pure_caller";
+        pure_caller.ret_type = TelosType{TypeKind::Void};
+        pure_caller.effects = EffectBits::Pure;
+        pure_caller.body.push_back(Stmt::ExprStmt{
+            Expr::make_call("l::fn:log_val", {Expr::make_i32(1)})});
+        pure_caller.body.push_back(Stmt::ExprStmt{
+            Expr::make_call("l::fn:nonexistent", {})});
+        pure_caller.body.push_back(Stmt::Return{std::nullopt});
+        app.functions.push_back(pure_caller);
+
+        FuncDecl race_caller;
+        race_caller.id = "fn:race";
+        race_caller.name = "race";
+        race_caller.ret_type = TelosType{TypeKind::I32};
+        race_caller.effects = EffectBits::Thread | EffectBits::WriteMem;
+        race_caller.body.push_back(Stmt::Let{"x", TelosType{TypeKind::I32}, Expr::make_i32(0)});
+        race_caller.body.push_back(Stmt::Let{
+            "th", TelosType::make_thread_handle(TelosType{TypeKind::I32}),
+            Expr::make_spawn("l::fn:worker", {Expr::make_borrow_mut("x")})});
+        race_caller.body.push_back(Stmt::Return{Expr::make_join("th")});
+        app.functions.push_back(race_caller);
+
+        const auto imp = build_imported_symbol_table(app, avail);
+        CHECK(imp.ok);
+        const auto tc = TelosTypeChecker{}.check(app, &imp.table);
+        CHECK(!tc.ok);
+        CHECK(has_diag_code(tc.diagnostics, "EffectViolation"));
+        CHECK(has_diag_code(tc.diagnostics, "UnknownImportedSymbol"));
+        CHECK(has_diag_code(tc.diagnostics, "DataRaceHazard"));
+    }
+
+    // 4. Public global exposing private local struct & TestDecl targeting imported function
+    {
+        TelosModule bad_g;
+        bad_g.ir_version = 5;
+        bad_g.module_name = "bad_g";
+        StructDecl priv_s;
+        priv_s.name = "Hidden";
+        priv_s.fields = {FieldDecl{"v", TelosType{TypeKind::I32}}};
+        priv_s.visibility = Visibility::Private;
+        bad_g.structs.push_back(priv_s);
+
+        GlobalDecl pub_g;
+        pub_g.id = "g:leaky";
+        pub_g.name = "leaky";
+        pub_g.type = TelosType::make_mutex(TelosType::make_struct("Hidden"));
+        pub_g.init = Expr::make_struct_init("Hidden", {Expr::make_i32(1)});
+        pub_g.visibility = Visibility::Public;
+        bad_g.globals.push_back(pub_g);
+
+        const auto tc_g = TelosTypeChecker{}.check(bad_g);
+        CHECK(!tc_g.ok);
+        CHECK(has_diag_code(tc_g.diagnostics, "VisibilityViolation"));
+
+        // Valid TestDecl targeting imported function
+        TelosModule test_app;
+        test_app.ir_version = 5;
+        test_app.module_name = "test_app";
+        test_app.imports.push_back({"lib", "l", {}});
+        TestDecl td;
+        td.id = "test:log";
+        td.target_fn_id = "l::fn:log_val";
+        td.args = {Expr::make_i32(7)};
+        test_app.tests.push_back(td);
+
+        const auto imp = build_imported_symbol_table(test_app, avail);
+        CHECK(imp.ok);
+        const auto tc_t = TelosTypeChecker{}.check(test_app, &imp.table);
+        CHECK(tc_t.ok);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3725,6 +4324,9 @@ int main() {
     test_v4_tri_format_bijection_and_patch_globals();
     test_typecheck_v4_rules();
     test_v4_review_regressions();
+    test_v5_tri_format_bijection_and_backward_compat();
+    test_v5_module_index_hashing_and_toposort();
+    test_v5_cross_module_typecheck();
 
     std::cout << "test_telos_ir: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;
