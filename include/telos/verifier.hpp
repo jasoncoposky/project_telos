@@ -24,6 +24,9 @@ struct TelosVerifyOptions {
     bool verify_all_functions_overflow = false;
     bool strict_tautological_ensures = true;
     bool require_path_complete_tests = false;
+    bool strict_taint = true;
+    bool strict_typestate = true;
+    bool require_zero_spec_ambiguity = false;
 };
 
 struct TelosVerificationReport {
@@ -40,6 +43,11 @@ struct TelosVerificationReport {
     size_t tests_audited = 0;
     size_t feasible_paths = 0;
     size_t covered_paths = 0;
+    size_t taint_violations = 0;
+    size_t typestate_violations = 0;
+    size_t slice_bounds_proved = 0;
+    bool overflow_proved = false;
+    std::vector<std::string> overflow_proved_fn_ids;
 };
 
 // Type-enforced verification barrier: ONLY TelosVerifier can construct a VerifiedTelosModule!

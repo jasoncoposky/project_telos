@@ -8,9 +8,12 @@
 
 #include "insight/analysis/graph_stats.hpp"
 #include "insight/analysis/icfg.hpp"
+#include "insight/analysis/ide_solver.hpp"
 #include "insight/analysis/ifds_solver.hpp"
 #include "insight/analysis/sdg_slicer.hpp"
 #include "insight/analysis/smt_path_verifier.hpp"
+#include "insight/analysis/taint_analysis.hpp"
+#include "insight/analysis/typestate_analysis.hpp"
 #include "insight/analysis/uninit_analysis.hpp"
 
 #include <algorithm>
@@ -326,6 +329,154 @@ TelosVerifyOutcome TelosVerifier::verify(const TelosModule& mod, TelosVerifyOpti
         }
     }
 
+    // Stage 3b: insight_analysis IFDS Taint & IDE Typestate Security Gates
+    {
+        auto path_for = [&](insight::NodeId nid) -> std::string {
+            auto it = lowered.node_id_to_json_path.find(nid);
+            return it != lowered.node_id_to_json_path.end() ? it->second : std::string("$");
+        };
+
+        // 3b-i: IFDS Taint Analysis
+        {
+            insight::TaintAnalysisConfig taint_cfg = insight::default_taint_config();
+            auto register_taint_role = [&](const std::string& name, TaintRole role) {
+                if (name.empty()) {
+                    return;
+                }
+                if (role == TaintRole::Source) {
+                    taint_cfg.source_patterns.push_back(name);
+                } else if (role == TaintRole::Sink) {
+                    taint_cfg.sink_patterns.push_back(name);
+                } else if (role == TaintRole::Sanitizer) {
+                    taint_cfg.sanitizer_patterns.push_back(name);
+                }
+            };
+            for (const auto& ext : mod.externs) {
+                register_taint_role(ext.c_name, ext.taint_role);
+            }
+            for (const auto& fn : mod.functions) {
+                register_taint_role(fn.name, fn.taint_role);
+            }
+
+            insight::TaintAnalysisProblem taint_problem(lowered.graph, icfg, std::move(taint_cfg));
+            insight::IFDSSolver<insight::TaintFact> taint_solver(taint_problem, icfg);
+            taint_solver.solve();
+
+            auto vulns = taint_problem.collect_vulnerabilities(taint_solver);
+            std::sort(vulns.begin(), vulns.end(), [&](const auto& a, const auto& b) {
+                const std::string pa = path_for(a.sink_node);
+                const std::string pb = path_for(b.sink_node);
+                if (pa != pb) return pa < pb;
+                if (a.sink_name != b.sink_name) return a.sink_name < b.sink_name;
+                if (a.source_name != b.source_name) return a.source_name < b.source_name;
+                return a.sink_node < b.sink_node;
+            });
+
+            outcome.report.taint_violations = vulns.size();
+            if (opts.strict_taint) {
+                for (const auto& v : vulns) {
+                    const std::string sink_path = path_for(v.sink_node);
+                    const std::string src_label =
+                        v.source_name.empty() ? std::string("taint_source") : v.source_name;
+                    const std::string snk_label =
+                        v.sink_name.empty() ? std::string("taint_sink") : v.sink_name;
+                    outcome.diagnostics.push_back(make_diag(
+                        SynthStage::Validate,
+                        ErrorCode::DomainValidationFailed,
+                        "TaintViolation",
+                        sink_path,
+                        "Unsanitized tainted data from '" + src_label + "' flows into sink '" +
+                            snk_label + "'",
+                        "tainted value sanitized before reaching sink",
+                        snk_label));
+                }
+            }
+        }
+
+        // 3b-ii: IDE Typestate Analysis
+        {
+            insight::TypestateConfig ts_cfg{};
+            auto register_typestate_op = [&](const std::string& name, TypestateOp op) {
+                if (name.empty()) {
+                    return;
+                }
+                if (op == TypestateOp::Open) {
+                    ts_cfg.open_patterns.push_back(name);
+                } else if (op == TypestateOp::Use) {
+                    ts_cfg.use_patterns.push_back(name);
+                } else if (op == TypestateOp::Close) {
+                    ts_cfg.close_patterns.push_back(name);
+                }
+            };
+            for (const auto& ext : mod.externs) {
+                register_typestate_op(ext.c_name, ext.typestate_op);
+            }
+            for (const auto& fn : mod.functions) {
+                register_typestate_op(fn.name, fn.typestate_op);
+            }
+
+            insight::TypestateProblem ts_problem(lowered.graph, icfg, std::move(ts_cfg));
+            insight::IDESolver<insight::TypestateFact, insight::ResourceState> ts_solver(
+                ts_problem, icfg);
+            ts_solver.solve();
+
+            auto raw_violations = ts_problem.collect_violations(ts_solver);
+
+            // Deduplicate FunctionExit RESOURCE_LEAK when a more specific ScopeExit (explicit
+            // return statement) already reports RESOURCE_LEAK for the same resource.
+            std::unordered_set<insight::NodeId> scope_exit_leaked_resources;
+            for (const auto& v : raw_violations) {
+                if (v.violation_type == "RESOURCE_LEAK") {
+                    const insight::Node* n = lowered.graph.get_node(v.site_node);
+                    if (n != nullptr && n->category == insight::NodeCategory::Control &&
+                        n->subkind == static_cast<uint32_t>(insight::ControlKind::ScopeExit)) {
+                        scope_exit_leaked_resources.insert(v.resource_node);
+                    }
+                }
+            }
+
+            std::vector<insight::TypestateViolation> violations;
+            violations.reserve(raw_violations.size());
+            for (auto& v : raw_violations) {
+                if (v.violation_type == "RESOURCE_LEAK" &&
+                    scope_exit_leaked_resources.contains(v.resource_node)) {
+                    const insight::Node* n = lowered.graph.get_node(v.site_node);
+                    if (n != nullptr && n->category == insight::NodeCategory::Control &&
+                        n->subkind == static_cast<uint32_t>(insight::ControlKind::FunctionExit)) {
+                        continue;
+                    }
+                }
+                violations.push_back(std::move(v));
+            }
+
+            std::sort(violations.begin(), violations.end(), [&](const auto& a, const auto& b) {
+                const std::string pa = path_for(a.site_node);
+                const std::string pb = path_for(b.site_node);
+                if (pa != pb) return pa < pb;
+                if (a.violation_type != b.violation_type) return a.violation_type < b.violation_type;
+                if (a.resource_name != b.resource_name) return a.resource_name < b.resource_name;
+                return a.site_node < b.site_node;
+            });
+
+            outcome.report.typestate_violations = violations.size();
+            if (opts.strict_typestate) {
+                for (const auto& v : violations) {
+                    const std::string site_path = path_for(v.site_node);
+                    const std::string res_name =
+                        v.resource_name.empty() ? std::string("<resource>") : v.resource_name;
+                    outcome.diagnostics.push_back(make_diag(
+                        SynthStage::Validate,
+                        ErrorCode::DomainValidationFailed,
+                        "TypestateViolation",
+                        site_path,
+                        v.violation_type + " on resource '" + res_name + "'",
+                        "valid resource open -> use* -> close lifecycle",
+                        v.violation_type));
+                }
+            }
+        }
+    }
+
     // Stage 4: Z3 SMT Branch Feasibility Proof Gate
     VerificationCertificate cert;
     {
@@ -488,6 +639,9 @@ TelosVerifyOutcome TelosVerifier::verify(const TelosModule& mod, TelosVerifyOpti
         outcome.report.vc_checks_passed = vc_res.checks_passed;
         outcome.report.vc_checks_failed = vc_res.checks_failed;
         outcome.report.loops_proved = vc_res.loops_proved;
+        outcome.report.slice_bounds_proved = vc_res.slice_bounds_proved;
+        outcome.report.overflow_proved = vc_res.overflow_proved;
+        outcome.report.overflow_proved_fn_ids = std::move(vc_res.overflow_proved_fn_ids);
 
         bool vc_saw_cex = false;
         bool vc_saw_unknown = false;

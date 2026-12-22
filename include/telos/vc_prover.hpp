@@ -5,6 +5,7 @@
 #include "dendron/synth.hpp"
 
 #include <cstddef>
+#include <string>
 #include <vector>
 
 namespace telos {
@@ -22,6 +23,9 @@ struct VcProofSummary {
     size_t checks_failed = 0;
     size_t functions_proved = 0;
     size_t loops_proved = 0;
+    size_t slice_bounds_proved = 0;
+    bool overflow_proved = false;
+    std::vector<std::string> overflow_proved_fn_ids;
     std::vector<dendron::synth::ProofCheckResult> proof_checks;
     std::vector<dendron::synth::RepairDiagnostic> diagnostics;
 };

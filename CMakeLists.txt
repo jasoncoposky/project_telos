@@ -85,6 +85,11 @@ target_link_libraries(test_telos_vc PRIVATE telos_verify)
 target_compile_options(test_telos_vc PRIVATE -Wall -Wextra)
 add_test(NAME test_telos_vc COMMAND test_telos_vc)
 
+add_executable(test_telos_security tests/test_telos_security.cpp)
+target_link_libraries(test_telos_security PRIVATE telos_verify)
+target_compile_options(test_telos_security PRIVATE -Wall -Wextra)
+add_test(NAME test_telos_security COMMAND test_telos_security)
+
 separate_arguments(TELOS_LLVM_DEFINITIONS NATIVE_COMMAND "${LLVM_DEFINITIONS}")
 if(TARGET LLVM)
     set(TELOS_LLVM_LIBS LLVM)

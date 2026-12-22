@@ -128,6 +128,11 @@ inline void collect_modified_outer_vars_block(
                     if (!is_shadowed(node.name) && outer_names.contains(node.name)) {
                         modified.insert(node.name);
                     }
+                } else if constexpr (std::is_same_v<T, Stmt::FieldSet> ||
+                                     std::is_same_v<T, Stmt::DerefAssign>) {
+                    if (!is_shadowed(node.var_name) && outer_names.contains(node.var_name)) {
+                        modified.insert(node.var_name);
+                    }
                 } else if constexpr (std::is_same_v<T, Stmt::If>) {
                     collect_modified_outer_vars_block(
                         node.then_body, outer_names, local_scopes, modified);
@@ -136,6 +141,16 @@ inline void collect_modified_outer_vars_block(
                 } else if constexpr (std::is_same_v<T, Stmt::While>) {
                     collect_modified_outer_vars_block(
                         node.body, outer_names, local_scopes, modified);
+                } else if constexpr (std::is_same_v<T, Stmt::Match>) {
+                    for (const auto& arm : node.arms) {
+                        local_scopes.emplace_back();
+                        if (arm.bind_name.has_value()) {
+                            local_scopes.back().insert(*arm.bind_name);
+                        }
+                        collect_modified_outer_vars_block(
+                            arm.body, outer_names, local_scopes, modified);
+                        local_scopes.pop_back();
+                    }
                 }
             },
             s.node);

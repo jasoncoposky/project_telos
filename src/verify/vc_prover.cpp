@@ -49,6 +49,13 @@ bool stmt_contains_while(const Stmt& stmt) {
     if (const auto* if_s = std::get_if<Stmt::If>(&stmt.node)) {
         return block_contains_while(if_s->then_body) || block_contains_while(if_s->else_body);
     }
+    if (const auto* m_s = std::get_if<Stmt::Match>(&stmt.node)) {
+        for (const auto& arm : m_s->arms) {
+            if (block_contains_while(arm.body)) {
+                return true;
+            }
+        }
+    }
     return false;
 }
 
@@ -63,6 +70,129 @@ bool block_contains_while(const std::vector<Stmt>& stmts) {
 
 bool fn_contains_while(const FuncDecl& fn) {
     return block_contains_while(fn.body);
+}
+
+bool expr_contains_signed_arith(const Expr& expr);
+bool block_contains_signed_arith(const std::vector<Stmt>& stmts);
+
+bool expr_contains_signed_arith(const Expr& expr) {
+    return std::visit(
+        [](const auto& node) -> bool {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, Expr::Unary>) {
+                if (node.op == UnaryOp::Neg) {
+                    return true;
+                }
+                return node.operand != nullptr && expr_contains_signed_arith(*node.operand);
+            } else if constexpr (std::is_same_v<T, Expr::Binary>) {
+                if (node.op == BinaryOp::Add || node.op == BinaryOp::Sub ||
+                    node.op == BinaryOp::Mul || node.op == BinaryOp::Div) {
+                    return true;
+                }
+                return (node.lhs != nullptr && expr_contains_signed_arith(*node.lhs)) ||
+                       (node.rhs != nullptr && expr_contains_signed_arith(*node.rhs));
+            } else if constexpr (std::is_same_v<T, Expr::Call>) {
+                for (const auto& a : node.args) {
+                    if (expr_contains_signed_arith(a)) {
+                        return true;
+                    }
+                }
+                return false;
+            } else if constexpr (std::is_same_v<T, Expr::StructInit>) {
+                for (const auto& fv : node.field_values) {
+                    if (expr_contains_signed_arith(fv)) {
+                        return true;
+                    }
+                }
+                return false;
+            } else if constexpr (std::is_same_v<T, Expr::FieldGet>) {
+                return node.base != nullptr && expr_contains_signed_arith(*node.base);
+            } else if constexpr (std::is_same_v<T, Expr::EnumInit>) {
+                return node.payload != nullptr && expr_contains_signed_arith(*node.payload);
+            } else if constexpr (std::is_same_v<T, Expr::OkExpr> ||
+                                 std::is_same_v<T, Expr::ErrExpr>) {
+                return node.value != nullptr && expr_contains_signed_arith(*node.value);
+            } else if constexpr (std::is_same_v<T, Expr::SliceLen>) {
+                return node.slice != nullptr && expr_contains_signed_arith(*node.slice);
+            } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
+                return (node.slice != nullptr && expr_contains_signed_arith(*node.slice)) ||
+                       (node.index != nullptr && expr_contains_signed_arith(*node.index));
+            } else if constexpr (std::is_same_v<T, Expr::Deref>) {
+                return node.operand != nullptr && expr_contains_signed_arith(*node.operand);
+            } else {
+                return false;
+            }
+        },
+        expr.node);
+}
+
+bool block_contains_signed_arith(const std::vector<Stmt>& stmts) {
+    for (const auto& s : stmts) {
+        const bool found = std::visit(
+            [](const auto& node) -> bool {
+                using T = std::decay_t<decltype(node)>;
+                if constexpr (std::is_same_v<T, Stmt::Let>) {
+                    return node.init.has_value() && expr_contains_signed_arith(*node.init);
+                } else if constexpr (std::is_same_v<T, Stmt::Assign> ||
+                                     std::is_same_v<T, Stmt::FieldSet> ||
+                                     std::is_same_v<T, Stmt::DerefAssign>) {
+                    return expr_contains_signed_arith(node.value);
+                } else if constexpr (std::is_same_v<T, Stmt::If>) {
+                    return expr_contains_signed_arith(node.cond) ||
+                           block_contains_signed_arith(node.then_body) ||
+                           block_contains_signed_arith(node.else_body);
+                } else if constexpr (std::is_same_v<T, Stmt::While>) {
+                    if (expr_contains_signed_arith(node.cond)) {
+                        return true;
+                    }
+                    for (const auto& inv : node.invariants) {
+                        if (expr_contains_signed_arith(inv)) {
+                            return true;
+                        }
+                    }
+                    if (node.decreases.has_value() &&
+                        expr_contains_signed_arith(*node.decreases)) {
+                        return true;
+                    }
+                    return block_contains_signed_arith(node.body);
+                } else if constexpr (std::is_same_v<T, Stmt::Return>) {
+                    return node.value.has_value() && expr_contains_signed_arith(*node.value);
+                } else if constexpr (std::is_same_v<T, Stmt::ExprStmt>) {
+                    return expr_contains_signed_arith(node.expr);
+                } else if constexpr (std::is_same_v<T, Stmt::Match>) {
+                    if (expr_contains_signed_arith(node.scrutinee)) {
+                        return true;
+                    }
+                    for (const auto& arm : node.arms) {
+                        if (block_contains_signed_arith(arm.body)) {
+                            return true;
+                        }
+                    }
+                    return false;
+                } else {
+                    return false;
+                }
+            },
+            s.node);
+        if (found) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool fn_contains_signed_arith(const FuncDecl& fn) {
+    for (const auto& r : fn.requires_exprs) {
+        if (expr_contains_signed_arith(r)) {
+            return true;
+        }
+    }
+    for (const auto& e : fn.ensures_exprs) {
+        if (expr_contains_signed_arith(e)) {
+            return true;
+        }
+    }
+    return block_contains_signed_arith(fn.body);
 }
 
 struct CallEdge {
@@ -97,6 +227,42 @@ void collect_calls_in_expr(const Expr& expr,
                     collect_calls_in_expr(
                         node.args[i], path + ".args[" + std::to_string(i) + "]", fn_id_to_idx, out);
                 }
+            } else if constexpr (std::is_same_v<T, Expr::StructInit>) {
+                for (size_t i = 0; i < node.field_values.size(); ++i) {
+                    collect_calls_in_expr(
+                        node.field_values[i],
+                        path + ".field_values[" + std::to_string(i) + "]",
+                        fn_id_to_idx,
+                        out);
+                }
+            } else if constexpr (std::is_same_v<T, Expr::FieldGet>) {
+                if (node.base != nullptr) {
+                    collect_calls_in_expr(*node.base, path + ".base", fn_id_to_idx, out);
+                }
+            } else if constexpr (std::is_same_v<T, Expr::EnumInit>) {
+                if (node.payload != nullptr) {
+                    collect_calls_in_expr(*node.payload, path + ".payload", fn_id_to_idx, out);
+                }
+            } else if constexpr (std::is_same_v<T, Expr::OkExpr> ||
+                                 std::is_same_v<T, Expr::ErrExpr>) {
+                if (node.value != nullptr) {
+                    collect_calls_in_expr(*node.value, path + ".value", fn_id_to_idx, out);
+                }
+            } else if constexpr (std::is_same_v<T, Expr::SliceLen>) {
+                if (node.slice != nullptr) {
+                    collect_calls_in_expr(*node.slice, path + ".slice", fn_id_to_idx, out);
+                }
+            } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
+                if (node.slice != nullptr) {
+                    collect_calls_in_expr(*node.slice, path + ".slice", fn_id_to_idx, out);
+                }
+                if (node.index != nullptr) {
+                    collect_calls_in_expr(*node.index, path + ".index", fn_id_to_idx, out);
+                }
+            } else if constexpr (std::is_same_v<T, Expr::Deref>) {
+                if (node.operand != nullptr) {
+                    collect_calls_in_expr(*node.operand, path + ".operand", fn_id_to_idx, out);
+                }
             }
         },
         expr.node);
@@ -115,7 +281,9 @@ void collect_calls_in_block(const std::vector<Stmt>& stmts,
                     if (node.init.has_value()) {
                         collect_calls_in_expr(*node.init, p + ".init", fn_id_to_idx, out);
                     }
-                } else if constexpr (std::is_same_v<T, Stmt::Assign>) {
+                } else if constexpr (std::is_same_v<T, Stmt::Assign> ||
+                                     std::is_same_v<T, Stmt::FieldSet> ||
+                                     std::is_same_v<T, Stmt::DerefAssign>) {
                     collect_calls_in_expr(node.value, p + ".value", fn_id_to_idx, out);
                 } else if constexpr (std::is_same_v<T, Stmt::If>) {
                     collect_calls_in_expr(node.cond, p + ".cond", fn_id_to_idx, out);
@@ -140,6 +308,15 @@ void collect_calls_in_block(const std::vector<Stmt>& stmts,
                     }
                 } else if constexpr (std::is_same_v<T, Stmt::ExprStmt>) {
                     collect_calls_in_expr(node.expr, p + ".expr", fn_id_to_idx, out);
+                } else if constexpr (std::is_same_v<T, Stmt::Match>) {
+                    collect_calls_in_expr(node.scrutinee, p + ".scrutinee", fn_id_to_idx, out);
+                    for (size_t a = 0; a < node.arms.size(); ++a) {
+                        collect_calls_in_block(
+                            node.arms[a].body,
+                            p + ".arms[" + std::to_string(a) + "].body",
+                            fn_id_to_idx,
+                            out);
+                    }
                 }
             },
             stmts[i].node);
@@ -310,7 +487,20 @@ RecursionCheckResult detect_recursion(const TelosModule& mod) {
 
 struct SymVal {
     TelosType type{TypeKind::Void};
+    // Scalar (Bool, I32, I64, U8) or opaque bv64 (StrZ, Handle)
     std::optional<z3::expr> expr;
+    // Struct: flattened field_name -> SymVal
+    std::map<std::string, SymVal> fields;
+    // Enum / Result: tag (bv32, 0..N-1; Ok=0, Err=1) + variant_idx -> payload SymVal
+    std::optional<z3::expr> tag;
+    std::map<int32_t, SymVal> payloads;
+    // Slice<T>: len (bv64 >= 0) + data (Array<bv64, elem_sort>)
+    std::optional<z3::expr> slice_len;
+    std::optional<z3::expr> slice_data;
+
+    SymVal() = default;
+    SymVal(TelosType t, std::optional<z3::expr> e)
+        : type(std::move(t)), expr(std::move(e)) {}
 };
 
 struct SymEnv {
@@ -320,6 +510,16 @@ struct SymEnv {
     void pop_scope() { scopes.pop_back(); }
 
     const SymVal* lookup(const std::string& name) const {
+        for (auto it = scopes.rbegin(); it != scopes.rend(); ++it) {
+            auto found = it->find(name);
+            if (found != it->end()) {
+                return &found->second;
+            }
+        }
+        return nullptr;
+    }
+
+    SymVal* lookup_mut(const std::string& name) {
         for (auto it = scopes.rbegin(); it != scopes.rend(); ++it) {
             auto found = it->find(name);
             if (found != it->end()) {
@@ -363,13 +563,15 @@ struct SymEnv {
 
 class FunctionVcProver {
 public:
-    FunctionVcProver(const FuncDecl& fn,
+    FunctionVcProver(const TelosModule& mod,
+                     const FuncDecl& fn,
                      size_t fn_idx,
                      const std::unordered_map<std::string, CalleeContract>& callees,
                      const std::unordered_set<std::string>& cyclic_symbol_ids,
                      const VcProofOptions& opts,
                      VcProofSummary& summary)
-        : fn_(fn),
+        : mod_(mod),
+          fn_(fn),
           fn_idx_(fn_idx),
           fn_path_("$.functions[" + std::to_string(fn_idx) + "]"),
           callees_(callees),
@@ -386,21 +588,33 @@ public:
         z3::params p(ctx_);
         p.set("timeout", opts_.timeout_ms);
         solver_.set(p);
+
+        structs_.reserve(mod_.structs.size());
+        for (const auto& s : mod_.structs) {
+            structs_.emplace(s.name, &s);
+        }
+        enums_.reserve(mod_.enums.size());
+        for (const auto& e : mod_.enums) {
+            enums_.emplace(e.name, &e);
+        }
     }
+
+    [[nodiscard]] bool overflow_proved() const noexcept { return fn_overflow_proved_; }
 
     void verify() {
         const size_t failed_before = summary_.checks_failed;
 
-        // 1. Initialize symbolic entry parameter environment
+        // 1. Initialize symbolic entry parameter environment + domain assumptions
+        z3::expr req_pc = ctx_.bool_val(true);
+        z3::expr req_extra = ctx_.bool_val(true);
         entry_env_.push_scope();
         for (const auto& param : fn_.params) {
             entry_env_.scopes.back().emplace(
-                param.name, make_fresh_sym("param_" + sanitize_ident(param.name), param.type));
+                param.name,
+                make_fresh_sym("param_" + sanitize_ident(param.name), param.type, &req_pc));
         }
 
         // 2. Evaluate & verify requires preconditions sequentially
-        z3::expr req_pc = ctx_.bool_val(true);
-        z3::expr req_extra = ctx_.bool_val(true);
         for (size_t k = 0; k < fn_.requires_exprs.size(); ++k) {
             const std::string r_path = fn_path_ + ".requires[" + std::to_string(k) + "]";
             const SymVal rv = eval_expr(
@@ -473,12 +687,12 @@ public:
         //    overflow safety of `ensures` is checked at each Return site against the actual result!
         if (!fn_.ensures_exprs.empty() && opts_.strict_tautological_ensures) {
             SymEnv taut_env = entry_env_;
-            if (fn_.ret_type.kind != TypeKind::Void) {
-                taut_env.scopes.back().emplace(
-                    "result", make_fresh_sym("taut_result", fn_.ret_type));
-            }
             z3::expr taut_pc = req_pc;
             z3::expr taut_extra = ctx_.bool_val(true);
+            if (fn_.ret_type.kind != TypeKind::Void) {
+                taut_env.scopes.back().emplace(
+                    "result", make_fresh_sym("taut_result", fn_.ret_type, &taut_pc));
+            }
             z3::expr ens_conj = ctx_.bool_val(true);
             for (size_t k = 0; k < fn_.ensures_exprs.size(); ++k) {
                 const std::string e_path = fn_path_ + ".ensures[" + std::to_string(k) + "]";
@@ -559,17 +773,222 @@ public:
         if (summary_.checks_failed == failed_before) {
             ++summary_.functions_proved;
         }
+        if (opts_.check_overflow && !fn_overflow_failed_ &&
+            (check_fn_overflow_ || !fn_contains_signed_arith(fn_))) {
+            fn_overflow_proved_ = true;
+            summary_.overflow_proved_fn_ids.push_back(fn_.id);
+        }
     }
 
 private:
-    SymVal make_fresh_sym(const std::string& prefix, TelosType type) {
+    const StructDecl* find_struct(const std::string& name) const {
+        auto it = structs_.find(name);
+        return it != structs_.end() ? it->second : nullptr;
+    }
+
+    const EnumDecl* find_enum(const std::string& name) const {
+        auto it = enums_.find(name);
+        return it != enums_.end() ? it->second : nullptr;
+    }
+
+    std::optional<z3::sort> scalar_z3_sort(const TelosType& type, uint32_t depth = 0) {
+        if (depth > kMaxTypeDepth) {
+            return std::nullopt;
+        }
+        switch (type.kind) {
+            case TypeKind::Bool:
+                return ctx_.bool_sort();
+            case TypeKind::I32:
+                return ctx_.bv_sort(32);
+            case TypeKind::I64:
+            case TypeKind::StrZ:
+            case TypeKind::Handle:
+                return ctx_.bv_sort(64);
+            case TypeKind::U8:
+                return ctx_.bv_sort(8);
+            case TypeKind::Own:
+            case TypeKind::Ref:
+            case TypeKind::MutRef:
+                return type.elem ? scalar_z3_sort(*type.elem, depth + 1) : std::nullopt;
+            default:
+                return std::nullopt;
+        }
+    }
+
+    SymVal make_fresh_sym(const std::string& prefix,
+                          const TelosType& type,
+                          z3::expr* assumptions = nullptr,
+                          uint32_t depth = 0) {
+        if (depth > kMaxTypeDepth) {
+            return SymVal{};
+        }
         const std::string sym_name =
             prefix + "_f" + std::to_string(fn_idx_) + "_" + std::to_string(++fresh_counter_);
-        auto sym = z3_scalar_const(ctx_, sym_name, type.kind);
-        if (!sym.has_value()) {
-            return SymVal{TelosType{TypeKind::Void}, std::nullopt};
+
+        switch (type.kind) {
+            case TypeKind::Void:
+                return SymVal{};
+            case TypeKind::Bool:
+            case TypeKind::I32:
+            case TypeKind::I64:
+            case TypeKind::U8:
+            case TypeKind::StrZ: {
+                auto sym = z3_scalar_const(ctx_, sym_name, type.kind);
+                if (!sym.has_value()) {
+                    return SymVal{};
+                }
+                SymVal sv;
+                sv.type = type;
+                sv.expr = std::move(*sym);
+                return sv;
+            }
+            case TypeKind::Handle: {
+                SymVal sv;
+                sv.type = type;
+                sv.expr = ctx_.bv_const(sym_name.c_str(), 64);
+                return sv;
+            }
+            case TypeKind::Own:
+            case TypeKind::Ref:
+            case TypeKind::MutRef: {
+                if (!type.elem) {
+                    return SymVal{};
+                }
+                SymVal inner = make_fresh_sym(prefix, *type.elem, assumptions, depth + 1);
+                inner.type = type;
+                return inner;
+            }
+            case TypeKind::Struct: {
+                SymVal sv;
+                sv.type = type;
+                if (const StructDecl* decl = find_struct(type.name)) {
+                    for (const auto& f : decl->fields) {
+                        sv.fields.emplace(
+                            f.name,
+                            make_fresh_sym(
+                                prefix + "_" + sanitize_ident(f.name), f.type, assumptions, depth + 1));
+                    }
+                }
+                return sv;
+            }
+            case TypeKind::Enum: {
+                SymVal sv;
+                sv.type = type;
+                z3::expr tag = ctx_.bv_const((sym_name + "_tag").c_str(), 32);
+                sv.tag = tag;
+                if (const EnumDecl* decl = find_enum(type.name)) {
+                    if (assumptions != nullptr && !decl->variants.empty()) {
+                        *assumptions =
+                            *assumptions &&
+                            z3::sge(tag, ctx_.bv_val(0, 32)) &&
+                            z3::slt(tag, ctx_.bv_val(static_cast<int32_t>(decl->variants.size()), 32));
+                    }
+                    for (size_t vi = 0; vi < decl->variants.size(); ++vi) {
+                        if (decl->variants[vi].payload.has_value()) {
+                            sv.payloads.emplace(
+                                static_cast<int32_t>(vi),
+                                make_fresh_sym(
+                                    prefix + "_" + sanitize_ident(decl->variants[vi].name),
+                                    *decl->variants[vi].payload,
+                                    assumptions,
+                                    depth + 1));
+                        }
+                    }
+                }
+                return sv;
+            }
+            case TypeKind::Result: {
+                SymVal sv;
+                sv.type = type;
+                z3::expr tag = ctx_.bv_const((sym_name + "_tag").c_str(), 32);
+                sv.tag = tag;
+                if (assumptions != nullptr) {
+                    *assumptions =
+                        *assumptions &&
+                        ((tag == ctx_.bv_val(0, 32)) || (tag == ctx_.bv_val(1, 32)));
+                }
+                if (type.elem) {
+                    sv.payloads.emplace(
+                        0, make_fresh_sym(prefix + "_ok", *type.elem, assumptions, depth + 1));
+                }
+                if (type.err_type) {
+                    sv.payloads.emplace(
+                        1, make_fresh_sym(prefix + "_err", *type.err_type, assumptions, depth + 1));
+                }
+                return sv;
+            }
+            case TypeKind::Slice: {
+                SymVal sv;
+                sv.type = type;
+                z3::expr len = ctx_.bv_const((sym_name + "_len").c_str(), 64);
+                sv.slice_len = len;
+                if (assumptions != nullptr) {
+                    *assumptions = *assumptions && z3::sge(len, ctx_.bv_val(0, 64));
+                }
+                if (type.elem) {
+                    if (auto elem_sort = scalar_z3_sort(*type.elem, depth + 1); elem_sort.has_value()) {
+                        const z3::sort arr_sort = ctx_.array_sort(ctx_.bv_sort(64), *elem_sort);
+                        sv.slice_data = ctx_.constant((sym_name + "_data").c_str(), arr_sort);
+                    }
+                }
+                return sv;
+            }
         }
-        return SymVal{type, std::move(*sym)};
+        return SymVal{};
+    }
+
+    static std::optional<z3::expr> ite_opt_expr(const z3::expr& cond,
+                                                const std::optional<z3::expr>& a,
+                                                const std::optional<z3::expr>& b) {
+        if (a.has_value() && b.has_value()) {
+            if (static_cast<Z3_ast>(*a) == static_cast<Z3_ast>(*b)) {
+                return *a;
+            }
+            return z3::ite(cond, *a, *b);
+        }
+        if (a.has_value()) {
+            return *a;
+        }
+        if (b.has_value()) {
+            return *b;
+        }
+        return std::nullopt;
+    }
+
+    static SymVal ite_symval(const z3::expr& cond, const SymVal& a, const SymVal& b) {
+        SymVal out;
+        out.type = (a.type.kind != TypeKind::Void) ? a.type : b.type;
+        out.expr = ite_opt_expr(cond, a.expr, b.expr);
+        out.tag = ite_opt_expr(cond, a.tag, b.tag);
+        out.slice_len = ite_opt_expr(cond, a.slice_len, b.slice_len);
+        out.slice_data = ite_opt_expr(cond, a.slice_data, b.slice_data);
+
+        for (const auto& [fname, fa] : a.fields) {
+            if (auto it = b.fields.find(fname); it != b.fields.end()) {
+                out.fields.emplace(fname, ite_symval(cond, fa, it->second));
+            } else {
+                out.fields.emplace(fname, fa);
+            }
+        }
+        for (const auto& [fname, fb] : b.fields) {
+            if (!out.fields.contains(fname)) {
+                out.fields.emplace(fname, fb);
+            }
+        }
+
+        for (const auto& [vidx, pa] : a.payloads) {
+            if (auto it = b.payloads.find(vidx); it != b.payloads.end()) {
+                out.payloads.emplace(vidx, ite_symval(cond, pa, it->second));
+            } else {
+                out.payloads.emplace(vidx, pa);
+            }
+        }
+        for (const auto& [vidx, pb] : b.payloads) {
+            if (!out.payloads.contains(vidx)) {
+                out.payloads.emplace(vidx, pb);
+            }
+        }
+        return out;
     }
 
     z3::expr intern_str_lit(const std::string& s) {
@@ -582,15 +1001,70 @@ private:
         return ctx_.bv_val(handle, 64);
     }
 
+    static nlohmann::ordered_json symval_to_witness_json(const z3::model& m,
+                                                         const SymVal& sv,
+                                                         uint32_t depth = 0) {
+        if (depth > kMaxTypeDepth) {
+            return nullptr;
+        }
+        TypeKind effective_kind = sv.type.kind;
+        if ((effective_kind == TypeKind::Own || effective_kind == TypeKind::Ref ||
+             effective_kind == TypeKind::MutRef) &&
+            sv.type.elem) {
+            effective_kind = sv.type.elem->kind;
+        }
+
+        if (sv.expr.has_value()) {
+            const z3::expr val = m.eval(*sv.expr, /*model_completion=*/true);
+            if (effective_kind == TypeKind::Handle) {
+                uint64_t u = 0;
+                return val.is_numeral_u64(u) ? nlohmann::ordered_json(u)
+                                             : nlohmann::ordered_json(val.to_string());
+            }
+            return z3_val_to_witness_json(val, effective_kind);
+        }
+        if (!sv.fields.empty()) {
+            nlohmann::ordered_json obj = nlohmann::ordered_json::object();
+            for (const auto& [fname, fsv] : sv.fields) {
+                nlohmann::ordered_json fval = symval_to_witness_json(m, fsv, depth + 1);
+                if (!fval.is_null()) {
+                    obj[fname] = std::move(fval);
+                }
+            }
+            return obj.empty() ? nlohmann::ordered_json(nullptr) : obj;
+        }
+        if (sv.tag.has_value()) {
+            nlohmann::ordered_json obj = nlohmann::ordered_json::object();
+            const z3::expr tval = m.eval(*sv.tag, /*model_completion=*/true);
+            uint64_t tag_u = 0;
+            if (tval.is_numeral_u64(tag_u)) {
+                const int32_t tag_i = static_cast<int32_t>(static_cast<uint32_t>(tag_u));
+                obj["tag"] = tag_i;
+                if (auto pit = sv.payloads.find(tag_i); pit != sv.payloads.end()) {
+                    nlohmann::ordered_json pval = symval_to_witness_json(m, pit->second, depth + 1);
+                    if (!pval.is_null()) {
+                        obj["payload"] = std::move(pval);
+                    }
+                }
+            }
+            return obj.empty() ? nlohmann::ordered_json(nullptr) : obj;
+        }
+        return nullptr;
+    }
+
     std::string extract_witness_json(const z3::model& m,
                                      const std::map<std::string, SymVal>& tracked) const {
         nlohmann::ordered_json j = nlohmann::ordered_json::object();
         for (const auto& [name, sv] : tracked) {
-            if (!sv.expr.has_value()) {
+            if (sv.slice_len.has_value()) {
+                const z3::expr lval = m.eval(*sv.slice_len, /*model_completion=*/true);
+                nlohmann::ordered_json jl = z3_val_to_witness_json(lval, TypeKind::I64);
+                if (!jl.is_null()) {
+                    j[name + "_len"] = std::move(jl);
+                }
                 continue;
             }
-            const z3::expr val = m.eval(*sv.expr, /*model_completion=*/true);
-            nlohmann::ordered_json jval = z3_val_to_witness_json(val, sv.type.kind);
+            nlohmann::ordered_json jval = symval_to_witness_json(m, sv);
             if (!jval.is_null()) {
                 j[name] = std::move(jval);
             }
@@ -624,6 +1098,10 @@ private:
                 "",
             });
             return true;
+        }
+
+        if (diag_code == "SignedOverflow") {
+            fn_overflow_failed_ = true;
         }
 
         if (cr == z3::sat) {
@@ -959,9 +1437,14 @@ private:
                         }
                     }
 
-                    SymVal ret_sym =
-                        make_fresh_sym("ret_" + sanitize_ident(callee.id), callee.ret_type);
-                    if (callee.ret_type.kind != TypeKind::Void && ret_sym.expr.has_value()) {
+                    z3::expr ret_assump = ctx_.bool_val(true);
+                    SymVal ret_sym = make_fresh_sym(
+                        "ret_" + sanitize_ident(callee.id), callee.ret_type, &ret_assump);
+                    if (!ret_assump.is_true()) {
+                        pc = pc && ret_assump;
+                        extra_pc = extra_pc && ret_assump;
+                    }
+                    if (callee.ret_type.kind != TypeKind::Void) {
                         callee_env.scopes.back().emplace("result", ret_sym);
                     }
 
@@ -986,9 +1469,187 @@ private:
                     }
 
                     return ret_sym;
-                } else {
-                    (void)node;
-                    return SymVal{TelosType{TypeKind::Void}, std::nullopt};
+                } else if constexpr (std::is_same_v<T, Expr::StructInit>) {
+                    SymVal sv;
+                    sv.type = TelosType::make_struct(node.type_name);
+                    const StructDecl* decl = find_struct(node.type_name);
+                    for (size_t i = 0; i < node.field_values.size(); ++i) {
+                        SymVal fv = eval_expr(
+                            node.field_values[i],
+                            env,
+                            pc,
+                            extra_pc,
+                            path + ".field_values[" + std::to_string(i) + "]",
+                            check_safety);
+                        if (decl != nullptr && i < decl->fields.size()) {
+                            sv.fields.emplace(decl->fields[i].name, std::move(fv));
+                        }
+                    }
+                    return sv;
+                } else if constexpr (std::is_same_v<T, Expr::FieldGet>) {
+                    if (node.base == nullptr) {
+                        return SymVal{};
+                    }
+                    const SymVal base_v = eval_expr(
+                        *node.base, env, pc, extra_pc, path + ".base", check_safety);
+                    if (auto it = base_v.fields.find(node.field_name); it != base_v.fields.end()) {
+                        return it->second;
+                    }
+                    return SymVal{};
+                } else if constexpr (std::is_same_v<T, Expr::EnumInit>) {
+                    SymVal sv;
+                    sv.type = TelosType::make_enum(node.enum_name);
+                    int32_t v_idx = 0;
+                    if (const EnumDecl* decl = find_enum(node.enum_name)) {
+                        for (size_t i = 0; i < decl->variants.size(); ++i) {
+                            if (decl->variants[i].name == node.variant_name) {
+                                v_idx = static_cast<int32_t>(i);
+                                break;
+                            }
+                        }
+                    }
+                    sv.tag = ctx_.bv_val(v_idx, 32);
+                    if (node.payload != nullptr) {
+                        sv.payloads.emplace(
+                            v_idx,
+                            eval_expr(*node.payload, env, pc, extra_pc, path + ".payload", check_safety));
+                    }
+                    return sv;
+                } else if constexpr (std::is_same_v<T, Expr::OkExpr>) {
+                    SymVal sv;
+                    sv.type = TelosType::make_result(node.ok_type, node.err_type);
+                    sv.tag = ctx_.bv_val(0, 32);
+                    if (node.value != nullptr) {
+                        sv.payloads.emplace(
+                            0,
+                            eval_expr(*node.value, env, pc, extra_pc, path + ".value", check_safety));
+                    }
+                    return sv;
+                } else if constexpr (std::is_same_v<T, Expr::ErrExpr>) {
+                    SymVal sv;
+                    sv.type = TelosType::make_result(node.ok_type, node.err_type);
+                    sv.tag = ctx_.bv_val(1, 32);
+                    if (node.value != nullptr) {
+                        sv.payloads.emplace(
+                            1,
+                            eval_expr(*node.value, env, pc, extra_pc, path + ".value", check_safety));
+                    }
+                    return sv;
+                } else if constexpr (std::is_same_v<T, Expr::SliceLen>) {
+                    if (node.slice == nullptr) {
+                        return SymVal{};
+                    }
+                    const SymVal sv = eval_expr(
+                        *node.slice, env, pc, extra_pc, path + ".slice", check_safety);
+                    if (sv.slice_len.has_value()) {
+                        SymVal out;
+                        out.type = TelosType{TypeKind::I64};
+                        out.expr = *sv.slice_len;
+                        return out;
+                    }
+                    z3::expr len_assump = ctx_.bool_val(true);
+                    SymVal fresh_len = make_fresh_sym("slice_len", TelosType{TypeKind::I64}, &len_assump);
+                    if (fresh_len.expr.has_value()) {
+                        const z3::expr nonneg = z3::sge(*fresh_len.expr, ctx_.bv_val(0, 64));
+                        pc = pc && nonneg;
+                        extra_pc = extra_pc && nonneg;
+                    }
+                    return fresh_len;
+                } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
+                    if (node.slice == nullptr || node.index == nullptr) {
+                        return SymVal{};
+                    }
+                    const SymVal sv = eval_expr(
+                        *node.slice, env, pc, extra_pc, path + ".slice", check_safety);
+                    const SymVal iv = eval_expr(
+                        *node.index, env, pc, extra_pc, path + ".index", check_safety);
+
+                    const TelosType* slice_ty = &sv.type;
+                    while ((slice_ty->kind == TypeKind::Own || slice_ty->kind == TypeKind::Ref ||
+                            slice_ty->kind == TypeKind::MutRef) &&
+                           slice_ty->elem != nullptr) {
+                        slice_ty = slice_ty->elem.get();
+                    }
+                    const TelosType elem_type =
+                        (slice_ty->kind == TypeKind::Slice && slice_ty->elem != nullptr)
+                            ? *slice_ty->elem
+                            : TelosType{TypeKind::Void};
+
+                    if (iv.expr.has_value()) {
+                        const z3::expr idx_64 =
+                            (iv.type.kind == TypeKind::I32) ? z3::sext(*iv.expr, 32) : *iv.expr;
+                        if (check_safety && sv.slice_len.has_value()) {
+                            std::map<std::string, SymVal> tracked = env.snapshot_visible();
+                            if (!tracked.contains("index")) {
+                                SymVal idx_sv;
+                                idx_sv.type = TelosType{TypeKind::I64};
+                                idx_sv.expr = idx_64;
+                                tracked.emplace("index", std::move(idx_sv));
+                            }
+                            if (!std::holds_alternative<Expr::Var>(node.slice->node) &&
+                                !tracked.contains("slice_len")) {
+                                SymVal len_sv;
+                                len_sv.type = TelosType{TypeKind::I64};
+                                len_sv.expr = *sv.slice_len;
+                                tracked.emplace("slice_len", std::move(len_sv));
+                            }
+                            const z3::expr in_bounds =
+                                z3::sge(idx_64, ctx_.bv_val(0, 64)) &&
+                                z3::slt(idx_64, *sv.slice_len);
+                            if (prove_obligation(
+                                    pc,
+                                    in_bounds,
+                                    tracked,
+                                    "SliceOutOfBounds",
+                                    path,
+                                    "Slice index may be out of bounds (requires 0 <= index && index < slice_len)",
+                                    "0 <= index && index < slice_len",
+                                    "slice_index")) {
+                                ++summary_.slice_bounds_proved;
+                            }
+                        }
+                        if (sv.slice_data.has_value()) {
+                            SymVal elem_sv;
+                            elem_sv.type = elem_type;
+                            elem_sv.expr = z3::select(*sv.slice_data, idx_64);
+                            return elem_sv;
+                        }
+                    }
+
+                    z3::expr elem_assump = ctx_.bool_val(true);
+                    SymVal fresh_elem = make_fresh_sym("slice_elem", elem_type, &elem_assump);
+                    if (!elem_assump.is_true()) {
+                        pc = pc && elem_assump;
+                        extra_pc = extra_pc && elem_assump;
+                    }
+                    return fresh_elem;
+                } else if constexpr (std::is_same_v<T, Expr::Borrow>) {
+                    const SymVal* found = env.lookup(node.var_name);
+                    if (found == nullptr) {
+                        return SymVal{};
+                    }
+                    SymVal out = *found;
+                    out.type = TelosType::make_ref(found->type);
+                    return out;
+                } else if constexpr (std::is_same_v<T, Expr::BorrowMut>) {
+                    const SymVal* found = env.lookup(node.var_name);
+                    if (found == nullptr) {
+                        return SymVal{};
+                    }
+                    SymVal out = *found;
+                    out.type = TelosType::make_mut_ref(found->type);
+                    return out;
+                } else if constexpr (std::is_same_v<T, Expr::Deref>) {
+                    if (node.operand == nullptr) {
+                        return SymVal{};
+                    }
+                    SymVal out = eval_expr(
+                        *node.operand, env, pc, extra_pc, path + ".operand", check_safety);
+                    if ((out.type.kind == TypeKind::Ref || out.type.kind == TypeKind::MutRef) &&
+                        out.type.elem != nullptr) {
+                        out.type = *out.type.elem;
+                    }
+                    return out;
                 }
             },
             expr.node);
@@ -1003,7 +1664,7 @@ private:
 
         SymEnv ens_env = entry_env_;
         std::map<std::string, SymVal> tracked = entry_env_.snapshot_visible();
-        if (fn_.ret_type.kind != TypeKind::Void && ret_val.has_value() && ret_val->expr.has_value()) {
+        if (fn_.ret_type.kind != TypeKind::Void && ret_val.has_value()) {
             if (ens_env.scopes.back().emplace("result", *ret_val).second) {
                 tracked["result"] = *ret_val;
             }
@@ -1030,6 +1691,57 @@ private:
         }
     }
 
+    void havoc_mut_borrows_in_expr(const Expr& expr,
+                                   SymEnv& env,
+                                   z3::expr& pc,
+                                   z3::expr& extra_pc) {
+        std::visit(
+            [&](const auto& node) {
+                using T = std::decay_t<decltype(node)>;
+                if constexpr (std::is_same_v<T, Expr::Call>) {
+                    for (const auto& arg : node.args) {
+                        havoc_mut_borrows_in_expr(arg, env, pc, extra_pc);
+                        if (const auto* bm = std::get_if<Expr::BorrowMut>(&arg.node)) {
+                            if (const SymVal* cur = env.lookup(bm->var_name)) {
+                                z3::expr assump = ctx_.bool_val(true);
+                                SymVal fresh = make_fresh_sym(
+                                    "mutcall_" + sanitize_ident(bm->var_name), cur->type, &assump);
+                                if (!assump.is_true()) {
+                                    pc = pc && assump;
+                                    extra_pc = extra_pc && assump;
+                                }
+                                env.assign(bm->var_name, std::move(fresh));
+                            }
+                        }
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::Unary>) {
+                    if (node.operand) havoc_mut_borrows_in_expr(*node.operand, env, pc, extra_pc);
+                } else if constexpr (std::is_same_v<T, Expr::Binary>) {
+                    if (node.lhs) havoc_mut_borrows_in_expr(*node.lhs, env, pc, extra_pc);
+                    if (node.rhs) havoc_mut_borrows_in_expr(*node.rhs, env, pc, extra_pc);
+                } else if constexpr (std::is_same_v<T, Expr::StructInit>) {
+                    for (const auto& fv : node.field_values) {
+                        havoc_mut_borrows_in_expr(fv, env, pc, extra_pc);
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::FieldGet>) {
+                    if (node.base) havoc_mut_borrows_in_expr(*node.base, env, pc, extra_pc);
+                } else if constexpr (std::is_same_v<T, Expr::EnumInit>) {
+                    if (node.payload) havoc_mut_borrows_in_expr(*node.payload, env, pc, extra_pc);
+                } else if constexpr (std::is_same_v<T, Expr::OkExpr> ||
+                                     std::is_same_v<T, Expr::ErrExpr>) {
+                    if (node.value) havoc_mut_borrows_in_expr(*node.value, env, pc, extra_pc);
+                } else if constexpr (std::is_same_v<T, Expr::SliceLen>) {
+                    if (node.slice) havoc_mut_borrows_in_expr(*node.slice, env, pc, extra_pc);
+                } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
+                    if (node.slice) havoc_mut_borrows_in_expr(*node.slice, env, pc, extra_pc);
+                    if (node.index) havoc_mut_borrows_in_expr(*node.index, env, pc, extra_pc);
+                } else if constexpr (std::is_same_v<T, Expr::Deref>) {
+                    if (node.operand) havoc_mut_borrows_in_expr(*node.operand, env, pc, extra_pc);
+                }
+            },
+            expr.node);
+    }
+
     bool exec_block(const std::vector<Stmt>& stmts,
                     const std::string& base_path,
                     SymEnv& env,
@@ -1053,32 +1765,63 @@ private:
             [&](const auto& node) -> bool {
                 using T = std::decay_t<decltype(node)>;
                 if constexpr (std::is_same_v<T, Stmt::Let>) {
-                    SymVal val =
-                        node.init.has_value()
-                            ? eval_expr(*node.init, env, pc, extra_pc, stmt_path + ".init", /*check_safety=*/true)
-                            : make_fresh_sym("uninit_" + sanitize_ident(node.name), node.type);
+                    SymVal val;
+                    if (node.init.has_value()) {
+                        val = eval_expr(
+                            *node.init, env, pc, extra_pc, stmt_path + ".init", /*check_safety=*/true);
+                        havoc_mut_borrows_in_expr(*node.init, env, pc, extra_pc);
+                    } else {
+                        z3::expr assump = ctx_.bool_val(true);
+                        val = make_fresh_sym("uninit_" + sanitize_ident(node.name), node.type, &assump);
+                        if (!assump.is_true()) {
+                            pc = pc && assump;
+                            extra_pc = extra_pc && assump;
+                        }
+                    }
                     env.scopes.back().insert_or_assign(node.name, std::move(val));
                     return false;
                 } else if constexpr (std::is_same_v<T, Stmt::Assign>) {
                     SymVal val =
                         eval_expr(node.value, env, pc, extra_pc, stmt_path + ".value", /*check_safety=*/true);
+                    havoc_mut_borrows_in_expr(node.value, env, pc, extra_pc);
                     env.assign(node.name, std::move(val));
+                    return false;
+                } else if constexpr (std::is_same_v<T, Stmt::FieldSet>) {
+                    SymVal val =
+                        eval_expr(node.value, env, pc, extra_pc, stmt_path + ".value", /*check_safety=*/true);
+                    havoc_mut_borrows_in_expr(node.value, env, pc, extra_pc);
+                    if (SymVal* target = env.lookup_mut(node.var_name)) {
+                        target->fields.insert_or_assign(node.field_name, std::move(val));
+                    }
+                    return false;
+                } else if constexpr (std::is_same_v<T, Stmt::DerefAssign>) {
+                    SymVal val =
+                        eval_expr(node.value, env, pc, extra_pc, stmt_path + ".value", /*check_safety=*/true);
+                    havoc_mut_borrows_in_expr(node.value, env, pc, extra_pc);
+                    if (SymVal* target = env.lookup_mut(node.var_name)) {
+                        const TelosType keep_type = target->type;
+                        *target = std::move(val);
+                        target->type = keep_type;
+                    }
                     return false;
                 } else if constexpr (std::is_same_v<T, Stmt::ExprStmt>) {
                     (void)eval_expr(
                         node.expr, env, pc, extra_pc, stmt_path + ".expr", /*check_safety=*/true);
+                    havoc_mut_borrows_in_expr(node.expr, env, pc, extra_pc);
                     return false;
                 } else if constexpr (std::is_same_v<T, Stmt::Return>) {
                     std::optional<SymVal> ret_val;
                     if (node.value.has_value()) {
                         ret_val = eval_expr(
                             *node.value, env, pc, extra_pc, stmt_path + ".value", /*check_safety=*/true);
+                        havoc_mut_borrows_in_expr(*node.value, env, pc, extra_pc);
                     }
                     verify_postconditions(ret_val, pc, stmt_path);
                     return true;
                 } else if constexpr (std::is_same_v<T, Stmt::If>) {
                     const SymVal cond_v =
                         eval_expr(node.cond, env, pc, extra_pc, stmt_path + ".cond", /*check_safety=*/true);
+                    havoc_mut_borrows_in_expr(node.cond, env, pc, extra_pc);
                     if (!cond_v.expr.has_value()) {
                         return false;
                     }
@@ -1123,18 +1866,12 @@ private:
                         return false;
                     }
 
-                    // Both arms fall through: merge modified outer variables via z3::ite
+                    // Both arms fall through: merge modified outer variables recursively via ite_symval
                     for (size_t s = 0; s < base_scopes; ++s) {
                         for (auto& [name, val] : env.scopes[s]) {
                             const auto& tv = then_env.scopes[s].at(name);
                             const auto& ev = else_env.scopes[s].at(name);
-                            if (tv.expr.has_value() && ev.expr.has_value()) {
-                                if (static_cast<Z3_ast>(*tv.expr) != static_cast<Z3_ast>(*ev.expr)) {
-                                    val.expr = z3::ite(c, *tv.expr, *ev.expr);
-                                } else {
-                                    val.expr = tv.expr;
-                                }
-                            }
+                            val = ite_symval(c, tv, ev);
                         }
                     }
                     if (!then_extra.is_true() || !else_extra.is_true()) {
@@ -1143,11 +1880,127 @@ private:
                         extra_pc = extra_pc && merged_extra;
                     }
                     return false;
+                } else if constexpr (std::is_same_v<T, Stmt::Match>) {
+                    const SymVal scrut = eval_expr(
+                        node.scrutinee, env, pc, extra_pc, stmt_path + ".scrutinee", /*check_safety=*/true);
+                    havoc_mut_borrows_in_expr(node.scrutinee, env, pc, extra_pc);
+
+                    const TelosType* scrut_ty = &scrut.type;
+                    while ((scrut_ty->kind == TypeKind::Own || scrut_ty->kind == TypeKind::Ref ||
+                            scrut_ty->kind == TypeKind::MutRef) &&
+                           scrut_ty->elem != nullptr) {
+                        scrut_ty = scrut_ty->elem.get();
+                    }
+
+                    struct ArmFallthrough {
+                        z3::expr cond;
+                        SymEnv env;
+                        z3::expr pc;
+                        z3::expr extra;
+                    };
+                    std::vector<ArmFallthrough> fallthroughs;
+                    const size_t base_scopes = env.scopes.size();
+
+                    for (size_t a = 0; a < node.arms.size(); ++a) {
+                        const MatchArm& arm = node.arms[a];
+                        int32_t v_idx = static_cast<int32_t>(a);
+                        std::optional<TelosType> payload_ty;
+                        if (scrut_ty->kind == TypeKind::Result) {
+                            if (arm.variant_name == "Ok") {
+                                v_idx = 0;
+                                if (scrut_ty->elem) payload_ty = *scrut_ty->elem;
+                            } else {
+                                v_idx = 1;
+                                if (scrut_ty->err_type) payload_ty = *scrut_ty->err_type;
+                            }
+                        } else if (scrut_ty->kind == TypeKind::Enum) {
+                            if (const EnumDecl* decl = find_enum(scrut_ty->name)) {
+                                for (size_t vi = 0; vi < decl->variants.size(); ++vi) {
+                                    if (decl->variants[vi].name == arm.variant_name) {
+                                        v_idx = static_cast<int32_t>(vi);
+                                        payload_ty = decl->variants[vi].payload;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                        const z3::expr arm_cond =
+                            scrut.tag.has_value()
+                                ? (*scrut.tag == ctx_.bv_val(v_idx, 32))
+                                : ctx_.bool_val(true);
+
+                        SymEnv arm_env = env;
+                        arm_env.push_scope();
+                        z3::expr arm_pc = pc && arm_cond;
+                        z3::expr arm_extra = ctx_.bool_val(true);
+
+                        if (arm.bind_name.has_value()) {
+                            if (auto pit = scrut.payloads.find(v_idx); pit != scrut.payloads.end()) {
+                                arm_env.scopes.back().emplace(*arm.bind_name, pit->second);
+                            } else if (payload_ty.has_value()) {
+                                z3::expr p_assump = ctx_.bool_val(true);
+                                SymVal fresh_p = make_fresh_sym(
+                                    "match_" + sanitize_ident(*arm.bind_name), *payload_ty, &p_assump);
+                                if (!p_assump.is_true()) {
+                                    arm_pc = arm_pc && p_assump;
+                                    arm_extra = arm_extra && p_assump;
+                                }
+                                arm_env.scopes.back().emplace(*arm.bind_name, std::move(fresh_p));
+                            }
+                        }
+
+                        const bool arm_term = exec_block(
+                            arm.body,
+                            stmt_path + ".arms[" + std::to_string(a) + "].body",
+                            arm_env,
+                            arm_pc,
+                            arm_extra);
+                        arm_env.pop_scope();
+
+                        if (!arm_term) {
+                            fallthroughs.push_back(ArmFallthrough{
+                                arm_cond, std::move(arm_env), arm_pc, arm_extra});
+                        }
+                    }
+
+                    if (fallthroughs.empty()) {
+                        return true;
+                    }
+                    if (fallthroughs.size() == 1) {
+                        env = std::move(fallthroughs[0].env);
+                        pc = fallthroughs[0].pc;
+                        extra_pc = extra_pc && fallthroughs[0].cond;
+                        if (!fallthroughs[0].extra.is_true()) {
+                            extra_pc = extra_pc && fallthroughs[0].extra;
+                        }
+                        return false;
+                    }
+
+                    z3::expr any_ft = fallthroughs[0].cond;
+                    for (size_t i = 1; i < fallthroughs.size(); ++i) {
+                        any_ft = any_ft || fallthroughs[i].cond;
+                    }
+
+                    SymEnv merged_env = fallthroughs.back().env;
+                    z3::expr merged_extra = fallthroughs.back().extra;
+                    for (size_t ri = fallthroughs.size() - 1; ri > 0; --ri) {
+                        const size_t idx = ri - 1;
+                        const z3::expr& cond = fallthroughs[idx].cond;
+                        for (size_t s = 0; s < base_scopes; ++s) {
+                            for (auto& [name, mval] : merged_env.scopes[s]) {
+                                mval = ite_symval(
+                                    cond, fallthroughs[idx].env.scopes[s].at(name), mval);
+                            }
+                        }
+                        merged_extra = z3::ite(cond, fallthroughs[idx].extra, merged_extra);
+                    }
+                    env = std::move(merged_env);
+                    pc = pc && any_ft && merged_extra;
+                    extra_pc = extra_pc && any_ft && merged_extra;
+                    return false;
                 } else if constexpr (std::is_same_v<T, Stmt::While>) {
                     return exec_while(node, stmt_path, env, pc, extra_pc);
-                } else {
-                    (void)node;
-                    return false;
                 }
             },
             stmt.node);
@@ -1208,7 +2061,13 @@ private:
             // Havoc modified outer vars so subsequent statements stay well-typed
             for (const auto& name : modified_vars) {
                 if (const SymVal* cur = env.lookup(name)) {
-                    env.assign(name, make_fresh_sym("v_exit_" + sanitize_ident(name), cur->type));
+                    z3::expr assump = ctx_.bool_val(true);
+                    env.assign(
+                        name, make_fresh_sym("v_exit_" + sanitize_ident(name), cur->type, &assump));
+                    if (!assump.is_true()) {
+                        pc = pc && assump;
+                        extra_pc = extra_pc && assump;
+                    }
                 }
             }
             return false;
@@ -1244,17 +2103,17 @@ private:
         // 2. Inductive Step & Termination
         {
             SymEnv loop_env = env;
+            z3::expr loop_pc = pc;
+            z3::expr loop_extra = ctx_.bool_val(true);
             for (const auto& name : modified_vars) {
                 if (const SymVal* cur = loop_env.lookup(name)) {
                     loop_env.assign(
-                        name, make_fresh_sym("v_loop_" + sanitize_ident(name), cur->type));
+                        name, make_fresh_sym("v_loop_" + sanitize_ident(name), cur->type, &loop_pc));
                 }
             }
 
             // Assume invariants at arbitrary iteration header (safety of invariants is proved
             // inductively by Base Case + Inductive Preservation below!)
-            z3::expr loop_pc = pc;
-            z3::expr loop_extra = ctx_.bool_val(true);
             for (size_t k = 0; k < w.invariants.size(); ++k) {
                 const std::string inv_path = stmt_path + ".invariants[" + std::to_string(k) + "]";
                 const SymVal iv = eval_expr(
@@ -1351,7 +2210,13 @@ private:
         // 3. Post-Loop Continuation: havoc modified outer vars, assume invariants && !cond
         for (const auto& name : modified_vars) {
             if (const SymVal* cur = env.lookup(name)) {
-                env.assign(name, make_fresh_sym("v_exit_" + sanitize_ident(name), cur->type));
+                z3::expr assump = ctx_.bool_val(true);
+                env.assign(
+                    name, make_fresh_sym("v_exit_" + sanitize_ident(name), cur->type, &assump));
+                if (!assump.is_true()) {
+                    pc = pc && assump;
+                    extra_pc = extra_pc && assump;
+                }
             }
         }
         for (size_t k = 0; k < w.invariants.size(); ++k) {
@@ -1373,6 +2238,7 @@ private:
         return false;
     }
 
+    const TelosModule& mod_;
     const FuncDecl& fn_;
     size_t fn_idx_;
     std::string fn_path_;
@@ -1381,9 +2247,14 @@ private:
     const VcProofOptions& opts_;
     VcProofSummary& summary_;
 
+    std::unordered_map<std::string, const StructDecl*> structs_;
+    std::unordered_map<std::string, const EnumDecl*> enums_;
+
     z3::context ctx_;
     z3::solver solver_;
     bool check_fn_overflow_ = false;
+    bool fn_overflow_failed_ = false;
+    bool fn_overflow_proved_ = false;
     SymEnv entry_env_;
     std::unordered_set<std::string> active_contract_callees_;
     uint64_t fresh_counter_ = 0;
@@ -1405,7 +2276,7 @@ VcProofSummary TelosVcProver::verify_module(const TelosModule& mod, const VcProo
         ++summary.checks_failed;
         const std::string msg =
             "Recursive call cycle detected involving symbol '" + site.symbol_name +
-            "' (" + site.symbol_id + "); recursion is unsupported in Telos v0.2 VC verification";
+            "' (" + site.symbol_id + "); recursion is unsupported in Telos VC verification";
         summary.proof_checks.push_back(ProofCheckResult{
             site.call_path + ":RecursionUnsupported",
             ProofCheckStatus::Counterexample,
@@ -1422,14 +2293,22 @@ VcProofSummary TelosVcProver::verify_module(const TelosModule& mod, const VcProo
     }
 
     // 3. Verify each non-cyclic function modularly
+    bool all_fns_overflow_proved = opts.check_overflow && rec.cyclic_fn_indices.empty();
     for (size_t i = 0; i < mod.functions.size(); ++i) {
         if (rec.cyclic_fn_indices.contains(i)) {
+            all_fns_overflow_proved = false;
             continue;
         }
         FunctionVcProver prover(
-            mod.functions[i], i, callees, rec.cyclic_symbol_ids, opts, summary);
+            mod, mod.functions[i], i, callees, rec.cyclic_symbol_ids, opts, summary);
         prover.verify();
+        if (!prover.overflow_proved()) {
+            all_fns_overflow_proved = false;
+        }
     }
+
+    summary.overflow_proved =
+        opts.check_overflow && summary.checks_failed == 0 && all_fns_overflow_proved;
 
     return summary;
 }

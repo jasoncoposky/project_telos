@@ -219,6 +219,13 @@ private:
                                 modified_vars.insert(*vid);
                             }
                         }
+                    } else if constexpr (std::is_same_v<T, Stmt::FieldSet> ||
+                                         std::is_same_v<T, Stmt::DerefAssign>) {
+                        if (!is_shadowed(inner_scopes, node.var_name)) {
+                            if (const auto vid = lookup_var(outer_scopes, node.var_name); vid.has_value()) {
+                                modified_vars.insert(*vid);
+                            }
+                        }
                     } else if constexpr (std::is_same_v<T, Stmt::If>) {
                         inner_scopes.emplace_back();
                         collect_assigned_outer_vars_impl(
@@ -233,6 +240,16 @@ private:
                         collect_assigned_outer_vars_impl(
                             node.body, outer_scopes, inner_scopes, modified_vars, depth + 1);
                         inner_scopes.pop_back();
+                    } else if constexpr (std::is_same_v<T, Stmt::Match>) {
+                        for (const auto& arm : node.arms) {
+                            inner_scopes.emplace_back();
+                            if (arm.bind_name.has_value()) {
+                                inner_scopes.back().insert(*arm.bind_name);
+                            }
+                            collect_assigned_outer_vars_impl(
+                                arm.body, outer_scopes, inner_scopes, modified_vars, depth + 1);
+                            inner_scopes.pop_back();
+                        }
                     } else {
                         (void)node;
                     }
@@ -250,6 +267,42 @@ private:
         collect_assigned_outer_vars_impl(stmts, outer_scopes, inner_scopes, modified_vars, depth);
     }
 
+    static std::optional<std::string> extract_arg_var_name(const Expr& arg, uint32_t depth = 0) {
+        if (depth > kMaxIrDepth) {
+            return std::nullopt;
+        }
+        return std::visit(
+            [&](const auto& node) -> std::optional<std::string> {
+                using T = std::decay_t<decltype(node)>;
+                if constexpr (std::is_same_v<T, Expr::Var>) {
+                    return node.name;
+                } else if constexpr (std::is_same_v<T, Expr::Borrow> ||
+                                     std::is_same_v<T, Expr::BorrowMut>) {
+                    return node.var_name;
+                } else if constexpr (std::is_same_v<T, Expr::Deref>) {
+                    return node.operand ? extract_arg_var_name(*node.operand, depth + 1)
+                                        : std::nullopt;
+                } else if constexpr (std::is_same_v<T, Expr::FieldGet>) {
+                    return node.base ? extract_arg_var_name(*node.base, depth + 1)
+                                     : std::nullopt;
+                } else {
+                    (void)node;
+                    return std::nullopt;
+                }
+            },
+            arg.node);
+    }
+
+    bool is_sanitizer_or_source_call_expr(const Expr& expr) const {
+        if (const auto* call = std::get_if<Expr::Call>(&expr.node)) {
+            auto it = callee_taint_role_.find(call->callee_id);
+            if (it != callee_taint_role_.end()) {
+                return it->second == TaintRole::Sanitizer || it->second == TaintRole::Source;
+            }
+        }
+        return false;
+    }
+
     void pass1_create_symbols() {
         for (size_t i = 0; i < mod_.externs.size(); ++i) {
             const auto& ext = mod_.externs[i];
@@ -261,6 +314,18 @@ private:
             out_.graph.set_node_property(sym, "telos.effects", format_effects_attr(ext.effects));
             out_.graph.set_node_property(sym, "simple_name", ext.c_name);
             out_.graph.set_node_property(sym, "ret_type", std::string(type_to_string(ext.ret_type)));
+            if (ext.taint_role != TaintRole::None) {
+                out_.graph.set_node_property(
+                    sym, "telos.taint_role", std::string(taint_role_to_string(ext.taint_role)));
+            }
+            if (ext.typestate_op != TypestateOp::None) {
+                out_.graph.set_node_property(
+                    sym, "telos.typestate_op", std::string(typestate_op_to_string(ext.typestate_op)));
+            }
+
+            callee_taint_role_[ext.id] = ext.taint_role;
+            callee_typestate_op_[ext.id] = ext.typestate_op;
+            callee_name_[ext.id] = ext.c_name;
 
             out_.symbol_id_to_node_id[ext.id] = sym;
             out_.node_id_to_json_path[sym] = ext_path;
@@ -280,6 +345,18 @@ private:
             out_.graph.set_node_property(sym, "telos.effects", format_effects_attr(fn.effects));
             out_.graph.set_node_property(sym, "simple_name", fn.name);
             out_.graph.set_node_property(sym, "ret_type", std::string(type_to_string(fn.ret_type)));
+            if (fn.taint_role != TaintRole::None) {
+                out_.graph.set_node_property(
+                    sym, "telos.taint_role", std::string(taint_role_to_string(fn.taint_role)));
+            }
+            if (fn.typestate_op != TypestateOp::None) {
+                out_.graph.set_node_property(
+                    sym, "telos.typestate_op", std::string(typestate_op_to_string(fn.typestate_op)));
+            }
+
+            callee_taint_role_[fn.id] = fn.taint_role;
+            callee_typestate_op_[fn.id] = fn.typestate_op;
+            callee_name_[fn.id] = fn.name;
 
             out_.symbol_id_to_node_id[fn.id] = sym;
             out_.node_id_to_json_path[sym] = fn_path;
@@ -361,19 +438,54 @@ private:
                         collect_expr_deps(arg, bb, scopes, bb_uses_seen, used_nodes, depth + 1);
                     }
 
+                    const TaintRole taint_role =
+                        callee_taint_role_.contains(node.callee_id)
+                            ? callee_taint_role_.at(node.callee_id)
+                            : TaintRole::None;
+                    const TypestateOp typestate_op =
+                        callee_typestate_op_.contains(node.callee_id)
+                            ? callee_typestate_op_.at(node.callee_id)
+                            : TypestateOp::None;
+                    const std::string cname =
+                        callee_name_.contains(node.callee_id)
+                            ? callee_name_.at(node.callee_id)
+                            : node.callee_id;
+                    const bool suppress_dfg =
+                        (taint_role == TaintRole::Sanitizer || taint_role == TaintRole::Source);
+
                     const insight::NodeId cs_node = out_.graph.add_data(
                         insight::DataKind::CallSite,
-                        "call_" + std::to_string(callsite_counter_++) + "_" + node.callee_id);
+                        "callsite_" + std::to_string(callsite_counter_++));
                     out_.graph.set_node_property(cs_node, "callee_id", node.callee_id);
                     out_.graph.add_edge(bb, cs_node, insight::EdgeKind::CONTAINS);
-                    used_nodes.push_back(cs_node);
+                    if (!suppress_dfg) {
+                        used_nodes.push_back(cs_node);
+                    }
+
+                    out_.graph.set_node_property(bb, "is_call_site", "true");
+                    if (!cname.empty()) {
+                        out_.graph.set_node_property(bb, "callee_name", cname);
+                    }
+                    if (taint_role == TaintRole::Source) {
+                        out_.graph.set_node_property(bb, "is_source", "true");
+                    } else if (taint_role == TaintRole::Sink) {
+                        out_.graph.set_node_property(bb, "is_sink", "true");
+                    } else if (taint_role == TaintRole::Sanitizer) {
+                        out_.graph.set_node_property(bb, "is_sanitizer", "true");
+                    }
+                    if (typestate_op == TypestateOp::Open) {
+                        out_.graph.set_node_property(bb, "is_open", "true");
+                    } else if (typestate_op == TypestateOp::Use) {
+                        out_.graph.set_node_property(bb, "is_use", "true");
+                    } else if (typestate_op == TypestateOp::Close) {
+                        out_.graph.set_node_property(bb, "is_close", "true");
+                    }
 
                     if (auto it = out_.symbol_id_to_node_id.find(node.callee_id);
                         it != out_.symbol_id_to_node_id.end()) {
                         const insight::NodeId callee_sym = it->second;
                         out_.graph.add_edge(bb, callee_sym, insight::EdgeKind::INVOKE_CALL);
                         out_.graph.add_edge(bb, callee_sym, insight::EdgeKind::CALLS);
-                        out_.graph.add_edge(cs_node, callee_sym, insight::EdgeKind::CALLS);
 
                         if (auto exit_it = fn_exit_nodes_.find(node.callee_id);
                             exit_it != fn_exit_nodes_.end()) {
@@ -384,15 +496,68 @@ private:
                     }
 
                     for (size_t k = 0; k < node.args.size(); ++k) {
-                        if (const auto* arg_var = std::get_if<Expr::Var>(&node.args[k].node)) {
-                            if (const auto arg_var_id = lookup_var(scopes, arg_var->name);
+                        if (const auto arg_name = extract_arg_var_name(node.args[k]);
+                            arg_name.has_value()) {
+                            if (const auto arg_var_id = lookup_var(scopes, *arg_name);
                                 arg_var_id.has_value()) {
-                                insight::Edge pb_edge(cs_node, *arg_var_id, insight::EdgeKind::PARAM_BINDING);
-                                pb_edge.set_attribute("arg_index", std::to_string(k));
-                                out_.graph.add_edge(pb_edge);
-                                out_.graph.add_edge(*arg_var_id, cs_node, insight::EdgeKind::DFG);
+                                insight::Edge bb_pb_edge(bb, *arg_var_id, insight::EdgeKind::PARAM_BINDING);
+                                bb_pb_edge.set_attribute("arg_index", std::to_string(k));
+                                out_.graph.add_edge(bb_pb_edge);
+
+                                insight::Edge cs_pb_edge(cs_node, *arg_var_id, insight::EdgeKind::PARAM_BINDING);
+                                cs_pb_edge.set_attribute("arg_index", std::to_string(k));
+                                out_.graph.add_edge(cs_pb_edge);
+
+                                if (k == 0 && (typestate_op == TypestateOp::Use ||
+                                               typestate_op == TypestateOp::Close)) {
+                                    out_.graph.set_node_property(
+                                        bb, "arg_var", std::to_string(*arg_var_id));
+                                }
+                                if (!suppress_dfg) {
+                                    out_.graph.add_edge(*arg_var_id, cs_node, insight::EdgeKind::DFG);
+                                }
                             }
                         }
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::StructInit>) {
+                    for (const auto& fv : node.field_values) {
+                        collect_expr_deps(fv, bb, scopes, bb_uses_seen, used_nodes, depth + 1);
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::FieldGet>) {
+                    if (node.base) {
+                        collect_expr_deps(*node.base, bb, scopes, bb_uses_seen, used_nodes, depth + 1);
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::EnumInit>) {
+                    if (node.payload) {
+                        collect_expr_deps(*node.payload, bb, scopes, bb_uses_seen, used_nodes, depth + 1);
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::OkExpr> ||
+                                     std::is_same_v<T, Expr::ErrExpr>) {
+                    if (node.value) {
+                        collect_expr_deps(*node.value, bb, scopes, bb_uses_seen, used_nodes, depth + 1);
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::SliceLen>) {
+                    if (node.slice) {
+                        collect_expr_deps(*node.slice, bb, scopes, bb_uses_seen, used_nodes, depth + 1);
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
+                    if (node.slice) {
+                        collect_expr_deps(*node.slice, bb, scopes, bb_uses_seen, used_nodes, depth + 1);
+                    }
+                    if (node.index) {
+                        collect_expr_deps(*node.index, bb, scopes, bb_uses_seen, used_nodes, depth + 1);
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::Borrow> ||
+                                     std::is_same_v<T, Expr::BorrowMut>) {
+                    if (const auto var_id = lookup_var(scopes, node.var_name); var_id.has_value()) {
+                        if (bb_uses_seen.insert(*var_id).second) {
+                            out_.graph.add_edge(bb, *var_id, insight::EdgeKind::USES);
+                        }
+                        used_nodes.push_back(*var_id);
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::Deref>) {
+                    if (node.operand) {
+                        collect_expr_deps(*node.operand, bb, scopes, bb_uses_seen, used_nodes, depth + 1);
                     }
                 }
             },
@@ -424,6 +589,7 @@ private:
                     if constexpr (std::is_same_v<T, Stmt::Let>) {
                         std::vector<insight::NodeId> used_nodes;
                         insight::NodeId pred_for_decl = *curr_tail;
+                        std::optional<insight::NodeId> read_bb_opt;
 
                         if (node.init.has_value()) {
                             const insight::NodeId read_bb = add_bb(
@@ -434,6 +600,7 @@ private:
                             std::unordered_set<insight::NodeId> seen_uses;
                             collect_expr_deps(*node.init, read_bb, scopes, seen_uses, used_nodes, depth + 1);
                             pred_for_decl = read_bb;
+                            read_bb_opt = read_bb;
                         }
 
                         const insight::NodeId var_id =
@@ -447,6 +614,12 @@ private:
                         var_ssa_version_[var_id] = 0;
                         var_next_version_[var_id] = 1;
 
+                        if (read_bb_opt.has_value() && node.init.has_value() &&
+                            std::holds_alternative<Expr::Call>(node.init->node)) {
+                            out_.graph.set_node_property(
+                                *read_bb_opt, "lhs_var", std::to_string(var_id));
+                        }
+
                         const insight::NodeId decl_bb = add_bb(
                             fn_sym,
                             "let_decl_" + std::to_string(block_counter_++),
@@ -455,8 +628,10 @@ private:
                         out_.graph.add_edge(decl_bb, var_id, insight::EdgeKind::DECLARES);
                         if (node.init.has_value()) {
                             out_.graph.add_edge(decl_bb, var_id, insight::EdgeKind::DEFINES);
-                            for (insight::NodeId u : used_nodes) {
-                                out_.graph.add_edge(u, var_id, insight::EdgeKind::DFG);
+                            if (!is_sanitizer_or_source_call_expr(*node.init)) {
+                                for (insight::NodeId u : used_nodes) {
+                                    out_.graph.add_edge(u, var_id, insight::EdgeKind::DFG);
+                                }
                             }
                         }
                         curr_tail = decl_bb;
@@ -472,6 +647,11 @@ private:
                         std::unordered_set<insight::NodeId> seen_uses;
                         std::vector<insight::NodeId> used_nodes;
                         collect_expr_deps(node.value, read_bb, scopes, seen_uses, used_nodes, depth + 1);
+                        if (target_var_id.has_value() &&
+                            std::holds_alternative<Expr::Call>(node.value.node)) {
+                            out_.graph.set_node_property(
+                                read_bb, "lhs_var", std::to_string(*target_var_id));
+                        }
 
                         const insight::NodeId assign_bb = add_bb(
                             fn_sym,
@@ -480,16 +660,187 @@ private:
                         out_.graph.add_edge(read_bb, assign_bb, insight::EdgeKind::FLOWS_TO);
                         if (target_var_id.has_value()) {
                             out_.graph.add_edge(assign_bb, *target_var_id, insight::EdgeKind::DEFINES);
-                            for (insight::NodeId u : used_nodes) {
-                                out_.graph.add_edge(u, *target_var_id, insight::EdgeKind::DFG);
+                            if (!is_sanitizer_or_source_call_expr(node.value)) {
+                                for (insight::NodeId u : used_nodes) {
+                                    out_.graph.add_edge(u, *target_var_id, insight::EdgeKind::DFG);
+                                }
                             }
-                            uint32_t& next_v = var_next_version_[*target_var_id];
-                            if (next_v == 0) {
-                                next_v = 1;
-                            }
-                            var_ssa_version_[*target_var_id] = next_v++;
+                            bump_ssa_version(*target_var_id);
                         }
                         curr_tail = assign_bb;
+                    } else if constexpr (std::is_same_v<T, Stmt::FieldSet> ||
+                                         std::is_same_v<T, Stmt::DerefAssign>) {
+                        const auto target_var_id = lookup_var(scopes, node.var_name);
+
+                        const insight::NodeId read_bb = add_bb(
+                            fn_sym,
+                            "mut_rhs_" + std::to_string(block_counter_++),
+                            stmt_path);
+                        out_.graph.add_edge(*curr_tail, read_bb, insight::EdgeKind::FLOWS_TO);
+
+                        std::unordered_set<insight::NodeId> seen_uses;
+                        std::vector<insight::NodeId> used_nodes;
+                        collect_expr_deps(node.value, read_bb, scopes, seen_uses, used_nodes, depth + 1);
+
+                        const insight::NodeId mut_bb = add_bb(
+                            fn_sym,
+                            "mut_set_" + std::to_string(block_counter_++),
+                            stmt_path);
+                        out_.graph.add_edge(read_bb, mut_bb, insight::EdgeKind::FLOWS_TO);
+                        if (target_var_id.has_value()) {
+                            out_.graph.add_edge(mut_bb, *target_var_id, insight::EdgeKind::USES);
+                            if (!is_sanitizer_or_source_call_expr(node.value)) {
+                                for (insight::NodeId u : used_nodes) {
+                                    out_.graph.add_edge(u, *target_var_id, insight::EdgeKind::DFG);
+                                }
+                            }
+                            bump_ssa_version(*target_var_id);
+                        }
+                        curr_tail = mut_bb;
+                    } else if constexpr (std::is_same_v<T, Stmt::Match>) {
+                        const insight::NodeId scrut_bb = add_bb(
+                            fn_sym,
+                            "match_scrut_" + std::to_string(block_counter_++),
+                            stmt_path);
+                        out_.graph.add_edge(*curr_tail, scrut_bb, insight::EdgeKind::FLOWS_TO);
+
+                        std::unordered_set<insight::NodeId> seen_uses;
+                        std::vector<insight::NodeId> scrut_used;
+                        collect_expr_deps(node.scrutinee, scrut_bb, scopes, seen_uses, scrut_used, depth + 1);
+
+                        if (node.arms.empty()) {
+                            curr_tail = scrut_bb;
+                            return;
+                        }
+
+                        const auto pre_versions = var_ssa_version_;
+                        const uint64_t match_id = block_counter_++;
+                        insight::NodeId chain_prev = scrut_bb;
+                        bool chain_from_branch_false = false;
+                        std::string prev_branch_cond;
+
+                        std::vector<insight::NodeId> arm_tails;
+                        std::vector<std::unordered_map<insight::NodeId, uint32_t>> arm_versions;
+
+                        for (size_t a = 0; a < node.arms.size(); ++a) {
+                            const MatchArm& arm = node.arms[a];
+                            const std::string arm_path = stmt_path + ".arms[" + std::to_string(a) + "]";
+                            const insight::NodeId arm_entry = add_bb(
+                                fn_sym,
+                                "match_arm_" + std::to_string(block_counter_++),
+                                arm_path + ".body");
+
+                            if (a + 1 < node.arms.size()) {
+                                const std::string arm_cond =
+                                    "__match_" + std::to_string(match_id) + " == " + std::to_string(a);
+                                const insight::NodeId br_node = out_.graph.add_control(
+                                    insight::ControlKind::Branch,
+                                    "match_branch_" + std::to_string(block_counter_++));
+                                out_.graph.set_node_property(br_node, "condition_expr", arm_cond);
+                                out_.graph.add_edge(fn_sym, br_node, insight::EdgeKind::CONTAINS);
+                                out_.node_id_to_json_path[br_node] = arm_path;
+
+                                if (chain_from_branch_false) {
+                                    insight::Edge fe(chain_prev, br_node, insight::EdgeKind::BRANCH_FALSE);
+                                    fe.set_attribute("condition_expr", prev_branch_cond);
+                                    out_.graph.add_edge(fe);
+                                    out_.graph.add_edge(chain_prev, br_node, insight::EdgeKind::CONTROLS);
+                                } else {
+                                    out_.graph.add_edge(chain_prev, br_node, insight::EdgeKind::FLOWS_TO);
+                                }
+
+                                insight::Edge te(br_node, arm_entry, insight::EdgeKind::BRANCH_TRUE);
+                                te.set_attribute("condition_expr", arm_cond);
+                                out_.graph.add_edge(te);
+                                out_.graph.add_edge(br_node, arm_entry, insight::EdgeKind::CONTROLS);
+
+                                chain_prev = br_node;
+                                chain_from_branch_false = true;
+                                prev_branch_cond = arm_cond;
+                            } else {
+                                if (chain_from_branch_false) {
+                                    insight::Edge fe(chain_prev, arm_entry, insight::EdgeKind::BRANCH_FALSE);
+                                    fe.set_attribute("condition_expr", prev_branch_cond);
+                                    out_.graph.add_edge(fe);
+                                    out_.graph.add_edge(chain_prev, arm_entry, insight::EdgeKind::CONTROLS);
+                                } else {
+                                    out_.graph.add_edge(chain_prev, arm_entry, insight::EdgeKind::FLOWS_TO);
+                                }
+                            }
+
+                            var_ssa_version_ = pre_versions;
+                            scopes.emplace_back();
+                            if (arm.bind_name.has_value()) {
+                                const insight::NodeId bind_id =
+                                    out_.graph.add_data(insight::DataKind::Variable, *arm.bind_name);
+                                out_.graph.set_node_property(bind_id, "var_name", *arm.bind_name);
+                                out_.graph.set_node_property(bind_id, "has_init", "true");
+                                out_.graph.add_edge(fn_sym, bind_id, insight::EdgeKind::CONTAINS);
+                                out_.graph.add_edge(arm_entry, bind_id, insight::EdgeKind::DECLARES);
+                                out_.graph.add_edge(arm_entry, bind_id, insight::EdgeKind::DEFINES);
+                                for (insight::NodeId u : scrut_used) {
+                                    out_.graph.add_edge(u, bind_id, insight::EdgeKind::DFG);
+                                }
+                                out_.node_id_to_json_path[bind_id] = arm_path;
+                                scopes.back()[*arm.bind_name] = bind_id;
+                                var_ssa_version_[bind_id] = 0;
+                                var_next_version_[bind_id] = 1;
+                            }
+
+                            const auto arm_tail = lower_stmt_list(
+                                arm.body,
+                                arm_path + ".body",
+                                arm_entry,
+                                fn,
+                                fn_sym,
+                                fn_entry,
+                                fn_exit,
+                                scopes,
+                                depth + 1);
+                            scopes.pop_back();
+
+                            if (arm_tail.has_value()) {
+                                arm_tails.push_back(*arm_tail);
+                                arm_versions.push_back(var_ssa_version_);
+                            }
+                        }
+
+                        if (arm_tails.empty()) {
+                            var_ssa_version_ = pre_versions;
+                            curr_tail = std::nullopt;
+                        } else {
+                            var_ssa_version_ = pre_versions;
+                            if (arm_tails.size() == 1) {
+                                for (const auto& [vid, pre_v] : pre_versions) {
+                                    if (auto it = arm_versions[0].find(vid); it != arm_versions[0].end()) {
+                                        var_ssa_version_[vid] = it->second;
+                                    }
+                                }
+                            } else {
+                                for (const auto& [vid, pre_v] : pre_versions) {
+                                    bool modified = false;
+                                    for (const auto& av : arm_versions) {
+                                        auto it = av.find(vid);
+                                        if (it != av.end() && it->second != pre_v) {
+                                            modified = true;
+                                            break;
+                                        }
+                                    }
+                                    if (modified) {
+                                        bump_ssa_version(vid);
+                                    }
+                                }
+                            }
+
+                            const insight::NodeId merge_bb = add_bb(
+                                fn_sym,
+                                "match_merge_" + std::to_string(block_counter_++),
+                                stmt_path);
+                            for (insight::NodeId tail : arm_tails) {
+                                out_.graph.add_edge(tail, merge_bb, insight::EdgeKind::FLOWS_TO);
+                            }
+                            curr_tail = merge_bb;
+                        }
                     } else if constexpr (std::is_same_v<T, Stmt::If>) {
                         const insight::NodeId cond_bb = add_bb(
                             fn_sym,
@@ -735,6 +1086,12 @@ private:
                             stmt_path);
                         out_.graph.add_edge(*curr_tail, ret_bb, insight::EdgeKind::FLOWS_TO);
 
+                        const insight::NodeId ret_exit = out_.graph.add_control(
+                            insight::ControlKind::ScopeExit,
+                            "ret_exit_" + std::to_string(block_counter_++));
+                        out_.graph.add_edge(fn_sym, ret_exit, insight::EdgeKind::CONTAINS);
+                        out_.node_id_to_json_path[ret_exit] = stmt_path;
+
                         if (node.value.has_value()) {
                             std::unordered_set<insight::NodeId> seen_uses;
                             std::vector<insight::NodeId> used_nodes;
@@ -742,8 +1099,21 @@ private:
                             for (insight::NodeId u : used_nodes) {
                                 out_.graph.add_edge(u, fn_exit, insight::EdgeKind::DFG);
                             }
+                            if (const auto ret_var_name = extract_arg_var_name(*node.value);
+                                ret_var_name.has_value()) {
+                                if (const auto ret_var_id = lookup_var(scopes, *ret_var_name);
+                                    ret_var_id.has_value()) {
+                                    out_.graph.set_node_property(
+                                        ret_exit, "return_var", std::to_string(*ret_var_id));
+                                    out_.graph.set_node_property(
+                                        fn_exit, "return_var", std::to_string(*ret_var_id));
+                                    out_.graph.add_edge(ret_exit, *ret_var_id, insight::EdgeKind::RET_FLOW);
+                                    out_.graph.add_edge(fn_exit, *ret_var_id, insight::EdgeKind::RET_FLOW);
+                                }
+                            }
                         }
-                        out_.graph.add_edge(ret_bb, fn_exit, insight::EdgeKind::FLOWS_TO);
+                        out_.graph.add_edge(ret_bb, ret_exit, insight::EdgeKind::FLOWS_TO);
+                        out_.graph.add_edge(ret_exit, fn_exit, insight::EdgeKind::FLOWS_TO);
                         curr_tail = std::nullopt;
                     } else if constexpr (std::is_same_v<T, Stmt::ExprStmt>) {
                         const insight::NodeId expr_bb = add_bb(
@@ -795,6 +1165,9 @@ private:
 
     const TelosModule& mod_;
     LoweredGraph out_;
+    std::unordered_map<std::string, TaintRole> callee_taint_role_;
+    std::unordered_map<std::string, TypestateOp> callee_typestate_op_;
+    std::unordered_map<std::string, std::string> callee_name_;
     std::unordered_map<std::string, insight::NodeId> fn_exit_nodes_;
     std::vector<insight::NodeId> fn_sym_nodes_;
     std::vector<insight::NodeId> fn_entry_by_index_;
