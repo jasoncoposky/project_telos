@@ -91,6 +91,11 @@ target_link_libraries(test_telos_security PRIVATE telos_verify)
 target_compile_options(test_telos_security PRIVATE -Wall -Wextra)
 add_test(NAME test_telos_security COMMAND test_telos_security)
 
+add_executable(test_telos_concurrency tests/test_telos_concurrency.cpp)
+target_link_libraries(test_telos_concurrency PRIVATE telos_verify)
+target_compile_options(test_telos_concurrency PRIVATE -Wall -Wextra)
+add_test(NAME test_telos_concurrency COMMAND test_telos_concurrency)
+
 separate_arguments(TELOS_LLVM_DEFINITIONS NATIVE_COMMAND "${LLVM_DEFINITIONS}")
 if(TARGET LLVM)
     set(TELOS_LLVM_LIBS LLVM)

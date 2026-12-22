@@ -26,6 +26,7 @@ struct TelosVerifyOptions {
     bool require_path_complete_tests = false;
     bool strict_taint = true;
     bool strict_typestate = true;
+    bool strict_concurrency = true;
     // NOTE: TelosVerifier::verify (in zero-LLVM telos_verify) does not enforce this flag directly;
     // enforcement runs at the CLI/MCP/LLVM layer via TelosLlvmBackend::audit_mutations_jit.
     bool require_zero_spec_ambiguity = false;
@@ -48,6 +49,7 @@ struct TelosVerificationReport {
     bool paths_truncated = false;
     size_t taint_violations = 0;
     size_t typestate_violations = 0;
+    size_t concurrency_violations = 0;
     size_t slice_bounds_proved = 0;
     bool overflow_proved = false;
     std::vector<std::string> overflow_proved_fn_ids;

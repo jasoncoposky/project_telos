@@ -6,6 +6,7 @@
 #include "telos/typecheck.hpp"
 #include "telos/vc_prover.hpp"
 
+#include "insight/analysis/concurrency_analyzer.hpp"
 #include "insight/analysis/graph_stats.hpp"
 #include "insight/analysis/icfg.hpp"
 #include "insight/analysis/ide_solver.hpp"
@@ -707,6 +708,61 @@ TelosVerifyOutcome TelosVerifier::verify(const TelosModule& mod, TelosVerifyOpti
                         "valid resource open -> use* -> close lifecycle",
                         v.violation_type));
                 }
+            }
+        }
+    }
+
+    // Stage 3c: insight_analysis ConcurrencyAnalyzer (DeadlockCycle, DoubleLock, Lock Leak, Data Race)
+    {
+        auto path_for = [&](insight::NodeId nid) -> std::string {
+            auto it = lowered.node_id_to_json_path.find(nid);
+            return it != lowered.node_id_to_json_path.end() ? it->second : std::string("$");
+        };
+
+        insight::ConcurrencyConfig conc_cfg;
+        conc_cfg.check_deadlocks = true;
+        conc_cfg.check_lock_leaks = true;
+        conc_cfg.check_data_races = true;
+        conc_cfg.verify_smt = false;
+
+        insight::ConcurrencyAnalyzer conc_analyzer(lowered.graph, icfg, conc_cfg);
+        insight::ConcurrencyReport conc_report = conc_analyzer.analyze();
+
+        std::sort(conc_report.findings.begin(), conc_report.findings.end(),
+                  [&](const insight::ConcurrencyFinding& a, const insight::ConcurrencyFinding& b) {
+                      const std::string pa = path_for(a.site_node);
+                      const std::string pb = path_for(b.site_node);
+                      if (pa != pb) return pa < pb;
+                      if (a.kind != b.kind) {
+                          return static_cast<int>(a.kind) < static_cast<int>(b.kind);
+                      }
+                      if (a.description != b.description) return a.description < b.description;
+                      return a.site_node < b.site_node;
+                  });
+
+        outcome.report.concurrency_violations = conc_report.findings.size();
+        if (opts.strict_concurrency) {
+            for (const auto& f : conc_report.findings) {
+                const std::string site_path = path_for(f.site_node);
+                const std::string kind_str(insight::finding_kind_to_string(f.kind));
+                std::string msg = kind_str + ": " + f.description;
+                if (f.kind == insight::ConcurrencyFindingKind::DeadlockCycle &&
+                    !f.cycle_summary.empty()) {
+                    msg += " [cycle: ";
+                    for (size_t ci = 0; ci < f.cycle_summary.size(); ++ci) {
+                        if (ci > 0) msg += " | ";
+                        msg += f.cycle_summary[ci];
+                    }
+                    msg += "]";
+                }
+                outcome.diagnostics.push_back(make_diag(
+                    SynthStage::Validate,
+                    ErrorCode::DomainValidationFailed,
+                    "ConcurrencyViolation",
+                    site_path,
+                    std::move(msg),
+                    "deadlock-free and race-free lock discipline",
+                    kind_str));
             }
         }
     }

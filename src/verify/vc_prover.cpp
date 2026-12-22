@@ -31,7 +31,10 @@ using detail::build_callee_table;
 using detail::collect_modified_outer_vars_block;
 using detail::collect_mut_borrowed_outer_vars_expr;
 using detail::elapsed_ms_since;
+using detail::int_bit_width;
+using detail::is_float_kind;
 using detail::is_signed_int;
+using detail::is_unsigned_int;
 using detail::make_formal_diag;
 using detail::sanitize_ident;
 using detail::z3_scalar_const;
@@ -56,6 +59,9 @@ bool stmt_contains_while(const Stmt& stmt) {
                 return true;
             }
         }
+    }
+    if (const auto* wl_s = std::get_if<Stmt::WithLock>(&stmt.node)) {
+        return block_contains_while(wl_s->body);
     }
     return false;
 }
@@ -87,12 +93,14 @@ bool expr_contains_signed_arith(const Expr& expr) {
                 return node.operand != nullptr && expr_contains_signed_arith(*node.operand);
             } else if constexpr (std::is_same_v<T, Expr::Binary>) {
                 if (node.op == BinaryOp::Add || node.op == BinaryOp::Sub ||
-                    node.op == BinaryOp::Mul || node.op == BinaryOp::Div) {
+                    node.op == BinaryOp::Mul || node.op == BinaryOp::Div ||
+                    node.op == BinaryOp::Rem) {
                     return true;
                 }
                 return (node.lhs != nullptr && expr_contains_signed_arith(*node.lhs)) ||
                        (node.rhs != nullptr && expr_contains_signed_arith(*node.rhs));
-            } else if constexpr (std::is_same_v<T, Expr::Call>) {
+            } else if constexpr (std::is_same_v<T, Expr::Call> ||
+                                 std::is_same_v<T, Expr::Spawn>) {
                 for (const auto& a : node.args) {
                     if (expr_contains_signed_arith(a)) {
                         return true;
@@ -111,15 +119,33 @@ bool expr_contains_signed_arith(const Expr& expr) {
             } else if constexpr (std::is_same_v<T, Expr::EnumInit>) {
                 return node.payload != nullptr && expr_contains_signed_arith(*node.payload);
             } else if constexpr (std::is_same_v<T, Expr::OkExpr> ||
-                                 std::is_same_v<T, Expr::ErrExpr>) {
+                                 std::is_same_v<T, Expr::ErrExpr> ||
+                                 std::is_same_v<T, Expr::BoxNew>) {
                 return node.value != nullptr && expr_contains_signed_arith(*node.value);
             } else if constexpr (std::is_same_v<T, Expr::SliceLen>) {
                 return node.slice != nullptr && expr_contains_signed_arith(*node.slice);
             } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
                 return (node.slice != nullptr && expr_contains_signed_arith(*node.slice)) ||
                        (node.index != nullptr && expr_contains_signed_arith(*node.index));
-            } else if constexpr (std::is_same_v<T, Expr::Deref>) {
+            } else if constexpr (std::is_same_v<T, Expr::Deref> ||
+                                 std::is_same_v<T, Expr::Cast>) {
                 return node.operand != nullptr && expr_contains_signed_arith(*node.operand);
+            } else if constexpr (std::is_same_v<T, Expr::BufAlloc>) {
+                return node.len != nullptr && expr_contains_signed_arith(*node.len);
+            } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
+                return node.buf != nullptr && expr_contains_signed_arith(*node.buf);
+            } else if constexpr (std::is_same_v<T, Expr::MutexNew> ||
+                                 std::is_same_v<T, Expr::AtomicNew>) {
+                return node.init != nullptr && expr_contains_signed_arith(*node.init);
+            } else if constexpr (std::is_same_v<T, Expr::AtomicLoad>) {
+                return node.target != nullptr && expr_contains_signed_arith(*node.target);
+            } else if constexpr (std::is_same_v<T, Expr::AtomicFetchAdd>) {
+                return (node.target != nullptr && expr_contains_signed_arith(*node.target)) ||
+                       (node.delta != nullptr && expr_contains_signed_arith(*node.delta));
+            } else if constexpr (std::is_same_v<T, Expr::AtomicCas>) {
+                return (node.target != nullptr && expr_contains_signed_arith(*node.target)) ||
+                       (node.expected != nullptr && expr_contains_signed_arith(*node.expected)) ||
+                       (node.desired != nullptr && expr_contains_signed_arith(*node.desired));
             } else {
                 return false;
             }
@@ -170,6 +196,15 @@ bool block_contains_signed_arith(const std::vector<Stmt>& stmts) {
                         }
                     }
                     return false;
+                } else if constexpr (std::is_same_v<T, Stmt::SliceSet>) {
+                    return expr_contains_signed_arith(node.index) ||
+                           expr_contains_signed_arith(node.value);
+                } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
+                    return expr_contains_signed_arith(node.target) ||
+                           expr_contains_signed_arith(node.value);
+                } else if constexpr (std::is_same_v<T, Stmt::WithLock>) {
+                    return expr_contains_signed_arith(node.mutex_expr) ||
+                           block_contains_signed_arith(node.body);
                 } else {
                     return false;
                 }
@@ -219,7 +254,8 @@ void collect_calls_in_expr(const Expr& expr,
                 if (node.rhs != nullptr) {
                     collect_calls_in_expr(*node.rhs, path + ".rhs", fn_id_to_idx, out);
                 }
-            } else if constexpr (std::is_same_v<T, Expr::Call>) {
+            } else if constexpr (std::is_same_v<T, Expr::Call> ||
+                                 std::is_same_v<T, Expr::Spawn>) {
                 auto it = fn_id_to_idx.find(node.callee_id);
                 if (it != fn_id_to_idx.end()) {
                     out.push_back(CallEdge{it->second, path});
@@ -245,7 +281,8 @@ void collect_calls_in_expr(const Expr& expr,
                     collect_calls_in_expr(*node.payload, path + ".payload", fn_id_to_idx, out);
                 }
             } else if constexpr (std::is_same_v<T, Expr::OkExpr> ||
-                                 std::is_same_v<T, Expr::ErrExpr>) {
+                                 std::is_same_v<T, Expr::ErrExpr> ||
+                                 std::is_same_v<T, Expr::BoxNew>) {
                 if (node.value != nullptr) {
                     collect_calls_in_expr(*node.value, path + ".value", fn_id_to_idx, out);
                 }
@@ -260,9 +297,44 @@ void collect_calls_in_expr(const Expr& expr,
                 if (node.index != nullptr) {
                     collect_calls_in_expr(*node.index, path + ".index", fn_id_to_idx, out);
                 }
-            } else if constexpr (std::is_same_v<T, Expr::Deref>) {
+            } else if constexpr (std::is_same_v<T, Expr::Deref> ||
+                                 std::is_same_v<T, Expr::Cast>) {
                 if (node.operand != nullptr) {
                     collect_calls_in_expr(*node.operand, path + ".operand", fn_id_to_idx, out);
+                }
+            } else if constexpr (std::is_same_v<T, Expr::BufAlloc>) {
+                if (node.len != nullptr) {
+                    collect_calls_in_expr(*node.len, path + ".len", fn_id_to_idx, out);
+                }
+            } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
+                if (node.buf != nullptr) {
+                    collect_calls_in_expr(*node.buf, path + ".buf", fn_id_to_idx, out);
+                }
+            } else if constexpr (std::is_same_v<T, Expr::MutexNew> ||
+                                 std::is_same_v<T, Expr::AtomicNew>) {
+                if (node.init != nullptr) {
+                    collect_calls_in_expr(*node.init, path + ".init", fn_id_to_idx, out);
+                }
+            } else if constexpr (std::is_same_v<T, Expr::AtomicLoad>) {
+                if (node.target != nullptr) {
+                    collect_calls_in_expr(*node.target, path + ".target", fn_id_to_idx, out);
+                }
+            } else if constexpr (std::is_same_v<T, Expr::AtomicFetchAdd>) {
+                if (node.target != nullptr) {
+                    collect_calls_in_expr(*node.target, path + ".target", fn_id_to_idx, out);
+                }
+                if (node.delta != nullptr) {
+                    collect_calls_in_expr(*node.delta, path + ".delta", fn_id_to_idx, out);
+                }
+            } else if constexpr (std::is_same_v<T, Expr::AtomicCas>) {
+                if (node.target != nullptr) {
+                    collect_calls_in_expr(*node.target, path + ".target", fn_id_to_idx, out);
+                }
+                if (node.expected != nullptr) {
+                    collect_calls_in_expr(*node.expected, path + ".expected", fn_id_to_idx, out);
+                }
+                if (node.desired != nullptr) {
+                    collect_calls_in_expr(*node.desired, path + ".desired", fn_id_to_idx, out);
                 }
             }
         },
@@ -318,6 +390,15 @@ void collect_calls_in_block(const std::vector<Stmt>& stmts,
                             fn_id_to_idx,
                             out);
                     }
+                } else if constexpr (std::is_same_v<T, Stmt::SliceSet>) {
+                    collect_calls_in_expr(node.index, p + ".index", fn_id_to_idx, out);
+                    collect_calls_in_expr(node.value, p + ".value", fn_id_to_idx, out);
+                } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
+                    collect_calls_in_expr(node.target, p + ".target", fn_id_to_idx, out);
+                    collect_calls_in_expr(node.value, p + ".value", fn_id_to_idx, out);
+                } else if constexpr (std::is_same_v<T, Stmt::WithLock>) {
+                    collect_calls_in_expr(node.mutex_expr, p + ".mutex_expr", fn_id_to_idx, out);
+                    collect_calls_in_block(node.body, p + ".body", fn_id_to_idx, out);
                 }
             },
             stmts[i].node);
@@ -605,9 +686,16 @@ public:
     void verify() {
         const size_t failed_before = summary_.checks_failed;
 
-        // 1. Initialize symbolic entry parameter environment + domain assumptions
+        // 1. Initialize symbolic entry environment: Scope 0 = module globals (fresh symbolic
+        //    values accounting for concurrent thread modifications), Scope 1 = function params
         z3::expr req_pc = ctx_.bool_val(true);
         z3::expr req_extra = ctx_.bool_val(true);
+        entry_env_.push_scope();
+        for (const auto& g : mod_.globals) {
+            entry_env_.scopes.back().emplace(
+                g.name,
+                make_fresh_sym("global_" + sanitize_ident(g.name), g.type, &req_pc));
+        }
         entry_env_.push_scope();
         for (const auto& param : fn_.params) {
             entry_env_.scopes.back().emplace(
@@ -792,7 +880,7 @@ public:
 
         // Implicit fallthrough check for Void functions with ensures
         if (!terminated && fn_.ret_type.kind == TypeKind::Void && !fn_.ensures_exprs.empty()) {
-            verify_postconditions(std::nullopt, pc, fn_path_ + ".body");
+            verify_postconditions(std::nullopt, body_env, pc, fn_path_ + ".body");
         }
 
         const bool fn_clean = (summary_.checks_failed == failed_before);
@@ -845,16 +933,23 @@ private:
             case TypeKind::Bool:
                 return ctx_.bool_sort();
             case TypeKind::I32:
+            case TypeKind::U32:
                 return ctx_.bv_sort(32);
             case TypeKind::I64:
+            case TypeKind::U64:
             case TypeKind::StrZ:
             case TypeKind::Handle:
                 return ctx_.bv_sort(64);
             case TypeKind::U8:
                 return ctx_.bv_sort(8);
+            case TypeKind::F32:
+                return ctx_.fpa_sort(8, 24);
+            case TypeKind::F64:
+                return ctx_.fpa_sort(11, 53);
             case TypeKind::Own:
             case TypeKind::Ref:
             case TypeKind::MutRef:
+            case TypeKind::Box:
                 return type.elem ? scalar_z3_sort(*type.elem, depth + 1) : std::nullopt;
             default:
                 return std::nullopt;
@@ -883,6 +978,10 @@ private:
             case TypeKind::I32:
             case TypeKind::I64:
             case TypeKind::U8:
+            case TypeKind::U32:
+            case TypeKind::U64:
+            case TypeKind::F32:
+            case TypeKind::F64:
             case TypeKind::StrZ: {
                 auto sym = z3_scalar_const(ctx_, sym_name, type.kind);
                 if (!sym.has_value()) {
@@ -899,26 +998,28 @@ private:
                 sv.expr = ctx_.bv_const(sym_name.c_str(), 64);
                 return sv;
             }
-            case TypeKind::U32:
-            case TypeKind::U64:
-            case TypeKind::F32:
-            case TypeKind::F64:
-            case TypeKind::MutSlice:
-            case TypeKind::Box:
-            case TypeKind::Buf:
-            case TypeKind::Mutex:
-            case TypeKind::Atomic:
-            case TypeKind::ThreadHandle:
-                return SymVal{};
             case TypeKind::Own:
             case TypeKind::Ref:
-            case TypeKind::MutRef: {
+            case TypeKind::MutRef:
+            case TypeKind::Box:
+            case TypeKind::Mutex:
+            case TypeKind::Atomic: {
                 if (!type.elem) {
                     return SymVal{};
                 }
                 SymVal inner = make_fresh_sym(prefix, *type.elem, assumptions, depth + 1);
                 inner.type = type;
                 return inner;
+            }
+            case TypeKind::ThreadHandle: {
+                if (type.elem && type.elem->kind != TypeKind::Void) {
+                    SymVal inner = make_fresh_sym(prefix, *type.elem, assumptions, depth + 1);
+                    inner.type = type;
+                    return inner;
+                }
+                SymVal sv;
+                sv.type = type;
+                return sv;
             }
             case TypeKind::Struct: {
                 SymVal sv;
@@ -979,7 +1080,9 @@ private:
                 }
                 return sv;
             }
-            case TypeKind::Slice: {
+            case TypeKind::Slice:
+            case TypeKind::MutSlice:
+            case TypeKind::Buf: {
                 SymVal sv;
                 sv.type = type;
                 z3::expr len = ctx_.bv_const((sym_name + "_len").c_str(), 64);
@@ -1072,7 +1175,9 @@ private:
         const TelosType* eff = &sv.type;
         uint32_t hops = 0;
         while ((eff->kind == TypeKind::Own || eff->kind == TypeKind::Ref ||
-                eff->kind == TypeKind::MutRef) &&
+                eff->kind == TypeKind::MutRef || eff->kind == TypeKind::Box ||
+                eff->kind == TypeKind::Mutex || eff->kind == TypeKind::Atomic ||
+                eff->kind == TypeKind::ThreadHandle) &&
                eff->elem != nullptr && hops < kMaxTypeDepth) {
             eff = eff->elem.get();
             ++hops;
@@ -1238,6 +1343,14 @@ private:
                 } else if constexpr (std::is_same_v<T, Expr::LitI64>) {
                     return SymVal{TelosType{TypeKind::I64},
                                   ctx_.bv_val(static_cast<int64_t>(node.value), 64)};
+                } else if constexpr (std::is_same_v<T, Expr::LitU32>) {
+                    return SymVal{TelosType{TypeKind::U32}, ctx_.bv_val(node.value, 32)};
+                } else if constexpr (std::is_same_v<T, Expr::LitU64>) {
+                    return SymVal{TelosType{TypeKind::U64}, ctx_.bv_val(node.value, 64)};
+                } else if constexpr (std::is_same_v<T, Expr::LitF32>) {
+                    return SymVal{TelosType{TypeKind::F32}, ctx_.fpa_val(node.value)};
+                } else if constexpr (std::is_same_v<T, Expr::LitF64>) {
+                    return SymVal{TelosType{TypeKind::F64}, ctx_.fpa_val(node.value)};
                 } else if constexpr (std::is_same_v<T, Expr::LitStrZ>) {
                     return SymVal{TelosType{TypeKind::StrZ}, intern_str_lit(node.value)};
                 } else if constexpr (std::is_same_v<T, Expr::Var>) {
@@ -1264,7 +1377,13 @@ private:
                     if (node.op == UnaryOp::Not) {
                         return SymVal{TelosType{TypeKind::Bool}, !(*op.expr)};
                     }
+                    if (node.op == UnaryOp::BitNot) {
+                        return SymVal{op.type, ~(*op.expr)};
+                    }
                     // UnaryOp::Neg
+                    if (is_float_kind(op.type.kind)) {
+                        return SymVal{op.type, z3::expr(ctx_, Z3_mk_fpa_neg(ctx_, *op.expr))};
+                    }
                     if (check_safety && check_fn_overflow_ && is_signed_int(op.type.kind)) {
                         prove_obligation(
                             pc,
@@ -1357,7 +1476,43 @@ private:
 
                     const z3::expr& a = *lhs.expr;
                     const z3::expr& b = *rhs.expr;
-                    const bool is_unsigned = (lhs.type.kind == TypeKind::U8);
+
+                    if (is_float_kind(lhs.type.kind)) {
+                        const z3::expr rm = ctx_.fpa_rounding_mode();
+                        switch (node.op) {
+                            case BinaryOp::Add:
+                                return SymVal{lhs.type, z3::expr(ctx_, Z3_mk_fpa_add(ctx_, rm, a, b))};
+                            case BinaryOp::Sub:
+                                return SymVal{lhs.type, z3::expr(ctx_, Z3_mk_fpa_sub(ctx_, rm, a, b))};
+                            case BinaryOp::Mul:
+                                return SymVal{lhs.type, z3::expr(ctx_, Z3_mk_fpa_mul(ctx_, rm, a, b))};
+                            case BinaryOp::Div:
+                                return SymVal{lhs.type, z3::expr(ctx_, Z3_mk_fpa_div(ctx_, rm, a, b))};
+                            case BinaryOp::Eq:
+                                return SymVal{TelosType{TypeKind::Bool},
+                                              z3::expr(ctx_, Z3_mk_fpa_eq(ctx_, a, b))};
+                            case BinaryOp::Neq:
+                                return SymVal{TelosType{TypeKind::Bool},
+                                              !z3::expr(ctx_, Z3_mk_fpa_eq(ctx_, a, b))};
+                            case BinaryOp::Lt:
+                                return SymVal{TelosType{TypeKind::Bool},
+                                              z3::expr(ctx_, Z3_mk_fpa_lt(ctx_, a, b))};
+                            case BinaryOp::Lte:
+                                return SymVal{TelosType{TypeKind::Bool},
+                                              z3::expr(ctx_, Z3_mk_fpa_leq(ctx_, a, b))};
+                            case BinaryOp::Gt:
+                                return SymVal{TelosType{TypeKind::Bool},
+                                              z3::expr(ctx_, Z3_mk_fpa_gt(ctx_, a, b))};
+                            case BinaryOp::Gte:
+                                return SymVal{TelosType{TypeKind::Bool},
+                                              z3::expr(ctx_, Z3_mk_fpa_geq(ctx_, a, b))};
+                            default:
+                                return SymVal{TelosType{TypeKind::Void}, std::nullopt};
+                        }
+                    }
+
+                    const bool is_unsigned = is_unsigned_int(lhs.type.kind);
+                    const unsigned width = int_bit_width(lhs.type.kind);
 
                     switch (node.op) {
                         case BinaryOp::Add:
@@ -1406,11 +1561,8 @@ private:
                             return SymVal{lhs.type, a * b};
 
                         case BinaryOp::Div: {
-                            const unsigned width =
-                                (lhs.type.kind == TypeKind::I64)
-                                    ? 64u
-                                    : ((lhs.type.kind == TypeKind::U8) ? 8u : 32u);
-                            const z3::expr zero = ctx_.bv_val(0, width);
+                            const unsigned bw = width > 0 ? width : 32u;
+                            const z3::expr zero = ctx_.bv_val(0, bw);
                             if (check_safety) {
                                 // DivByZero is ALWAYS checked on ALL functions!
                                 prove_obligation(
@@ -1439,6 +1591,71 @@ private:
                                               z3::expr(ctx_, Z3_mk_bvudiv(ctx_, a, b))};
                             }
                             return SymVal{lhs.type, z3::expr(ctx_, Z3_mk_bvsdiv(ctx_, a, b))};
+                        }
+
+                        case BinaryOp::Rem: {
+                            const unsigned bw = width > 0 ? width : 32u;
+                            const z3::expr zero = ctx_.bv_val(0, bw);
+                            if (check_safety) {
+                                prove_obligation(
+                                    pc,
+                                    b != zero,
+                                    env.snapshot_visible(),
+                                    "DivByZero",
+                                    path,
+                                    "Remainder by zero is possible",
+                                    "divisor != 0",
+                                    "rem");
+                                if (opts_.check_overflow && is_signed_int(lhs.type.kind)) {
+                                    prove_obligation(
+                                        pc && (b != zero),
+                                        z3::bvsdiv_no_overflow(a, b),
+                                        env.snapshot_visible(),
+                                        "SignedOverflow",
+                                        path,
+                                        "Signed remainder may overflow (INT_MIN % -1)",
+                                        "!(dividend == INT_MIN && divisor == -1)",
+                                        "rem");
+                                }
+                            }
+                            if (is_unsigned) {
+                                return SymVal{lhs.type,
+                                              z3::expr(ctx_, Z3_mk_bvurem(ctx_, a, b))};
+                            }
+                            return SymVal{lhs.type, z3::expr(ctx_, Z3_mk_bvsrem(ctx_, a, b))};
+                        }
+
+                        case BinaryOp::BitAnd:
+                            return SymVal{lhs.type, a & b};
+                        case BinaryOp::BitOr:
+                            return SymVal{lhs.type, a | b};
+                        case BinaryOp::BitXor:
+                            return SymVal{lhs.type, a ^ b};
+
+                        case BinaryOp::Shl:
+                        case BinaryOp::Shr: {
+                            const unsigned bw = width > 0 ? width : 32u;
+                            const z3::expr w_val = ctx_.bv_val(bw, bw);
+                            const z3::expr in_range =
+                                is_unsigned
+                                    ? z3::ult(b, w_val)
+                                    : (z3::sge(b, ctx_.bv_val(0, bw)) && z3::slt(b, w_val));
+                            if (check_safety) {
+                                prove_obligation(
+                                    pc,
+                                    in_range,
+                                    env.snapshot_visible(),
+                                    "ShiftOutOfRange",
+                                    path,
+                                    "Shift amount may be out of range (requires 0 <= rhs < " +
+                                        std::to_string(bw) + ")",
+                                    "0 <= shift < " + std::to_string(bw),
+                                    node.op == BinaryOp::Shl ? "shl" : "shr");
+                            }
+                            if (node.op == BinaryOp::Shl) {
+                                return SymVal{lhs.type, z3::shl(a, b)};
+                            }
+                            return SymVal{lhs.type, is_unsigned ? z3::lshr(a, b) : z3::ashr(a, b)};
                         }
 
                         case BinaryOp::Eq:
@@ -1492,6 +1709,17 @@ private:
                                         extra_pc = extra_pc && assump;
                                     }
                                     env.assign(bm->var_name, std::move(fresh));
+                                }
+                            } else if (const auto* bms = std::get_if<Expr::BufAsMutSlice>(&arg.node)) {
+                                if (SymVal* cur = env.lookup_mut(bms->var_name)) {
+                                    if (cur->slice_data.has_value()) {
+                                        const std::string arr_name =
+                                            "mutslice_" + sanitize_ident(bms->var_name) + "_f" +
+                                            std::to_string(fn_idx_) + "_" +
+                                            std::to_string(++fresh_counter_);
+                                        cur->slice_data = ctx_.constant(
+                                            arr_name.c_str(), cur->slice_data->get_sort());
+                                    }
                                 }
                             }
                         }
@@ -1583,6 +1811,29 @@ private:
                     // subsequent sibling subexpressions (e.g. f(borrow_mut x) + x.n) observe
                     // post-call state rather than stale pre-call values!
                     havoc_call_mut_args();
+
+                    // Bind post-havoc state for BorrowMut / BufAsMutSlice params into callee_env
+                    // before assuming callee postconditions.
+                    if (havoc_mut_borrows) {
+                        for (size_t k = 0; k < n_params; ++k) {
+                            if (const auto* bm = std::get_if<Expr::BorrowMut>(&node.args[k].node)) {
+                                if (const SymVal* post = env.lookup(bm->var_name)) {
+                                    SymVal wrapped = *post;
+                                    wrapped.type = TelosType::make_mut_ref(post->type);
+                                    callee_env.scopes.back().insert_or_assign(
+                                        (*callee.params)[k].name, std::move(wrapped));
+                                }
+                            } else if (const auto* bms =
+                                           std::get_if<Expr::BufAsMutSlice>(&node.args[k].node)) {
+                                if (const SymVal* post = env.lookup(bms->var_name)) {
+                                    SymVal wrapped = *post;
+                                    wrapped.type = (*callee.params)[k].type;
+                                    callee_env.scopes.back().insert_or_assign(
+                                        (*callee.params)[k].name, std::move(wrapped));
+                                }
+                            }
+                        }
+                    }
 
                     z3::expr ret_assump = ctx_.bool_val(true);
                     SymVal ret_sym = make_fresh_sym(
@@ -1742,12 +1993,15 @@ private:
 
                     const TelosType* slice_ty = &sv.type;
                     while ((slice_ty->kind == TypeKind::Own || slice_ty->kind == TypeKind::Ref ||
-                            slice_ty->kind == TypeKind::MutRef) &&
+                            slice_ty->kind == TypeKind::MutRef || slice_ty->kind == TypeKind::Box) &&
                            slice_ty->elem != nullptr) {
                         slice_ty = slice_ty->elem.get();
                     }
                     const TelosType elem_type =
-                        (slice_ty->kind == TypeKind::Slice && slice_ty->elem != nullptr)
+                        ((slice_ty->kind == TypeKind::Slice ||
+                          slice_ty->kind == TypeKind::MutSlice ||
+                          slice_ty->kind == TypeKind::Buf) &&
+                         slice_ty->elem != nullptr)
                             ? *slice_ty->elem
                             : TelosType{TypeKind::Void};
 
@@ -1834,11 +2088,401 @@ private:
                         path + ".operand",
                         check_safety,
                         havoc_mut_borrows);
-                    if ((out.type.kind == TypeKind::Ref || out.type.kind == TypeKind::MutRef) &&
+                    if ((out.type.kind == TypeKind::Ref || out.type.kind == TypeKind::MutRef ||
+                         out.type.kind == TypeKind::Box) &&
                         out.type.elem != nullptr) {
                         out.type = *out.type.elem;
                     }
                     return out;
+                } else if constexpr (std::is_same_v<T, Expr::Cast>) {
+                    if (node.operand == nullptr) {
+                        return SymVal{};
+                    }
+                    const SymVal op = eval_expr(
+                        *node.operand,
+                        env,
+                        pc,
+                        extra_pc,
+                        path + ".operand",
+                        check_safety,
+                        havoc_mut_borrows);
+                    if (!op.expr.has_value()) {
+                        return SymVal{};
+                    }
+                    const TypeKind src_k = op.type.kind;
+                    const TypeKind dst_k = node.target_type.kind;
+                    if (src_k == dst_k) {
+                        return op;
+                    }
+                    if (dst_k == TypeKind::Bool) {
+                        if (is_float_kind(src_k)) {
+                            const z3::expr zero = (src_k == TypeKind::F32) ? ctx_.fpa_val(0.0f)
+                                                                           : ctx_.fpa_val(0.0);
+                            return SymVal{
+                                node.target_type,
+                                !z3::expr(ctx_, Z3_mk_fpa_eq(ctx_, *op.expr, zero))};
+                        }
+                        const unsigned sw = int_bit_width(src_k);
+                        if (sw > 0) {
+                            return SymVal{node.target_type, *op.expr != ctx_.bv_val(0, sw)};
+                        }
+                        return SymVal{};
+                    }
+                    if (src_k == TypeKind::Bool) {
+                        if (is_float_kind(dst_k)) {
+                            const z3::expr one = (dst_k == TypeKind::F32) ? ctx_.fpa_val(1.0f)
+                                                                          : ctx_.fpa_val(1.0);
+                            const z3::expr zero = (dst_k == TypeKind::F32) ? ctx_.fpa_val(0.0f)
+                                                                           : ctx_.fpa_val(0.0);
+                            return SymVal{node.target_type, z3::ite(*op.expr, one, zero)};
+                        }
+                        const unsigned dw = int_bit_width(dst_k);
+                        if (dw > 0) {
+                            return SymVal{
+                                node.target_type,
+                                z3::ite(*op.expr, ctx_.bv_val(1, dw), ctx_.bv_val(0, dw))};
+                        }
+                        return SymVal{};
+                    }
+                    const unsigned sw = int_bit_width(src_k);
+                    const unsigned dw = int_bit_width(dst_k);
+                    if (sw > 0 && dw > 0) {
+                        if (dw == sw) {
+                            return SymVal{node.target_type, *op.expr};
+                        }
+                        if (dw > sw) {
+                            return SymVal{node.target_type,
+                                          is_signed_int(src_k) ? z3::sext(*op.expr, dw - sw)
+                                                               : z3::zext(*op.expr, dw - sw)};
+                        }
+                        return SymVal{node.target_type, op.expr->extract(dw - 1, 0)};
+                    }
+                    if (sw > 0 && is_float_kind(dst_k)) {
+                        const z3::sort fp_sort = (dst_k == TypeKind::F32)
+                                                     ? ctx_.fpa_sort(8, 24)
+                                                     : ctx_.fpa_sort(11, 53);
+                        const z3::expr rm = ctx_.fpa_rounding_mode();
+                        const z3::expr res =
+                            is_signed_int(src_k)
+                                ? z3::expr(ctx_, Z3_mk_fpa_to_fp_signed(ctx_, rm, *op.expr, fp_sort))
+                                : z3::expr(ctx_,
+                                           Z3_mk_fpa_to_fp_unsigned(ctx_, rm, *op.expr, fp_sort));
+                        return SymVal{node.target_type, res};
+                    }
+                    if (is_float_kind(src_k) && dw > 0) {
+                        const z3::expr rtz(ctx_, Z3_mk_fpa_rtz(ctx_));
+                        const z3::expr res =
+                            is_signed_int(dst_k)
+                                ? z3::expr(ctx_, Z3_mk_fpa_to_sbv(ctx_, rtz, *op.expr, dw))
+                                : z3::expr(ctx_, Z3_mk_fpa_to_ubv(ctx_, rtz, *op.expr, dw));
+                        return SymVal{node.target_type, res};
+                    }
+                    if (is_float_kind(src_k) && is_float_kind(dst_k)) {
+                        const z3::sort fp_sort = (dst_k == TypeKind::F32)
+                                                     ? ctx_.fpa_sort(8, 24)
+                                                     : ctx_.fpa_sort(11, 53);
+                        const z3::expr rm = ctx_.fpa_rounding_mode();
+                        return SymVal{
+                            node.target_type,
+                            z3::expr(ctx_, Z3_mk_fpa_to_fp_float(ctx_, rm, *op.expr, fp_sort))};
+                    }
+                    return SymVal{};
+                } else if constexpr (std::is_same_v<T, Expr::BoxNew>) {
+                    SymVal val;
+                    if (node.value != nullptr) {
+                        val = eval_expr(
+                            *node.value, env, pc, extra_pc, path + ".value", check_safety,
+                            havoc_mut_borrows);
+                    }
+                    val.type = TelosType::make_box(node.elem_type);
+                    const TelosType res_ty = TelosType::make_result(
+                        TelosType::make_box(node.elem_type), TelosType{TypeKind::I32});
+                    z3::expr assump = ctx_.bool_val(true);
+                    SymVal res_sv = make_fresh_sym("box_new", res_ty, &assump);
+                    if (!assump.is_true()) {
+                        pc = pc && assump;
+                        extra_pc = extra_pc && assump;
+                    }
+                    res_sv.payloads[0] = std::move(val);
+                    return res_sv;
+                } else if constexpr (std::is_same_v<T, Expr::BufAlloc>) {
+                    if (node.len == nullptr) {
+                        if (check_safety) {
+                            fail_incomplete(
+                                "ProofIncomplete",
+                                path,
+                                "Malformed BufAlloc expression missing length operand");
+                        }
+                        return SymVal{};
+                    }
+                    const SymVal lv = eval_expr(
+                        *node.len, env, pc, extra_pc, path + ".len", check_safety,
+                        havoc_mut_borrows);
+                    std::optional<z3::expr> len_64;
+                    if (lv.expr.has_value()) {
+                        len_64 = (lv.type.kind == TypeKind::I32) ? z3::sext(*lv.expr, 32)
+                                                                 : *lv.expr;
+                        if (check_safety) {
+                            std::map<std::string, SymVal> tracked = env.snapshot_visible();
+                            if (!tracked.contains("len")) {
+                                SymVal lsv;
+                                lsv.type = TelosType{TypeKind::I64};
+                                lsv.expr = *len_64;
+                                tracked.emplace("len", std::move(lsv));
+                            }
+                            prove_obligation(
+                                pc,
+                                z3::sge(*len_64, ctx_.bv_val(0, 64)),
+                                tracked,
+                                "NegativeAllocSize",
+                                path,
+                                "Buffer allocation length may be negative (requires len >= 0)",
+                                "len >= 0",
+                                "buf_alloc");
+                        }
+                    } else if (check_safety) {
+                        fail_incomplete(
+                            "ProofIncomplete",
+                            path,
+                            "Cannot prove BufAlloc length non-negativity because symbolic length is unavailable");
+                    }
+
+                    const TelosType res_ty = TelosType::make_result(
+                        TelosType::make_buf(node.elem_type), TelosType{TypeKind::I32});
+                    z3::expr assump = ctx_.bool_val(true);
+                    SymVal res_sv = make_fresh_sym("buf_alloc", res_ty, &assump);
+                    if (!assump.is_true()) {
+                        pc = pc && assump;
+                        extra_pc = extra_pc && assump;
+                    }
+                    if (len_64.has_value()) {
+                        auto it_ok = res_sv.payloads.find(0);
+                        if (it_ok != res_sv.payloads.end()) {
+                            it_ok->second.slice_len = *len_64;
+                        }
+                    }
+                    return res_sv;
+                } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
+                    if (node.buf == nullptr) {
+                        return SymVal{};
+                    }
+                    const SymVal bv = eval_expr(
+                        *node.buf, env, pc, extra_pc, path + ".buf", check_safety,
+                        havoc_mut_borrows);
+                    if (bv.slice_len.has_value()) {
+                        SymVal out;
+                        out.type = TelosType{TypeKind::I64};
+                        out.expr = *bv.slice_len;
+                        return out;
+                    }
+                    z3::expr len_assump = ctx_.bool_val(true);
+                    SymVal fresh_len = make_fresh_sym("buf_len", TelosType{TypeKind::I64}, &len_assump);
+                    if (fresh_len.expr.has_value()) {
+                        const z3::expr nonneg = z3::sge(*fresh_len.expr, ctx_.bv_val(0, 64));
+                        pc = pc && nonneg;
+                        extra_pc = extra_pc && nonneg;
+                    }
+                    return fresh_len;
+                } else if constexpr (std::is_same_v<T, Expr::BufAsSlice> ||
+                                     std::is_same_v<T, Expr::BufAsMutSlice>) {
+                    const SymVal* found = env.lookup(node.var_name);
+                    if (found == nullptr) {
+                        return SymVal{};
+                    }
+                    const TelosType* unwrapped = &found->type;
+                    while ((unwrapped->kind == TypeKind::Ref ||
+                            unwrapped->kind == TypeKind::MutRef ||
+                            unwrapped->kind == TypeKind::Own) &&
+                           unwrapped->elem != nullptr) {
+                        unwrapped = unwrapped->elem.get();
+                    }
+                    SymVal out = *found;
+                    if (unwrapped->kind == TypeKind::Buf && unwrapped->elem != nullptr) {
+                        out.type = std::is_same_v<T, Expr::BufAsSlice>
+                                       ? TelosType::make_slice(*unwrapped->elem)
+                                       : TelosType::make_mut_slice(*unwrapped->elem);
+                    }
+                    return out;
+                } else if constexpr (std::is_same_v<T, Expr::MutexNew>) {
+                    SymVal iv;
+                    if (node.init != nullptr) {
+                        iv = eval_expr(
+                            *node.init, env, pc, extra_pc, path + ".init", check_safety,
+                            havoc_mut_borrows);
+                    }
+                    iv.type = TelosType::make_mutex(node.elem_type);
+                    return iv;
+                } else if constexpr (std::is_same_v<T, Expr::AtomicNew>) {
+                    SymVal iv;
+                    if (node.init != nullptr) {
+                        iv = eval_expr(
+                            *node.init, env, pc, extra_pc, path + ".init", check_safety,
+                            havoc_mut_borrows);
+                    }
+                    iv.type = TelosType::make_atomic(node.elem_type);
+                    return iv;
+                } else if constexpr (std::is_same_v<T, Expr::AtomicLoad>) {
+                    SymVal tv;
+                    if (node.target != nullptr) {
+                        tv = eval_expr(
+                            *node.target, env, pc, extra_pc, path + ".target", check_safety,
+                            havoc_mut_borrows);
+                    }
+                    const TelosType* unwrapped = &tv.type;
+                    while ((unwrapped->kind == TypeKind::Ref || unwrapped->kind == TypeKind::Own) &&
+                           unwrapped->elem != nullptr) {
+                        unwrapped = unwrapped->elem.get();
+                    }
+                    const TelosType elem_ty =
+                        (unwrapped->kind == TypeKind::Atomic && unwrapped->elem != nullptr)
+                            ? *unwrapped->elem
+                            : TelosType{TypeKind::Void};
+                    z3::expr assump = ctx_.bool_val(true);
+                    SymVal res = make_fresh_sym("atomic_load", elem_ty, &assump);
+                    if (!assump.is_true()) {
+                        pc = pc && assump;
+                        extra_pc = extra_pc && assump;
+                    }
+                    return res;
+                } else if constexpr (std::is_same_v<T, Expr::AtomicFetchAdd>) {
+                    SymVal tv;
+                    if (node.target != nullptr) {
+                        tv = eval_expr(
+                            *node.target, env, pc, extra_pc, path + ".target", check_safety,
+                            havoc_mut_borrows);
+                    }
+                    if (node.delta != nullptr) {
+                        (void)eval_expr(
+                            *node.delta, env, pc, extra_pc, path + ".delta", check_safety,
+                            havoc_mut_borrows);
+                    }
+                    const TelosType* unwrapped = &tv.type;
+                    while ((unwrapped->kind == TypeKind::Ref || unwrapped->kind == TypeKind::Own) &&
+                           unwrapped->elem != nullptr) {
+                        unwrapped = unwrapped->elem.get();
+                    }
+                    const TelosType elem_ty =
+                        (unwrapped->kind == TypeKind::Atomic && unwrapped->elem != nullptr)
+                            ? *unwrapped->elem
+                            : TelosType{TypeKind::Void};
+                    z3::expr assump = ctx_.bool_val(true);
+                    SymVal res = make_fresh_sym("atomic_fetch_add", elem_ty, &assump);
+                    if (!assump.is_true()) {
+                        pc = pc && assump;
+                        extra_pc = extra_pc && assump;
+                    }
+                    return res;
+                } else if constexpr (std::is_same_v<T, Expr::AtomicCas>) {
+                    if (node.target != nullptr) {
+                        (void)eval_expr(
+                            *node.target, env, pc, extra_pc, path + ".target", check_safety,
+                            havoc_mut_borrows);
+                    }
+                    if (node.expected != nullptr) {
+                        (void)eval_expr(
+                            *node.expected, env, pc, extra_pc, path + ".expected", check_safety,
+                            havoc_mut_borrows);
+                    }
+                    if (node.desired != nullptr) {
+                        (void)eval_expr(
+                            *node.desired, env, pc, extra_pc, path + ".desired", check_safety,
+                            havoc_mut_borrows);
+                    }
+                    z3::expr assump = ctx_.bool_val(true);
+                    SymVal res = make_fresh_sym("atomic_cas", TelosType{TypeKind::Bool}, &assump);
+                    if (!assump.is_true()) {
+                        pc = pc && assump;
+                        extra_pc = extra_pc && assump;
+                    }
+                    return res;
+                } else if constexpr (std::is_same_v<T, Expr::Spawn>) {
+                    std::vector<SymVal> arg_vals;
+                    arg_vals.reserve(node.args.size());
+                    for (size_t i = 0; i < node.args.size(); ++i) {
+                        arg_vals.push_back(eval_expr(
+                            node.args[i], env, pc, extra_pc,
+                            path + ".args[" + std::to_string(i) + "]",
+                            check_safety, havoc_mut_borrows));
+                    }
+                    const auto it = callees_.find(node.callee_id);
+                    if (it == callees_.end()) {
+                        return SymVal{};
+                    }
+                    const CalleeContract& callee = it->second;
+                    if (check_safety && !cyclic_symbol_ids_.contains(callee.id) &&
+                        !active_contract_callees_.contains(callee.id) &&
+                        !callee.requires_exprs->empty()) {
+                        struct ActiveGuard {
+                            std::unordered_set<std::string>& set;
+                            std::string id;
+                            ~ActiveGuard() { set.erase(id); }
+                        };
+                        active_contract_callees_.insert(callee.id);
+                        ActiveGuard guard{active_contract_callees_, callee.id};
+
+                        SymEnv callee_env;
+                        callee_env.push_scope();
+                        const size_t n_params = std::min(callee.params->size(), arg_vals.size());
+                        for (size_t k = 0; k < n_params; ++k) {
+                            callee_env.scopes.back().emplace((*callee.params)[k].name, arg_vals[k]);
+                        }
+                        for (size_t k = 0; k < callee.requires_exprs->size(); ++k) {
+                            z3::expr req_eval_pc = pc;
+                            z3::expr req_eval_extra = ctx_.bool_val(true);
+                            const SymVal req_v = eval_expr(
+                                (*callee.requires_exprs)[k],
+                                callee_env,
+                                req_eval_pc,
+                                req_eval_extra,
+                                path + ".callee_requires[" + std::to_string(k) + "]",
+                                /*check_safety=*/false,
+                                /*havoc_mut_borrows=*/false);
+                            if (req_v.expr.has_value()) {
+                                prove_obligation(
+                                    req_eval_pc,
+                                    *req_v.expr,
+                                    env.snapshot_visible(),
+                                    "PreconditionNotMet",
+                                    path,
+                                    "Precondition[" + std::to_string(k) + "] of spawned callee '" +
+                                        callee.name + "' (" + callee.id +
+                                        ") is not guaranteed at spawn site",
+                                    "callee precondition[" + std::to_string(k) + "] holds",
+                                    callee.id);
+                            } else {
+                                fail_incomplete(
+                                    "ProofIncomplete",
+                                    path,
+                                    "Failed to evaluate spawned callee precondition[" +
+                                        std::to_string(k) + "] for '" + callee.name + "'");
+                            }
+                        }
+                    }
+                    z3::expr assump = ctx_.bool_val(true);
+                    SymVal handle_sv = make_fresh_sym(
+                        "spawn_" + sanitize_ident(callee.id),
+                        TelosType::make_thread_handle(callee.ret_type),
+                        &assump);
+                    if (!assump.is_true()) {
+                        pc = pc && assump;
+                        extra_pc = extra_pc && assump;
+                    }
+                    return handle_sv;
+                } else if constexpr (std::is_same_v<T, Expr::Join>) {
+                    const SymVal* found = env.lookup(node.handle_var);
+                    if (found == nullptr || found->type.kind != TypeKind::ThreadHandle ||
+                        found->type.elem == nullptr ||
+                        found->type.elem->kind == TypeKind::Void) {
+                        return SymVal{};
+                    }
+                    z3::expr assump = ctx_.bool_val(true);
+                    SymVal ret = make_fresh_sym(
+                        "join_" + sanitize_ident(node.handle_var), *found->type.elem, &assump);
+                    if (!assump.is_true()) {
+                        pc = pc && assump;
+                        extra_pc = extra_pc && assump;
+                    }
+                    return ret;
                 } else {
                     (void)node;
                     return SymVal{};
@@ -1848,6 +2492,7 @@ private:
     }
 
     void verify_postconditions(const std::optional<SymVal>& ret_val,
+                               const SymEnv& cur_env,
                                const z3::expr& pc,
                                const std::string& return_path) {
         if (fn_.ensures_exprs.empty()) {
@@ -1855,7 +2500,20 @@ private:
         }
 
         SymEnv ens_env = entry_env_;
-        std::map<std::string, SymVal> tracked = entry_env_.snapshot_visible();
+        // For mutable-borrow parameters (MutSlice<T> / MutRef<T>), postconditions observe
+        // the post-body state of the mutated memory (e.g. slice_set(s, 0, 42); ensures s[0] == 42).
+        const size_t param_scope_idx = entry_env_.scopes.size() - 1;
+        if (cur_env.scopes.size() > param_scope_idx) {
+            for (const auto& param : fn_.params) {
+                if (param.type.kind == TypeKind::MutSlice || param.type.kind == TypeKind::MutRef) {
+                    if (auto it = cur_env.scopes[param_scope_idx].find(param.name);
+                        it != cur_env.scopes[param_scope_idx].end()) {
+                        ens_env.scopes[param_scope_idx].insert_or_assign(param.name, it->second);
+                    }
+                }
+            }
+        }
+        std::map<std::string, SymVal> tracked = ens_env.snapshot_visible();
         if (fn_.ret_type.kind != TypeKind::Void && ret_val.has_value()) {
             if (ens_env.scopes.back().emplace("result", *ret_val).second) {
                 tracked["result"] = *ret_val;
@@ -1963,7 +2621,7 @@ private:
                         ret_val = eval_expr(
                             *node.value, env, pc, extra_pc, stmt_path + ".value", /*check_safety=*/true);
                     }
-                    verify_postconditions(ret_val, pc, stmt_path);
+                    verify_postconditions(ret_val, env, pc, stmt_path);
                     return true;
                 } else if constexpr (std::is_same_v<T, Stmt::If>) {
                     const SymVal cond_v =
@@ -2154,6 +2812,104 @@ private:
                     return false;
                 } else if constexpr (std::is_same_v<T, Stmt::While>) {
                     return exec_while(node, stmt_path, env, pc, extra_pc);
+                } else if constexpr (std::is_same_v<T, Stmt::SliceSet>) {
+                    const SymVal iv = eval_expr(
+                        node.index, env, pc, extra_pc, stmt_path + ".index", /*check_safety=*/true);
+                    const SymVal vv = eval_expr(
+                        node.value, env, pc, extra_pc, stmt_path + ".value", /*check_safety=*/true);
+                    SymVal* target = env.lookup_mut(node.var_name);
+                    if (target == nullptr || !target->slice_len.has_value() || !iv.expr.has_value()) {
+                        fail_incomplete(
+                            "ProofIncomplete",
+                            stmt_path,
+                            "Cannot prove SliceSet bounds because symbolic slice length or index is unavailable");
+                        return false;
+                    }
+                    const z3::expr idx_64 =
+                        (iv.type.kind == TypeKind::I32) ? z3::sext(*iv.expr, 32) : *iv.expr;
+                    std::map<std::string, SymVal> tracked = env.snapshot_visible();
+                    if (!tracked.contains("index")) {
+                        SymVal idx_sv;
+                        idx_sv.type = TelosType{TypeKind::I64};
+                        idx_sv.expr = idx_64;
+                        tracked.emplace("index", std::move(idx_sv));
+                    }
+                    const z3::expr in_bounds =
+                        z3::sge(idx_64, ctx_.bv_val(0, 64)) &&
+                        z3::slt(idx_64, *target->slice_len);
+                    if (prove_obligation(
+                            pc,
+                            in_bounds,
+                            tracked,
+                            "SliceOutOfBounds",
+                            stmt_path,
+                            "Slice write index may be out of bounds (requires 0 <= index && index < slice_len)",
+                            "0 <= index && index < slice_len",
+                            "slice_set")) {
+                        ++summary_.slice_bounds_proved;
+                    }
+                    if (target->slice_data.has_value() && vv.expr.has_value()) {
+                        target->slice_data = z3::store(*target->slice_data, idx_64, *vv.expr);
+                    }
+                    return false;
+                } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
+                    (void)eval_expr(
+                        node.target, env, pc, extra_pc, stmt_path + ".target", /*check_safety=*/true);
+                    (void)eval_expr(
+                        node.value, env, pc, extra_pc, stmt_path + ".value", /*check_safety=*/true);
+                    return false;
+                } else if constexpr (std::is_same_v<T, Stmt::WithLock>) {
+                    const SymVal mv = eval_expr(
+                        node.mutex_expr, env, pc, extra_pc, stmt_path + ".mutex_expr",
+                        /*check_safety=*/true);
+                    const TelosType* unwrapped = &mv.type;
+                    while ((unwrapped->kind == TypeKind::Ref || unwrapped->kind == TypeKind::Own) &&
+                           unwrapped->elem != nullptr) {
+                        unwrapped = unwrapped->elem.get();
+                    }
+                    const TelosType inner_ty =
+                        (unwrapped->kind == TypeKind::Mutex && unwrapped->elem != nullptr)
+                            ? *unwrapped->elem
+                            : TelosType{TypeKind::Void};
+
+                    // Havoc guarded inner value upon lock acquisition (concurrent threads may have
+                    // mutated the mutex payload before this lock acquisition).
+                    z3::expr lock_assump = ctx_.bool_val(true);
+                    SymVal guard_sv =
+                        make_fresh_sym("lock_" + sanitize_ident(node.guard_name), inner_ty, &lock_assump);
+                    if (!lock_assump.is_true()) {
+                        pc = pc && lock_assump;
+                        extra_pc = extra_pc && lock_assump;
+                    }
+                    guard_sv.type = TelosType::make_mut_ref(inner_ty);
+
+                    env.push_scope();
+                    env.scopes.back().insert_or_assign(node.guard_name, std::move(guard_sv));
+                    const bool body_term = exec_block(
+                        node.body, stmt_path + ".body", env, pc, extra_pc);
+
+                    // Propagate any guard mutations back to the mutex variable before leaving scope
+                    std::string mutex_var_name;
+                    if (const auto* v = std::get_if<Expr::Var>(&node.mutex_expr.node)) {
+                        mutex_var_name = v->name;
+                    } else if (const auto* b = std::get_if<Expr::Borrow>(&node.mutex_expr.node)) {
+                        mutex_var_name = b->var_name;
+                    }
+                    if (!mutex_var_name.empty()) {
+                        if (const auto git = env.scopes.back().find(node.guard_name);
+                            git != env.scopes.back().end()) {
+                            SymVal updated = git->second;
+                            env.pop_scope();
+                            if (SymVal* mtx_slot = env.lookup_mut(mutex_var_name)) {
+                                const TelosType keep_ty = mtx_slot->type;
+                                *mtx_slot = std::move(updated);
+                                mtx_slot->type = keep_ty;
+                            }
+                            return body_term;
+                        }
+                    }
+                    env.pop_scope();
+                    return body_term;
                 } else {
                     (void)node;
                     return false;
@@ -2214,18 +2970,167 @@ private:
         collect_mut_borrowed_outer_vars_expr(w.cond, outer_names, local_scopes, modified_vars);
         collect_modified_outer_vars_block(w.body, outer_names, local_scopes, modified_vars);
 
+        // Track outer vars whose slice_len could change inside the loop (Stmt::Assign or BorrowMut).
+        // Pure in-place SliceSet / BufAsMutSlice mutations preserve slice_len while havocing slice_data!
+        std::unordered_set<std::string> length_may_change;
+        {
+            std::vector<std::unordered_set<std::string>> asc;
+            auto is_sh = [&](const std::string& n) {
+                for (const auto& s : asc) {
+                    if (s.contains(n)) return true;
+                }
+                return false;
+            };
+            auto collect_borrow_mut_expr = [&](auto& self_e, const Expr& e) -> void {
+                std::visit(
+                    [&](const auto& node) {
+                        using E = std::decay_t<decltype(node)>;
+                        if constexpr (std::is_same_v<E, Expr::BorrowMut>) {
+                            if (!is_sh(node.var_name) && outer_names.contains(node.var_name)) {
+                                length_may_change.insert(node.var_name);
+                            }
+                        } else if constexpr (std::is_same_v<E, Expr::Unary> ||
+                                             std::is_same_v<E, Expr::Deref> ||
+                                             std::is_same_v<E, Expr::Cast>) {
+                            if (node.operand) self_e(self_e, *node.operand);
+                        } else if constexpr (std::is_same_v<E, Expr::Binary>) {
+                            if (node.lhs) self_e(self_e, *node.lhs);
+                            if (node.rhs) self_e(self_e, *node.rhs);
+                        } else if constexpr (std::is_same_v<E, Expr::Call> ||
+                                             std::is_same_v<E, Expr::Spawn>) {
+                            for (const auto& a : node.args) self_e(self_e, a);
+                        } else if constexpr (std::is_same_v<E, Expr::StructInit>) {
+                            for (const auto& fv : node.field_values) self_e(self_e, fv);
+                        } else if constexpr (std::is_same_v<E, Expr::FieldGet>) {
+                            if (node.base) self_e(self_e, *node.base);
+                        } else if constexpr (std::is_same_v<E, Expr::EnumInit>) {
+                            if (node.payload) self_e(self_e, *node.payload);
+                        } else if constexpr (std::is_same_v<E, Expr::OkExpr> ||
+                                             std::is_same_v<E, Expr::ErrExpr> ||
+                                             std::is_same_v<E, Expr::BoxNew>) {
+                            if (node.value) self_e(self_e, *node.value);
+                        } else if constexpr (std::is_same_v<E, Expr::SliceLen>) {
+                            if (node.slice) self_e(self_e, *node.slice);
+                        } else if constexpr (std::is_same_v<E, Expr::SliceIndex>) {
+                            if (node.slice) self_e(self_e, *node.slice);
+                            if (node.index) self_e(self_e, *node.index);
+                        } else if constexpr (std::is_same_v<E, Expr::BufAlloc>) {
+                            if (node.len) self_e(self_e, *node.len);
+                        } else if constexpr (std::is_same_v<E, Expr::BufLen>) {
+                            if (node.buf) self_e(self_e, *node.buf);
+                        } else if constexpr (std::is_same_v<E, Expr::MutexNew> ||
+                                             std::is_same_v<E, Expr::AtomicNew>) {
+                            if (node.init) self_e(self_e, *node.init);
+                        } else if constexpr (std::is_same_v<E, Expr::AtomicLoad>) {
+                            if (node.target) self_e(self_e, *node.target);
+                        } else if constexpr (std::is_same_v<E, Expr::AtomicFetchAdd>) {
+                            if (node.target) self_e(self_e, *node.target);
+                            if (node.delta) self_e(self_e, *node.delta);
+                        } else if constexpr (std::is_same_v<E, Expr::AtomicCas>) {
+                            if (node.target) self_e(self_e, *node.target);
+                            if (node.expected) self_e(self_e, *node.expected);
+                            if (node.desired) self_e(self_e, *node.desired);
+                        }
+                    },
+                    e.node);
+            };
+            auto collect_assigns = [&](auto& self, const std::vector<Stmt>& stmts) -> void {
+                asc.emplace_back();
+                for (const auto& s : stmts) {
+                    if (const auto* let_s = std::get_if<Stmt::Let>(&s.node)) {
+                        if (let_s->init.has_value()) {
+                            collect_borrow_mut_expr(collect_borrow_mut_expr, *let_s->init);
+                        }
+                        asc.back().insert(let_s->name);
+                    } else if (const auto* asg = std::get_if<Stmt::Assign>(&s.node)) {
+                        collect_borrow_mut_expr(collect_borrow_mut_expr, asg->value);
+                        if (!is_sh(asg->name) && outer_names.contains(asg->name)) {
+                            length_may_change.insert(asg->name);
+                        }
+                    } else if (const auto* fs = std::get_if<Stmt::FieldSet>(&s.node)) {
+                        collect_borrow_mut_expr(collect_borrow_mut_expr, fs->value);
+                    } else if (const auto* da = std::get_if<Stmt::DerefAssign>(&s.node)) {
+                        collect_borrow_mut_expr(collect_borrow_mut_expr, da->value);
+                        if (!is_sh(da->var_name) && outer_names.contains(da->var_name)) {
+                            length_may_change.insert(da->var_name);
+                        }
+                    } else if (const auto* ss = std::get_if<Stmt::SliceSet>(&s.node)) {
+                        collect_borrow_mut_expr(collect_borrow_mut_expr, ss->index);
+                        collect_borrow_mut_expr(collect_borrow_mut_expr, ss->value);
+                    } else if (const auto* as = std::get_if<Stmt::AtomicStore>(&s.node)) {
+                        collect_borrow_mut_expr(collect_borrow_mut_expr, as->target);
+                        collect_borrow_mut_expr(collect_borrow_mut_expr, as->value);
+                    } else if (const auto* es = std::get_if<Stmt::ExprStmt>(&s.node)) {
+                        collect_borrow_mut_expr(collect_borrow_mut_expr, es->expr);
+                    } else if (const auto* rs = std::get_if<Stmt::Return>(&s.node)) {
+                        if (rs->value.has_value()) {
+                            collect_borrow_mut_expr(collect_borrow_mut_expr, *rs->value);
+                        }
+                    } else if (const auto* ifs = std::get_if<Stmt::If>(&s.node)) {
+                        collect_borrow_mut_expr(collect_borrow_mut_expr, ifs->cond);
+                        self(self, ifs->then_body);
+                        self(self, ifs->else_body);
+                    } else if (const auto* ws = std::get_if<Stmt::While>(&s.node)) {
+                        collect_borrow_mut_expr(collect_borrow_mut_expr, ws->cond);
+                        self(self, ws->body);
+                    } else if (const auto* ms = std::get_if<Stmt::Match>(&s.node)) {
+                        collect_borrow_mut_expr(collect_borrow_mut_expr, ms->scrutinee);
+                        for (const auto& arm : ms->arms) {
+                            asc.emplace_back();
+                            if (arm.bind_name.has_value()) asc.back().insert(*arm.bind_name);
+                            self(self, arm.body);
+                            asc.pop_back();
+                        }
+                    } else if (const auto* wls = std::get_if<Stmt::WithLock>(&s.node)) {
+                        collect_borrow_mut_expr(collect_borrow_mut_expr, wls->mutex_expr);
+                        asc.emplace_back();
+                        asc.back().insert(wls->guard_name);
+                        self(self, wls->body);
+                        asc.pop_back();
+                    }
+                }
+                asc.pop_back();
+            };
+            collect_borrow_mut_expr(collect_borrow_mut_expr, w.cond);
+            collect_assigns(collect_assigns, w.body);
+        }
+
+        auto havoc_loop_var = [&](SymEnv& target_env,
+                                  const std::string& name,
+                                  const std::string& prefix,
+                                  z3::expr& target_pc,
+                                  z3::expr* target_extra) {
+            const SymVal* cur = target_env.lookup(name);
+            if (cur == nullptr) {
+                return;
+            }
+            if ((cur->type.kind == TypeKind::MutSlice || cur->type.kind == TypeKind::Buf) &&
+                !length_may_change.contains(name) && cur->slice_len.has_value()) {
+                SymVal updated = *cur;
+                if (updated.slice_data.has_value()) {
+                    const std::string arr_name =
+                        prefix + sanitize_ident(name) + "_data_f" + std::to_string(fn_idx_) + "_" +
+                        std::to_string(++fresh_counter_);
+                    updated.slice_data =
+                        ctx_.constant(arr_name.c_str(), updated.slice_data->get_sort());
+                }
+                target_env.assign(name, std::move(updated));
+                return;
+            }
+            z3::expr assump = ctx_.bool_val(true);
+            target_env.assign(name, make_fresh_sym(prefix + sanitize_ident(name), cur->type, &assump));
+            if (!assump.is_true()) {
+                target_pc = target_pc && assump;
+                if (target_extra != nullptr) {
+                    *target_extra = *target_extra && assump;
+                }
+            }
+        };
+
         if (missing_spec) {
             // Havoc modified outer vars so subsequent statements stay well-typed
             for (const auto& name : modified_vars) {
-                if (const SymVal* cur = env.lookup(name)) {
-                    z3::expr assump = ctx_.bool_val(true);
-                    env.assign(
-                        name, make_fresh_sym("v_exit_" + sanitize_ident(name), cur->type, &assump));
-                    if (!assump.is_true()) {
-                        pc = pc && assump;
-                        extra_pc = extra_pc && assump;
-                    }
-                }
+                havoc_loop_var(env, name, "v_exit_", pc, &extra_pc);
             }
             return false;
         }
@@ -2275,10 +3180,7 @@ private:
             z3::expr loop_pc = pc;
             z3::expr loop_extra = ctx_.bool_val(true);
             for (const auto& name : modified_vars) {
-                if (const SymVal* cur = loop_env.lookup(name)) {
-                    loop_env.assign(
-                        name, make_fresh_sym("v_loop_" + sanitize_ident(name), cur->type, &loop_pc));
-                }
+                havoc_loop_var(loop_env, name, "v_loop_", loop_pc, nullptr);
             }
 
             // Assume invariants at arbitrary iteration header (safety of invariants is proved
@@ -2432,15 +3334,7 @@ private:
 
         // 3. Post-Loop Continuation: havoc modified outer vars, assume invariants && !cond
         for (const auto& name : modified_vars) {
-            if (const SymVal* cur = env.lookup(name)) {
-                z3::expr assump = ctx_.bool_val(true);
-                env.assign(
-                    name, make_fresh_sym("v_exit_" + sanitize_ident(name), cur->type, &assump));
-                if (!assump.is_true()) {
-                    pc = pc && assump;
-                    extra_pc = extra_pc && assump;
-                }
-            }
+            havoc_loop_var(env, name, "v_exit_", pc, &extra_pc);
         }
         for (size_t k = 0; k < w.invariants.size(); ++k) {
             const std::string inv_path = stmt_path + ".invariants[" + std::to_string(k) + "]";

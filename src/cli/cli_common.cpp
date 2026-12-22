@@ -468,6 +468,7 @@ OrderedJson report_to_json(const telos::TelosVerificationReport& r) {
     obj["paths_truncated"] = r.paths_truncated;
     obj["taint_violations"] = r.taint_violations;
     obj["typestate_violations"] = r.typestate_violations;
+    obj["concurrency_violations"] = r.concurrency_violations;
     obj["slice_bounds_proved"] = r.slice_bounds_proved;
     obj["overflow_proved"] = r.overflow_proved;
     return obj;

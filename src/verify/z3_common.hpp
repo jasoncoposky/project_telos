@@ -7,8 +7,11 @@
 #include <nlohmann/json.hpp>
 #include <z3++.h>
 
+#include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <set>
 #include <string>
@@ -24,6 +27,29 @@ namespace telos::detail {
 
 constexpr bool is_signed_int(TypeKind k) noexcept {
     return k == TypeKind::I32 || k == TypeKind::I64;
+}
+
+constexpr bool is_unsigned_int(TypeKind k) noexcept {
+    return k == TypeKind::U8 || k == TypeKind::U32 || k == TypeKind::U64;
+}
+
+constexpr bool is_float_kind(TypeKind k) noexcept {
+    return k == TypeKind::F32 || k == TypeKind::F64;
+}
+
+constexpr unsigned int_bit_width(TypeKind k) noexcept {
+    switch (k) {
+        case TypeKind::U8:
+            return 8u;
+        case TypeKind::I32:
+        case TypeKind::U32:
+            return 32u;
+        case TypeKind::I64:
+        case TypeKind::U64:
+            return 64u;
+        default:
+            return 0u;
+    }
 }
 
 inline uint64_t elapsed_ms_since(std::chrono::steady_clock::time_point start) noexcept {
@@ -120,7 +146,8 @@ inline void collect_mut_borrowed_outer_vars_expr(
     std::visit(
         [&](const auto& node) {
             using T = std::decay_t<decltype(node)>;
-            if constexpr (std::is_same_v<T, Expr::BorrowMut>) {
+            if constexpr (std::is_same_v<T, Expr::BorrowMut> ||
+                          std::is_same_v<T, Expr::BufAsMutSlice>) {
                 if (!is_shadowed(node.var_name) && outer_names.contains(node.var_name)) {
                     modified.insert(node.var_name);
                 }
@@ -180,6 +207,63 @@ inline void collect_mut_borrowed_outer_vars_expr(
                 if (node.operand) {
                     collect_mut_borrowed_outer_vars_expr(
                         *node.operand, outer_names, local_scopes, modified);
+                }
+            } else if constexpr (std::is_same_v<T, Expr::Cast>) {
+                if (node.operand) {
+                    collect_mut_borrowed_outer_vars_expr(
+                        *node.operand, outer_names, local_scopes, modified);
+                }
+            } else if constexpr (std::is_same_v<T, Expr::BoxNew>) {
+                if (node.value) {
+                    collect_mut_borrowed_outer_vars_expr(
+                        *node.value, outer_names, local_scopes, modified);
+                }
+            } else if constexpr (std::is_same_v<T, Expr::BufAlloc>) {
+                if (node.len) {
+                    collect_mut_borrowed_outer_vars_expr(
+                        *node.len, outer_names, local_scopes, modified);
+                }
+            } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
+                if (node.buf) {
+                    collect_mut_borrowed_outer_vars_expr(
+                        *node.buf, outer_names, local_scopes, modified);
+                }
+            } else if constexpr (std::is_same_v<T, Expr::MutexNew> ||
+                                 std::is_same_v<T, Expr::AtomicNew>) {
+                if (node.init) {
+                    collect_mut_borrowed_outer_vars_expr(
+                        *node.init, outer_names, local_scopes, modified);
+                }
+            } else if constexpr (std::is_same_v<T, Expr::AtomicLoad>) {
+                if (node.target) {
+                    collect_mut_borrowed_outer_vars_expr(
+                        *node.target, outer_names, local_scopes, modified);
+                }
+            } else if constexpr (std::is_same_v<T, Expr::AtomicFetchAdd>) {
+                if (node.target) {
+                    collect_mut_borrowed_outer_vars_expr(
+                        *node.target, outer_names, local_scopes, modified);
+                }
+                if (node.delta) {
+                    collect_mut_borrowed_outer_vars_expr(
+                        *node.delta, outer_names, local_scopes, modified);
+                }
+            } else if constexpr (std::is_same_v<T, Expr::AtomicCas>) {
+                if (node.target) {
+                    collect_mut_borrowed_outer_vars_expr(
+                        *node.target, outer_names, local_scopes, modified);
+                }
+                if (node.expected) {
+                    collect_mut_borrowed_outer_vars_expr(
+                        *node.expected, outer_names, local_scopes, modified);
+                }
+                if (node.desired) {
+                    collect_mut_borrowed_outer_vars_expr(
+                        *node.desired, outer_names, local_scopes, modified);
+                }
+            } else if constexpr (std::is_same_v<T, Expr::Spawn>) {
+                for (const auto& arg : node.args) {
+                    collect_mut_borrowed_outer_vars_expr(arg, outer_names, local_scopes, modified);
                 }
             }
         },
@@ -256,6 +340,41 @@ inline void collect_modified_outer_vars_block(
                             arm.body, outer_names, local_scopes, modified);
                         local_scopes.pop_back();
                     }
+                } else if constexpr (std::is_same_v<T, Stmt::SliceSet>) {
+                    collect_mut_borrowed_outer_vars_expr(
+                        node.index, outer_names, local_scopes, modified);
+                    collect_mut_borrowed_outer_vars_expr(
+                        node.value, outer_names, local_scopes, modified);
+                    if (!is_shadowed(node.var_name) && outer_names.contains(node.var_name)) {
+                        modified.insert(node.var_name);
+                    }
+                } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
+                    collect_mut_borrowed_outer_vars_expr(
+                        node.target, outer_names, local_scopes, modified);
+                    collect_mut_borrowed_outer_vars_expr(
+                        node.value, outer_names, local_scopes, modified);
+                    if (const auto* v = std::get_if<Expr::Var>(&node.target.node)) {
+                        if (!is_shadowed(v->name) && outer_names.contains(v->name)) {
+                            modified.insert(v->name);
+                        }
+                    }
+                } else if constexpr (std::is_same_v<T, Stmt::WithLock>) {
+                    collect_mut_borrowed_outer_vars_expr(
+                        node.mutex_expr, outer_names, local_scopes, modified);
+                    if (const auto* v = std::get_if<Expr::Var>(&node.mutex_expr.node)) {
+                        if (!is_shadowed(v->name) && outer_names.contains(v->name)) {
+                            modified.insert(v->name);
+                        }
+                    } else if (const auto* b = std::get_if<Expr::Borrow>(&node.mutex_expr.node)) {
+                        if (!is_shadowed(b->var_name) && outer_names.contains(b->var_name)) {
+                            modified.insert(b->var_name);
+                        }
+                    }
+                    local_scopes.emplace_back();
+                    local_scopes.back().insert(node.guard_name);
+                    collect_modified_outer_vars_block(
+                        node.body, outer_names, local_scopes, modified);
+                    local_scopes.pop_back();
                 }
             },
             s.node);
@@ -270,16 +389,63 @@ inline std::optional<z3::expr> z3_scalar_const(z3::context& ctx,
         case TypeKind::Bool:
             return ctx.bool_const(name.c_str());
         case TypeKind::I32:
+        case TypeKind::U32:
             return ctx.bv_const(name.c_str(), 32);
         case TypeKind::I64:
+        case TypeKind::U64:
+        case TypeKind::StrZ:
             return ctx.bv_const(name.c_str(), 64);
         case TypeKind::U8:
             return ctx.bv_const(name.c_str(), 8);
-        case TypeKind::StrZ:
-            return ctx.bv_const(name.c_str(), 64);
+        case TypeKind::F32:
+            return ctx.fpa_const(name.c_str(), 8, 24);
+        case TypeKind::F64:
+            return ctx.fpa_const(name.c_str(), 11, 53);
         default:
             return std::nullopt;
     }
+}
+
+inline std::optional<float> z3_fpa_to_f32(const z3::expr& val) {
+    Z3_context c = val.ctx();
+    Z3_ast ast = val;
+    if (Z3_fpa_is_numeral_nan(c, ast)) {
+        return std::numeric_limits<float>::quiet_NaN();
+    }
+    if (Z3_fpa_is_numeral_inf(c, ast)) {
+        return Z3_fpa_is_numeral_negative(c, ast) ? -std::numeric_limits<float>::infinity()
+                                                  : std::numeric_limits<float>::infinity();
+    }
+    if (Z3_fpa_is_numeral_zero(c, ast)) {
+        return Z3_fpa_is_numeral_negative(c, ast) ? -0.0f : 0.0f;
+    }
+    const z3::expr ieee = z3::expr(val.ctx(), Z3_mk_fpa_to_ieee_bv(c, ast)).simplify();
+    uint64_t bits = 0;
+    if (ieee.is_numeral_u64(bits)) {
+        return std::bit_cast<float>(static_cast<uint32_t>(bits));
+    }
+    return std::nullopt;
+}
+
+inline std::optional<double> z3_fpa_to_f64(const z3::expr& val) {
+    Z3_context c = val.ctx();
+    Z3_ast ast = val;
+    if (Z3_fpa_is_numeral_nan(c, ast)) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    if (Z3_fpa_is_numeral_inf(c, ast)) {
+        return Z3_fpa_is_numeral_negative(c, ast) ? -std::numeric_limits<double>::infinity()
+                                                  : std::numeric_limits<double>::infinity();
+    }
+    if (Z3_fpa_is_numeral_zero(c, ast)) {
+        return Z3_fpa_is_numeral_negative(c, ast) ? -0.0 : 0.0;
+    }
+    const z3::expr ieee = z3::expr(val.ctx(), Z3_mk_fpa_to_ieee_bv(c, ast)).simplify();
+    uint64_t bits = 0;
+    if (ieee.is_numeral_u64(bits)) {
+        return std::bit_cast<double>(bits);
+    }
+    return std::nullopt;
 }
 
 // Safe concrete scalar literal conversion with zero C++ signed-overflow UB
@@ -308,6 +474,30 @@ inline std::optional<z3::expr> z3_scalar_literal(z3::context& ctx,
         }
         return std::nullopt;
     }
+    if (const auto* u32 = std::get_if<Expr::LitU32>(&expr.node)) {
+        if (expected_kind == TypeKind::U32) {
+            return ctx.bv_val(u32->value, 32);
+        }
+        return std::nullopt;
+    }
+    if (const auto* u64 = std::get_if<Expr::LitU64>(&expr.node)) {
+        if (expected_kind == TypeKind::U64) {
+            return ctx.bv_val(u64->value, 64);
+        }
+        return std::nullopt;
+    }
+    if (const auto* f32 = std::get_if<Expr::LitF32>(&expr.node)) {
+        if (expected_kind == TypeKind::F32) {
+            return ctx.fpa_val(f32->value);
+        }
+        return std::nullopt;
+    }
+    if (const auto* f64 = std::get_if<Expr::LitF64>(&expr.node)) {
+        if (expected_kind == TypeKind::F64) {
+            return ctx.fpa_val(f64->value);
+        }
+        return std::nullopt;
+    }
     if (const auto* unary = std::get_if<Expr::Unary>(&expr.node)) {
         if (unary->op == UnaryOp::Neg && unary->operand != nullptr) {
             if (const auto* inner_i32 = std::get_if<Expr::LitI32>(&unary->operand->node)) {
@@ -321,6 +511,18 @@ inline std::optional<z3::expr> z3_scalar_literal(z3::context& ctx,
                 if (expected_kind == TypeKind::I64) {
                     const uint64_t neg_bits = 0ULL - static_cast<uint64_t>(inner_i64->value);
                     return ctx.bv_val(neg_bits, 64);
+                }
+                return std::nullopt;
+            }
+            if (const auto* inner_f32 = std::get_if<Expr::LitF32>(&unary->operand->node)) {
+                if (expected_kind == TypeKind::F32) {
+                    return ctx.fpa_val(-inner_f32->value);
+                }
+                return std::nullopt;
+            }
+            if (const auto* inner_f64 = std::get_if<Expr::LitF64>(&unary->operand->node)) {
+                if (expected_kind == TypeKind::F64) {
+                    return ctx.fpa_val(-inner_f64->value);
                 }
                 return std::nullopt;
             }
@@ -363,6 +565,32 @@ inline std::optional<Expr> z3_model_to_scalar_expr(const z3::model& m,
         }
         return std::nullopt;
     }
+    if (kind == TypeKind::U32) {
+        uint64_t bits = 0;
+        if (val.is_numeral_u64(bits)) {
+            return Expr::make_u32(static_cast<uint32_t>(bits));
+        }
+        return std::nullopt;
+    }
+    if (kind == TypeKind::U64) {
+        uint64_t bits = 0;
+        if (val.is_numeral_u64(bits)) {
+            return Expr::make_u64(bits);
+        }
+        return std::nullopt;
+    }
+    if (kind == TypeKind::F32) {
+        if (auto f = z3_fpa_to_f32(val); f.has_value()) {
+            return Expr::make_f32(*f);
+        }
+        return std::nullopt;
+    }
+    if (kind == TypeKind::F64) {
+        if (auto d = z3_fpa_to_f64(val); d.has_value()) {
+            return Expr::make_f64(*d);
+        }
+        return std::nullopt;
+    }
     return std::nullopt;
 }
 
@@ -397,10 +625,42 @@ inline nlohmann::ordered_json z3_val_to_witness_json(const z3::expr& val, TypeKi
             }
             return val.to_string();
         }
+        case TypeKind::U32: {
+            uint64_t u = 0;
+            if (val.is_numeral_u64(u)) {
+                return static_cast<uint32_t>(u);
+            }
+            return val.to_string();
+        }
+        case TypeKind::U64:
         case TypeKind::StrZ: {
             uint64_t u = 0;
             if (val.is_numeral_u64(u)) {
                 return u;
+            }
+            return val.to_string();
+        }
+        case TypeKind::F32: {
+            if (auto f = z3_fpa_to_f32(val); f.has_value()) {
+                if (std::isnan(*f)) {
+                    return std::string("NaN");
+                }
+                if (std::isinf(*f)) {
+                    return *f < 0.0f ? std::string("-Inf") : std::string("Inf");
+                }
+                return static_cast<double>(*f);
+            }
+            return val.to_string();
+        }
+        case TypeKind::F64: {
+            if (auto d = z3_fpa_to_f64(val); d.has_value()) {
+                if (std::isnan(*d)) {
+                    return std::string("NaN");
+                }
+                if (std::isinf(*d)) {
+                    return *d < 0.0 ? std::string("-Inf") : std::string("Inf");
+                }
+                return *d;
             }
             return val.to_string();
         }
