@@ -798,6 +798,7 @@ public:
         const bool fn_clean = (summary_.checks_failed == failed_before);
         if (fn_clean) {
             ++summary_.functions_proved;
+            summary_.loops_proved_fn_ids.push_back(fn_.id);
         }
         if (opts_.check_overflow && fn_clean && !fn_overflow_failed_ &&
             (check_fn_overflow_ || !fn_contains_signed_arith(fn_))) {

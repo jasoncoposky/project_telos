@@ -48,6 +48,7 @@ struct TelosVerificationReport {
     size_t slice_bounds_proved = 0;
     bool overflow_proved = false;
     std::vector<std::string> overflow_proved_fn_ids;
+    std::vector<std::string> loops_proved_fn_ids;
 };
 
 // Type-enforced verification barrier: ONLY TelosVerifier can construct a VerifiedTelosModule!

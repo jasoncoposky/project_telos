@@ -1,0 +1,71 @@
+#pragma once
+
+#include "telos/ir.hpp"
+
+#include <cstdint>
+#include <string>
+
+namespace telos::codegen_detail {
+
+inline const TelosType& unwrap_own(const TelosType& t) noexcept {
+    const TelosType* cur = &t;
+    while (cur->kind == TypeKind::Own && cur->elem != nullptr) {
+        cur = cur->elem.get();
+    }
+    return *cur;
+}
+
+inline bool is_aggregate_telos_type(const TelosType& t) noexcept {
+    const TypeKind k = unwrap_own(t).kind;
+    return k == TypeKind::Struct || k == TypeKind::Enum ||
+           k == TypeKind::Result || k == TypeKind::Slice;
+}
+
+// Strictly injective, prefix-free type mangling yielding valid C/C++ identifiers.
+// - Primitives: lowercase tokens (`void`, `bool`, `i32`, `i64`, `u8`, `str_z`)
+// - User types: uppercase tag + decimal length + `_` + exact name (`S<n>_<name>`, `E<n>_<name>`, `H<n>_<name>`)
+// - Compound constructors: uppercase prefix tag + `_` + mangled children (`L_`, `R_`, `O_`, `K_`, `M_`)
+// Because every production has a distinct prefix and self-delimits its exact span,
+// no two distinct TelosType trees can ever collide.
+inline std::string mangle_type_injective(const TelosType& t, uint32_t depth = 0) {
+    if (depth > kMaxTypeDepth) {
+        return "void";
+    }
+    switch (t.kind) {
+        case TypeKind::Void:
+            return "void";
+        case TypeKind::Bool:
+            return "bool";
+        case TypeKind::I32:
+            return "i32";
+        case TypeKind::I64:
+            return "i64";
+        case TypeKind::U8:
+            return "u8";
+        case TypeKind::StrZ:
+            return "str_z";
+        case TypeKind::Struct:
+            return "S" + std::to_string(t.name.size()) + "_" + t.name;
+        case TypeKind::Enum:
+            return "E" + std::to_string(t.name.size()) + "_" + t.name;
+        case TypeKind::Handle:
+            return "H" + std::to_string(t.name.size()) + "_" + t.name;
+        case TypeKind::Slice:
+            return "L_" + (t.elem ? mangle_type_injective(*t.elem, depth + 1) : std::string("void"));
+        case TypeKind::Result:
+            return "R_" +
+                   (t.elem ? mangle_type_injective(*t.elem, depth + 1) : std::string("void")) + "_" +
+                   (t.err_type ? mangle_type_injective(*t.err_type, depth + 1) : std::string("void"));
+        case TypeKind::Own:
+            return "O_" + (t.elem ? mangle_type_injective(*t.elem, depth + 1) : std::string("void"));
+        case TypeKind::Ref:
+            return "K_" + (t.elem ? mangle_type_injective(*t.elem, depth + 1) : std::string("void"));
+        case TypeKind::MutRef:
+            return "M_" + (t.elem ? mangle_type_injective(*t.elem, depth + 1) : std::string("void"));
+    }
+    return "void";
+}
+
+[[nodiscard]] std::string emit_c_header_for_module(const TelosModule& mod);
+
+}  // namespace telos::codegen_detail

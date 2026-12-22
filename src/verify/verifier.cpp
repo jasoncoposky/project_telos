@@ -876,6 +876,7 @@ TelosVerifyOutcome TelosVerifier::verify(const TelosModule& mod, TelosVerifyOpti
         outcome.report.slice_bounds_proved = vc_res.slice_bounds_proved;
         outcome.report.overflow_proved = vc_res.overflow_proved;
         outcome.report.overflow_proved_fn_ids = std::move(vc_res.overflow_proved_fn_ids);
+        outcome.report.loops_proved_fn_ids = std::move(vc_res.loops_proved_fn_ids);
 
         bool vc_saw_cex = false;
         bool vc_saw_unknown = false;
