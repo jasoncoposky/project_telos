@@ -1,0 +1,888 @@
+#include "telos/codec.hpp"
+#include "telos/ir.hpp"
+#include "telos/module_index.hpp"
+#include "telos/refactor.hpp"
+#include "telos/verifier.hpp"
+#include "telos/workspace.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+
+int g_passed = 0;
+int g_failed = 0;
+
+void check(bool cond, std::string_view expr, const char* file, int line) {
+    if (cond) {
+        ++g_passed;
+    } else {
+        ++g_failed;
+        std::cerr << "[FAIL] " << file << ":" << line << ": " << expr << "\n";
+    }
+}
+
+#define CHECK(expr) check(static_cast<bool>(expr), #expr, __FILE__, __LINE__)
+
+struct TempDir {
+    std::filesystem::path path;
+
+    explicit TempDir(std::string_view tag) {
+        const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+        path = std::filesystem::temp_directory_path() /
+               ("telos_ws_test_" + std::string(tag) + "_" + std::to_string(::getpid()) + "_" +
+                std::to_string(now));
+        std::filesystem::create_directories(path);
+    }
+
+    ~TempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+};
+
+std::string read_file_text(const std::filesystem::path& p) {
+    std::ifstream ifs(p, std::ios::binary);
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    return oss.str();
+}
+
+bool contains_str(const std::vector<std::string>& v, std::string_view s) {
+    return std::find(v.begin(), v.end(), s) != v.end();
+}
+
+bool has_diag_code(const std::vector<dendron::synth::RepairDiagnostic>& diags,
+                   std::string_view code) {
+    return std::any_of(diags.begin(), diags.end(),
+                       [&](const auto& d) { return d.code == code; });
+}
+
+void dump_diags(const std::vector<dendron::synth::RepairDiagnostic>& diags,
+                std::string_view label) {
+    for (const auto& d : diags) {
+        std::cerr << "  [" << label << "] " << d.code << " @ " << d.json_path << ": " << d.message
+                  << "\n";
+    }
+}
+
+telos::TelosVerifyOptions strict_vc_opts() {
+    telos::TelosVerifyOptions opts;
+    opts.verify_contracts = true;
+    opts.strict_overflow_checks = true;
+    opts.strict_tautological_ensures = true;
+    opts.strict_dead_code = true;
+    opts.strict_concurrency = true;
+    return opts;
+}
+
+telos::TelosModule make_core_module(int32_t add_const = 1, int32_t req_min = 0) {
+    using namespace telos;
+    TelosModule m;
+    m.ir_version = 5;
+    m.module_name = "core";
+
+    FuncDecl fn;
+    fn.id = "fn:inc_pos";
+    fn.name = "inc_pos";
+    fn.visibility = Visibility::Public;
+    fn.visibility_explicit = true;
+    fn.params = {{"x", TelosType::make_primitive(TypeKind::I32)}};
+    fn.ret_type = TelosType::make_primitive(TypeKind::I32);
+    fn.effects = EffectBits::Pure;
+    // requires: x > req_min && x < 100000
+    fn.requires_exprs.push_back(Expr::make_binary(
+        BinaryOp::Gt, Expr::make_var("x"), Expr::make_i32(req_min)));
+    fn.requires_exprs.push_back(Expr::make_binary(
+        BinaryOp::Lt, Expr::make_var("x"), Expr::make_i32(100000)));
+    // ensures: result > 0
+    fn.ensures_exprs.push_back(Expr::make_binary(
+        BinaryOp::Gt, Expr::make_var("result"), Expr::make_i32(0)));
+    fn.body.push_back(Stmt{Stmt::Return{
+        Expr::make_binary(BinaryOp::Add, Expr::make_var("x"), Expr::make_i32(add_const))}});
+    m.functions.push_back(std::move(fn));
+    return m;
+}
+
+telos::TelosModule make_app_module() {
+    using namespace telos;
+    TelosModule m;
+    m.ir_version = 5;
+    m.module_name = "app";
+    m.imports.push_back(ImportDecl{"core", "core", {}});
+
+    FuncDecl fn;
+    fn.id = "fn:run_step";
+    fn.name = "run_step";
+    fn.export_c = true;
+    fn.visibility = Visibility::Public;
+    fn.visibility_explicit = true;
+    fn.params = {{"n", TelosType::make_primitive(TypeKind::I32)}};
+    fn.ret_type = TelosType::make_primitive(TypeKind::I32);
+    fn.effects = EffectBits::Pure;
+    // requires: n >= 0 && n < 1000
+    fn.requires_exprs.push_back(Expr::make_binary(
+        BinaryOp::Gte, Expr::make_var("n"), Expr::make_i32(0)));
+    fn.requires_exprs.push_back(Expr::make_binary(
+        BinaryOp::Lt, Expr::make_var("n"), Expr::make_i32(1000)));
+    // ensures: result > 0
+    fn.ensures_exprs.push_back(Expr::make_binary(
+        BinaryOp::Gt, Expr::make_var("result"), Expr::make_i32(0)));
+
+    fn.body.push_back(Stmt{Stmt::Let{
+        "pos",
+        TelosType::make_primitive(TypeKind::I32),
+        Expr::make_binary(BinaryOp::Add, Expr::make_var("n"), Expr::make_i32(1))}});
+    fn.body.push_back(Stmt{Stmt::Return{
+        Expr::make_call("core::fn:inc_pos", {Expr::make_var("pos")})}});
+    m.functions.push_back(std::move(fn));
+    return m;
+}
+
+// ============================================================================
+// Scenario 1: init creates manifest, .gitignore .telos_ws/, and .telos_ws/l3kvg/
+// ============================================================================
+void test_init_and_gitignore() {
+    TempDir tmp("init");
+    auto init_res = telos::TelosWorkspace::init(tmp.path, "demo_ws", "sexpr");
+    CHECK(init_res.ok);
+    CHECK(init_res.workspace != nullptr);
+
+    CHECK(std::filesystem::is_regular_file(tmp.path / "telos.workspace.json"));
+    CHECK(std::filesystem::is_regular_file(tmp.path / ".gitignore"));
+    CHECK(std::filesystem::is_directory(tmp.path / ".telos_ws" / "l3kvg"));
+
+    const std::string gitignore_1 = read_file_text(tmp.path / ".gitignore");
+    CHECK(gitignore_1.find(".telos_ws/") != std::string::npos);
+
+    // Idempotent ensure_gitignore_entry
+    auto gi2 = telos::ensure_gitignore_entry(tmp.path, ".telos_ws/");
+    CHECK(gi2.ok);
+    CHECK(read_file_text(tmp.path / ".gitignore") == gitignore_1);
+
+    // Upward find_workspace_root
+    const auto nested = tmp.path / "a" / "b" / "c";
+    std::filesystem::create_directories(nested);
+    auto found = telos::find_workspace_root(nested);
+    CHECK(found.has_value());
+    CHECK(std::filesystem::weakly_canonical(*found) == std::filesystem::weakly_canonical(tmp.path));
+
+    // Status checks
+    auto st = init_res.workspace->status();
+    CHECK(st.workspace_name == "demo_ws");
+    CHECK(st.default_format == "sexpr");
+    CHECK(st.epoch == 0);
+    CHECK(st.store_backend == "l3kvg");
+
+    // Re-init on existing workspace fails closed
+    auto dup_init = telos::TelosWorkspace::init(tmp.path, "other", "sexpr");
+    CHECK(!dup_init.ok);
+}
+
+// ============================================================================
+// Scenario 2 & 3: Multi-module atomic patch + close & reopen persistence (100% cache hit!)
+// ============================================================================
+void test_patch_commit_and_reopen_persistence() {
+    TempDir tmp("persist");
+    size_t persisted_nodes = 0;
+    size_t persisted_edges = 0;
+    {
+        auto init_res = telos::TelosWorkspace::init(tmp.path, "persist_ws", "sexpr");
+        CHECK(init_res.ok && init_res.workspace != nullptr);
+        auto& ws = *init_res.workspace;
+
+        telos::WorkspacePatch patch;
+        patch.add_modules.push_back(make_app_module());
+        patch.add_modules.push_back(make_core_module());
+
+        auto pres = ws.apply_and_verify_patch(patch, strict_vc_opts(), /*dry_run=*/false);
+        if (!pres.ok) dump_diags(pres.diagnostics, "persist_add");
+        CHECK(pres.ok);
+        CHECK(pres.committed);
+        CHECK(!pres.dry_run);
+        CHECK(pres.verified.has_value());
+        CHECK(pres.proof_cache_misses >= 2);
+        CHECK(pres.proof_cache_hits == 0);
+
+        // Verify canonical S-expr files on disk
+        const auto core_path = tmp.path / "modules" / "core.telos";
+        const auto app_path = tmp.path / "modules" / "app.telos";
+        CHECK(std::filesystem::is_regular_file(core_path));
+        CHECK(std::filesystem::is_regular_file(app_path));
+
+        auto dec_core = telos::decode_sexpr(read_file_text(core_path));
+        auto dec_app = telos::decode_sexpr(read_file_text(app_path));
+        CHECK(dec_core.ok && dec_core.value.module_name == "core");
+        CHECK(dec_app.ok && dec_app.value.module_name == "app");
+
+        auto st = ws.status();
+        CHECK(st.epoch == 1);
+        CHECK(st.store_backend == "l3kvg");
+        CHECK(st.topological_order.size() == 2);
+        CHECK(st.topological_order[0] == "core");
+        CHECK(st.topological_order[1] == "app");
+        CHECK(st.proof_cache_entries >= 2);
+        CHECK(st.graph_nodes > 0);
+        CHECK(st.graph_edges > 0);
+        persisted_nodes = st.graph_nodes;
+        persisted_edges = st.graph_edges;
+    }
+
+    // Close & reopen the exact same workspace directory -> 100% Z3 proof cache hits!
+    {
+        auto open_res = telos::TelosWorkspace::open(tmp.path);
+        CHECK(open_res.ok && open_res.workspace != nullptr);
+        auto& ws = *open_res.workspace;
+
+        auto st_before = ws.status();
+        CHECK(st_before.epoch == 1);
+        CHECK(st_before.store_backend == "l3kvg");
+        CHECK(st_before.proof_cache_entries >= 2);
+        CHECK(st_before.graph_nodes == persisted_nodes);
+        CHECK(st_before.graph_edges == persisted_edges);
+
+        auto vres = ws.verify(strict_vc_opts());
+        if (!vres.ok) dump_diags(vres.diagnostics, "reopen_verify");
+        CHECK(vres.ok);
+        CHECK(vres.verified.has_value());
+        CHECK(vres.proof_cache_hits >= 2);
+        CHECK(vres.proof_cache_misses == 0);
+
+        // Changing verify options MUST fail-closed and miss cache
+        auto alt_opts = strict_vc_opts();
+        alt_opts.strict_overflow_checks = false;
+        auto vres_alt = ws.verify(alt_opts);
+        CHECK(vres_alt.ok);
+        CHECK(vres_alt.proof_cache_misses >= 2);
+        CHECK(vres_alt.proof_cache_hits == 0);
+    }
+}
+
+// ============================================================================
+// Scenario 4: Cold-start Git rebuild after deleting .telos_ws/
+// ============================================================================
+void test_cold_start_git_rebuild() {
+    TempDir tmp("cold_rebuild");
+    std::string core_iface_before;
+    std::string app_iface_before;
+
+    {
+        auto init_res = telos::TelosWorkspace::init(tmp.path, "rebuild_ws", "sexpr");
+        CHECK(init_res.ok);
+        telos::WorkspacePatch patch;
+        patch.add_modules = {make_core_module(), make_app_module()};
+        auto pres = init_res.workspace->apply_and_verify_patch(patch, strict_vc_opts());
+        CHECK(pres.ok && pres.committed);
+        auto st = init_res.workspace->status();
+        core_iface_before = st.module_interface_hashes.at("core");
+        app_iface_before = st.module_interface_hashes.at("app");
+        CHECK(!core_iface_before.empty());
+        CHECK(!app_iface_before.empty());
+    }
+
+    // Completely wipe .telos_ws/ (simulating fresh git clone!)
+    std::filesystem::remove_all(tmp.path / ".telos_ws");
+    CHECK(!std::filesystem::exists(tmp.path / ".telos_ws"));
+
+    auto open_res = telos::TelosWorkspace::open(tmp.path);
+    CHECK(open_res.ok && open_res.workspace != nullptr);
+    auto& ws = *open_res.workspace;
+
+    auto sync_res = ws.sync(/*force_rebuild=*/false);
+    CHECK(sync_res.ok);
+    CHECK(std::filesystem::is_directory(tmp.path / ".telos_ws" / "l3kvg"));
+
+    auto st = ws.status();
+    CHECK(st.store_backend == "l3kvg");
+    CHECK(st.module_interface_hashes.at("core") == core_iface_before);
+    CHECK(st.module_interface_hashes.at("app") == app_iface_before);
+    CHECK(st.topological_order.size() == 2);
+    CHECK(st.topological_order[0] == "core");
+    CHECK(st.topological_order[1] == "app");
+
+    auto vres = ws.verify(strict_vc_opts());
+    if (!vres.ok) dump_diags(vres.diagnostics, "cold_rebuild_verify");
+    CHECK(vres.ok);
+    CHECK(vres.proof_cache_misses >= 2);
+
+    // Second verify is now 100% cache hit
+    auto vres2 = ws.verify(strict_vc_opts());
+    CHECK(vres2.ok);
+    CHECK(vres2.proof_cache_hits >= 2);
+    CHECK(vres2.proof_cache_misses == 0);
+
+    // Out-of-band external Git edit on disk is automatically picked up by verify()
+    {
+        auto edited_core = make_core_module(3, 0);
+        CHECK(telos::write_file_atomic(tmp.path / "modules" / "core.telos",
+                                       telos::encode_sexpr(edited_core) + "\n")
+                  .ok);
+        auto vres_ext = ws.verify(strict_vc_opts());
+        CHECK(vres_ext.ok);
+        CHECK(contains_str(vres_ext.dirty_modules, "core"));
+        CHECK(!contains_str(vres_ext.dirty_modules, "app"));
+        CHECK(vres_ext.proof_cache_hits >= 1);
+        CHECK(vres_ext.proof_cache_misses == 1);
+    }
+
+    // Remove app module atomically and verify file + l3kvg graph shrink cleanly
+    {
+        const size_t nodes_before = ws.status().graph_nodes;
+        telos::WorkspacePatch rem_patch;
+        rem_patch.remove_modules.push_back("app");
+        auto rem_res = ws.apply_and_verify_patch(rem_patch, strict_vc_opts());
+        CHECK(rem_res.ok && rem_res.committed);
+        CHECK(!std::filesystem::exists(tmp.path / "modules" / "app.telos"));
+        CHECK(ws.status().topological_order.size() == 1);
+        CHECK(ws.status().topological_order[0] == "core");
+        CHECK(ws.status().graph_nodes < nodes_before);
+    }
+}
+
+// ============================================================================
+// Scenario 5: Body-only edit keeps downstream cache warm vs. interface edit invalidates
+// ============================================================================
+void test_body_edit_vs_interface_edit_invalidation() {
+    TempDir tmp("iface_inval");
+    auto init_res = telos::TelosWorkspace::init(tmp.path, "inval_ws", "sexpr");
+    CHECK(init_res.ok);
+    auto& ws = *init_res.workspace;
+
+    {
+        telos::WorkspacePatch init_patch;
+        init_patch.add_modules = {make_core_module(1, 0), make_app_module()};
+        auto pres = ws.apply_and_verify_patch(init_patch, strict_vc_opts());
+        CHECK(pres.ok && pres.committed);
+    }
+
+    const std::string core_iface_v1 = ws.status().module_interface_hashes.at("core");
+
+    // 5a: Body-only edit to core::fn:inc_pos (x + 1 -> x + 2), Public signature/contracts unchanged
+    {
+        telos::WorkspacePatch body_patch;
+        telos::TelosPatch cp;
+        cp.upsert_functions.push_back(make_core_module(2, 0).functions[0]);
+        body_patch.module_patches.emplace("core", std::move(cp));
+
+        auto pres = ws.apply_and_verify_patch(body_patch, strict_vc_opts());
+        if (!pres.ok) dump_diags(pres.diagnostics, "body_only_edit");
+        CHECK(pres.ok && pres.committed);
+        CHECK(ws.status().module_interface_hashes.at("core") == core_iface_v1);
+        CHECK(contains_str(pres.blast_radius.dirty_modules, "core"));
+        CHECK(!contains_str(pres.blast_radius.dirty_modules, "app"));
+        // app::fn:run_step MUST remain a Z3 proof cache hit, while core::fn:inc_pos misses!
+        CHECK(pres.proof_cache_hits >= 1);
+        CHECK(pres.proof_cache_misses == 1);
+    }
+
+    const std::string core_disk_before = read_file_text(tmp.path / "modules" / "core.telos");
+    const uint64_t epoch_before = ws.status().epoch;
+
+    // 5b: Tighten core's Public requires (x > 0 -> x > 100): changes interface_sha256,
+    // invalidates app's Z3 proof cache, and rejects broken call in app with full rollback!
+    {
+        telos::WorkspacePatch iface_patch;
+        telos::TelosPatch cp;
+        cp.upsert_functions.push_back(make_core_module(2, 100).functions[0]);
+        iface_patch.module_patches.emplace("core", std::move(cp));
+
+        auto pres = ws.apply_and_verify_patch(iface_patch, strict_vc_opts());
+        CHECK(!pres.ok);
+        CHECK(!pres.committed);
+        CHECK(contains_str(pres.blast_radius.dirty_modules, "core"));
+        CHECK(contains_str(pres.blast_radius.dirty_modules, "app"));
+        CHECK(pres.proof_cache_hits == 0);
+        CHECK(pres.proof_cache_misses >= 2);
+        CHECK(has_diag_code(pres.diagnostics, "PreconditionNotMet"));
+
+        // Zero-damage rollback verified
+        CHECK(ws.status().epoch == epoch_before);
+        CHECK(read_file_text(tmp.path / "modules" / "core.telos") == core_disk_before);
+    }
+}
+
+// ============================================================================
+// Scenario 6: Zero-damage transactional rollback (type error, Z3 error, AB/BA DeadlockCycle, dry_run)
+// ============================================================================
+void test_transactional_rollback() {
+    using namespace telos;
+    TempDir tmp("rollback");
+    auto init_res = TelosWorkspace::init(tmp.path, "rollback_ws", "sexpr");
+    CHECK(init_res.ok);
+    auto& ws = *init_res.workspace;
+
+    {
+        WorkspacePatch p;
+        p.add_modules = {make_core_module(), make_app_module()};
+        auto res = ws.apply_and_verify_patch(p, strict_vc_opts());
+        CHECK(res.ok && res.committed);
+    }
+
+    const std::string manifest_before = read_file_text(tmp.path / "telos.workspace.json");
+    const std::string core_before = read_file_text(tmp.path / "modules" / "core.telos");
+    const std::string app_before = read_file_text(tmp.path / "modules" / "app.telos");
+    const uint64_t epoch_before = ws.status().epoch;
+
+    auto assert_unchanged = [&]() {
+        CHECK(ws.status().epoch == epoch_before);
+        CHECK(read_file_text(tmp.path / "telos.workspace.json") == manifest_before);
+        CHECK(read_file_text(tmp.path / "modules" / "core.telos") == core_before);
+        CHECK(read_file_text(tmp.path / "modules" / "app.telos") == app_before);
+    };
+
+    // 6a: Type error
+    {
+        FuncDecl bad_fn = make_core_module().functions[0];
+        bad_fn.body = {Stmt{Stmt::Return{Expr::make_bool(true)}}};  // bool instead of i32
+        WorkspacePatch p;
+        p.module_patches["core"].upsert_functions.push_back(std::move(bad_fn));
+        auto res = ws.apply_and_verify_patch(p, strict_vc_opts());
+        CHECK(!res.ok);
+        CHECK(!res.committed);
+        CHECK(!res.diagnostics.empty());
+        CHECK(contains_str(res.blast_radius.modified_modules, "core"));
+        assert_unchanged();
+    }
+
+    // 6b: Z3 postcondition violation
+    {
+        FuncDecl bad_vc = make_core_module().functions[0];
+        bad_vc.body = {Stmt{Stmt::Return{Expr::make_i32(-5)}}};  // violates ensures result > 0
+        WorkspacePatch p;
+        p.module_patches["core"].upsert_functions.push_back(std::move(bad_vc));
+        auto res = ws.apply_and_verify_patch(p, strict_vc_opts());
+        CHECK(!res.ok);
+        CHECK(!res.committed);
+        CHECK(has_diag_code(res.diagnostics, "PostconditionNotMet"));
+        CHECK(res.blast_radius.forward_slice_nodes > 0 || res.blast_radius.backward_slice_nodes > 0);
+        CHECK(!res.blast_radius.affected_symbol_ids.empty());
+        assert_unchanged();
+    }
+
+    // 6c: Cross-module AB/BA DeadlockCycle
+    {
+        TelosModule locks;
+        locks.ir_version = 5;
+        locks.module_name = "locks";
+        GlobalDecl ga;
+        ga.id = "g:mtx_a";
+        ga.name = "mtx_a";
+        ga.visibility = Visibility::Public;
+        ga.type = TelosType::make_mutex(TelosType::make_primitive(TypeKind::I64));
+        ga.init = Expr::make_i64(0);
+        GlobalDecl gb;
+        gb.id = "g:mtx_b";
+        gb.name = "mtx_b";
+        gb.visibility = Visibility::Public;
+        gb.type = TelosType::make_mutex(TelosType::make_primitive(TypeKind::I64));
+        gb.init = Expr::make_i64(0);
+        locks.globals = {std::move(ga), std::move(gb)};
+
+        auto make_worker = [](std::string mod_name, std::string fn_name,
+                              std::string first_mtx, std::string second_mtx) {
+            TelosModule w;
+            w.ir_version = 5;
+            w.module_name = std::move(mod_name);
+            w.imports.push_back(ImportDecl{"locks", "locks", {}});
+            FuncDecl f;
+            f.id = "fn:" + fn_name;
+            f.name = std::move(fn_name);
+            f.visibility = Visibility::Public;
+            f.visibility_explicit = true;
+            f.ret_type = TelosType::make_primitive(TypeKind::I64);
+            f.effects = EffectBits::Lock | EffectBits::ReadMem | EffectBits::WriteMem;
+
+            std::vector<Stmt> inner_body;
+            inner_body.push_back(Stmt{Stmt::DerefAssign{
+                "gb", Expr::make_binary(BinaryOp::Add, Expr::make_deref(Expr::make_var("gb")),
+                                        Expr::make_i64(1))}});
+            std::vector<Stmt> outer_body;
+            outer_body.push_back(Stmt::make_with_lock(
+                Expr::make_var(std::move(second_mtx)), "gb", std::move(inner_body)));
+            f.body.push_back(Stmt::make_with_lock(
+                Expr::make_var(std::move(first_mtx)), "ga", std::move(outer_body)));
+            f.body.push_back(Stmt{Stmt::Return{Expr::make_i64(0)}});
+            w.functions.push_back(std::move(f));
+            return w;
+        };
+
+        WorkspacePatch deadlock_patch;
+        deadlock_patch.add_modules.push_back(std::move(locks));
+        deadlock_patch.add_modules.push_back(
+            make_worker("worker_ab", "work_ab", "locks::mtx_a", "locks::mtx_b"));
+        deadlock_patch.add_modules.push_back(
+            make_worker("worker_ba", "work_ba", "locks::mtx_b", "locks::mtx_a"));
+
+        auto res = ws.apply_and_verify_patch(deadlock_patch, strict_vc_opts());
+        CHECK(!res.ok);
+        CHECK(!res.committed);
+        CHECK(std::any_of(res.diagnostics.begin(), res.diagnostics.end(), [](const auto& d) {
+            return d.code == "ConcurrencyViolation" && d.actual == "DeadlockCycle";
+        }));
+        CHECK(!std::filesystem::exists(tmp.path / "modules" / "locks.telos"));
+        assert_unchanged();
+    }
+
+    // 6d: Valid dry_run leaves files & epoch completely untouched
+    {
+        WorkspacePatch dry_patch;
+        dry_patch.module_patches["core"].upsert_functions.push_back(make_core_module(3, 0).functions[0]);
+        auto res = ws.apply_and_verify_patch(dry_patch, strict_vc_opts(), /*dry_run=*/true);
+        CHECK(res.ok);
+        CHECK(!res.committed);
+        CHECK(res.dry_run);
+        assert_unchanged();
+    }
+}
+
+// ============================================================================
+// Scenario 7a: Transactional run_refactor across all 6 operations
+// ============================================================================
+void test_transactional_run_refactor_all_6_ops() {
+    using namespace telos;
+    TempDir tmp("refactor");
+    auto init_res = TelosWorkspace::init(tmp.path, "ref_ws", "sexpr");
+    CHECK(init_res.ok);
+    auto& ws = *init_res.workspace;
+
+    TelosVerifyOptions opts;
+    opts.strict_dead_code = false;
+    opts.strict_overflow_checks = false;
+    opts.strict_tautological_ensures = false;
+
+    // Seed 2 modules: mod_a (with Public helper + unused private dead_fn + extractable fn) and mod_b (imports mod_a)
+    TelosModule mod_a;
+    mod_a.ir_version = 5;
+    mod_a.module_name = "mod_a";
+
+    // Public helper to rename & move
+    {
+        FuncDecl f;
+        f.id = "fn:helper";
+        f.name = "helper";
+        f.visibility = Visibility::Public;
+        f.visibility_explicit = true;
+        f.params = {{"x", TelosType::make_primitive(TypeKind::I32)}};
+        f.ret_type = TelosType::make_primitive(TypeKind::I32);
+        f.effects = EffectBits::Pure;
+        f.body = {Stmt{Stmt::Return{
+            Expr::make_binary(BinaryOp::Add, Expr::make_var("x"), Expr::make_i32(10))}}};
+        mod_a.functions.push_back(std::move(f));
+    }
+    // Extractable function
+    {
+        FuncDecl f;
+        f.id = "fn:compute";
+        f.name = "compute";
+        f.export_c = true;
+        f.visibility = Visibility::Public;
+        f.visibility_explicit = true;
+        f.params = {{"a", TelosType::make_primitive(TypeKind::I32)},
+                    {"b", TelosType::make_primitive(TypeKind::I32)}};
+        f.ret_type = TelosType::make_primitive(TypeKind::I32);
+        f.effects = EffectBits::Pure;
+        f.body = {
+            Stmt{Stmt::Let{"sum", TelosType::make_primitive(TypeKind::I32),
+                           Expr::make_binary(BinaryOp::Add, Expr::make_var("a"), Expr::make_var("b"))}},
+            Stmt{Stmt::Assign{"sum",
+                              Expr::make_binary(BinaryOp::Mul, Expr::make_var("sum"), Expr::make_i32(2))}},
+            Stmt{Stmt::Return{Expr::make_var("sum")}},
+        };
+        mod_a.functions.push_back(std::move(f));
+    }
+    // Unreferenced private dead function
+    {
+        FuncDecl dead;
+        dead.id = "fn:dead_priv";
+        dead.name = "dead_priv";
+        dead.visibility = Visibility::Private;
+        dead.visibility_explicit = true;
+        dead.ret_type = TelosType::make_primitive(TypeKind::I32);
+        dead.effects = EffectBits::Pure;
+        dead.body = {Stmt{Stmt::Return{Expr::make_i32(0)}}};
+        mod_a.functions.push_back(std::move(dead));
+    }
+
+    TelosModule mod_b;
+    mod_b.ir_version = 5;
+    mod_b.module_name = "mod_b";
+    mod_b.imports.push_back(ImportDecl{"mod_a", "mod_a", {}});
+    {
+        FuncDecl caller;
+        caller.id = "fn:entry";
+        caller.name = "entry";
+        caller.export_c = true;
+        caller.visibility = Visibility::Public;
+        caller.visibility_explicit = true;
+        caller.params = {{"v", TelosType::make_primitive(TypeKind::I32)}};
+        caller.ret_type = TelosType::make_primitive(TypeKind::I32);
+        caller.effects = EffectBits::Pure;
+        caller.body = {Stmt{Stmt::Return{
+            Expr::make_call("mod_a::fn:helper", {Expr::make_var("v")})}}};
+        mod_b.functions.push_back(std::move(caller));
+    }
+
+    {
+        WorkspacePatch seed;
+        seed.add_modules = {std::move(mod_a), std::move(mod_b)};
+        auto pres = ws.apply_and_verify_patch(seed, opts);
+        if (!pres.ok) dump_diags(pres.diagnostics, "ref_seed");
+        CHECK(pres.ok && pres.committed);
+    }
+
+    // 1. RenameSymbol (dry_run then commit)
+    {
+        RenameSymbolRequest rr;
+        rr.module_name = "mod_a";
+        rr.symbol_id_or_name = "fn:helper";
+        rr.new_id = "fn:add_ten";
+        rr.new_name = "add_ten";
+        const uint64_t ep = ws.status().epoch;
+
+        auto dry = ws.run_refactor(RefactorRequest::make_rename(rr), opts, /*dry_run=*/true);
+        if (!dry.ok) dump_diags(dry.diagnostics, "rename_dry");
+        CHECK(dry.ok && !dry.committed && dry.dry_run);
+        CHECK(ws.status().epoch == ep);
+
+        auto commit = ws.run_refactor(RefactorRequest::make_rename(rr), opts, /*dry_run=*/false);
+        if (!commit.ok) dump_diags(commit.diagnostics, "rename_commit");
+        CHECK(commit.ok && commit.committed && !commit.dry_run);
+        CHECK(ws.status().epoch == ep + 1);
+    }
+
+    // 2. MoveSymbol (move fn:add_ten from mod_a to mod_b)
+    {
+        MoveSymbolRequest mr;
+        mr.from_module = "mod_a";
+        mr.to_module = "mod_b";
+        mr.symbol_id_or_name = "fn:add_ten";
+        auto res = ws.run_refactor(RefactorRequest::make_move(mr), opts, /*dry_run=*/false);
+        if (!res.ok) dump_diags(res.diagnostics, "move_commit");
+        CHECK(res.ok && res.committed);
+    }
+
+    // 3. ExtractFunction (extract body[1..2] of mod_a::fn:compute -> fn:double_val)
+    {
+        ExtractFunctionRequest er;
+        er.module_name = "mod_a";
+        er.fn_id = "fn:compute";
+        er.stmt_start = 1;
+        er.stmt_end = 2;
+        er.new_fn_id = "fn:double_val";
+        er.new_fn_name = "double_val";
+        auto res = ws.run_refactor(RefactorRequest::make_extract(er), opts, /*dry_run=*/false);
+        if (!res.ok) dump_diags(res.diagnostics, "extract_commit");
+        CHECK(res.ok && res.committed);
+    }
+
+    // 4. InlineFunction (inline fn:double_val back into fn:compute and remove unused)
+    {
+        InlineFunctionRequest ir;
+        ir.module_name = "mod_a";
+        ir.target_fn_id = "fn:double_val";
+        ir.caller_fn_id = "fn:compute";
+        ir.remove_if_unused = true;
+        auto res = ws.run_refactor(RefactorRequest::make_inline(ir), opts, /*dry_run=*/false);
+        if (!res.ok) dump_diags(res.diagnostics, "inline_commit");
+        CHECK(res.ok && res.committed);
+    }
+
+    // 5. DeadCodeElim (prunes fn:dead_priv)
+    {
+        auto res = ws.run_refactor(RefactorRequest::make_dce({}), opts, /*dry_run=*/false);
+        if (!res.ok) dump_diags(res.diagnostics, "dce_commit");
+        CHECK(res.ok && res.committed);
+        bool dead_still_exists = false;
+        for (const auto& m : ws.modules()) {
+            for (const auto& f : m.functions) {
+                if (f.id == "fn:dead_priv") dead_still_exists = true;
+            }
+        }
+        CHECK(!dead_still_exists);
+    }
+
+    // 6. ModRefCluster (add multi-concern module with 2 disjoint global+fn clusters)
+    {
+        TelosModule multi;
+        multi.ir_version = 5;
+        multi.module_name = "multi";
+
+        auto add_cluster = [&](const std::string& tag) {
+            GlobalDecl g;
+            g.id = "g:" + tag;
+            g.name = tag;
+            g.visibility = Visibility::Private;
+            g.type = TelosType::make_atomic(TelosType::make_primitive(TypeKind::I64));
+            g.init = Expr::make_i64(0);
+            multi.globals.push_back(std::move(g));
+
+            for (int i = 1; i <= 2; ++i) {
+                FuncDecl f;
+                f.id = "fn:" + tag + "_" + std::to_string(i);
+                f.name = tag + "_" + std::to_string(i);
+                f.export_c = true;
+                f.visibility = Visibility::Public;
+                f.visibility_explicit = true;
+                f.ret_type = TelosType::make_primitive(TypeKind::I64);
+                f.effects = EffectBits::Lock | EffectBits::ReadMem | EffectBits::WriteMem;
+                f.body.push_back(Stmt{Stmt::Return{
+                    Expr::make_atomic_fetch_add(Expr::make_var(tag), Expr::make_i64(i))}});
+                multi.functions.push_back(std::move(f));
+            }
+        };
+        add_cluster("alpha");
+        add_cluster("beta");
+
+        WorkspacePatch p;
+        p.add_modules.push_back(std::move(multi));
+        auto pres = ws.apply_and_verify_patch(p, opts);
+        if (!pres.ok) dump_diags(pres.diagnostics, "cluster_seed");
+        CHECK(pres.ok && pres.committed);
+
+        const uint64_t ep = ws.status().epoch;
+        auto cres = ws.run_refactor(RefactorRequest::make_modref_cluster(2), opts, /*dry_run=*/false);
+        if (!cres.ok) dump_diags(cres.diagnostics, "modref_cluster");
+        CHECK(cres.ok);
+        CHECK(!cres.committed);  // advisory non-mutating
+        CHECK(ws.status().epoch == ep);
+        CHECK(cres.clusters.size() >= 2);
+    }
+}
+
+// ============================================================================
+// Scenario 7b: .o Object cache lookup/record/invalidation + path-traversal rejection
+// ============================================================================
+void test_obj_cache_and_path_traversal() {
+    TempDir tmp("obj_and_sec");
+    {
+        auto init_res = telos::TelosWorkspace::init(tmp.path, "obj_ws", "sexpr");
+        CHECK(init_res.ok);
+        auto& ws = *init_res.workspace;
+
+        telos::WorkspacePatch p;
+        p.add_modules = {make_core_module(), make_app_module()};
+        auto pres = ws.apply_and_verify_patch(p, strict_vc_opts());
+        CHECK(pres.ok && pres.committed);
+
+        const std::string key1 = ws.compute_obj_cache_key("app", "O2", "generic", {"fn:run_step"}, {});
+        const std::string key2 = ws.compute_obj_cache_key("app", "O3", "generic", {"fn:run_step"}, {});
+        const std::string key3 = ws.compute_obj_cache_key("app", "O2", "generic", {}, {});
+        CHECK(!key1.empty());
+        CHECK(key1 != key2);
+        CHECK(key1 != key3);
+
+        // Miss before recording
+        CHECK(!ws.lookup_cached_obj("app", key1).has_value());
+
+        // Write dummy .o file and record
+        const auto dummy_obj = tmp.path / "dummy.o";
+        {
+            std::ofstream ofs(dummy_obj, std::ios::binary);
+            ofs << "FAKE_ELF_OBJECT_BYTES";
+        }
+        auto rec_res = ws.record_cached_obj("app", key1, "O2", "generic", dummy_obj);
+        CHECK(rec_res.ok);
+        CHECK(ws.status().obj_cache_entries == 1);
+
+        auto hit = ws.lookup_cached_obj("app", key1);
+        CHECK(hit.has_value());
+        CHECK(std::filesystem::is_regular_file(*hit));
+        CHECK(read_file_text(*hit) == "FAKE_ELF_OBJECT_BYTES");
+    }
+
+    // Reopen and verify .o cache hit persists in l3kvg
+    {
+        auto open_res = telos::TelosWorkspace::open(tmp.path);
+        CHECK(open_res.ok && open_res.workspace != nullptr);
+        auto& ws = *open_res.workspace;
+        const std::string key1 = ws.compute_obj_cache_key("app", "O2", "generic", {"fn:run_step"}, {});
+        auto hit = ws.lookup_cached_obj("app", key1);
+        CHECK(hit.has_value());
+
+        // Deleting cached .o file on disk MUST fail closed to cache miss
+        std::filesystem::remove(*hit);
+        CHECK(!ws.lookup_cached_obj("app", key1).has_value());
+
+        // Re-record and verify module edit invalidates key
+        const auto dummy_obj = tmp.path / "dummy2.o";
+        {
+            std::ofstream ofs(dummy_obj, std::ios::binary);
+            ofs << "OBJ2";
+        }
+        CHECK(ws.record_cached_obj("core", ws.compute_obj_cache_key("core", "O2", "generic", {}, {}),
+                                   "O2", "generic", dummy_obj)
+                  .ok);
+        telos::WorkspacePatch edit;
+        edit.module_patches["core"].upsert_functions.push_back(make_core_module(5, 0).functions[0]);
+        auto pres = ws.apply_and_verify_patch(edit, strict_vc_opts());
+        CHECK(pres.ok && pres.committed);
+        const std::string new_core_key = ws.compute_obj_cache_key("core", "O2", "generic", {}, {});
+        CHECK(!ws.lookup_cached_obj("core", new_core_key).has_value());
+    }
+
+    // Path-traversal guard tests
+    {
+        TempDir sec_tmp("sec");
+        telos::WorkspaceManifest bad_manifest;
+        bad_manifest.workspace_name = "bad_ws";
+        bad_manifest.modules.push_back({"evil", "../outside.telos"});
+        CHECK(!telos::save_workspace_manifest_atomic(sec_tmp.path, bad_manifest).ok);
+
+        // Write raw JSON with ../ path traversal directly and verify load rejects it
+        const std::string raw_evil = R"({
+            "schema_version": 1,
+            "workspace_name": "evil_ws",
+            "default_format": "sexpr",
+            "modules": [{ "name": "evil", "path": "sub/../../outside.telos" }],
+            "build": { "opt_level": "O2", "cpu": "generic", "artifact_kind": "exe" }
+        })";
+        CHECK(telos::write_file_atomic(sec_tmp.path / "telos.workspace.json", raw_evil).ok);
+        auto loaded = telos::load_workspace_manifest(sec_tmp.path);
+        CHECK(!loaded.ok);
+
+        // Absolute path also rejected
+        const std::string raw_abs = R"({
+            "schema_version": 1,
+            "workspace_name": "abs_ws",
+            "default_format": "sexpr",
+            "modules": [{ "name": "abs", "path": "/tmp/evil.telos" }],
+            "build": { "opt_level": "O2", "cpu": "generic", "artifact_kind": "exe" }
+        })";
+        CHECK(telos::write_file_atomic(sec_tmp.path / "telos.workspace.json", raw_abs).ok);
+        CHECK(!telos::load_workspace_manifest(sec_tmp.path).ok);
+
+        // Patch with path traversal in add_module_paths rejected
+        TempDir sec_ws("sec_patch");
+        auto init_res = telos::TelosWorkspace::init(sec_ws.path, "sec_ws", "sexpr");
+        CHECK(init_res.ok);
+        telos::WorkspacePatch evil_patch;
+        evil_patch.add_modules.push_back(make_core_module());
+        evil_patch.add_module_paths["core"] = "../escape.telos";
+        auto pres = init_res.workspace->apply_and_verify_patch(evil_patch, strict_vc_opts());
+        CHECK(!pres.ok);
+        CHECK(!pres.committed);
+    }
+}
+
+}  // namespace
+
+int main() {
+    test_init_and_gitignore();
+    test_patch_commit_and_reopen_persistence();
+    test_cold_start_git_rebuild();
+    test_body_edit_vs_interface_edit_invalidation();
+    test_transactional_rollback();
+    test_transactional_run_refactor_all_6_ops();
+    test_obj_cache_and_path_traversal();
+
+    std::cout << "test_telos_workspace: " << g_passed << " passed, " << g_failed << " failed\n";
+    return g_failed == 0 ? 0 : 1;
+}

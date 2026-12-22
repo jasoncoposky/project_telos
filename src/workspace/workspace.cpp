@@ -1,0 +1,1452 @@
+#include "telos/workspace.hpp"
+
+#include "telos/codec.hpp"
+
+#include "insight/analysis/sdg_slicer.hpp"
+#include "insight/graph/edge.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <queue>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace telos {
+
+namespace {
+
+using dendron::ErrorCode;
+using dendron::synth::RepairDiagnostic;
+using dendron::synth::SynthStage;
+
+RepairDiagnostic make_ws_diag(ErrorCode err_code,
+                              std::string code,
+                              std::string json_path,
+                              std::string message,
+                              std::string expected = {},
+                              std::string actual = {}) {
+    RepairDiagnostic d;
+    d.stage = SynthStage::Validate;
+    d.error_code = err_code;
+    d.code = std::move(code);
+    d.json_path = std::move(json_path);
+    d.message = std::move(message);
+    d.expected = std::move(expected);
+    d.actual = std::move(actual);
+    return d;
+}
+
+// Read-through staging cache: prevents speculative / failed / dry-run verification
+// from mutating the persistent l3kvg store.
+class StagingProofCache final : public IVcProofCache {
+public:
+    explicit StagingProofCache(const IWorkspaceStore& backing) : backing_(backing) {}
+
+    std::optional<FnProofCacheEntry> lookup(std::string_view key) const override {
+        if (auto it = staged_.find(std::string(key)); it != staged_.end()) {
+            return it->second;
+        }
+        return backing_.lookup(key);
+    }
+
+    void store(std::string_view key, const FnProofCacheEntry& entry) override {
+        staged_[std::string(key)] = entry;
+    }
+
+    void flush_to(IWorkspaceStore& target) const {
+        for (const auto& [k, v] : staged_) {
+            target.store(k, v);
+        }
+    }
+
+private:
+    const IWorkspaceStore& backing_;
+    std::unordered_map<std::string, FnProofCacheEntry> staged_;
+};
+
+std::optional<std::string> read_file_bytes(const std::filesystem::path& path) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) {
+        return std::nullopt;
+    }
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    if (ifs.bad()) {
+        return std::nullopt;
+    }
+    return oss.str();
+}
+
+void append_lp(std::string& out, std::string_view sv) {
+    out.append(std::to_string(sv.size()));
+    out.push_back(':');
+    out.append(sv);
+    out.push_back(';');
+}
+
+bool is_valid_hex_key(std::string_view key) noexcept {
+    if (key.empty() || key.size() > 128) {
+        return false;
+    }
+    for (unsigned char c : key) {
+        if (!std::isxdigit(c)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string default_module_rel_path(std::string_view mod_name, std::string_view default_format) {
+    std::string rel = "modules/";
+    rel.append(mod_name);
+    if (default_format == "json") {
+        rel.append(".telos.json");
+    } else {
+        rel.append(".telos");
+    }
+    return rel;
+}
+
+std::string serialize_module_for_path(const TelosModule& mod,
+                                      std::string_view rel_path,
+                                      std::string_view default_format) {
+    const bool use_json =
+        rel_path.ends_with(".json") || (!rel_path.ends_with(".telos") && default_format == "json");
+    if (use_json) {
+        std::string out = encode_json(mod);
+        if (out.empty() || out.back() != '\n') {
+            out.push_back('\n');
+        }
+        return out;
+    }
+    std::string out = encode_sexpr(mod);
+    if (out.empty() || out.back() != '\n') {
+        out.push_back('\n');
+    }
+    return out;
+}
+
+std::string compute_manifest_file_sha256(const std::filesystem::path& root_dir) {
+    const auto text = read_file_bytes(root_dir / kWorkspaceManifestFilename);
+    if (!text.has_value()) {
+        return {};
+    }
+    return dendron::synth::sha256_hex(std::string_view(*text));
+}
+
+std::vector<std::string> compute_dirty_cone(
+    const std::vector<TelosModule>& mods,
+    const std::unordered_set<std::string>& direct_dirty,
+    const std::unordered_set<std::string>& iface_changed) {
+    // Build reverse import graph: dep_mod -> importing modules
+    std::unordered_map<std::string, std::vector<std::string>> importers;
+    std::unordered_set<std::string> known_mods;
+    for (const auto& m : mods) {
+        known_mods.insert(m.module_name);
+        for (const auto& imp : m.imports) {
+            importers[imp.module_name].push_back(m.module_name);
+        }
+    }
+
+    std::unordered_set<std::string> dirty;
+    for (const auto& name : direct_dirty) {
+        if (known_mods.contains(name)) {
+            dirty.insert(name);
+        }
+    }
+
+    std::queue<std::string> q;
+    std::unordered_set<std::string> visited_iface;
+    for (const auto& name : iface_changed) {
+        if (visited_iface.insert(name).second) {
+            q.push(name);
+        }
+    }
+
+    while (!q.empty()) {
+        const std::string cur = std::move(q.front());
+        q.pop();
+        if (auto it = importers.find(cur); it != importers.end()) {
+            for (const auto& downstream : it->second) {
+                dirty.insert(downstream);
+                if (visited_iface.insert(downstream).second) {
+                    q.push(downstream);
+                }
+            }
+        }
+    }
+
+    std::vector<std::string> out(dirty.begin(), dirty.end());
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+void collect_module_symbol_diffs(const TelosModule& before,
+                                 const TelosModule& after,
+                                 std::vector<std::string>& removed_qual_syms,
+                                 std::vector<std::string>& changed_qual_syms) {
+    const std::string prefix = after.module_name + "::";
+
+    // Functions
+    std::unordered_map<std::string, const FuncDecl*> before_fns;
+    for (const auto& f : before.functions) before_fns.emplace(f.id, &f);
+    std::unordered_map<std::string, const FuncDecl*> after_fns;
+    for (const auto& f : after.functions) after_fns.emplace(f.id, &f);
+    for (const auto& [id, bf] : before_fns) {
+        if (!after_fns.contains(id)) {
+            removed_qual_syms.push_back(before.module_name + "::" + id);
+        }
+    }
+    for (const auto& [id, af] : after_fns) {
+        auto bit = before_fns.find(id);
+        if (bit == before_fns.end() || !(*bit->second == *af)) {
+            changed_qual_syms.push_back(prefix + id);
+        }
+    }
+
+    // Globals
+    std::unordered_map<std::string, const GlobalDecl*> before_globs;
+    for (const auto& g : before.globals) before_globs.emplace(g.id, &g);
+    std::unordered_map<std::string, const GlobalDecl*> after_globs;
+    for (const auto& g : after.globals) after_globs.emplace(g.id, &g);
+    for (const auto& [id, bg] : before_globs) {
+        if (!after_globs.contains(id)) {
+            removed_qual_syms.push_back(before.module_name + "::" + id);
+        }
+    }
+    for (const auto& [id, ag] : after_globs) {
+        auto bit = before_globs.find(id);
+        if (bit == before_globs.end() || !(*bit->second == *ag)) {
+            changed_qual_syms.push_back(prefix + id);
+        }
+    }
+
+    // Externs
+    std::unordered_map<std::string, const ExternFuncDecl*> before_exts;
+    for (const auto& e : before.externs) before_exts.emplace(e.id, &e);
+    std::unordered_map<std::string, const ExternFuncDecl*> after_exts;
+    for (const auto& e : after.externs) after_exts.emplace(e.id, &e);
+    for (const auto& [id, be] : before_exts) {
+        if (!after_exts.contains(id)) {
+            removed_qual_syms.push_back(before.module_name + "::" + id);
+        }
+    }
+    for (const auto& [id, ae] : after_exts) {
+        auto bit = before_exts.find(id);
+        if (bit == before_exts.end() || !(*bit->second == *ae)) {
+            changed_qual_syms.push_back(prefix + id);
+        }
+    }
+}
+
+void accumulate_workspace_slice(
+    const insight::InsightGraph& graph,
+    const std::unordered_map<std::string, insight::NodeId>& sym_to_node,
+    const std::unordered_map<insight::NodeId, WorkspaceSymbolInfo>& node_to_sym,
+    const std::vector<std::string>& seed_qual_syms,
+    size_t& forward_nodes_accum,
+    size_t& backward_nodes_accum,
+    std::unordered_set<std::string>& affected_syms) {
+    if (seed_qual_syms.empty()) {
+        return;
+    }
+
+    insight::SDGSlicer slicer(graph);
+    std::unordered_set<insight::NodeId> fwd_union;
+    std::unordered_set<insight::NodeId> bwd_union;
+
+    for (const auto& qsym : seed_qual_syms) {
+        auto it = sym_to_node.find(qsym);
+        if (it == sym_to_node.end()) {
+            continue;
+        }
+        const auto fwd = slicer.forward_slice(it->second, /*interprocedural=*/true);
+        const auto bwd = slicer.backward_slice(it->second, /*interprocedural=*/true);
+        fwd_union.insert(fwd.slice_nodes.begin(), fwd.slice_nodes.end());
+        bwd_union.insert(bwd.slice_nodes.begin(), bwd.slice_nodes.end());
+    }
+
+    forward_nodes_accum += fwd_union.size();
+    backward_nodes_accum += bwd_union.size();
+
+    auto collect = [&](const std::unordered_set<insight::NodeId>& nodes) {
+        for (insight::NodeId nid : nodes) {
+            if (auto sit = node_to_sym.find(nid); sit != node_to_sym.end()) {
+                affected_syms.insert(sit->second.module_name + "::" + sit->second.symbol_id);
+                continue;
+            }
+            const insight::Node* n = graph.get_node(nid);
+            if (n == nullptr) continue;
+            const std::string mod = n->get_attribute("telos.module_name");
+            std::string sid = n->get_attribute("telos.symbol_id");
+            if (sid.empty()) {
+                sid = n->get_attribute("telos.origin_symbol_id");
+            }
+            if (!mod.empty() && !sid.empty()) {
+                affected_syms.insert(mod + "::" + sid);
+            } else if (!sid.empty()) {
+                affected_syms.insert(sid);
+            }
+        }
+    };
+
+    collect(fwd_union);
+    collect(bwd_union);
+}
+
+std::optional<LoweredWorkspaceGraph> try_lower_workspace_for_slicing(
+    const std::vector<TelosModule>& mods) {
+    if (mods.empty()) {
+        return std::nullopt;
+    }
+    const TopoSortResult topo = resolve_topological_order(mods);
+    if (!topo.ok) {
+        return std::nullopt;
+    }
+    std::vector<TelosModule> ordered;
+    ordered.reserve(topo.ordered_indices.size());
+    std::unordered_map<std::string, const TelosModule*> mod_ptrs;
+    for (size_t idx : topo.ordered_indices) {
+        ordered.push_back(mods[idx]);
+    }
+    for (const auto& m : ordered) {
+        mod_ptrs.emplace(m.module_name, &m);
+    }
+
+    std::unordered_map<std::string, ImportedSymbolTable> import_tables;
+    for (const auto& m : ordered) {
+        auto imp = build_imported_symbol_table(m, mod_ptrs);
+        import_tables.emplace(m.module_name, std::move(imp.table));
+    }
+    return lower_workspace_to_insight_graph(ordered, import_tables);
+}
+
+std::string hash_fn_body(const FuncDecl& fn) {
+    TelosModule single;
+    single.ir_version = 5;
+    single.module_name = "_sym_hash";
+    single.functions.push_back(fn);
+    return compute_module_sha256(single);
+}
+
+std::string hash_global_decl(const GlobalDecl& g) {
+    TelosModule single;
+    single.ir_version = 5;
+    single.module_name = "_sym_hash";
+    single.globals.push_back(g);
+    return compute_module_sha256(single);
+}
+
+std::string hash_struct_decl(const StructDecl& s) {
+    TelosModule single;
+    single.ir_version = 5;
+    single.module_name = "_sym_hash";
+    single.structs.push_back(s);
+    return compute_module_sha256(single);
+}
+
+std::string hash_enum_decl(const EnumDecl& e) {
+    TelosModule single;
+    single.ir_version = 5;
+    single.module_name = "_sym_hash";
+    single.enums.push_back(e);
+    return compute_module_sha256(single);
+}
+
+std::string hash_extern_decl(const ExternFuncDecl& ext) {
+    TelosModule single;
+    single.ir_version = 5;
+    single.module_name = "_sym_hash";
+    single.externs.push_back(ext);
+    return compute_module_sha256(single);
+}
+
+}  // namespace
+
+TelosWorkspace::TelosWorkspace(std::filesystem::path root_dir,
+                               WorkspaceManifest manifest,
+                               std::unique_ptr<IWorkspaceStore> store)
+    : root_dir_(std::move(root_dir)),
+      manifest_(std::move(manifest)),
+      store_(std::move(store)) {}
+
+TelosWorkspace::~TelosWorkspace() {
+    if (store_) {
+        store_->flush();
+    }
+}
+
+WorkspaceOpenResult TelosWorkspace::init(const std::filesystem::path& dir,
+                                         std::string workspace_name,
+                                         std::string default_format) {
+    WorkspaceOpenResult res;
+    if (workspace_name.empty()) {
+        res.error = "workspace_name must not be empty";
+        res.diagnostics.push_back(make_ws_diag(
+            ErrorCode::MissingRequiredAttr, "EmptyWorkspaceName", "$.workspace_name", res.error));
+        return res;
+    }
+    if (default_format != "sexpr" && default_format != "json") {
+        res.error = "default_format must be 'sexpr' or 'json'";
+        res.diagnostics.push_back(make_ws_diag(
+            ErrorCode::DomainValidationFailed, "InvalidWorkspaceFormat", "$.default_format",
+            res.error, "sexpr | json", default_format));
+        return res;
+    }
+
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec) {
+        res.error = "Failed to create workspace directory '" + dir.string() + "': " + ec.message();
+        return res;
+    }
+
+    const std::filesystem::path root = std::filesystem::weakly_canonical(dir, ec);
+    if (ec) {
+        res.error = "Failed to canonicalize workspace directory: " + ec.message();
+        return res;
+    }
+
+    if (std::filesystem::exists(root / kWorkspaceManifestFilename, ec)) {
+        res.error = "Workspace already initialized at '" +
+                    (root / kWorkspaceManifestFilename).string() + "'";
+        res.diagnostics.push_back(make_ws_diag(
+            ErrorCode::DuplicateDefinition, "WorkspaceAlreadyInitialized", "$", res.error));
+        return res;
+    }
+
+    WorkspaceManifest manifest;
+    manifest.schema_version = 1;
+    manifest.workspace_name = std::move(workspace_name);
+    manifest.default_format = std::move(default_format);
+    manifest.build = WorkspaceBuildConfig{};
+
+    if (auto save_res = save_workspace_manifest_atomic(root, manifest); !save_res.ok) {
+        res.error = save_res.error;
+        return res;
+    }
+    if (auto gi_res = ensure_gitignore_entry(root, ".telos_ws/"); !gi_res.ok) {
+        res.error = gi_res.error;
+        return res;
+    }
+
+    const std::filesystem::path ws_state_dir = root / kWorkspaceStateDirName;
+    std::filesystem::create_directories(ws_state_dir / "obj", ec);
+
+    auto store_res = make_l3kvg_workspace_store(ws_state_dir / "l3kvg");
+    if (!store_res.ok || !store_res.store) {
+        res.error = store_res.error;
+        return res;
+    }
+
+    StoredWorkspaceMeta meta;
+    meta.schema_version = manifest.schema_version;
+    meta.telos_version = std::string(kTelosVersion);
+    meta.manifest_sha256 = compute_manifest_file_sha256(root);
+    meta.epoch = 0;
+    meta.topological_order = {};
+    store_res.store->save_meta(meta);
+    store_res.store->flush();
+
+    res.workspace = std::unique_ptr<TelosWorkspace>(
+        new TelosWorkspace(root, std::move(manifest), std::move(store_res.store)));
+    res.ok = true;
+    return res;
+}
+
+WorkspaceOpenResult TelosWorkspace::open(const std::filesystem::path& dir) {
+    WorkspaceOpenResult res;
+    auto man_res = load_workspace_manifest(dir);
+    if (!man_res.ok) {
+        res.error = man_res.error;
+        res.diagnostics = std::move(man_res.diagnostics);
+        return res;
+    }
+
+    std::error_code ec;
+    std::filesystem::path root = dir;
+    if (std::filesystem::is_regular_file(dir, ec) &&
+        dir.filename() == kWorkspaceManifestFilename) {
+        root = dir.parent_path();
+        if (root.empty()) {
+            root = std::filesystem::current_path(ec);
+        }
+    }
+    root = std::filesystem::weakly_canonical(root, ec);
+    if (ec) {
+        res.error = "Failed to canonicalize workspace directory: " + ec.message();
+        return res;
+    }
+
+    const std::filesystem::path ws_state_dir = root / kWorkspaceStateDirName;
+    std::filesystem::create_directories(ws_state_dir / "obj", ec);
+
+    auto store_res = make_l3kvg_workspace_store(ws_state_dir / "l3kvg");
+    if (!store_res.ok || !store_res.store) {
+        res.error = store_res.error;
+        return res;
+    }
+
+    auto ws = std::unique_ptr<TelosWorkspace>(
+        new TelosWorkspace(root, std::move(man_res.manifest), std::move(store_res.store)));
+
+    auto sync_res = ws->sync(/*force_rebuild=*/false);
+    if (!sync_res.ok) {
+        res.error = sync_res.diagnostics.empty() ? "Failed to sync workspace"
+                                                 : sync_res.diagnostics.front().message;
+        res.diagnostics = std::move(sync_res.diagnostics);
+        return res;
+    }
+
+    res.workspace = std::move(ws);
+    res.ok = true;
+    return res;
+}
+
+WorkspaceSyncResult TelosWorkspace::sync(bool force_rebuild) {
+    WorkspaceSyncResult res;
+
+    auto man_res = load_workspace_manifest(root_dir_);
+    if (!man_res.ok) {
+        res.diagnostics = std::move(man_res.diagnostics);
+        return res;
+    }
+    const WorkspaceManifest next_manifest = std::move(man_res.manifest);
+
+    const auto existing_meta = store_->load_meta();
+    const bool cold_or_rebuild =
+        force_rebuild || !existing_meta.has_value() || existing_meta->telos_version != kTelosVersion;
+    res.rebuilt_store = cold_or_rebuild;
+
+    std::vector<TelosModule> loaded_mods;
+    loaded_mods.reserve(next_manifest.modules.size());
+
+    std::unordered_map<std::string, std::string> next_src_hashes;
+    std::unordered_map<std::string, std::string> next_iface_hashes;
+    std::unordered_set<std::string> manifest_mod_names;
+    std::unordered_set<std::string> direct_dirty;
+    std::unordered_set<std::string> iface_changed;
+
+    for (size_t i = 0; i < next_manifest.modules.size(); ++i) {
+        const auto& entry = next_manifest.modules[i];
+        manifest_mod_names.insert(entry.name);
+
+        std::filesystem::path resolved_path;
+        if (!is_safe_workspace_relative_path(root_dir_, entry.path, &resolved_path)) {
+            res.diagnostics.push_back(make_ws_diag(
+                ErrorCode::DomainValidationFailed,
+                "UnsafeModulePath",
+                "$.modules[" + std::to_string(i) + "].path",
+                "Module path '" + entry.path + "' escapes workspace root"));
+            continue;
+        }
+
+        const auto file_text = read_file_bytes(resolved_path);
+        if (!file_text.has_value()) {
+            res.diagnostics.push_back(make_ws_diag(
+                ErrorCode::MissingRequiredAttr,
+                "ModuleFileNotFound",
+                "$.modules[" + std::to_string(i) + "].path",
+                "Could not read module file '" + resolved_path.string() + "'"));
+            continue;
+        }
+
+        const std::string src_sha = dendron::synth::sha256_hex(std::string_view(*file_text));
+        const auto stored = store_->load_module(entry.name);
+
+        bool loaded_from_store = false;
+        if (!cold_or_rebuild && stored.has_value() && stored->source_sha256 == src_sha &&
+            stored->rel_path == entry.path && !stored->lite3_blob.empty()) {
+            auto decoded = decode_lite3(std::span<const uint8_t>(
+                stored->lite3_blob.data(), stored->lite3_blob.size()));
+            if (decoded.ok && decoded.value.module_name == entry.name) {
+                next_src_hashes.emplace(entry.name, src_sha);
+                next_iface_hashes.emplace(entry.name, stored->interface_sha256);
+                loaded_mods.push_back(std::move(decoded.value));
+                loaded_from_store = true;
+            }
+        }
+
+        if (!loaded_from_store) {
+            auto parsed = decode_telos_auto(*file_text);
+            if (!parsed.ok) {
+                for (auto& d : parsed.diagnostics) {
+                    d.json_path = entry.name + ":" + d.json_path;
+                    res.diagnostics.push_back(std::move(d));
+                }
+                continue;
+            }
+            if (parsed.value.module_name != entry.name) {
+                res.diagnostics.push_back(make_ws_diag(
+                    ErrorCode::DomainValidationFailed,
+                    "ModuleNameMismatch",
+                    "$.modules[" + std::to_string(i) + "].name",
+                    "Manifest module name '" + entry.name + "' does not match file module_name '" +
+                        parsed.value.module_name + "'",
+                    entry.name,
+                    parsed.value.module_name));
+                continue;
+            }
+
+            const std::string iface_sha = compute_interface_sha256(parsed.value);
+            auto enc = encode_lite3(parsed.value);
+            if (!enc.ok) {
+                for (auto& d : enc.diagnostics) {
+                    res.diagnostics.push_back(std::move(d));
+                }
+                continue;
+            }
+
+            StoredModuleRecord rec;
+            rec.module_name = entry.name;
+            rec.rel_path = entry.path;
+            rec.source_sha256 = src_sha;
+            rec.interface_sha256 = iface_sha;
+            rec.lite3_blob.assign(enc.value.data(), enc.value.data() + enc.value.size());
+            store_->save_module(rec);
+
+            res.synced_modules.push_back(entry.name);
+            direct_dirty.insert(entry.name);
+            if (!stored.has_value() || stored->interface_sha256 != iface_sha) {
+                iface_changed.insert(entry.name);
+            }
+
+            next_src_hashes.emplace(entry.name, src_sha);
+            next_iface_hashes.emplace(entry.name, iface_sha);
+            loaded_mods.push_back(std::move(parsed.value));
+        }
+    }
+
+    if (!res.diagnostics.empty()) {
+        res.ok = false;
+        return res;
+    }
+
+    // Prune modules removed from manifest out of l3kvg store
+    for (const auto& existing_mod : store_->list_modules()) {
+        if (!manifest_mod_names.contains(existing_mod.module_name)) {
+            store_->remove_module(existing_mod.module_name);
+            store_->remove_module_symbols(existing_mod.module_name);
+            store_->remove_obj_cache(existing_mod.module_name);
+            res.removed_modules.push_back(existing_mod.module_name);
+            iface_changed.insert(existing_mod.module_name);
+        }
+    }
+    std::sort(res.removed_modules.begin(), res.removed_modules.end());
+    std::sort(res.synced_modules.begin(), res.synced_modules.end());
+
+    // Compute dirty cone & invalidate stale .o cache metadata for dirty modules
+    res.dirty_modules = compute_dirty_cone(loaded_mods, direct_dirty, iface_changed);
+    for (const auto& dm : res.dirty_modules) {
+        store_->remove_obj_cache(dm);
+    }
+
+    // Recompute topological order (keep empty on cycle; verify() reports CircularModuleImport)
+    std::vector<std::string> topo_order;
+    if (!loaded_mods.empty()) {
+        const TopoSortResult topo = resolve_topological_order(loaded_mods);
+        if (topo.ok) {
+            topo_order = topo.ordered_module_names;
+        }
+    }
+
+    const std::string cur_manifest_sha = compute_manifest_file_sha256(root_dir_);
+    const bool store_mutated =
+        cold_or_rebuild || !res.synced_modules.empty() || !res.removed_modules.empty() ||
+        !existing_meta.has_value() || existing_meta->manifest_sha256 != cur_manifest_sha ||
+        existing_meta->topological_order != topo_order;
+
+    if (store_mutated) {
+        StoredWorkspaceMeta next_meta;
+        next_meta.schema_version = next_manifest.schema_version;
+        next_meta.telos_version = std::string(kTelosVersion);
+        next_meta.manifest_sha256 = cur_manifest_sha;
+        next_meta.epoch = existing_meta.has_value() ? existing_meta->epoch : 0;
+        next_meta.topological_order = topo_order;
+        store_->save_meta(next_meta);
+        store_->flush();
+    }
+
+    manifest_ = next_manifest;
+    modules_ = std::move(loaded_mods);
+    topological_order_ = std::move(topo_order);
+    module_source_hashes_ = std::move(next_src_hashes);
+    module_interface_hashes_ = std::move(next_iface_hashes);
+
+    // Merge dirty modules with any already-dirty modules not yet verified
+    std::unordered_set<std::string> merged_dirty(dirty_modules_.begin(), dirty_modules_.end());
+    for (const auto& dm : res.dirty_modules) {
+        merged_dirty.insert(dm);
+    }
+    // Remove modules no longer in workspace
+    for (auto it = merged_dirty.begin(); it != merged_dirty.end();) {
+        if (!manifest_mod_names.contains(*it)) {
+            it = merged_dirty.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    dirty_modules_.assign(merged_dirty.begin(), merged_dirty.end());
+    std::sort(dirty_modules_.begin(), dirty_modules_.end());
+
+    res.ok = true;
+    return res;
+}
+
+WorkspaceStatus TelosWorkspace::status() const {
+    WorkspaceStatus st;
+    st.root_dir = root_dir_;
+    st.workspace_name = manifest_.workspace_name;
+    st.default_format = manifest_.default_format;
+    if (const auto meta = store_->load_meta(); meta.has_value()) {
+        st.epoch = meta->epoch;
+    }
+    st.topological_order = topological_order_;
+    st.module_source_hashes = module_source_hashes_;
+    st.module_interface_hashes = module_interface_hashes_;
+    st.dirty_modules = dirty_modules_;
+    st.proof_cache_entries = store_->count_proof_entries();
+    st.obj_cache_entries = store_->count_obj_entries();
+    st.graph_nodes = store_->graph_node_count();
+    st.graph_edges = store_->graph_edge_count();
+    st.store_backend = store_->backend_name();
+    return st;
+}
+
+void TelosWorkspace::persist_verified_graph_and_symbols(const VerifiedWorkspace& verified) {
+    const auto& ws_sym_to_node = verified.symbol_id_to_node_id();
+
+    for (const auto& vm : verified.ordered_modules()) {
+        const TelosModule& mod = vm.module();
+        std::vector<StoredSymbolRecord> syms;
+        syms.reserve(mod.functions.size() + mod.structs.size() + mod.enums.size() +
+                     mod.globals.size() + mod.externs.size());
+
+        auto lookup_nid = [&](std::string_view sym_id) -> uint64_t {
+            const auto it = ws_sym_to_node.find(mod.module_name + "::" + std::string(sym_id));
+            return (it != ws_sym_to_node.end()) ? it->second : 0;
+        };
+
+        for (const auto& fn : mod.functions) {
+            syms.push_back(StoredSymbolRecord{
+                mod.module_name,
+                fn.id,
+                "fn",
+                fn.name,
+                fn.visibility,
+                lookup_nid(fn.id),
+                hash_fn_body(fn),
+            });
+        }
+        for (const auto& s : mod.structs) {
+            syms.push_back(StoredSymbolRecord{
+                mod.module_name,
+                "struct:" + s.name,
+                "struct",
+                s.name,
+                s.visibility,
+                0,
+                hash_struct_decl(s),
+            });
+        }
+        for (const auto& e : mod.enums) {
+            syms.push_back(StoredSymbolRecord{
+                mod.module_name,
+                "enum:" + e.name,
+                "enum",
+                e.name,
+                e.visibility,
+                0,
+                hash_enum_decl(e),
+            });
+        }
+        for (const auto& g : mod.globals) {
+            syms.push_back(StoredSymbolRecord{
+                mod.module_name,
+                g.id,
+                "global",
+                g.name,
+                g.visibility,
+                lookup_nid(g.id),
+                hash_global_decl(g),
+            });
+        }
+        for (const auto& ext : mod.externs) {
+            syms.push_back(StoredSymbolRecord{
+                mod.module_name,
+                ext.id,
+                "extern",
+                ext.c_name,
+                Visibility::Private,
+                lookup_nid(ext.id),
+                hash_extern_decl(ext),
+            });
+        }
+
+        store_->replace_module_symbols(mod.module_name, syms);
+    }
+
+    // Persist whole-workspace InsightGraph nodes & edges
+    const auto& graph = verified.graph();
+    const auto& nid_to_sym = verified.node_id_to_symbol_info();
+    const auto& nid_to_jp = verified.node_id_to_json_path();
+
+    std::vector<StoredGraphNode> g_nodes;
+    g_nodes.reserve(graph.node_count());
+    for (const auto& [nid, node] : graph.nodes()) {
+        StoredGraphNode sn;
+        sn.node_id = nid;
+        if (auto sit = nid_to_sym.find(nid); sit != nid_to_sym.end()) {
+            sn.module_name = sit->second.module_name;
+            sn.kind = sit->second.kind;
+            sn.symbol_id = sit->second.symbol_id;
+            sn.json_path = sit->second.json_path;
+        } else {
+            sn.module_name = node.get_attribute("telos.module_name");
+            sn.kind = std::to_string(static_cast<uint32_t>(node.category));
+            sn.symbol_id = node.get_attribute("telos.symbol_id");
+            if (auto jit = nid_to_jp.find(nid); jit != nid_to_jp.end()) {
+                sn.json_path = jit->second;
+            }
+        }
+        g_nodes.push_back(std::move(sn));
+    }
+
+    std::vector<StoredGraphEdge> g_edges;
+    g_edges.reserve(graph.edge_count());
+    for (const auto& edge : graph.edges()) {
+        g_edges.push_back(StoredGraphEdge{
+            edge.source,
+            edge.target,
+            std::string(insight::edge_kind_to_string(edge.kind)),
+            edge.weight,
+        });
+    }
+
+    store_->replace_graph(g_nodes, g_edges);
+}
+
+WorkspaceVerifyOutcome TelosWorkspace::verify(TelosVerifyOptions opts) {
+    auto sync_res = sync(/*force_rebuild=*/false);
+    if (!sync_res.ok) {
+        WorkspaceVerifyOutcome out;
+        out.ok = false;
+        out.diagnostics = std::move(sync_res.diagnostics);
+        return out;
+    }
+
+    const std::vector<std::string> dirty_snapshot = dirty_modules_;
+    StagingProofCache staging_cache(*store_);
+    WorkspaceVerifyOutcome out = TelosVerifier::verify_workspace(modules_, opts, &staging_cache);
+    out.dirty_modules = dirty_snapshot;
+
+    if (out.ok && out.verified.has_value()) {
+        staging_cache.flush_to(*store_);
+        persist_verified_graph_and_symbols(*out.verified);
+
+        StoredWorkspaceMeta meta = store_->load_meta().value_or(StoredWorkspaceMeta{});
+        meta.schema_version = manifest_.schema_version;
+        meta.telos_version = std::string(kTelosVersion);
+        meta.manifest_sha256 = compute_manifest_file_sha256(root_dir_);
+        meta.topological_order = out.ordered_module_names;
+        store_->save_meta(meta);
+        store_->flush();
+
+        topological_order_ = out.ordered_module_names;
+        dirty_modules_.clear();
+    }
+
+    return out;
+}
+
+WorkspacePatchOutcome TelosWorkspace::apply_and_verify_patch(const WorkspacePatch& patch,
+                                                             TelosVerifyOptions opts,
+                                                             bool dry_run) {
+    WorkspacePatchOutcome out;
+    out.dry_run = dry_run;
+
+    // 1. Validate patch module targets & safe relative paths before applying
+    std::unordered_map<std::string, const TelosModule*> base_by_name;
+    for (const auto& m : modules_) {
+        base_by_name.emplace(m.module_name, &m);
+    }
+
+    std::unordered_set<std::string> removed_set;
+    for (size_t i = 0; i < patch.remove_modules.size(); ++i) {
+        const std::string& name = patch.remove_modules[i];
+        if (!base_by_name.contains(name)) {
+            out.diagnostics.push_back(make_ws_diag(
+                ErrorCode::DomainValidationFailed,
+                "UnknownRemoveModule",
+                "$.remove_modules[" + std::to_string(i) + "]",
+                "Cannot remove unknown module '" + name + "'"));
+            continue;
+        }
+        if (!removed_set.insert(name).second) {
+            out.diagnostics.push_back(make_ws_diag(
+                ErrorCode::DuplicateDefinition,
+                "DuplicateRemoveModule",
+                "$.remove_modules[" + std::to_string(i) + "]",
+                "Duplicate module '" + name + "' in remove_modules"));
+        }
+    }
+
+    for (const auto& [mod_name, _] : patch.module_patches) {
+        if (!base_by_name.contains(mod_name)) {
+            out.diagnostics.push_back(make_ws_diag(
+                ErrorCode::DomainValidationFailed,
+                "UnknownPatchModule",
+                "$.module_patches." + mod_name,
+                "Cannot patch unknown module '" + mod_name + "'"));
+        } else if (removed_set.contains(mod_name)) {
+            out.diagnostics.push_back(make_ws_diag(
+                ErrorCode::DomainValidationFailed,
+                "PatchRemovedModule",
+                "$.module_patches." + mod_name,
+                "Cannot both patch and remove module '" + mod_name + "'"));
+        }
+    }
+
+    std::unordered_set<std::string> surviving_names;
+    std::unordered_set<std::string> surviving_norm_paths;
+    std::unordered_map<std::string, std::string> existing_rel_paths;
+    for (const auto& entry : manifest_.modules) {
+        existing_rel_paths.emplace(entry.name, entry.path);
+        if (!removed_set.contains(entry.name)) {
+            surviving_names.insert(entry.name);
+            std::filesystem::path resolved;
+            if (is_safe_workspace_relative_path(root_dir_, entry.path, &resolved)) {
+                surviving_norm_paths.insert(resolved.lexically_normal().string());
+            }
+        }
+    }
+
+    std::unordered_map<std::string, std::string> resolved_add_rel_paths;
+    std::unordered_set<std::string> added_names;
+    for (size_t i = 0; i < patch.add_modules.size(); ++i) {
+        const auto& am = patch.add_modules[i];
+        const std::string base_path = "$.add_modules[" + std::to_string(i) + "]";
+        if (am.module_name.empty()) {
+            out.diagnostics.push_back(make_ws_diag(
+                ErrorCode::MissingRequiredAttr,
+                "EmptyModuleName",
+                base_path + ".module_name",
+                "Added module_name must not be empty"));
+            continue;
+        }
+        if (surviving_names.contains(am.module_name) || !added_names.insert(am.module_name).second) {
+            out.diagnostics.push_back(make_ws_diag(
+                ErrorCode::DuplicateDefinition,
+                "DuplicateModuleName",
+                base_path + ".module_name",
+                "Added module '" + am.module_name + "' collides with an existing module"));
+            continue;
+        }
+
+        std::string rel_path;
+        if (auto pit = patch.add_module_paths.find(am.module_name);
+            pit != patch.add_module_paths.end()) {
+            rel_path = pit->second;
+        } else {
+            rel_path = default_module_rel_path(am.module_name, manifest_.default_format);
+        }
+
+        std::filesystem::path abs_resolved;
+        if (!is_safe_workspace_relative_path(root_dir_, rel_path, &abs_resolved)) {
+            out.diagnostics.push_back(make_ws_diag(
+                ErrorCode::DomainValidationFailed,
+                "UnsafeModulePath",
+                "$.add_module_paths." + am.module_name,
+                "Added module path '" + rel_path + "' is invalid or escapes workspace root",
+                "safe relative path inside workspace root",
+                rel_path));
+            continue;
+        }
+        const std::string norm = abs_resolved.lexically_normal().string();
+        if (!surviving_norm_paths.insert(norm).second) {
+            out.diagnostics.push_back(make_ws_diag(
+                ErrorCode::DuplicateDefinition,
+                "DuplicateModulePath",
+                "$.add_module_paths." + am.module_name,
+                "Added module path '" + rel_path + "' collides with another module path"));
+            continue;
+        }
+        resolved_add_rel_paths.emplace(am.module_name, std::move(rel_path));
+    }
+
+    if (!out.diagnostics.empty()) {
+        out.ok = false;
+        out.committed = false;
+        return out;
+    }
+
+    // 2. Apply patch speculatively in memory
+    std::vector<TelosModule> staged = apply_workspace_patch_in_memory(modules_, patch);
+
+    std::unordered_map<std::string, const TelosModule*> staged_by_name;
+    for (const auto& m : staged) {
+        staged_by_name.emplace(m.module_name, &m);
+    }
+
+    // 3. Compute added/modified/removed modules, interface_sha256 diffs, and exact dirty cone
+    std::unordered_set<std::string> direct_dirty;
+    std::unordered_set<std::string> iface_changed;
+    std::unordered_map<std::string, std::string> staged_iface_hashes;
+    std::vector<std::string> removed_qual_syms;
+    std::vector<std::string> changed_qual_syms;
+
+    for (const auto& rem_name : removed_set) {
+        out.blast_radius.removed_modules.push_back(rem_name);
+        iface_changed.insert(rem_name);
+        if (auto bit = base_by_name.find(rem_name); bit != base_by_name.end()) {
+            const auto& bm = *bit->second;
+            for (const auto& f : bm.functions) removed_qual_syms.push_back(rem_name + "::" + f.id);
+            for (const auto& g : bm.globals) removed_qual_syms.push_back(rem_name + "::" + g.id);
+            for (const auto& e : bm.externs) removed_qual_syms.push_back(rem_name + "::" + e.id);
+        }
+    }
+
+    for (const auto& sm : staged) {
+        const std::string after_iface = compute_interface_sha256(sm);
+        staged_iface_hashes.emplace(sm.module_name, after_iface);
+
+        auto bit = base_by_name.find(sm.module_name);
+        if (bit == base_by_name.end()) {
+            out.blast_radius.added_modules.push_back(sm.module_name);
+            direct_dirty.insert(sm.module_name);
+            iface_changed.insert(sm.module_name);
+            for (const auto& f : sm.functions) changed_qual_syms.push_back(sm.module_name + "::" + f.id);
+            for (const auto& g : sm.globals) changed_qual_syms.push_back(sm.module_name + "::" + g.id);
+            for (const auto& e : sm.externs) changed_qual_syms.push_back(sm.module_name + "::" + e.id);
+        } else if (!(*bit->second == sm)) {
+            out.blast_radius.modified_modules.push_back(sm.module_name);
+            direct_dirty.insert(sm.module_name);
+            const std::string before_iface = compute_interface_sha256(*bit->second);
+            if (before_iface != after_iface) {
+                iface_changed.insert(sm.module_name);
+            }
+            collect_module_symbol_diffs(*bit->second, sm, removed_qual_syms, changed_qual_syms);
+        }
+    }
+
+    std::sort(out.blast_radius.added_modules.begin(), out.blast_radius.added_modules.end());
+    std::sort(out.blast_radius.modified_modules.begin(), out.blast_radius.modified_modules.end());
+    std::sort(out.blast_radius.removed_modules.begin(), out.blast_radius.removed_modules.end());
+    out.blast_radius.dirty_modules = compute_dirty_cone(staged, direct_dirty, iface_changed);
+
+    // 4. Verify staged workspace against staging proof cache (ZERO l3kvg mutation on failure/dry_run!)
+    StagingProofCache staging_cache(*store_);
+    WorkspaceVerifyOutcome vres = TelosVerifier::verify_workspace(staged, opts, &staging_cache);
+    out.proof_cache_hits = vres.proof_cache_hits;
+    out.proof_cache_misses = vres.proof_cache_misses;
+    out.diagnostics = std::move(vres.diagnostics);
+
+    // 5. Compute cross-module SDGSlicer blast radius (even when verification fails!)
+    std::unordered_set<std::string> affected_syms;
+    if (!removed_qual_syms.empty()) {
+        if (auto base_graph = try_lower_workspace_for_slicing(modules_); base_graph.has_value()) {
+            accumulate_workspace_slice(
+                base_graph->graph,
+                base_graph->symbol_id_to_node_id,
+                base_graph->node_id_to_symbol_info,
+                removed_qual_syms,
+                out.blast_radius.forward_slice_nodes,
+                out.blast_radius.backward_slice_nodes,
+                affected_syms);
+        }
+    }
+    if (!changed_qual_syms.empty()) {
+        if (vres.verified.has_value()) {
+            accumulate_workspace_slice(
+                vres.verified->graph(),
+                vres.verified->symbol_id_to_node_id(),
+                vres.verified->node_id_to_symbol_info(),
+                changed_qual_syms,
+                out.blast_radius.forward_slice_nodes,
+                out.blast_radius.backward_slice_nodes,
+                affected_syms);
+        } else if (auto staged_graph = try_lower_workspace_for_slicing(staged);
+                   staged_graph.has_value()) {
+            accumulate_workspace_slice(
+                staged_graph->graph,
+                staged_graph->symbol_id_to_node_id,
+                staged_graph->node_id_to_symbol_info,
+                changed_qual_syms,
+                out.blast_radius.forward_slice_nodes,
+                out.blast_radius.backward_slice_nodes,
+                affected_syms);
+        }
+    }
+    out.blast_radius.affected_symbol_ids.assign(affected_syms.begin(), affected_syms.end());
+    std::sort(out.blast_radius.affected_symbol_ids.begin(),
+              out.blast_radius.affected_symbol_ids.end());
+
+    // 6. Zero-damage rollback on failure OR dry_run
+    if (!vres.ok || !vres.verified.has_value() || dry_run) {
+        out.ok = vres.ok;
+        out.committed = false;
+        out.verified = std::move(vres.verified);
+        return out;
+    }
+
+    // 7. Atomic commit to Git source files + manifest + l3kvg store
+    WorkspaceManifest next_manifest = manifest_;
+    const bool manifest_changed =
+        !out.blast_radius.added_modules.empty() || !out.blast_radius.removed_modules.empty();
+    if (manifest_changed) {
+        next_manifest.modules.erase(
+            std::remove_if(next_manifest.modules.begin(), next_manifest.modules.end(),
+                           [&](const WorkspaceModuleEntry& e) {
+                               return removed_set.contains(e.name);
+                           }),
+            next_manifest.modules.end());
+        for (const auto& am : patch.add_modules) {
+            next_manifest.modules.push_back(
+                WorkspaceModuleEntry{am.module_name, resolved_add_rel_paths.at(am.module_name)});
+        }
+    }
+
+    std::unordered_map<std::string, std::string> next_rel_paths;
+    for (const auto& entry : next_manifest.modules) {
+        next_rel_paths.emplace(entry.name, entry.path);
+    }
+
+    // Write added & modified module files atomically
+    std::unordered_map<std::string, std::string> written_source_hashes;
+    std::unordered_set<std::string> to_write_mods(out.blast_radius.added_modules.begin(),
+                                                  out.blast_radius.added_modules.end());
+    to_write_mods.insert(out.blast_radius.modified_modules.begin(),
+                         out.blast_radius.modified_modules.end());
+
+    for (const auto& mod_name : to_write_mods) {
+        const TelosModule* mod_ptr = staged_by_name.at(mod_name);
+        const std::string& rel_path = next_rel_paths.at(mod_name);
+        std::filesystem::path abs_path;
+        if (!is_safe_workspace_relative_path(root_dir_, rel_path, &abs_path)) {
+            out.ok = false;
+            out.committed = false;
+            out.diagnostics.push_back(make_ws_diag(
+                ErrorCode::DomainValidationFailed, "UnsafeModulePath", "$",
+                "Unsafe path during commit: " + rel_path));
+            return out;
+        }
+
+        const std::string serialized =
+            serialize_module_for_path(*mod_ptr, rel_path, next_manifest.default_format);
+        auto wres = write_file_atomic(abs_path, serialized);
+        if (!wres.ok) {
+            out.ok = false;
+            out.committed = false;
+            out.diagnostics.push_back(make_ws_diag(
+                ErrorCode::DomainValidationFailed, "WorkspaceWriteFailed", "$", wres.error));
+            return out;
+        }
+        written_source_hashes.emplace(
+            mod_name, dendron::synth::sha256_hex(std::string_view(serialized)));
+    }
+
+    if (manifest_changed) {
+        auto mres = save_workspace_manifest_atomic(root_dir_, next_manifest);
+        if (!mres.ok) {
+            out.ok = false;
+            out.committed = false;
+            out.diagnostics.push_back(make_ws_diag(
+                ErrorCode::DomainValidationFailed, "ManifestWriteFailed", "$", mres.error));
+            return out;
+        }
+    }
+
+    // Delete removed module files only after all new writes & manifest succeeded
+    for (const auto& rem_name : out.blast_radius.removed_modules) {
+        if (auto pit = existing_rel_paths.find(rem_name); pit != existing_rel_paths.end()) {
+            std::filesystem::path abs_path;
+            if (is_safe_workspace_relative_path(root_dir_, pit->second, &abs_path)) {
+                std::error_code ec;
+                std::filesystem::remove(abs_path, ec);
+            }
+        }
+    }
+
+    // Commit to l3kvg store
+    staging_cache.flush_to(*store_);
+
+    for (const auto& rem_name : out.blast_radius.removed_modules) {
+        store_->remove_module(rem_name);
+        store_->remove_module_symbols(rem_name);
+        store_->remove_obj_cache(rem_name);
+    }
+
+    for (const auto& mod_name : to_write_mods) {
+        const TelosModule* mod_ptr = staged_by_name.at(mod_name);
+        auto enc = encode_lite3(*mod_ptr);
+        StoredModuleRecord rec;
+        rec.module_name = mod_name;
+        rec.rel_path = next_rel_paths.at(mod_name);
+        rec.source_sha256 = written_source_hashes.at(mod_name);
+        rec.interface_sha256 = staged_iface_hashes.at(mod_name);
+        if (enc.ok) {
+            rec.lite3_blob.assign(enc.value.data(), enc.value.data() + enc.value.size());
+        }
+        store_->save_module(rec);
+    }
+
+    for (const auto& dm : out.blast_radius.dirty_modules) {
+        store_->remove_obj_cache(dm);
+    }
+
+    persist_verified_graph_and_symbols(*vres.verified);
+
+    StoredWorkspaceMeta meta = store_->load_meta().value_or(StoredWorkspaceMeta{});
+    meta.schema_version = next_manifest.schema_version;
+    meta.telos_version = std::string(kTelosVersion);
+    meta.manifest_sha256 = compute_manifest_file_sha256(root_dir_);
+    meta.epoch += 1;
+    meta.topological_order = vres.ordered_module_names;
+    store_->save_meta(meta);
+    store_->flush();
+
+    // Update in-memory workspace state
+    manifest_ = std::move(next_manifest);
+    modules_ = std::move(staged);
+    topological_order_ = vres.ordered_module_names;
+    for (const auto& rem_name : out.blast_radius.removed_modules) {
+        module_source_hashes_.erase(rem_name);
+        module_interface_hashes_.erase(rem_name);
+    }
+    for (const auto& [mname, h] : written_source_hashes) {
+        module_source_hashes_[mname] = h;
+    }
+    for (const auto& [mname, ih] : staged_iface_hashes) {
+        module_interface_hashes_[mname] = ih;
+    }
+    dirty_modules_.clear();
+
+    out.ok = true;
+    out.committed = true;
+    out.verified = std::move(vres.verified);
+    return out;
+}
+
+WorkspaceRefactorOutcome TelosWorkspace::run_refactor(const RefactorRequest& req,
+                                                      TelosVerifyOptions opts,
+                                                      bool dry_run) {
+    WorkspaceRefactorOutcome out;
+    out.dry_run = dry_run;
+
+    auto sync_res = sync(/*force_rebuild=*/false);
+    if (!sync_res.ok) {
+        out.ok = false;
+        out.diagnostics = std::move(sync_res.diagnostics);
+        return out;
+    }
+
+    if (req.op == RefactorOpKind::ModRefCluster) {
+        auto vres = verify(opts);
+        if (!vres.ok || !vres.verified.has_value()) {
+            out.ok = false;
+            out.diagnostics = std::move(vres.diagnostics);
+            return out;
+        }
+        RefactorResult rres = TelosRefactorEngine::modref_cluster(*vres.verified, req.min_cluster_size);
+        out.ok = rres.ok;
+        out.committed = false;
+        out.summary = std::move(rres.summary);
+        out.clusters = std::move(rres.clusters);
+        out.diagnostics = std::move(rres.diagnostics);
+        return out;
+    }
+
+    RefactorResult rres;
+    switch (req.op) {
+        case RefactorOpKind::RenameSymbol:
+            rres = TelosRefactorEngine::rename_symbol(modules_, req.rename);
+            break;
+        case RefactorOpKind::MoveSymbol:
+            rres = TelosRefactorEngine::move_symbol(modules_, req.move);
+            break;
+        case RefactorOpKind::ExtractFunction:
+            rres = TelosRefactorEngine::extract_function(modules_, req.extract);
+            break;
+        case RefactorOpKind::InlineFunction:
+            rres = TelosRefactorEngine::inline_function(modules_, req.inline_fn);
+            break;
+        case RefactorOpKind::DeadCodeElim:
+            rres = TelosRefactorEngine::dead_code_elimination(modules_, req.dce);
+            break;
+        case RefactorOpKind::ModRefCluster:
+            break;
+    }
+
+    if (!rres.ok) {
+        out.ok = false;
+        out.committed = false;
+        out.summary = std::move(rres.summary);
+        out.diagnostics = std::move(rres.diagnostics);
+        return out;
+    }
+
+    WorkspacePatchOutcome pres = apply_and_verify_patch(rres.patch, opts, dry_run);
+    out.ok = pres.ok;
+    out.committed = pres.committed;
+    out.dry_run = pres.dry_run;
+    out.summary = std::move(rres.summary);
+    out.blast_radius = std::move(pres.blast_radius);
+    out.diagnostics = std::move(pres.diagnostics);
+    return out;
+}
+
+std::string TelosWorkspace::compute_obj_cache_key(
+    const std::string& mod_name,
+    const std::string& opt_level,
+    const std::string& cpu,
+    const std::vector<std::string>& overflow_proved_fn_ids,
+    const std::vector<std::string>& loops_proved_fn_ids) const {
+    const TelosModule* mod = nullptr;
+    for (const auto& m : modules_) {
+        if (m.module_name == mod_name) {
+            mod = &m;
+            break;
+        }
+    }
+    if (mod == nullptr) {
+        return {};
+    }
+
+    std::string payload;
+    payload.reserve(1024);
+    append_lp(payload, "telos.obj.v1");
+    append_lp(payload, kTelosVersion);
+    append_lp(payload, opt_level);
+    append_lp(payload, cpu);
+
+    auto enc = encode_lite3(*mod);
+    if (enc.ok) {
+        append_lp(payload,
+                  std::string_view(reinterpret_cast<const char*>(enc.value.data()), enc.value.size()));
+    } else {
+        append_lp(payload, encode_json(*mod));
+    }
+
+    // Sorted (alias, imported_module.interface_sha256) pairs
+    std::vector<std::pair<std::string, std::string>> imp_pairs;
+    imp_pairs.reserve(mod->imports.size());
+    for (const auto& imp : mod->imports) {
+        std::string iface_hash;
+        if (auto it = module_interface_hashes_.find(imp.module_name);
+            it != module_interface_hashes_.end()) {
+            iface_hash = it->second;
+        } else {
+            for (const auto& m : modules_) {
+                if (m.module_name == imp.module_name) {
+                    iface_hash = compute_interface_sha256(m);
+                    break;
+                }
+            }
+        }
+        imp_pairs.emplace_back(std::string(imp.effective_alias()), std::move(iface_hash));
+    }
+    std::sort(imp_pairs.begin(), imp_pairs.end());
+    append_lp(payload, "imports:" + std::to_string(imp_pairs.size()));
+    for (const auto& [alias, ih] : imp_pairs) {
+        append_lp(payload, alias);
+        append_lp(payload, ih);
+    }
+
+    std::vector<std::string> sorted_overflow = overflow_proved_fn_ids;
+    std::sort(sorted_overflow.begin(), sorted_overflow.end());
+    append_lp(payload, "overflow:" + std::to_string(sorted_overflow.size()));
+    for (const auto& id : sorted_overflow) {
+        append_lp(payload, id);
+    }
+
+    std::vector<std::string> sorted_loops = loops_proved_fn_ids;
+    std::sort(sorted_loops.begin(), sorted_loops.end());
+    append_lp(payload, "loops:" + std::to_string(sorted_loops.size()));
+    for (const auto& id : sorted_loops) {
+        append_lp(payload, id);
+    }
+
+    return dendron::synth::sha256_hex(std::string_view(payload));
+}
+
+std::optional<std::filesystem::path> TelosWorkspace::lookup_cached_obj(
+    const std::string& mod_name,
+    const std::string& obj_key) const {
+    if (!is_valid_hex_key(obj_key)) {
+        return std::nullopt;
+    }
+    const auto rec = store_->load_obj_cache(mod_name);
+    if (!rec.has_value() || rec->obj_cache_key != obj_key) {
+        return std::nullopt;
+    }
+    const std::string expected_rel = ".telos_ws/obj/" + obj_key + ".o";
+    if (rec->rel_obj_path != expected_rel) {
+        return std::nullopt;
+    }
+    const std::filesystem::path obj_path =
+        root_dir_ / kWorkspaceStateDirName / "obj" / (obj_key + ".o");
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(obj_path, ec)) {
+        return std::nullopt;
+    }
+    return obj_path;
+}
+
+WorkspaceIoResult TelosWorkspace::record_cached_obj(const std::string& mod_name,
+                                                    const std::string& obj_key,
+                                                    const std::string& opt_level,
+                                                    const std::string& cpu,
+                                                    const std::filesystem::path& obj_path) {
+    if (mod_name.empty()) {
+        return {false, "module_name must not be empty"};
+    }
+    if (!is_valid_hex_key(obj_key)) {
+        return {false, "obj_key must be a valid hex SHA-256 digest"};
+    }
+
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(obj_path, ec)) {
+        return {false, "Object file does not exist: " + obj_path.string()};
+    }
+
+    const std::filesystem::path cache_dir = root_dir_ / kWorkspaceStateDirName / "obj";
+    std::filesystem::create_directories(cache_dir, ec);
+    if (ec) {
+        return {false, "Failed to create object cache directory: " + ec.message()};
+    }
+
+    const std::filesystem::path dst_path = cache_dir / (obj_key + ".o");
+    const std::filesystem::path src_canon = std::filesystem::weakly_canonical(obj_path, ec);
+    const std::filesystem::path dst_canon = std::filesystem::weakly_canonical(dst_path, ec);
+    if (src_canon != dst_canon) {
+        const auto bytes = read_file_bytes(obj_path);
+        if (!bytes.has_value()) {
+            return {false, "Failed to read object file: " + obj_path.string()};
+        }
+        auto wres = write_file_atomic(dst_path, *bytes);
+        if (!wres.ok) {
+            return wres;
+        }
+    }
+
+    StoredObjCacheRecord rec;
+    rec.module_name = mod_name;
+    rec.obj_cache_key = obj_key;
+    rec.rel_obj_path = ".telos_ws/obj/" + obj_key + ".o";
+    rec.opt_level = opt_level;
+    rec.cpu = cpu;
+    store_->save_obj_cache(rec);
+    store_->flush();
+    return {true, {}};
+}
+
+}  // namespace telos

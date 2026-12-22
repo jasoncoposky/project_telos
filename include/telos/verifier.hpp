@@ -199,6 +199,7 @@ struct WorkspaceVerifyOutcome {
     TelosVerificationReport report;
     std::unordered_map<std::string, TelosVerificationReport> module_reports;
     std::vector<std::string> ordered_module_names;
+    std::vector<std::string> dirty_modules;
     size_t proof_cache_hits = 0;
     size_t proof_cache_misses = 0;
     std::vector<dendron::synth::RepairDiagnostic> diagnostics;

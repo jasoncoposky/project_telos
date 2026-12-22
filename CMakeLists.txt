@@ -110,6 +110,113 @@ target_link_libraries(test_telos_refactor PRIVATE telos_refactor)
 target_compile_options(test_telos_refactor PRIVATE -Wall -Wextra)
 add_test(NAME test_telos_refactor COMMAND test_telos_refactor)
 
+# Persistent l3kvg workspace engine (ZERO LLVM, ZERO Clang!)
+add_library(telos_workspace STATIC
+    src/workspace/manifest.cpp
+    src/workspace/l3kvg_store.cpp
+    src/workspace/workspace.cpp
+)
+target_link_libraries(telos_workspace PUBLIC
+    telos_refactor
+    telos_verify
+)
+target_compile_options(telos_workspace PRIVATE -Wall -Wextra)
+
+if(DEFINED ENV{L3KVG_ROOT})
+    set(DEFAULT_L3KVG_ROOT "$ENV{L3KVG_ROOT}")
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../l3kvg")
+    set(DEFAULT_L3KVG_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../l3kvg")
+else()
+    set(DEFAULT_L3KVG_ROOT "/home/darkfell/dev/l3kvg")
+endif()
+set(L3KVG_ROOT "${DEFAULT_L3KVG_ROOT}" CACHE PATH "Path to L3KVG installation/repository")
+
+if(EXISTS "${L3KVG_ROOT}/include/L3KVG/Engine.hpp" AND EXISTS "${L3KVG_ROOT}/build/libl3kvg_engine.a")
+    message(STATUS "Telos found native L3KVG at ${L3KVG_ROOT}")
+    target_compile_definitions(telos_workspace PRIVATE TELOS_HAS_L3KVG=1)
+    target_include_directories(telos_workspace SYSTEM PRIVATE
+        "${L3KVG_ROOT}/include"
+        "${L3KVG_ROOT}/../L3KV/src"
+        "${L3KVG_ROOT}/build/_deps/concurrentqueue-src"
+        "${L3KVG_ROOT}/../L3KV/lib/concurrentqueue"
+        "${L3KVG_ROOT}/../lib/liblite3client/external"
+        "${L3KVG_ROOT}/build/_deps/citor-src/single_include"
+        "${L3KVG_ROOT}/build/_deps/citor-src/include"
+    )
+    if(EXISTS "${L3KVG_ROOT}/../lib/boost_1_89_0")
+        target_include_directories(telos_workspace SYSTEM PRIVATE "${L3KVG_ROOT}/../lib/boost_1_89_0")
+    endif()
+    if(EXISTS "${L3KVG_ROOT}/../lib/lite3-cpp/include")
+        target_include_directories(telos_workspace SYSTEM PRIVATE
+            "${L3KVG_ROOT}/../lib/lite3-cpp/include"
+            "${L3KVG_ROOT}/../lib/lite3-cpp/include/utils"
+        )
+    endif()
+    if(EXISTS "${L3KVG_ROOT}/../libconveyor/include")
+        target_include_directories(telos_workspace SYSTEM PRIVATE "${L3KVG_ROOT}/../libconveyor/include")
+    endif()
+    if(EXISTS "${L3KVG_ROOT}/../yyjson/src")
+        target_include_directories(telos_workspace SYSTEM PRIVATE "${L3KVG_ROOT}/../yyjson/src")
+    endif()
+    if(EXISTS "${L3KVG_ROOT}/build/_deps/cppzmq-src")
+        target_include_directories(telos_workspace SYSTEM PRIVATE "${L3KVG_ROOT}/build/_deps/cppzmq-src")
+    elseif(EXISTS "${L3KVG_ROOT}/../L3KV/build/_deps/cppzmq-src")
+        target_include_directories(telos_workspace SYSTEM PRIVATE "${L3KVG_ROOT}/../L3KV/build/_deps/cppzmq-src")
+    endif()
+    if(EXISTS "${L3KVG_ROOT}/build/_deps/xxhash-src")
+        target_include_directories(telos_workspace SYSTEM PRIVATE "${L3KVG_ROOT}/build/_deps/xxhash-src")
+    elseif(EXISTS "${L3KVG_ROOT}/../L3KV/build/_deps/xxhash-src")
+        target_include_directories(telos_workspace SYSTEM PRIVATE "${L3KVG_ROOT}/../L3KV/build/_deps/xxhash-src")
+    endif()
+    if(EXISTS "${L3KVG_ROOT}/build/_deps/zstd-src/lib")
+        target_include_directories(telos_workspace SYSTEM PRIVATE "${L3KVG_ROOT}/build/_deps/zstd-src/lib")
+    elseif(EXISTS "${L3KVG_ROOT}/../L3KV/build/_deps/zstd-src/lib")
+        target_include_directories(telos_workspace SYSTEM PRIVATE "${L3KVG_ROOT}/../L3KV/build/_deps/zstd-src/lib")
+    endif()
+
+    if(EXISTS "${L3KVG_ROOT}/build/L3KV/libconveyor/libconveyor.a")
+        set(L3KVG_CONVEYOR_LIB "${L3KVG_ROOT}/build/L3KV/libconveyor/libconveyor.a")
+    elseif(EXISTS "${L3KVG_ROOT}/../libconveyor/build/libconveyor.a")
+        set(L3KVG_CONVEYOR_LIB "${L3KVG_ROOT}/../libconveyor/build/libconveyor.a")
+    endif()
+
+    if(EXISTS "${L3KVG_ROOT}/build/_deps/xxhash-build/libxxhash.a")
+        set(L3KVG_XXHASH_LIB "${L3KVG_ROOT}/build/_deps/xxhash-build/libxxhash.a")
+    elseif(EXISTS "${L3KVG_ROOT}/../L3KV/build/_deps/xxhash-build/libxxhash.a")
+        set(L3KVG_XXHASH_LIB "${L3KVG_ROOT}/../L3KV/build/_deps/xxhash-build/libxxhash.a")
+    endif()
+
+    if(EXISTS "${L3KVG_ROOT}/build/_deps/zstd-build/lib/libzstd.a")
+        set(L3KVG_ZSTD_LIB "${L3KVG_ROOT}/build/_deps/zstd-build/lib/libzstd.a")
+    elseif(EXISTS "${L3KVG_ROOT}/../L3KV/build/_deps/zstd-build/lib/libzstd.a")
+        set(L3KVG_ZSTD_LIB "${L3KVG_ROOT}/../L3KV/build/_deps/zstd-build/lib/libzstd.a")
+    endif()
+
+    if(EXISTS "${L3KVG_ROOT}/build/L3KV/liblite3client/liblite3client.a")
+        set(L3KVG_LITE3CLIENT_LIB "${L3KVG_ROOT}/build/L3KV/liblite3client/liblite3client.a")
+    endif()
+
+    target_link_libraries(telos_workspace PRIVATE
+        "${L3KVG_ROOT}/build/libl3kvg_engine.a"
+        "${L3KVG_ROOT}/build/L3KV/libl3kv_engine.a"
+        dendron_lens_lite3
+        dendron_active_lite3
+        dendron_synth
+        lite3-cpp
+        ${L3KVG_CONVEYOR_LIB}
+        ${L3KVG_XXHASH_LIB}
+        ${L3KVG_ZSTD_LIB}
+        ${L3KVG_LITE3CLIENT_LIB}
+        zmq
+        Threads::Threads
+    )
+endif()
+
+add_executable(test_telos_workspace tests/test_telos_workspace.cpp)
+target_link_libraries(test_telos_workspace PRIVATE telos_workspace)
+target_compile_options(test_telos_workspace PRIVATE -Wall -Wextra)
+add_test(NAME test_telos_workspace COMMAND test_telos_workspace)
+
 separate_arguments(TELOS_LLVM_DEFINITIONS NATIVE_COMMAND "${LLVM_DEFINITIONS}")
 if(TARGET LLVM)
     set(TELOS_LLVM_LIBS LLVM)

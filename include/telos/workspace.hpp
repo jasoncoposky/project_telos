@@ -1,0 +1,384 @@
+#pragma once
+
+#include "telos/ir.hpp"
+#include "telos/module_index.hpp"
+#include "telos/refactor.hpp"
+#include "telos/vc_prover.hpp"
+#include "telos/verifier.hpp"
+
+#include "dendron/synth.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace telos {
+
+inline constexpr std::string_view kWorkspaceManifestFilename = "telos.workspace.json";
+inline constexpr std::string_view kWorkspaceStateDirName = ".telos_ws";
+
+struct WorkspaceBuildConfig {
+    std::string opt_level = "O2";
+    std::string cpu = "generic";
+    std::string artifact_kind = "exe";
+
+    bool operator==(const WorkspaceBuildConfig&) const = default;
+};
+
+struct WorkspaceModuleEntry {
+    std::string name;
+    std::string path;
+
+    bool operator==(const WorkspaceModuleEntry&) const = default;
+};
+
+struct WorkspaceManifest {
+    uint32_t schema_version = 1;
+    std::string workspace_name;
+    std::string default_format = "sexpr";  // "sexpr" | "json"
+    std::vector<WorkspaceModuleEntry> modules;
+    WorkspaceBuildConfig build;
+
+    bool operator==(const WorkspaceManifest&) const = default;
+};
+
+struct WorkspaceIoResult {
+    bool ok = false;
+    std::string error;
+};
+
+struct ManifestResult {
+    bool ok = false;
+    WorkspaceManifest manifest;
+    std::string error;
+    std::vector<dendron::synth::RepairDiagnostic> diagnostics;
+};
+
+[[nodiscard]] bool is_safe_workspace_relative_path(
+    const std::filesystem::path& workspace_root,
+    std::string_view rel_path,
+    std::filesystem::path* resolved_out = nullptr);
+
+[[nodiscard]] ManifestResult load_workspace_manifest(
+    const std::filesystem::path& workspace_root_or_file);
+
+[[nodiscard]] WorkspaceIoResult save_workspace_manifest_atomic(
+    const std::filesystem::path& workspace_root,
+    const WorkspaceManifest& manifest);
+
+[[nodiscard]] std::optional<std::filesystem::path> find_workspace_root(
+    const std::filesystem::path& start_dir = std::filesystem::current_path());
+
+[[nodiscard]] WorkspaceIoResult write_file_atomic(
+    const std::filesystem::path& path,
+    std::string_view content);
+
+[[nodiscard]] WorkspaceIoResult ensure_gitignore_entry(
+    const std::filesystem::path& workspace_root,
+    std::string_view entry = ".telos_ws/");
+
+struct WorkspaceBlastRadius {
+    std::vector<std::string> added_modules;
+    std::vector<std::string> modified_modules;
+    std::vector<std::string> removed_modules;
+    std::vector<std::string> dirty_modules;
+    std::vector<std::string> affected_symbol_ids;
+    size_t forward_slice_nodes = 0;
+    size_t backward_slice_nodes = 0;
+};
+
+struct WorkspaceStatus {
+    std::filesystem::path root_dir;
+    std::string workspace_name;
+    std::string default_format;
+    uint64_t epoch = 0;
+    std::vector<std::string> topological_order;
+    std::unordered_map<std::string, std::string> module_source_hashes;
+    std::unordered_map<std::string, std::string> module_interface_hashes;
+    std::vector<std::string> dirty_modules;
+    size_t proof_cache_entries = 0;
+    size_t obj_cache_entries = 0;
+    size_t graph_nodes = 0;
+    size_t graph_edges = 0;
+    std::string store_backend;
+};
+
+struct WorkspaceSyncResult {
+    bool ok = false;
+    bool rebuilt_store = false;
+    std::vector<std::string> synced_modules;
+    std::vector<std::string> removed_modules;
+    std::vector<std::string> dirty_modules;
+    std::vector<dendron::synth::RepairDiagnostic> diagnostics;
+};
+
+struct WorkspacePatchOutcome {
+    bool ok = false;
+    bool committed = false;
+    bool dry_run = false;
+    std::optional<VerifiedWorkspace> verified;
+    WorkspaceBlastRadius blast_radius;
+    size_t proof_cache_hits = 0;
+    size_t proof_cache_misses = 0;
+    std::vector<dendron::synth::RepairDiagnostic> diagnostics;
+};
+
+enum class RefactorOpKind : uint8_t {
+    RenameSymbol,
+    MoveSymbol,
+    ExtractFunction,
+    InlineFunction,
+    DeadCodeElim,
+    ModRefCluster,
+};
+
+struct RefactorRequest {
+    RefactorOpKind op = RefactorOpKind::RenameSymbol;
+    RenameSymbolRequest rename;
+    MoveSymbolRequest move;
+    ExtractFunctionRequest extract;
+    InlineFunctionRequest inline_fn;
+    DeadCodeElimRequest dce;
+    size_t min_cluster_size = 2;
+
+    [[nodiscard]] static RefactorRequest make_rename(RenameSymbolRequest r) {
+        RefactorRequest req;
+        req.op = RefactorOpKind::RenameSymbol;
+        req.rename = std::move(r);
+        return req;
+    }
+
+    [[nodiscard]] static RefactorRequest make_move(MoveSymbolRequest r) {
+        RefactorRequest req;
+        req.op = RefactorOpKind::MoveSymbol;
+        req.move = std::move(r);
+        return req;
+    }
+
+    [[nodiscard]] static RefactorRequest make_extract(ExtractFunctionRequest r) {
+        RefactorRequest req;
+        req.op = RefactorOpKind::ExtractFunction;
+        req.extract = std::move(r);
+        return req;
+    }
+
+    [[nodiscard]] static RefactorRequest make_inline(InlineFunctionRequest r) {
+        RefactorRequest req;
+        req.op = RefactorOpKind::InlineFunction;
+        req.inline_fn = std::move(r);
+        return req;
+    }
+
+    [[nodiscard]] static RefactorRequest make_dce(DeadCodeElimRequest r = {}) {
+        RefactorRequest req;
+        req.op = RefactorOpKind::DeadCodeElim;
+        req.dce = std::move(r);
+        return req;
+    }
+
+    [[nodiscard]] static RefactorRequest make_modref_cluster(size_t min_size = 2) {
+        RefactorRequest req;
+        req.op = RefactorOpKind::ModRefCluster;
+        req.min_cluster_size = min_size;
+        return req;
+    }
+};
+
+struct WorkspaceRefactorOutcome {
+    bool ok = false;
+    bool committed = false;
+    bool dry_run = false;
+    std::vector<std::string> summary;
+    std::vector<ClusterRecommendation> clusters;
+    WorkspaceBlastRadius blast_radius;
+    std::vector<dendron::synth::RepairDiagnostic> diagnostics;
+};
+
+// ============================================================================
+// Abstract persistent store interface (isolates l3kvg::Engine from public API)
+// ============================================================================
+
+struct StoredWorkspaceMeta {
+    uint32_t schema_version = 1;
+    std::string telos_version;
+    std::string manifest_sha256;
+    uint64_t epoch = 0;
+    std::vector<std::string> topological_order;
+};
+
+struct StoredModuleRecord {
+    std::string module_name;
+    std::string rel_path;
+    std::string source_sha256;
+    std::string interface_sha256;
+    std::vector<uint8_t> lite3_blob;
+};
+
+struct StoredSymbolRecord {
+    std::string module_name;
+    std::string symbol_id;
+    std::string kind;  // "fn" | "struct" | "enum" | "global" | "extern"
+    std::string name;
+    Visibility visibility = Visibility::Private;
+    uint64_t node_id = 0;
+    std::string body_sha256;
+};
+
+struct StoredObjCacheRecord {
+    std::string module_name;
+    std::string obj_cache_key;
+    std::string rel_obj_path;
+    std::string opt_level;
+    std::string cpu;
+};
+
+struct StoredGraphNode {
+    uint64_t node_id = 0;
+    std::string module_name;
+    std::string kind;
+    std::string symbol_id;
+    std::string json_path;
+};
+
+struct StoredGraphEdge {
+    uint64_t src_id = 0;
+    uint64_t dst_id = 0;
+    std::string label;
+    double weight = 1.0;
+};
+
+class IWorkspaceStore : public IVcProofCache {
+public:
+    ~IWorkspaceStore() override = default;
+
+    [[nodiscard]] virtual std::string backend_name() const = 0;
+
+    [[nodiscard]] virtual std::optional<StoredWorkspaceMeta> load_meta() const = 0;
+    virtual void save_meta(const StoredWorkspaceMeta& meta) = 0;
+
+    [[nodiscard]] virtual std::optional<StoredModuleRecord> load_module(
+        std::string_view module_name) const = 0;
+    [[nodiscard]] virtual std::vector<StoredModuleRecord> list_modules() const = 0;
+    virtual void save_module(const StoredModuleRecord& rec) = 0;
+    virtual void remove_module(std::string_view module_name) = 0;
+
+    [[nodiscard]] virtual std::vector<StoredSymbolRecord> list_symbols() const = 0;
+    virtual void replace_module_symbols(
+        std::string_view module_name,
+        const std::vector<StoredSymbolRecord>& symbols) = 0;
+    virtual void remove_module_symbols(std::string_view module_name) = 0;
+
+    [[nodiscard]] virtual size_t count_proof_entries() const = 0;
+
+    [[nodiscard]] virtual std::optional<StoredObjCacheRecord> load_obj_cache(
+        std::string_view module_name) const = 0;
+    virtual void save_obj_cache(const StoredObjCacheRecord& rec) = 0;
+    virtual void remove_obj_cache(std::string_view module_name) = 0;
+    [[nodiscard]] virtual size_t count_obj_entries() const = 0;
+
+    virtual void replace_graph(const std::vector<StoredGraphNode>& nodes,
+                               const std::vector<StoredGraphEdge>& edges) = 0;
+    [[nodiscard]] virtual size_t graph_node_count() const = 0;
+    [[nodiscard]] virtual size_t graph_edge_count() const = 0;
+
+    virtual void flush() = 0;
+};
+
+struct WorkspaceStoreOpenResult {
+    bool ok = false;
+    std::unique_ptr<IWorkspaceStore> store;
+    std::string error;
+};
+
+[[nodiscard]] WorkspaceStoreOpenResult make_l3kvg_workspace_store(
+    const std::filesystem::path& db_dir);
+
+// ============================================================================
+// Persistent transactional TelosWorkspace
+// ============================================================================
+
+class TelosWorkspace;
+
+struct WorkspaceOpenResult {
+    bool ok = false;
+    std::unique_ptr<TelosWorkspace> workspace;
+    std::string error;
+    std::vector<dendron::synth::RepairDiagnostic> diagnostics;
+};
+
+class TelosWorkspace {
+public:
+    ~TelosWorkspace();
+
+    TelosWorkspace(const TelosWorkspace&) = delete;
+    TelosWorkspace& operator=(const TelosWorkspace&) = delete;
+
+    [[nodiscard]] static WorkspaceOpenResult init(
+        const std::filesystem::path& dir,
+        std::string workspace_name,
+        std::string default_format = "sexpr");
+
+    [[nodiscard]] static WorkspaceOpenResult open(const std::filesystem::path& dir);
+
+    [[nodiscard]] WorkspaceSyncResult sync(bool force_rebuild = false);
+
+    [[nodiscard]] WorkspaceStatus status() const;
+    [[nodiscard]] const WorkspaceManifest& manifest() const noexcept { return manifest_; }
+    [[nodiscard]] const std::filesystem::path& root_dir() const noexcept { return root_dir_; }
+    [[nodiscard]] const std::vector<TelosModule>& modules() const noexcept { return modules_; }
+
+    [[nodiscard]] WorkspaceVerifyOutcome verify(TelosVerifyOptions opts = {});
+
+    [[nodiscard]] WorkspacePatchOutcome apply_and_verify_patch(
+        const WorkspacePatch& patch,
+        TelosVerifyOptions opts = {},
+        bool dry_run = false);
+
+    [[nodiscard]] WorkspaceRefactorOutcome run_refactor(
+        const RefactorRequest& req,
+        TelosVerifyOptions opts = {},
+        bool dry_run = false);
+
+    [[nodiscard]] std::string compute_obj_cache_key(
+        const std::string& mod_name,
+        const std::string& opt_level,
+        const std::string& cpu,
+        const std::vector<std::string>& overflow_proved_fn_ids,
+        const std::vector<std::string>& loops_proved_fn_ids) const;
+
+    [[nodiscard]] std::optional<std::filesystem::path> lookup_cached_obj(
+        const std::string& mod_name,
+        const std::string& obj_key) const;
+
+    [[nodiscard]] WorkspaceIoResult record_cached_obj(
+        const std::string& mod_name,
+        const std::string& obj_key,
+        const std::string& opt_level,
+        const std::string& cpu,
+        const std::filesystem::path& obj_path);
+
+private:
+    TelosWorkspace(std::filesystem::path root_dir,
+                   WorkspaceManifest manifest,
+                   std::unique_ptr<IWorkspaceStore> store);
+
+    void persist_verified_graph_and_symbols(const VerifiedWorkspace& verified);
+
+    std::filesystem::path root_dir_;
+    WorkspaceManifest manifest_;
+    std::unique_ptr<IWorkspaceStore> store_;
+
+    std::vector<TelosModule> modules_;
+    std::vector<std::string> topological_order_;
+    std::unordered_map<std::string, std::string> module_source_hashes_;
+    std::unordered_map<std::string, std::string> module_interface_hashes_;
+    std::vector<std::string> dirty_modules_;
+};
+
+}  // namespace telos
