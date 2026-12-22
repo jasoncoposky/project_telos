@@ -141,87 +141,94 @@ BorrowTypeTables build_borrow_type_tables(const TelosModule& mod,
     return tables;
 }
 
-bool is_copy_type_impl(const TelosType& t,
+bool is_copy_type_impl(const TelosType& root,
                        const std::unordered_map<std::string, StructDecl>& structs,
-                       const std::unordered_map<std::string, EnumDecl>& enums,
-                       std::unordered_set<std::string>& visited,
-                       uint32_t depth) {
-    if (depth > kMaxTypeDepth) {
-        // Fail closed: treat over-deep types conservatively as affine (non-Copy).
-        return false;
-    }
-    switch (t.kind) {
-        case TypeKind::Void:
-        case TypeKind::Bool:
-        case TypeKind::I32:
-        case TypeKind::I64:
-        case TypeKind::U8:
-        case TypeKind::U32:
-        case TypeKind::U64:
-        case TypeKind::F32:
-        case TypeKind::F64:
-        case TypeKind::StrZ:
-        case TypeKind::Slice:
-        case TypeKind::Ref:
-            return true;
-        case TypeKind::Own:
-        case TypeKind::MutRef:
-        case TypeKind::Handle:
-        case TypeKind::MutSlice:
-        case TypeKind::Box:
-        case TypeKind::Buf:
-        case TypeKind::Mutex:
-        case TypeKind::Atomic:
-        case TypeKind::ThreadHandle:
+                       const std::unordered_map<std::string, EnumDecl>& enums) {
+    struct WorkItem {
+        const TelosType* ty;
+        uint32_t type_depth;
+    };
+    std::vector<WorkItem> stack;
+    stack.push_back(WorkItem{&root, 0});
+    std::unordered_set<std::string> visited_structs;
+    std::unordered_set<std::string> visited_enums;
+
+    while (!stack.empty()) {
+        const WorkItem cur = stack.back();
+        stack.pop_back();
+        if (cur.ty == nullptr) {
+            continue;
+        }
+        if (cur.type_depth > kMaxTypeDepth) {
+            // Fail closed: treat over-deep single-type trees conservatively as affine (non-Copy).
             return false;
-        case TypeKind::Result: {
-            const bool ok_copy =
-                !t.elem || is_copy_type_impl(*t.elem, structs, enums, visited, depth + 1);
-            const bool err_copy =
-                !t.err_type || is_copy_type_impl(*t.err_type, structs, enums, visited, depth + 1);
-            return ok_copy && err_copy;
         }
-        case TypeKind::Struct: {
-            const auto it = structs.find(t.name);
-            if (it == structs.end()) {
-                // Fail closed: unknown/unresolved struct is conservatively non-Copy.
+        const TelosType& t = *cur.ty;
+        switch (t.kind) {
+            case TypeKind::Void:
+            case TypeKind::Bool:
+            case TypeKind::I32:
+            case TypeKind::I64:
+            case TypeKind::U8:
+            case TypeKind::U32:
+            case TypeKind::U64:
+            case TypeKind::F32:
+            case TypeKind::F64:
+            case TypeKind::StrZ:
+            case TypeKind::Slice:
+            case TypeKind::Ref:
+                break;
+            case TypeKind::Own:
+            case TypeKind::MutRef:
+            case TypeKind::Handle:
+            case TypeKind::MutSlice:
+            case TypeKind::Box:
+            case TypeKind::Buf:
+            case TypeKind::Mutex:
+            case TypeKind::Atomic:
+            case TypeKind::ThreadHandle:
                 return false;
-            }
-            if (!visited.insert("S:" + t.name).second) {
-                return false;
-            }
-            bool all_copy = true;
-            for (const auto& f : it->second.fields) {
-                if (!is_copy_type_impl(f.type, structs, enums, visited, depth + 1)) {
-                    all_copy = false;
+            case TypeKind::Result:
+                if (t.elem) {
+                    stack.push_back(WorkItem{t.elem.get(), cur.type_depth + 1});
+                }
+                if (t.err_type) {
+                    stack.push_back(WorkItem{t.err_type.get(), cur.type_depth + 1});
+                }
+                break;
+            case TypeKind::Struct: {
+                const auto it = structs.find(t.name);
+                if (it == structs.end()) {
+                    // Fail closed: unknown/unresolved struct is conservatively non-Copy.
+                    return false;
+                }
+                if (!visited_structs.insert(t.name).second) {
                     break;
                 }
+                for (const auto& f : it->second.fields) {
+                    stack.push_back(WorkItem{&f.type, 0});
+                }
+                break;
             }
-            visited.erase("S:" + t.name);
-            return all_copy;
-        }
-        case TypeKind::Enum: {
-            const auto it = enums.find(t.name);
-            if (it == enums.end()) {
-                // Fail closed: unknown/unresolved enum is conservatively non-Copy.
-                return false;
-            }
-            if (!visited.insert("E:" + t.name).second) {
-                return false;
-            }
-            bool all_copy = true;
-            for (const auto& v : it->second.variants) {
-                if (v.payload.has_value() &&
-                    !is_copy_type_impl(*v.payload, structs, enums, visited, depth + 1)) {
-                    all_copy = false;
+            case TypeKind::Enum: {
+                const auto it = enums.find(t.name);
+                if (it == enums.end()) {
+                    // Fail closed: unknown/unresolved enum is conservatively non-Copy.
+                    return false;
+                }
+                if (!visited_enums.insert(t.name).second) {
                     break;
                 }
+                for (const auto& v : it->second.variants) {
+                    if (v.payload.has_value()) {
+                        stack.push_back(WorkItem{&(*v.payload), 0});
+                    }
+                }
+                break;
             }
-            visited.erase("E:" + t.name);
-            return all_copy;
         }
     }
-    return false;
+    return true;
 }
 
 enum class MoveState : uint8_t {
@@ -364,157 +371,186 @@ private:
         return canonicalize_type_with_maps(t, types_.direct_structs, types_.direct_enums);
     }
 
-    bool contains_slice_type_impl(const TelosType& t,
-                                  std::unordered_set<std::string>& visited,
-                                  uint32_t depth) const {
-        if (depth > kMaxTypeDepth) {
-            // Fail closed: over-deep types conservatively treated as slice-bearing.
-            return true;
-        }
-        switch (t.kind) {
-            case TypeKind::Slice:
+    bool contains_slice_type(const TelosType& root) const {
+        struct WorkItem {
+            const TelosType* ty;
+            uint32_t type_depth;
+        };
+        std::vector<WorkItem> stack;
+        stack.push_back(WorkItem{&root, 0});
+        std::unordered_set<std::string> visited_structs;
+        std::unordered_set<std::string> visited_enums;
+
+        while (!stack.empty()) {
+            const WorkItem cur = stack.back();
+            stack.pop_back();
+            if (cur.ty == nullptr) {
+                continue;
+            }
+            if (cur.type_depth > kMaxTypeDepth) {
+                // Fail closed: over-deep single-type trees conservatively treated as slice-bearing.
                 return true;
-            case TypeKind::Void:
-            case TypeKind::Bool:
-            case TypeKind::I32:
-            case TypeKind::I64:
-            case TypeKind::U8:
-            case TypeKind::U32:
-            case TypeKind::U64:
-            case TypeKind::F32:
-            case TypeKind::F64:
-            case TypeKind::StrZ:
-            case TypeKind::Handle:
-            case TypeKind::Atomic:
-                return false;
-            case TypeKind::Own:
-            case TypeKind::Ref:
-            case TypeKind::MutRef:
-            case TypeKind::MutSlice:
-            case TypeKind::Box:
-            case TypeKind::Buf:
-            case TypeKind::Mutex:
-            case TypeKind::ThreadHandle:
-                return t.elem && contains_slice_type_impl(*t.elem, visited, depth + 1);
-            case TypeKind::Result:
-                return (t.elem && contains_slice_type_impl(*t.elem, visited, depth + 1)) ||
-                       (t.err_type && contains_slice_type_impl(*t.err_type, visited, depth + 1));
-            case TypeKind::Struct: {
-                const auto it = types_.canonical_structs.find(t.name);
-                if (it == types_.canonical_structs.end()) {
-                    // Fail closed: unresolved struct cannot safely escape into box/mutex/return.
+            }
+            const TelosType& t = *cur.ty;
+            switch (t.kind) {
+                case TypeKind::Slice:
                     return true;
-                }
-                if (!visited.insert("struct:" + t.name).second) {
-                    return false;
-                }
-                for (const auto& f : it->second.fields) {
-                    if (contains_slice_type_impl(f.type, visited, depth + 1)) {
-                        visited.erase("struct:" + t.name);
+                case TypeKind::Void:
+                case TypeKind::Bool:
+                case TypeKind::I32:
+                case TypeKind::I64:
+                case TypeKind::U8:
+                case TypeKind::U32:
+                case TypeKind::U64:
+                case TypeKind::F32:
+                case TypeKind::F64:
+                case TypeKind::StrZ:
+                case TypeKind::Handle:
+                case TypeKind::Atomic:
+                    break;
+                case TypeKind::Own:
+                case TypeKind::Ref:
+                case TypeKind::MutRef:
+                case TypeKind::MutSlice:
+                case TypeKind::Box:
+                case TypeKind::Buf:
+                case TypeKind::Mutex:
+                case TypeKind::ThreadHandle:
+                    if (t.elem) {
+                        stack.push_back(WorkItem{t.elem.get(), cur.type_depth + 1});
+                    }
+                    break;
+                case TypeKind::Result:
+                    if (t.elem) {
+                        stack.push_back(WorkItem{t.elem.get(), cur.type_depth + 1});
+                    }
+                    if (t.err_type) {
+                        stack.push_back(WorkItem{t.err_type.get(), cur.type_depth + 1});
+                    }
+                    break;
+                case TypeKind::Struct: {
+                    const auto it = types_.canonical_structs.find(t.name);
+                    if (it == types_.canonical_structs.end()) {
+                        // Fail closed: unresolved struct cannot safely escape into box/mutex/return.
                         return true;
                     }
+                    if (!visited_structs.insert(t.name).second) {
+                        break;
+                    }
+                    for (const auto& f : it->second.fields) {
+                        stack.push_back(WorkItem{&f.type, 0});
+                    }
+                    break;
                 }
-                visited.erase("struct:" + t.name);
-                return false;
-            }
-            case TypeKind::Enum: {
-                const auto it = types_.canonical_enums.find(t.name);
-                if (it == types_.canonical_enums.end()) {
-                    // Fail closed: unresolved enum cannot safely escape into box/mutex/return.
-                    return true;
-                }
-                if (!visited.insert("enum:" + t.name).second) {
-                    return false;
-                }
-                for (const auto& v : it->second.variants) {
-                    if (v.payload.has_value() &&
-                        contains_slice_type_impl(*v.payload, visited, depth + 1)) {
-                        visited.erase("enum:" + t.name);
+                case TypeKind::Enum: {
+                    const auto it = types_.canonical_enums.find(t.name);
+                    if (it == types_.canonical_enums.end()) {
+                        // Fail closed: unresolved enum cannot safely escape into box/mutex/return.
                         return true;
                     }
+                    if (!visited_enums.insert(t.name).second) {
+                        break;
+                    }
+                    for (const auto& v : it->second.variants) {
+                        if (v.payload.has_value()) {
+                            stack.push_back(WorkItem{&(*v.payload), 0});
+                        }
+                    }
+                    break;
                 }
-                visited.erase("enum:" + t.name);
-                return false;
             }
         }
-        return true;
+        return false;
     }
 
-    bool contains_slice_type(const TelosType& t) const {
-        std::unordered_set<std::string> visited;
-        return contains_slice_type_impl(t, visited, 0);
-    }
+    bool has_forbidden_slice_container(const TelosType& root) const {
+        struct WorkItem {
+            const TelosType* ty;
+            uint32_t type_depth;
+        };
+        std::vector<WorkItem> stack;
+        stack.push_back(WorkItem{&root, 0});
+        std::unordered_set<std::string> visited_structs;
+        std::unordered_set<std::string> visited_enums;
 
-    bool has_forbidden_slice_container_impl(const TelosType& t,
-                                            std::unordered_set<std::string>& visited,
-                                            uint32_t depth) const {
-        if (depth > kMaxTypeDepth) {
-            return true;
-        }
-        switch (t.kind) {
-            case TypeKind::Box:
-            case TypeKind::Buf:
-            case TypeKind::Mutex:
-            case TypeKind::MutRef:
-            case TypeKind::MutSlice:
-                return t.elem && (contains_slice_type(*t.elem) ||
-                                  has_forbidden_slice_container_impl(*t.elem, visited, depth + 1));
-            case TypeKind::Own:
-            case TypeKind::Ref:
-            case TypeKind::Slice:
-            case TypeKind::ThreadHandle:
-                return t.elem && has_forbidden_slice_container_impl(*t.elem, visited, depth + 1);
-            case TypeKind::Result:
-                return (t.elem && has_forbidden_slice_container_impl(*t.elem, visited, depth + 1)) ||
-                       (t.err_type && has_forbidden_slice_container_impl(*t.err_type, visited, depth + 1));
-            case TypeKind::Struct: {
-                const auto it = types_.canonical_structs.find(t.name);
-                if (it == types_.canonical_structs.end()) {
-                    return false;
-                }
-                if (!visited.insert("struct:" + t.name).second) {
-                    return false;
-                }
-                for (const auto& f : it->second.fields) {
-                    if (has_forbidden_slice_container_impl(f.type, visited, depth + 1)) {
-                        visited.erase("struct:" + t.name);
+        while (!stack.empty()) {
+            const WorkItem cur = stack.back();
+            stack.pop_back();
+            if (cur.ty == nullptr) {
+                continue;
+            }
+            if (cur.type_depth > kMaxTypeDepth) {
+                return true;
+            }
+            const TelosType& t = *cur.ty;
+            switch (t.kind) {
+                case TypeKind::Box:
+                case TypeKind::Buf:
+                case TypeKind::Mutex:
+                case TypeKind::MutRef:
+                case TypeKind::MutSlice:
+                    if (t.elem) {
+                        if (contains_slice_type(*t.elem)) {
+                            return true;
+                        }
+                        stack.push_back(WorkItem{t.elem.get(), cur.type_depth + 1});
+                    }
+                    break;
+                case TypeKind::Own:
+                case TypeKind::Ref:
+                case TypeKind::Slice:
+                case TypeKind::ThreadHandle:
+                    if (t.elem) {
+                        stack.push_back(WorkItem{t.elem.get(), cur.type_depth + 1});
+                    }
+                    break;
+                case TypeKind::Result:
+                    if (t.elem) {
+                        stack.push_back(WorkItem{t.elem.get(), cur.type_depth + 1});
+                    }
+                    if (t.err_type) {
+                        stack.push_back(WorkItem{t.err_type.get(), cur.type_depth + 1});
+                    }
+                    break;
+                case TypeKind::Struct: {
+                    const auto it = types_.canonical_structs.find(t.name);
+                    if (it == types_.canonical_structs.end()) {
+                        // Fail closed: unresolved struct cannot be proven slice-container-free.
                         return true;
                     }
+                    if (!visited_structs.insert(t.name).second) {
+                        break;
+                    }
+                    for (const auto& f : it->second.fields) {
+                        stack.push_back(WorkItem{&f.type, 0});
+                    }
+                    break;
                 }
-                visited.erase("struct:" + t.name);
-                return false;
-            }
-            case TypeKind::Enum: {
-                const auto it = types_.canonical_enums.find(t.name);
-                if (it == types_.canonical_enums.end()) {
-                    return false;
-                }
-                if (!visited.insert("enum:" + t.name).second) {
-                    return false;
-                }
-                for (const auto& v : it->second.variants) {
-                    if (v.payload.has_value() &&
-                        has_forbidden_slice_container_impl(*v.payload, visited, depth + 1)) {
-                        visited.erase("enum:" + t.name);
+                case TypeKind::Enum: {
+                    const auto it = types_.canonical_enums.find(t.name);
+                    if (it == types_.canonical_enums.end()) {
+                        // Fail closed: unresolved enum cannot be proven slice-container-free.
                         return true;
                     }
+                    if (!visited_enums.insert(t.name).second) {
+                        break;
+                    }
+                    for (const auto& v : it->second.variants) {
+                        if (v.payload.has_value()) {
+                            stack.push_back(WorkItem{&(*v.payload), 0});
+                        }
+                    }
+                    break;
                 }
-                visited.erase("enum:" + t.name);
-                return false;
+                default:
+                    break;
             }
-            default:
-                return false;
         }
-    }
-
-    bool has_forbidden_slice_container(const TelosType& t) const {
-        std::unordered_set<std::string> visited;
-        return has_forbidden_slice_container_impl(t, visited, 0);
+        return false;
     }
 
     bool is_copy(const TelosType& t) const {
-        std::unordered_set<std::string> visited;
-        return is_copy_type_impl(t, types_.canonical_structs, types_.canonical_enums, visited, 0);
+        return is_copy_type_impl(t, types_.canonical_structs, types_.canonical_enums);
     }
 
     static std::optional<std::pair<size_t, VarSlot*>> lookup_var_scoped(ScopeStack& scopes,
@@ -2280,9 +2316,7 @@ bool is_copy_type(const TelosType& t,
     const BorrowTypeTables tables = build_borrow_type_tables(mod, imports);
     const TelosType canon_t =
         canonicalize_type_with_maps(t, tables.direct_structs, tables.direct_enums);
-    std::unordered_set<std::string> visited;
-    return is_copy_type_impl(
-        canon_t, tables.canonical_structs, tables.canonical_enums, visited, 0);
+    return is_copy_type_impl(canon_t, tables.canonical_structs, tables.canonical_enums);
 }
 
 BorrowCheckResult TelosBorrowChecker::check(const TelosModule& mod,

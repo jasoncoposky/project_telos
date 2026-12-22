@@ -410,80 +410,96 @@ private:
         return t.kind != TypeKind::Void && is_canonical_type_well_formed(t, false);
     }
 
-    // Operates on CANONICAL TelosTypes; fails closed (returns true) on unresolved aggregates
-    // or excessive nesting depth so unknown types can never smuggle slices into heap/global/return.
-    bool contains_slice_type_impl(const TelosType& t,
-                                  std::unordered_set<std::string>& visited,
-                                  uint32_t depth) const {
-        if (depth > kMaxTypeDepth) {
-            return true;
-        }
-        switch (t.kind) {
-            case TypeKind::Slice:
-                return true;
-            case TypeKind::Void:
-            case TypeKind::Bool:
-            case TypeKind::I32:
-            case TypeKind::I64:
-            case TypeKind::U8:
-            case TypeKind::U32:
-            case TypeKind::U64:
-            case TypeKind::F32:
-            case TypeKind::F64:
-            case TypeKind::StrZ:
-            case TypeKind::Handle:
-            case TypeKind::Atomic:
-                return false;
-            case TypeKind::Own:
-            case TypeKind::Ref:
-            case TypeKind::MutRef:
-            case TypeKind::MutSlice:
-            case TypeKind::Box:
-            case TypeKind::Buf:
-            case TypeKind::Mutex:
-            case TypeKind::ThreadHandle:
-                return t.elem && contains_slice_type_impl(*t.elem, visited, depth + 1);
-            case TypeKind::Result:
-                return (t.elem && contains_slice_type_impl(*t.elem, visited, depth + 1)) ||
-                       (t.err_type && contains_slice_type_impl(*t.err_type, visited, depth + 1));
-            case TypeKind::Struct: {
-                if (!visited.insert("struct:" + t.name).second) {
-                    return false;
-                }
-                const auto it = canonical_structs_.find(t.name);
-                if (it == canonical_structs_.end()) {
-                    return true;  // Fail closed on unresolved struct
-                }
-                for (const auto& f : it->second.fields) {
-                    if (contains_slice_type_impl(f.type, visited, depth + 1)) {
-                        return true;
-                    }
-                }
-                return false;
+    // Iterative worklist over CANONICAL TelosTypes; decouples single-type expression depth
+    // (bounded by kMaxTypeDepth) from declaration graph depth while failing closed (true)
+    // on unresolved aggregates or excessive single-type nesting depth.
+    bool contains_slice_type_canonical(const TelosType& root) const {
+        struct WorkItem {
+            const TelosType* ty;
+            uint32_t type_depth;
+        };
+        std::vector<WorkItem> stack;
+        stack.push_back(WorkItem{&root, 0});
+        std::unordered_set<std::string> visited_structs;
+        std::unordered_set<std::string> visited_enums;
+
+        while (!stack.empty()) {
+            const WorkItem cur = stack.back();
+            stack.pop_back();
+            if (cur.ty == nullptr) {
+                continue;
             }
-            case TypeKind::Enum: {
-                if (!visited.insert("enum:" + t.name).second) {
-                    return false;
-                }
-                const auto it = canonical_enums_.find(t.name);
-                if (it == canonical_enums_.end()) {
-                    return true;  // Fail closed on unresolved enum
-                }
-                for (const auto& v : it->second.variants) {
-                    if (v.payload.has_value() &&
-                        contains_slice_type_impl(*v.payload, visited, depth + 1)) {
-                        return true;
+            if (cur.type_depth > kMaxTypeDepth) {
+                return true;  // Fail closed on excessive single-type nesting depth
+            }
+            const TelosType& t = *cur.ty;
+            switch (t.kind) {
+                case TypeKind::Slice:
+                    return true;
+                case TypeKind::Void:
+                case TypeKind::Bool:
+                case TypeKind::I32:
+                case TypeKind::I64:
+                case TypeKind::U8:
+                case TypeKind::U32:
+                case TypeKind::U64:
+                case TypeKind::F32:
+                case TypeKind::F64:
+                case TypeKind::StrZ:
+                case TypeKind::Handle:
+                case TypeKind::Atomic:
+                    break;
+                case TypeKind::Own:
+                case TypeKind::Ref:
+                case TypeKind::MutRef:
+                case TypeKind::MutSlice:
+                case TypeKind::Box:
+                case TypeKind::Buf:
+                case TypeKind::Mutex:
+                case TypeKind::ThreadHandle:
+                    if (t.elem) {
+                        stack.push_back(WorkItem{t.elem.get(), cur.type_depth + 1});
                     }
+                    break;
+                case TypeKind::Result:
+                    if (t.elem) {
+                        stack.push_back(WorkItem{t.elem.get(), cur.type_depth + 1});
+                    }
+                    if (t.err_type) {
+                        stack.push_back(WorkItem{t.err_type.get(), cur.type_depth + 1});
+                    }
+                    break;
+                case TypeKind::Struct: {
+                    const auto it = canonical_structs_.find(t.name);
+                    if (it == canonical_structs_.end()) {
+                        return true;  // Fail closed on unresolved struct
+                    }
+                    if (!visited_structs.insert(t.name).second) {
+                        break;
+                    }
+                    for (const auto& f : it->second.fields) {
+                        stack.push_back(WorkItem{&f.type, 0});
+                    }
+                    break;
                 }
-                return false;
+                case TypeKind::Enum: {
+                    const auto it = canonical_enums_.find(t.name);
+                    if (it == canonical_enums_.end()) {
+                        return true;  // Fail closed on unresolved enum
+                    }
+                    if (!visited_enums.insert(t.name).second) {
+                        break;
+                    }
+                    for (const auto& v : it->second.variants) {
+                        if (v.payload.has_value()) {
+                            stack.push_back(WorkItem{&(*v.payload), 0});
+                        }
+                    }
+                    break;
+                }
             }
         }
         return false;
-    }
-
-    bool contains_slice_type_canonical(const TelosType& canon_t) const {
-        std::unordered_set<std::string> visited;
-        return contains_slice_type_impl(canon_t, visited, 0);
     }
 
     bool contains_slice_type_local(const TelosType& local_t) const {
@@ -3272,7 +3288,7 @@ private:
                     const size_t check_count = std::min(node.args.size(), callee.params.size());
                     for (size_t i = 0; i < check_count; ++i) {
                         if (arg_types[i].has_value() &&
-                            is_valid_canonical_value_type(callee.params[i].type) &&
+                            (callee.is_imported || is_valid_canonical_value_type(callee.params[i].type)) &&
                             *arg_types[i] != callee.params[i].type) {
                             diags_.push_back(make_diag(
                                 ErrorCode::TypeMismatch,
@@ -3342,10 +3358,11 @@ private:
                             std::to_string(sd.fields.size()),
                             std::to_string(node.field_values.size())));
                     }
+                    const bool is_imported_struct = (node.type_name.find("::") != std::string::npos);
                     const size_t n = std::min(node.field_values.size(), sd.fields.size());
                     for (size_t i = 0; i < n; ++i) {
                         if (val_types[i].has_value() &&
-                            is_valid_canonical_value_type(sd.fields[i].type) &&
+                            (is_imported_struct || is_valid_canonical_value_type(sd.fields[i].type)) &&
                             *val_types[i] != sd.fields[i].type) {
                             diags_.push_back(make_diag(
                                 ErrorCode::TypeMismatch, "TypeMismatch",
@@ -4174,7 +4191,7 @@ private:
                     const size_t check_count = std::min(node.args.size(), callee.params.size());
                     for (size_t i = 0; i < check_count; ++i) {
                         if (arg_types[i].has_value() &&
-                            is_valid_canonical_value_type(callee.params[i].type) &&
+                            (callee.is_imported || is_valid_canonical_value_type(callee.params[i].type)) &&
                             *arg_types[i] != callee.params[i].type) {
                             diags_.push_back(make_diag(
                                 ErrorCode::TypeMismatch, "TypeMismatch",

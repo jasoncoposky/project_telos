@@ -181,26 +181,35 @@ void collect_expr_aliases(const Expr& expr,
         expr.node);
 }
 
-// Recursively resolve a TelosType in the namespace of `owner_mod` to canonical
+// Iteratively resolve a TelosType in the namespace of `owner_mod` to canonical
 // "defining_module::local_name" keys and pull all transitively referenced StructDecls
 // and EnumDecls into `table.canonical_structs` / `table.canonical_enums`.
 struct CanonicalClosureBuilder {
+    struct PendingStruct {
+        const TelosModule* mod = nullptr;
+        const StructDecl* decl = nullptr;
+    };
+    struct PendingEnum {
+        const TelosModule* mod = nullptr;
+        const EnumDecl* decl = nullptr;
+    };
+
     const std::unordered_map<std::string, const TelosModule*>& available_modules;
     ImportedSymbolTable& table;
     std::unordered_set<std::string> pulled_structs;
     std::unordered_set<std::string> pulled_enums;
+    std::vector<PendingStruct> pending_structs;
+    std::vector<PendingEnum> pending_enums;
 
-    static const TelosModule* resolve_alias_target(
+    static std::optional<std::string_view> resolve_alias_module_name(
         const TelosModule& owner_mod,
-        std::string_view alias,
-        const std::unordered_map<std::string, const TelosModule*>& avail) noexcept {
+        std::string_view alias) noexcept {
         for (const auto& imp : owner_mod.imports) {
             if (imp.effective_alias() == alias) {
-                const auto it = avail.find(imp.module_name);
-                return (it != avail.end()) ? it->second : nullptr;
+                return std::string_view(imp.module_name);
             }
         }
-        return nullptr;
+        return std::nullopt;
     }
 
     static const StructDecl* find_local_struct(const TelosModule& m, std::string_view name) noexcept {
@@ -217,85 +226,107 @@ struct CanonicalClosureBuilder {
         return nullptr;
     }
 
-    void pull_struct(const TelosModule& def_mod, const StructDecl& src, uint32_t depth) {
-        if (depth > kMaxTypeDepth) return;
+    void enqueue_struct(const TelosModule& def_mod, const StructDecl& src) {
         const std::string key = def_mod.module_name + "::" + src.name;
-        if (!pulled_structs.insert(key).second) {
-            return;
+        if (pulled_structs.insert(key).second) {
+            pending_structs.push_back(PendingStruct{&def_mod, &src});
         }
-        StructDecl canon = src;
-        for (auto& f : canon.fields) {
-            f.type = canonicalize_type(f.type, def_mod, depth + 1);
-        }
-        table.canonical_structs.insert_or_assign(key, std::move(canon));
     }
 
-    void pull_enum(const TelosModule& def_mod, const EnumDecl& src, uint32_t depth) {
-        if (depth > kMaxTypeDepth) return;
+    void enqueue_enum(const TelosModule& def_mod, const EnumDecl& src) {
         const std::string key = def_mod.module_name + "::" + src.name;
-        if (!pulled_enums.insert(key).second) {
-            return;
+        if (pulled_enums.insert(key).second) {
+            pending_enums.push_back(PendingEnum{&def_mod, &src});
         }
-        EnumDecl canon = src;
-        for (auto& v : canon.variants) {
-            if (v.payload.has_value()) {
-                v.payload = canonicalize_type(*v.payload, def_mod, depth + 1);
-            }
-        }
-        table.canonical_enums.insert_or_assign(key, std::move(canon));
     }
 
     TelosType canonicalize_type(const TelosType& t,
                                 const TelosModule& owner_mod,
-                                uint32_t depth = 0) {
-        if (depth > kMaxTypeDepth) {
+                                uint32_t type_depth = 0) {
+        if (type_depth > kMaxTypeDepth) {
             return t;
         }
         TelosType out = t;
         if (out.kind == TypeKind::Struct) {
             if (const auto q = split_qualified_name(out.name); q.has_value()) {
-                const TelosModule* sub_mod = resolve_alias_target(owner_mod, q->alias, available_modules);
-                if (sub_mod != nullptr) {
-                    const std::string key = sub_mod->module_name + "::" + std::string(q->local);
-                    if (const StructDecl* sd = find_local_struct(*sub_mod, q->local); sd != nullptr) {
-                        pull_struct(*sub_mod, *sd, depth + 1);
+                if (const auto target_mod_name = resolve_alias_module_name(owner_mod, q->alias);
+                    target_mod_name.has_value()) {
+                    const std::string target_name(*target_mod_name);
+                    if (const auto it = available_modules.find(target_name);
+                        it != available_modules.end() && it->second != nullptr) {
+                        if (const StructDecl* sd = find_local_struct(*it->second, q->local);
+                            sd != nullptr) {
+                            enqueue_struct(*it->second, *sd);
+                        }
                     }
-                    out.name = key;
+                    // Unconditionally rewrite alias -> canonical target module name even if
+                    // target_name is absent from available_modules (prevents alias confusion).
+                    out.name = target_name + "::" + std::string(q->local);
                 }
             } else if (!out.name.empty()) {
                 const std::string key = owner_mod.module_name + "::" + out.name;
                 if (const StructDecl* sd = find_local_struct(owner_mod, out.name); sd != nullptr) {
-                    pull_struct(owner_mod, *sd, depth + 1);
+                    enqueue_struct(owner_mod, *sd);
                 }
                 out.name = key;
             }
         } else if (out.kind == TypeKind::Enum) {
             if (const auto q = split_qualified_name(out.name); q.has_value()) {
-                const TelosModule* sub_mod = resolve_alias_target(owner_mod, q->alias, available_modules);
-                if (sub_mod != nullptr) {
-                    const std::string key = sub_mod->module_name + "::" + std::string(q->local);
-                    if (const EnumDecl* ed = find_local_enum(*sub_mod, q->local); ed != nullptr) {
-                        pull_enum(*sub_mod, *ed, depth + 1);
+                if (const auto target_mod_name = resolve_alias_module_name(owner_mod, q->alias);
+                    target_mod_name.has_value()) {
+                    const std::string target_name(*target_mod_name);
+                    if (const auto it = available_modules.find(target_name);
+                        it != available_modules.end() && it->second != nullptr) {
+                        if (const EnumDecl* ed = find_local_enum(*it->second, q->local);
+                            ed != nullptr) {
+                            enqueue_enum(*it->second, *ed);
+                        }
                     }
-                    out.name = key;
+                    out.name = target_name + "::" + std::string(q->local);
                 }
             } else if (!out.name.empty()) {
                 const std::string key = owner_mod.module_name + "::" + out.name;
                 if (const EnumDecl* ed = find_local_enum(owner_mod, out.name); ed != nullptr) {
-                    pull_enum(owner_mod, *ed, depth + 1);
+                    enqueue_enum(owner_mod, *ed);
                 }
                 out.name = key;
             }
         }
         if (out.elem) {
             out.elem = std::make_unique<TelosType>(
-                canonicalize_type(*out.elem, owner_mod, depth + 1));
+                canonicalize_type(*out.elem, owner_mod, type_depth + 1));
         }
         if (out.err_type) {
             out.err_type = std::make_unique<TelosType>(
-                canonicalize_type(*out.err_type, owner_mod, depth + 1));
+                canonicalize_type(*out.err_type, owner_mod, type_depth + 1));
         }
         return out;
+    }
+
+    void drain() {
+        while (!pending_structs.empty() || !pending_enums.empty()) {
+            if (!pending_structs.empty()) {
+                const PendingStruct item = pending_structs.back();
+                pending_structs.pop_back();
+                const std::string key = item.mod->module_name + "::" + item.decl->name;
+                StructDecl canon = *item.decl;
+                for (auto& f : canon.fields) {
+                    f.type = canonicalize_type(f.type, *item.mod, 0);
+                }
+                table.canonical_structs.insert_or_assign(key, std::move(canon));
+            } else {
+                const PendingEnum item = pending_enums.back();
+                pending_enums.pop_back();
+                const std::string key = item.mod->module_name + "::" + item.decl->name;
+                EnumDecl canon = *item.decl;
+                for (auto& v : canon.variants) {
+                    if (v.payload.has_value()) {
+                        v.payload = canonicalize_type(*v.payload, *item.mod, 0);
+                    }
+                }
+                table.canonical_enums.insert_or_assign(key, std::move(canon));
+            }
+        }
     }
 };
 
@@ -306,7 +337,7 @@ void add_struct_to_view(ImportedModuleView& view,
     if (view.struct_index_by_name.contains(src.name)) {
         return;
     }
-    closure.pull_struct(target, src, 0);
+    closure.enqueue_struct(target, src);
     StructDecl copy = src;
     for (auto& f : copy.fields) {
         f.type = closure.canonicalize_type(f.type, target, 0);
@@ -323,7 +354,7 @@ void add_enum_to_view(ImportedModuleView& view,
     if (view.enum_index_by_name.contains(src.name)) {
         return;
     }
-    closure.pull_enum(target, src, 0);
+    closure.enqueue_enum(target, src);
     EnumDecl copy = src;
     for (auto& v : copy.variants) {
         if (v.payload.has_value()) {
@@ -880,7 +911,7 @@ ImportBuildResult build_imported_symbol_table(
         avail_vocab.emplace_back(n);
     }
 
-    CanonicalClosureBuilder closure{available_modules, res.table, {}, {}};
+    CanonicalClosureBuilder closure{available_modules, res.table, {}, {}, {}, {}};
     std::unordered_map<std::string, size_t> seen_aliases;
 
     for (size_t i = 0; i < mod.imports.size(); ++i) {
@@ -1204,6 +1235,8 @@ ImportBuildResult build_imported_symbol_table(
 
         res.table.modules_by_alias.emplace(alias, std::move(view));
     }
+
+    closure.drain();
 
     res.ok = res.diagnostics.empty();
     return res;

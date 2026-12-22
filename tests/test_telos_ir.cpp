@@ -1,3 +1,4 @@
+#include "telos/borrow_check.hpp"
 #include "telos/codec.hpp"
 #include "telos/ir.hpp"
 #include "telos/module_index.hpp"
@@ -4865,6 +4866,133 @@ void test_v5_stage2_quality_regressions() {
         f.body.push_back(Stmt::Return{std::nullopt});
         ss_mod.functions.push_back(f);
         CHECK(uses_v5_features(ss_mod));
+    }
+
+    // 9. Iterative worklist in CanonicalClosureBuilder: 12-deep result<box<Node_i>, i32> chain
+    //    must canonicalize every struct field without hitting kMaxTypeDepth and pass
+    //    both TelosTypeChecker and TelosBorrowChecker.
+    {
+        TelosModule chain_lib;
+        chain_lib.ir_version = 5;
+        chain_lib.module_name = "chain_lib";
+
+        StructDecl n0;
+        n0.name = "Node0";
+        n0.fields = {FieldDecl{"v", TelosType{TypeKind::I32}}};
+        n0.visibility = Visibility::Public;
+        chain_lib.structs.push_back(n0);
+
+        for (int i = 1; i < 12; ++i) {
+            StructDecl ni;
+            ni.name = "Node" + std::to_string(i);
+            ni.fields = {FieldDecl{
+                "next",
+                TelosType::make_result(
+                    TelosType::make_box(TelosType::make_struct("Node" + std::to_string(i - 1))),
+                    TelosType{TypeKind::I32})}};
+            ni.visibility = Visibility::Public;
+            chain_lib.structs.push_back(std::move(ni));
+        }
+
+        FuncDecl touch;
+        touch.id = "fn:touch";
+        touch.name = "touch";
+        touch.visibility = Visibility::Public;
+        touch.params = {ParamDecl{"n", TelosType::make_struct("Node11")}};
+        touch.ret_type = TelosType{TypeKind::I32};
+        touch.body.push_back(Stmt::Return{Expr::make_i32(42)});
+        chain_lib.functions.push_back(touch);
+
+        std::unordered_map<std::string, const TelosModule*> avail = {{"chain_lib", &chain_lib}};
+
+        TelosModule app;
+        app.ir_version = 5;
+        app.module_name = "chain_app";
+        app.imports.push_back({"chain_lib", "cl", {"struct:Node11", "fn:touch"}});
+
+        FuncDecl run_fn;
+        run_fn.id = "fn:run";
+        run_fn.name = "run";
+        run_fn.params = {ParamDecl{"n", TelosType::make_struct("cl::Node11")}};
+        run_fn.ret_type = TelosType{TypeKind::I32};
+        run_fn.body.push_back(Stmt::Return{Expr::make_call("cl::fn:touch", {Expr::make_var("n")})});
+        app.functions.push_back(run_fn);
+
+        const auto imp = build_imported_symbol_table(app, avail);
+        CHECK(imp.ok);
+        for (int i = 0; i < 12; ++i) {
+            const std::string key = "chain_lib::Node" + std::to_string(i);
+            CHECK(imp.table.canonical_structs.contains(key));
+            if (i >= 1) {
+                const auto& sd = imp.table.canonical_structs.at(key);
+                CHECK(sd.fields.size() == 1);
+                CHECK(sd.fields[0].type.kind == TypeKind::Result);
+                CHECK(sd.fields[0].type.elem && sd.fields[0].type.elem->kind == TypeKind::Box);
+                CHECK(sd.fields[0].type.elem->elem &&
+                      sd.fields[0].type.elem->elem->kind == TypeKind::Struct &&
+                      sd.fields[0].type.elem->elem->name ==
+                          "chain_lib::Node" + std::to_string(i - 1));
+            }
+        }
+        CHECK(TelosTypeChecker{}.check(app, &imp.table).ok);
+        CHECK(TelosBorrowChecker{}.check(app, &imp.table).ok);
+    }
+
+    // 10. Unconditional alias -> module_name rewrite when transitive target is absent from
+    //     available_modules: mid's c::Token (where mid imports core as c) must canonicalize
+    //     to "core::Token" and NOT unify with an unrelated module literally named "c"!
+    {
+        TelosModule mod_c;
+        mod_c.ir_version = 5;
+        mod_c.module_name = "c";
+        StructDecl fake_tok;
+        fake_tok.name = "Token";
+        fake_tok.fields = {FieldDecl{"id", TelosType{TypeKind::I32}}};
+        fake_tok.visibility = Visibility::Public;
+        mod_c.structs.push_back(fake_tok);
+
+        TelosModule mid;
+        mid.ir_version = 5;
+        mid.module_name = "mid";
+        mid.imports.push_back({"core", "c", {}});
+        FuncDecl take;
+        take.id = "fn:take";
+        take.name = "take";
+        take.visibility = Visibility::Public;
+        take.params = {ParamDecl{"x", TelosType::make_struct("c::Token")}};
+        take.ret_type = TelosType{TypeKind::I32};
+        take.body.push_back(Stmt::Return{Expr::make_i32(0)});
+        mid.functions.push_back(take);
+
+        // Intentionally omit "core" from available_modules!
+        std::unordered_map<std::string, const TelosModule*> avail = {
+            {"c", &mod_c},
+            {"mid", &mid},
+        };
+
+        TelosModule app;
+        app.ir_version = 5;
+        app.module_name = "app_missing_core";
+        app.imports.push_back({"c", "cm", {}});
+        app.imports.push_back({"mid", "m", {}});
+
+        FuncDecl bad;
+        bad.id = "fn:bad";
+        bad.name = "bad";
+        bad.params = {ParamDecl{"t", TelosType::make_struct("cm::Token")}};
+        bad.ret_type = TelosType{TypeKind::I32};
+        bad.body.push_back(Stmt::Return{Expr::make_call("m::fn:take", {Expr::make_var("t")})});
+        app.functions.push_back(bad);
+
+        const auto imp = build_imported_symbol_table(app, avail);
+        CHECK(imp.ok);
+        const auto* fv = imp.table.find_func("m::fn:take");
+        CHECK(fv != nullptr && fv->params.size() == 1);
+        CHECK(fv != nullptr && fv->params[0].type.name == "core::Token");
+
+        const auto tc = TelosTypeChecker{}.check(app, &imp.table);
+        CHECK(!tc.ok);
+        CHECK(has_diag_code(tc.diagnostics, "TypeMismatch"));
     }
 }
 
