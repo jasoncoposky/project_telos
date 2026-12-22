@@ -118,7 +118,9 @@ else()
 endif()
 
 add_library(telos_llvm STATIC
-    src/codegen/llvm_codegen.cpp
+    src/codegen/llvm_abi.cpp
+    src/codegen/llvm_lower.cpp
+    src/codegen/llvm_driver.cpp
     src/codegen/c_header_emitter.cpp
 )
 target_include_directories(telos_llvm SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})

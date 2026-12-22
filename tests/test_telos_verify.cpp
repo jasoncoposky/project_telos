@@ -1598,6 +1598,86 @@ void test_v4_patch_globals_and_schema() {
     }
 }
 
+void test_patch_global_decl_blast_radius() {
+    using namespace telos;
+
+    // 1. Base module with GlobalDecl g:counter (atomic<i64>, init 0) read by fn:reader
+    TelosModule base;
+    base.ir_version = 4;
+    base.module_name = "global_blast_mod";
+    base.globals.push_back(GlobalDecl{
+        "g:counter",
+        "g_counter",
+        TelosType::make_atomic(TelosType{TypeKind::I64}),
+        Expr::make_i64(0),
+    });
+
+    FuncDecl reader;
+    reader.id = "fn:reader";
+    reader.name = "reader";
+    reader.export_c = true;
+    reader.effects = EffectBits::Lock;
+    reader.ret_type = TelosType{TypeKind::I64};
+    reader.body.push_back(Stmt::Return{
+        Expr::make_atomic_load(Expr::make_var("g_counter"), MemoryOrder::SeqCst)});
+    base.functions.push_back(std::move(reader));
+
+    const TelosVerifyOutcome base_ver = TelosVerifier::verify(base);
+    CHECK(base_ver.ok);
+
+    // 2. Patch modifying g:counter init 0 -> 42
+    {
+        TelosPatch mod_g;
+        mod_g.upsert_globals.push_back(GlobalDecl{
+            "g:counter",
+            "g_counter",
+            TelosType::make_atomic(TelosType{TypeKind::I64}),
+            Expr::make_i64(42),
+        });
+        const PatchOutcome out = TelosVerifier::apply_and_verify_patch(base, mod_g);
+        CHECK(out.ok);
+        CHECK(out.verified.has_value());
+        CHECK(std::find(out.blast_radius.modified_symbols.begin(),
+                        out.blast_radius.modified_symbols.end(),
+                        "g:counter") != out.blast_radius.modified_symbols.end());
+        CHECK(std::find(out.blast_radius.affected_symbol_ids.begin(),
+                        out.blast_radius.affected_symbol_ids.end(),
+                        "fn:reader") != out.blast_radius.affected_symbol_ids.end());
+        CHECK(out.blast_radius.forward_slice_nodes > 0 ||
+              out.blast_radius.backward_slice_nodes > 0);
+    }
+
+    // 3. Patch adding a new global g:extra
+    {
+        TelosPatch add_g;
+        add_g.upsert_globals.push_back(GlobalDecl{
+            "g:extra",
+            "g_extra",
+            TelosType::make_atomic(TelosType{TypeKind::I64}),
+            Expr::make_i64(7),
+        });
+        const PatchOutcome out = TelosVerifier::apply_and_verify_patch(base, add_g);
+        CHECK(out.ok);
+        CHECK(std::find(out.blast_radius.added_symbols.begin(),
+                        out.blast_radius.added_symbols.end(),
+                        "g:extra") != out.blast_radius.added_symbols.end());
+    }
+
+    // 4. Patch removing g:counter (breaks fn:reader, records g:counter in removed_symbols & fn:reader affected)
+    {
+        TelosPatch rm_g;
+        rm_g.remove_global_ids = {"g:counter"};
+        const PatchOutcome out = TelosVerifier::apply_and_verify_patch(base, rm_g);
+        CHECK(!out.ok);
+        CHECK(std::find(out.blast_radius.removed_symbols.begin(),
+                        out.blast_radius.removed_symbols.end(),
+                        "g:counter") != out.blast_radius.removed_symbols.end());
+        CHECK(std::find(out.blast_radius.affected_symbol_ids.begin(),
+                        out.blast_radius.affected_symbol_ids.end(),
+                        "fn:reader") != out.blast_radius.affected_symbol_ids.end());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1610,6 +1690,7 @@ int main() {
     test_graph_lower_while_and_ifds_uninit_across_loop();
     test_paths_truncated_reporting();
     test_v4_patch_globals_and_schema();
+    test_patch_global_decl_blast_radius();
 
     std::cout << "test_telos_verify: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

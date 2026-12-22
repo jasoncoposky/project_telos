@@ -1460,7 +1460,7 @@ private:
                     }
 
                     // Asynchronous Spawn edge discipline: specialize lock-carrying callees per
-                    // concrete mutex tuple and emit EdgeKind::REFERENCES (NOT synchronous CALLS /
+                    // concrete mutex tuple and emit EdgeKind::USES (NOT synchronous CALLS /
                     // INVOKE_CALL) so GraphStatsAnalyzer marks spawned targets reachable while
                     // ConcurrencyAnalyzer analyzes the spawned thread entry with an empty lockset!
                     std::optional<SpecResult> spec_target;

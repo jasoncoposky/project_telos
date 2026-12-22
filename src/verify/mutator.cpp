@@ -23,258 +23,26 @@ namespace telos {
 
 namespace {
 
-using detail::is_signed_int;
 using detail::sanitize_ident;
+using detail::z3_eval_binary_scalar;
+using detail::z3_eval_unary_scalar;
 using detail::z3_model_to_scalar_expr;
 using detail::z3_scalar_const;
 using detail::z3_val_to_witness_json;
 
 // ============================================================================
-// Focused S-Expr Snippet Formatter (Expression & Statement level)
+// Focused S-Expr Snippet Formatter (Delegates to Canonical codec_sexpr)
 // ============================================================================
 
-void append_escaped_str(std::string& out, std::string_view s) {
-    out.push_back('"');
-    for (char c : s) {
-        switch (c) {
-            case '"':  out.append("\\\""); break;
-            case '\\': out.append("\\\\"); break;
-            case '\n': out.append("\\n"); break;
-            case '\t': out.append("\\t"); break;
-            case '\r': out.append("\\r"); break;
-            case '\0': out.append("\\0"); break;
-            default:   out.push_back(c); break;
-        }
-    }
-    out.push_back('"');
-}
-
-void format_type_snippet(const TelosType& t, std::string& out, uint32_t depth = 0) {
-    if (depth > kMaxTypeDepth) {
-        out.append("(...)");
-        return;
-    }
-    switch (t.kind) {
-        case TypeKind::Void:
-        case TypeKind::Bool:
-        case TypeKind::I32:
-        case TypeKind::I64:
-        case TypeKind::U8:
-        case TypeKind::U32:
-        case TypeKind::U64:
-        case TypeKind::F32:
-        case TypeKind::F64:
-        case TypeKind::StrZ:
-            out.append(primitive_type_to_string(t.kind));
-            return;
-        case TypeKind::Struct:
-            out.append("(struct ");
-            append_escaped_str(out, t.name);
-            out.push_back(')');
-            return;
-        case TypeKind::Enum:
-            out.append("(enum ");
-            append_escaped_str(out, t.name);
-            out.push_back(')');
-            return;
-        case TypeKind::Handle:
-            out.append("(handle ");
-            append_escaped_str(out, t.name);
-            out.push_back(')');
-            return;
-        case TypeKind::Result:
-            out.append("(result ");
-            if (t.elem) {
-                format_type_snippet(*t.elem, out, depth + 1);
-            } else {
-                out.append("void");
-            }
-            out.push_back(' ');
-            if (t.err_type) {
-                format_type_snippet(*t.err_type, out, depth + 1);
-            } else {
-                out.append("void");
-            }
-            out.push_back(')');
-            return;
-        case TypeKind::Slice:
-        case TypeKind::Own:
-        case TypeKind::Ref:
-        case TypeKind::MutRef:
-        case TypeKind::MutSlice:
-        case TypeKind::Box:
-        case TypeKind::Buf:
-        case TypeKind::Mutex:
-        case TypeKind::Atomic:
-        case TypeKind::ThreadHandle:
-            out.push_back('(');
-            out.append(primitive_type_to_string(t.kind));
-            out.push_back(' ');
-            if (t.elem) {
-                format_type_snippet(*t.elem, out, depth + 1);
-            } else {
-                out.append("void");
-            }
-            out.push_back(')');
-            return;
-    }
-}
-
-void format_expr_snippet(const Expr& expr, std::string& out, uint32_t depth = 0) {
-    if (depth > kMaxIrDepth) {
-        out.append("(...)");
-        return;
-    }
-    std::visit(
-        [&](const auto& node) {
-            using T = std::decay_t<decltype(node)>;
-            if constexpr (std::is_same_v<T, Expr::LitBool>) {
-                out.append(node.value ? "(bool true)" : "(bool false)");
-            } else if constexpr (std::is_same_v<T, Expr::LitI32>) {
-                out.append("(i32 ");
-                out.append(std::to_string(node.value));
-                out.push_back(')');
-            } else if constexpr (std::is_same_v<T, Expr::LitI64>) {
-                out.append("(i64 ");
-                out.append(std::to_string(node.value));
-                out.push_back(')');
-            } else if constexpr (std::is_same_v<T, Expr::LitStrZ>) {
-                out.append("(str_z ");
-                append_escaped_str(out, node.value);
-                out.push_back(')');
-            } else if constexpr (std::is_same_v<T, Expr::Var>) {
-                out.append("(var ");
-                out.append(node.name);
-                out.push_back(')');
-            } else if constexpr (std::is_same_v<T, Expr::Unary>) {
-                out.push_back('(');
-                out.append(unary_op_to_string(node.op));
-                out.push_back(' ');
-                if (node.operand) {
-                    format_expr_snippet(*node.operand, out, depth + 1);
-                } else {
-                    out.append("(i32 0)");
-                }
-                out.push_back(')');
-            } else if constexpr (std::is_same_v<T, Expr::Binary>) {
-                out.push_back('(');
-                out.append(binary_op_to_string(node.op));
-                out.push_back(' ');
-                if (node.lhs) {
-                    format_expr_snippet(*node.lhs, out, depth + 1);
-                } else {
-                    out.append("(i32 0)");
-                }
-                out.push_back(' ');
-                if (node.rhs) {
-                    format_expr_snippet(*node.rhs, out, depth + 1);
-                } else {
-                    out.append("(i32 0)");
-                }
-                out.push_back(')');
-            } else if constexpr (std::is_same_v<T, Expr::Call>) {
-                out.append("(call ");
-                append_escaped_str(out, node.callee_id);
-                for (const auto& arg : node.args) {
-                    out.push_back(' ');
-                    format_expr_snippet(arg, out, depth + 1);
-                }
-                out.push_back(')');
-            } else if constexpr (std::is_same_v<T, Expr::StructInit>) {
-                out.append("(struct_init ");
-                append_escaped_str(out, node.type_name);
-                for (const auto& fv : node.field_values) {
-                    out.push_back(' ');
-                    format_expr_snippet(fv, out, depth + 1);
-                }
-                out.push_back(')');
-            } else if constexpr (std::is_same_v<T, Expr::FieldGet>) {
-                out.append("(field ");
-                if (node.base) {
-                    format_expr_snippet(*node.base, out, depth + 1);
-                } else {
-                    out.append("(i32 0)");
-                }
-                out.push_back(' ');
-                out.append(node.field_name);
-                out.push_back(')');
-            } else if constexpr (std::is_same_v<T, Expr::EnumInit>) {
-                out.append("(enum_init ");
-                append_escaped_str(out, node.enum_name);
-                out.push_back(' ');
-                append_escaped_str(out, node.variant_name);
-                if (node.payload) {
-                    out.push_back(' ');
-                    format_expr_snippet(*node.payload, out, depth + 1);
-                }
-                out.push_back(')');
-            } else if constexpr (std::is_same_v<T, Expr::OkExpr> ||
-                                 std::is_same_v<T, Expr::ErrExpr>) {
-                out.append(std::is_same_v<T, Expr::OkExpr> ? "(ok " : "(err ");
-                format_type_snippet(node.ok_type, out);
-                out.push_back(' ');
-                format_type_snippet(node.err_type, out);
-                out.push_back(' ');
-                if (node.value) {
-                    format_expr_snippet(*node.value, out, depth + 1);
-                } else {
-                    out.append("(i32 0)");
-                }
-                out.push_back(')');
-            } else if constexpr (std::is_same_v<T, Expr::SliceLen>) {
-                out.append("(slice_len ");
-                if (node.slice) {
-                    format_expr_snippet(*node.slice, out, depth + 1);
-                } else {
-                    out.append("(i32 0)");
-                }
-                out.push_back(')');
-            } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
-                out.append("(slice_index ");
-                if (node.slice) {
-                    format_expr_snippet(*node.slice, out, depth + 1);
-                } else {
-                    out.append("(i32 0)");
-                }
-                out.push_back(' ');
-                if (node.index) {
-                    format_expr_snippet(*node.index, out, depth + 1);
-                } else {
-                    out.append("(i32 0)");
-                }
-                out.push_back(')');
-            } else if constexpr (std::is_same_v<T, Expr::Borrow>) {
-                out.append("(borrow ");
-                out.append(node.var_name);
-                out.push_back(')');
-            } else if constexpr (std::is_same_v<T, Expr::BorrowMut>) {
-                out.append("(borrow_mut ");
-                out.append(node.var_name);
-                out.push_back(')');
-            } else if constexpr (std::is_same_v<T, Expr::Deref>) {
-                out.append("(deref ");
-                if (node.operand) {
-                    format_expr_snippet(*node.operand, out, depth + 1);
-                } else {
-                    out.append("(i32 0)");
-                }
-                out.push_back(')');
-            }
-        },
-        expr.node);
-}
-
 std::string expr_to_sexpr(const Expr& expr) {
-    std::string out;
-    format_expr_snippet(expr, out);
-    return out;
+    return encode_expr_sexpr(expr);
 }
 
 std::string return_stmt_to_sexpr(const Stmt::Return& ret) {
     std::string out = "(ret";
     if (ret.value.has_value()) {
         out.push_back(' ');
-        format_expr_snippet(*ret.value, out);
+        out.append(encode_expr_sexpr(*ret.value));
     }
     out.push_back(')');
     return out;
@@ -421,27 +189,15 @@ public:
                     if (!op.expr.has_value()) {
                         return {};
                     }
-                    switch (node.op) {
-                        case UnaryOp::Not:
-                            if (op.kind != TypeKind::Bool) {
-                                return {};
-                            }
-                            return ScalarSymVal{TypeKind::Bool, !(*op.expr)};
-                        case UnaryOp::Neg:
-                            if (detail::int_bit_width(op.kind) == 0u) {
-                                return {};
-                            }
-                            if (is_signed_int(op.kind)) {
-                                safe_out = safe_out && z3::bvneg_no_overflow(*op.expr);
-                            }
-                            return ScalarSymVal{op.kind, -(*op.expr)};
-                        case UnaryOp::BitNot:
-                            if (detail::int_bit_width(op.kind) == 0u) {
-                                return {};
-                            }
-                            return ScalarSymVal{op.kind, ~(*op.expr)};
-                    }
-                    return {};
+                    const auto res = z3_eval_unary_scalar(
+                        ctx_,
+                        node.op,
+                        op.kind,
+                        *op.expr,
+                        safe_out,
+                        /*check_signed_overflow=*/true,
+                        /*allow_float_neg=*/false);
+                    return ScalarSymVal{res.kind, res.expr};
                 } else if constexpr (std::is_same_v<T, Expr::Binary>) {
                     if (!node.lhs || !node.rhs) {
                         return {};
@@ -478,139 +234,15 @@ public:
                     if (!lhs.expr.has_value() || !rhs.expr.has_value()) {
                         return {};
                     }
-                    const z3::expr& a = *lhs.expr;
-                    const z3::expr& b = *rhs.expr;
-                    const bool is_unsigned = detail::is_unsigned_int(lhs.kind);
-                    const unsigned width = detail::int_bit_width(lhs.kind);
-
-                    switch (node.op) {
-                        case BinaryOp::Add:
-                            if (width == 0u) {
-                                return {};
-                            }
-                            if (is_signed_int(lhs.kind)) {
-                                safe_out = safe_out &&
-                                           z3::bvadd_no_overflow(a, b, /*is_signed=*/true) &&
-                                           z3::bvadd_no_underflow(a, b);
-                            }
-                            return ScalarSymVal{lhs.kind, a + b};
-                        case BinaryOp::Sub:
-                            if (width == 0u) {
-                                return {};
-                            }
-                            if (is_signed_int(lhs.kind)) {
-                                safe_out = safe_out &&
-                                           z3::bvsub_no_overflow(a, b) &&
-                                           z3::bvsub_no_underflow(a, b, /*is_signed=*/true);
-                            }
-                            return ScalarSymVal{lhs.kind, a - b};
-                        case BinaryOp::Mul:
-                            if (width == 0u) {
-                                return {};
-                            }
-                            if (is_signed_int(lhs.kind)) {
-                                safe_out = safe_out &&
-                                           z3::bvmul_no_overflow(a, b, /*is_signed=*/true) &&
-                                           z3::bvmul_no_underflow(a, b);
-                            }
-                            return ScalarSymVal{lhs.kind, a * b};
-                        case BinaryOp::Div: {
-                            if (width == 0u) {
-                                return {};
-                            }
-                            const z3::expr zero = ctx_.bv_val(0, width);
-                            safe_out = safe_out && (b != zero);
-                            if (is_signed_int(lhs.kind)) {
-                                safe_out = safe_out && z3::bvsdiv_no_overflow(a, b);
-                            }
-                            if (is_unsigned) {
-                                return ScalarSymVal{lhs.kind,
-                                                    z3::expr(ctx_, Z3_mk_bvudiv(ctx_, a, b))};
-                            }
-                            return ScalarSymVal{lhs.kind,
-                                                z3::expr(ctx_, Z3_mk_bvsdiv(ctx_, a, b))};
-                        }
-                        case BinaryOp::Rem: {
-                            if (width == 0u) {
-                                return {};
-                            }
-                            const z3::expr zero = ctx_.bv_val(0, width);
-                            safe_out = safe_out && (b != zero);
-                            if (is_signed_int(lhs.kind)) {
-                                safe_out = safe_out && z3::bvsdiv_no_overflow(a, b);
-                            }
-                            if (is_unsigned) {
-                                return ScalarSymVal{lhs.kind,
-                                                    z3::expr(ctx_, Z3_mk_bvurem(ctx_, a, b))};
-                            }
-                            return ScalarSymVal{lhs.kind,
-                                                z3::expr(ctx_, Z3_mk_bvsrem(ctx_, a, b))};
-                        }
-                        case BinaryOp::BitAnd:
-                            if (width == 0u) {
-                                return {};
-                            }
-                            return ScalarSymVal{lhs.kind, a & b};
-                        case BinaryOp::BitOr:
-                            if (width == 0u) {
-                                return {};
-                            }
-                            return ScalarSymVal{lhs.kind, a | b};
-                        case BinaryOp::BitXor:
-                            if (width == 0u) {
-                                return {};
-                            }
-                            return ScalarSymVal{lhs.kind, a ^ b};
-                        case BinaryOp::Shl:
-                        case BinaryOp::Shr: {
-                            if (width == 0u) {
-                                return {};
-                            }
-                            const z3::expr w_val = ctx_.bv_val(width, width);
-                            const z3::expr in_range =
-                                is_unsigned
-                                    ? z3::ult(b, w_val)
-                                    : (z3::sge(b, ctx_.bv_val(0, width)) && z3::slt(b, w_val));
-                            safe_out = safe_out && in_range;
-                            if (node.op == BinaryOp::Shl) {
-                                return ScalarSymVal{lhs.kind, z3::shl(a, b)};
-                            }
-                            return ScalarSymVal{lhs.kind,
-                                                is_unsigned ? z3::lshr(a, b) : z3::ashr(a, b)};
-                        }
-                        case BinaryOp::Eq:
-                            return ScalarSymVal{TypeKind::Bool, a == b};
-                        case BinaryOp::Neq:
-                            return ScalarSymVal{TypeKind::Bool, a != b};
-                        case BinaryOp::Lt:
-                            if (width == 0u) {
-                                return {};
-                            }
-                            return ScalarSymVal{TypeKind::Bool,
-                                                is_unsigned ? z3::ult(a, b) : z3::slt(a, b)};
-                        case BinaryOp::Lte:
-                            if (width == 0u) {
-                                return {};
-                            }
-                            return ScalarSymVal{TypeKind::Bool,
-                                                is_unsigned ? z3::ule(a, b) : z3::sle(a, b)};
-                        case BinaryOp::Gt:
-                            if (width == 0u) {
-                                return {};
-                            }
-                            return ScalarSymVal{TypeKind::Bool,
-                                                is_unsigned ? z3::ugt(a, b) : z3::sgt(a, b)};
-                        case BinaryOp::Gte:
-                            if (width == 0u) {
-                                return {};
-                            }
-                            return ScalarSymVal{TypeKind::Bool,
-                                                is_unsigned ? z3::uge(a, b) : z3::sge(a, b)};
-                        case BinaryOp::And:
-                        case BinaryOp::Or:
-                            break;
-                    }
-                    return {};
+                    const auto res = z3_eval_binary_scalar(
+                        ctx_,
+                        node.op,
+                        lhs.kind,
+                        *lhs.expr,
+                        *rhs.expr,
+                        safe_out,
+                        /*check_signed_overflow=*/true);
+                    return ScalarSymVal{res.kind, res.expr};
                 } else {
                     // Fail closed on Calls, aggregates, slices, borrows, strings, etc.
                     (void)node;

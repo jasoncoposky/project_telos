@@ -254,12 +254,33 @@ void compute_slice_impact(const insight::InsightGraph& graph,
     auto collect_symbols = [&](const std::unordered_set<insight::NodeId>& nodes) {
         for (insight::NodeId nid : nodes) {
             const insight::Node* n = graph.get_node(nid);
-            if (n != nullptr &&
-                n->category == insight::NodeCategory::Symbol &&
+            if (n == nullptr) {
+                continue;
+            }
+            if (n->category == insight::NodeCategory::Symbol &&
                 n->subkind == static_cast<uint32_t>(insight::SymbolKind::Function)) {
                 const std::string sid = n->get_attribute("telos.symbol_id");
                 if (!sid.empty()) {
                     affected_symbol_ids.insert(sid);
+                }
+            } else if (n->category == insight::NodeCategory::Data &&
+                       n->subkind == static_cast<uint32_t>(insight::DataKind::Variable)) {
+                const std::string gid = n->get_attribute("telos.global_id");
+                if (!gid.empty()) {
+                    affected_symbol_ids.insert(gid);
+                }
+            }
+            for (const auto& edge : graph.get_incoming_edges(nid)) {
+                if (edge.kind == insight::EdgeKind::CONTAINS) {
+                    const insight::Node* parent = graph.get_node(edge.source);
+                    if (parent != nullptr &&
+                        parent->category == insight::NodeCategory::Symbol &&
+                        parent->subkind == static_cast<uint32_t>(insight::SymbolKind::Function)) {
+                        const std::string sid = parent->get_attribute("telos.symbol_id");
+                        if (!sid.empty()) {
+                            affected_symbol_ids.insert(sid);
+                        }
+                    }
                 }
             }
         }
@@ -1236,6 +1257,7 @@ PatchOutcome TelosVerifier::apply_and_verify_patch(const TelosModule& base,
                                    [&](const GlobalDecl& g) { return g.id == id; });
             if (it != staged.globals.end()) {
                 staged.globals.erase(it);
+                out.blast_radius.removed_symbols.push_back(id);
             } else {
                 out.diagnostics.push_back(make_diag(
                     SynthStage::Validate, ErrorCode::DomainValidationFailed, "UnknownGlobalId",
@@ -1268,8 +1290,10 @@ PatchOutcome TelosVerifier::apply_and_verify_patch(const TelosModule& base,
                                    [&](const GlobalDecl& existing) { return existing.id == g.id; });
             if (it != staged.globals.end()) {
                 *it = g;
+                out.blast_radius.modified_symbols.push_back(g.id);
             } else {
                 staged.globals.push_back(g);
+                out.blast_radius.added_symbols.push_back(g.id);
             }
         }
     }

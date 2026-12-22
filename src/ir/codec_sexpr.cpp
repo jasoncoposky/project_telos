@@ -238,7 +238,11 @@ void append_indent(std::string& out, size_t spaces) {
     out.append(spaces, ' ');
 }
 
-void encode_type_sexpr(const TelosType& t, std::string& out) {
+void encode_type_sexpr(const TelosType& t, std::string& out, uint32_t depth = 0) {
+    if (depth > kMaxTypeDepth) {
+        out.append("(...)");
+        return;
+    }
     if (is_primitive_kind(t.kind)) {
         out.append(primitive_type_to_string(t.kind));
         return;
@@ -262,13 +266,13 @@ void encode_type_sexpr(const TelosType& t, std::string& out) {
         case TypeKind::Result:
             out.append("(result ");
             if (t.elem) {
-                encode_type_sexpr(*t.elem, out);
+                encode_type_sexpr(*t.elem, out, depth + 1);
             } else {
                 out.append("void");
             }
             out.push_back(' ');
             if (t.err_type) {
-                encode_type_sexpr(*t.err_type, out);
+                encode_type_sexpr(*t.err_type, out, depth + 1);
             } else {
                 out.append("void");
             }
@@ -288,7 +292,7 @@ void encode_type_sexpr(const TelosType& t, std::string& out) {
             out.append(primitive_type_to_string(t.kind));
             out.push_back(' ');
             if (t.elem) {
-                encode_type_sexpr(*t.elem, out);
+                encode_type_sexpr(*t.elem, out, depth + 1);
             } else {
                 out.append("void");
             }
@@ -300,7 +304,14 @@ void encode_type_sexpr(const TelosType& t, std::string& out) {
     }
 }
 
-void encode_expr_sexpr(const Expr& expr, std::string& out) {
+void encode_expr_sexpr_into(const Expr& expr, std::string& out, uint32_t depth = 0) {
+    if (depth > kMaxIrDepth) {
+        out.append("(...)");
+        return;
+    }
+    auto recurse = [&](const Expr& child) {
+        encode_expr_sexpr_into(child, out, depth + 1);
+    };
     std::visit(
         [&](const auto& node) {
             using T = std::decay_t<decltype(node)>;
@@ -327,7 +338,7 @@ void encode_expr_sexpr(const Expr& expr, std::string& out) {
                 out.append(sexpr_unary_op_to_string(node.op));
                 out.push_back(' ');
                 if (node.operand) {
-                    encode_expr_sexpr(*node.operand, out);
+                    recurse(*node.operand);
                 } else {
                     out.append("(i32 0)");
                 }
@@ -337,13 +348,13 @@ void encode_expr_sexpr(const Expr& expr, std::string& out) {
                 out.append(sexpr_binary_op_to_string(node.op));
                 out.push_back(' ');
                 if (node.lhs) {
-                    encode_expr_sexpr(*node.lhs, out);
+                    recurse(*node.lhs);
                 } else {
                     out.append("(i32 0)");
                 }
                 out.push_back(' ');
                 if (node.rhs) {
-                    encode_expr_sexpr(*node.rhs, out);
+                    recurse(*node.rhs);
                 } else {
                     out.append("(i32 0)");
                 }
@@ -353,7 +364,7 @@ void encode_expr_sexpr(const Expr& expr, std::string& out) {
                 append_escaped_string(out, node.callee_id);
                 for (const auto& arg : node.args) {
                     out.push_back(' ');
-                    encode_expr_sexpr(arg, out);
+                    recurse(arg);
                 }
                 out.push_back(')');
             } else if constexpr (std::is_same_v<T, Expr::StructInit>) {
@@ -361,13 +372,13 @@ void encode_expr_sexpr(const Expr& expr, std::string& out) {
                 append_escaped_string(out, node.type_name);
                 for (const auto& fv : node.field_values) {
                     out.push_back(' ');
-                    encode_expr_sexpr(fv, out);
+                    recurse(fv);
                 }
                 out.push_back(')');
             } else if constexpr (std::is_same_v<T, Expr::FieldGet>) {
                 out.append("(field ");
                 if (node.base) {
-                    encode_expr_sexpr(*node.base, out);
+                    recurse(*node.base);
                 } else {
                     out.append("(i32 0)");
                 }
@@ -381,7 +392,7 @@ void encode_expr_sexpr(const Expr& expr, std::string& out) {
                 append_escaped_string(out, node.variant_name);
                 if (node.payload) {
                     out.push_back(' ');
-                    encode_expr_sexpr(*node.payload, out);
+                    recurse(*node.payload);
                 }
                 out.push_back(')');
             } else if constexpr (std::is_same_v<T, Expr::OkExpr>) {
@@ -391,7 +402,7 @@ void encode_expr_sexpr(const Expr& expr, std::string& out) {
                 encode_type_sexpr(node.err_type, out);
                 out.push_back(' ');
                 if (node.value) {
-                    encode_expr_sexpr(*node.value, out);
+                    recurse(*node.value);
                 } else {
                     out.append("(i32 0)");
                 }
@@ -403,7 +414,7 @@ void encode_expr_sexpr(const Expr& expr, std::string& out) {
                 encode_type_sexpr(node.err_type, out);
                 out.push_back(' ');
                 if (node.value) {
-                    encode_expr_sexpr(*node.value, out);
+                    recurse(*node.value);
                 } else {
                     out.append("(i32 0)");
                 }
@@ -411,7 +422,7 @@ void encode_expr_sexpr(const Expr& expr, std::string& out) {
             } else if constexpr (std::is_same_v<T, Expr::SliceLen>) {
                 out.append("(slice_len ");
                 if (node.slice) {
-                    encode_expr_sexpr(*node.slice, out);
+                    recurse(*node.slice);
                 } else {
                     out.append("(i32 0)");
                 }
@@ -419,13 +430,13 @@ void encode_expr_sexpr(const Expr& expr, std::string& out) {
             } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
                 out.append("(slice_index ");
                 if (node.slice) {
-                    encode_expr_sexpr(*node.slice, out);
+                    recurse(*node.slice);
                 } else {
                     out.append("(i32 0)");
                 }
                 out.push_back(' ');
                 if (node.index) {
-                    encode_expr_sexpr(*node.index, out);
+                    recurse(*node.index);
                 } else {
                     out.append("(i32 0)");
                 }
@@ -441,7 +452,7 @@ void encode_expr_sexpr(const Expr& expr, std::string& out) {
             } else if constexpr (std::is_same_v<T, Expr::Deref>) {
                 out.append("(deref ");
                 if (node.operand) {
-                    encode_expr_sexpr(*node.operand, out);
+                    recurse(*node.operand);
                 } else {
                     out.append("(i32 0)");
                 }
@@ -467,7 +478,7 @@ void encode_expr_sexpr(const Expr& expr, std::string& out) {
                 encode_type_sexpr(node.target_type, out);
                 out.push_back(' ');
                 if (node.operand) {
-                    encode_expr_sexpr(*node.operand, out);
+                    recurse(*node.operand);
                 } else {
                     out.append("(i32 0)");
                 }
@@ -477,7 +488,7 @@ void encode_expr_sexpr(const Expr& expr, std::string& out) {
                 encode_type_sexpr(node.elem_type, out);
                 out.push_back(' ');
                 if (node.value) {
-                    encode_expr_sexpr(*node.value, out);
+                    recurse(*node.value);
                 } else {
                     out.append("(i32 0)");
                 }
@@ -487,7 +498,7 @@ void encode_expr_sexpr(const Expr& expr, std::string& out) {
                 encode_type_sexpr(node.elem_type, out);
                 out.push_back(' ');
                 if (node.len) {
-                    encode_expr_sexpr(*node.len, out);
+                    recurse(*node.len);
                 } else {
                     out.append("(i64 0)");
                 }
@@ -495,7 +506,7 @@ void encode_expr_sexpr(const Expr& expr, std::string& out) {
             } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
                 out.append("(buf_len ");
                 if (node.buf) {
-                    encode_expr_sexpr(*node.buf, out);
+                    recurse(*node.buf);
                 } else {
                     out.append("(i32 0)");
                 }
@@ -513,7 +524,7 @@ void encode_expr_sexpr(const Expr& expr, std::string& out) {
                 encode_type_sexpr(node.elem_type, out);
                 out.push_back(' ');
                 if (node.init) {
-                    encode_expr_sexpr(*node.init, out);
+                    recurse(*node.init);
                 } else {
                     out.append("(i32 0)");
                 }
@@ -523,7 +534,7 @@ void encode_expr_sexpr(const Expr& expr, std::string& out) {
                 encode_type_sexpr(node.elem_type, out);
                 out.push_back(' ');
                 if (node.init) {
-                    encode_expr_sexpr(*node.init, out);
+                    recurse(*node.init);
                 } else {
                     out.append("(i32 0)");
                 }
@@ -533,7 +544,7 @@ void encode_expr_sexpr(const Expr& expr, std::string& out) {
                 out.append(memory_order_to_string(node.order));
                 out.push_back(' ');
                 if (node.target) {
-                    encode_expr_sexpr(*node.target, out);
+                    recurse(*node.target);
                 } else {
                     out.append("(i32 0)");
                 }
@@ -543,13 +554,13 @@ void encode_expr_sexpr(const Expr& expr, std::string& out) {
                 out.append(memory_order_to_string(node.order));
                 out.push_back(' ');
                 if (node.target) {
-                    encode_expr_sexpr(*node.target, out);
+                    recurse(*node.target);
                 } else {
                     out.append("(i32 0)");
                 }
                 out.push_back(' ');
                 if (node.delta) {
-                    encode_expr_sexpr(*node.delta, out);
+                    recurse(*node.delta);
                 } else {
                     out.append("(i32 0)");
                 }
@@ -561,19 +572,19 @@ void encode_expr_sexpr(const Expr& expr, std::string& out) {
                 out.append(memory_order_to_string(node.failure_order));
                 out.push_back(' ');
                 if (node.target) {
-                    encode_expr_sexpr(*node.target, out);
+                    recurse(*node.target);
                 } else {
                     out.append("(i32 0)");
                 }
                 out.push_back(' ');
                 if (node.expected) {
-                    encode_expr_sexpr(*node.expected, out);
+                    recurse(*node.expected);
                 } else {
                     out.append("(i32 0)");
                 }
                 out.push_back(' ');
                 if (node.desired) {
-                    encode_expr_sexpr(*node.desired, out);
+                    recurse(*node.desired);
                 } else {
                     out.append("(i32 0)");
                 }
@@ -583,7 +594,7 @@ void encode_expr_sexpr(const Expr& expr, std::string& out) {
                 append_escaped_string(out, node.callee_id);
                 for (const auto& arg : node.args) {
                     out.push_back(' ');
-                    encode_expr_sexpr(arg, out);
+                    recurse(arg);
                 }
                 out.push_back(')');
             } else if constexpr (std::is_same_v<T, Expr::Join>) {
@@ -593,6 +604,10 @@ void encode_expr_sexpr(const Expr& expr, std::string& out) {
             }
         },
         expr.node);
+}
+
+void encode_expr_sexpr(const Expr& expr, std::string& out) {
+    encode_expr_sexpr_into(expr, out, 0);
 }
 
 void encode_stmt_sexpr(const Stmt& stmt, size_t indent, std::string& out) {
@@ -3294,6 +3309,12 @@ std::string encode_sexpr(const TelosModule& mod) {
     }
 
     out.push_back(')');
+    return out;
+}
+
+std::string encode_expr_sexpr(const Expr& expr) {
+    std::string out;
+    encode_expr_sexpr_into(expr, out, 0);
     return out;
 }
 

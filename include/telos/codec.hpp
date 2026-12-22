@@ -32,6 +32,7 @@ struct CodecResult {
 [[nodiscard]] CodecResult<TelosModule> decode_lite3(std::span<const uint8_t> bytes);
 
 [[nodiscard]] std::string encode_sexpr(const TelosModule& mod);
+[[nodiscard]] std::string encode_expr_sexpr(const Expr& expr);
 [[nodiscard]] CodecResult<TelosModule> decode_sexpr(std::string_view sexpr);
 
 [[nodiscard]] CodecResult<TelosModule> decode_telos_auto(std::string_view text);

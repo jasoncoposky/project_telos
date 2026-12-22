@@ -669,4 +669,174 @@ inline nlohmann::ordered_json z3_val_to_witness_json(const z3::expr& val, TypeKi
     }
 }
 
+struct Z3ScalarEvalResult {
+    TypeKind kind = TypeKind::Void;
+    std::optional<z3::expr> expr;
+};
+
+inline Z3ScalarEvalResult z3_eval_unary_scalar(z3::context& ctx,
+                                               UnaryOp op,
+                                               TypeKind operand_kind,
+                                               const z3::expr& operand,
+                                               z3::expr& safe_out,
+                                               bool check_signed_overflow,
+                                               bool allow_float_neg) {
+    switch (op) {
+        case UnaryOp::Not:
+            if (operand_kind != TypeKind::Bool) {
+                return {};
+            }
+            return {TypeKind::Bool, !operand};
+        case UnaryOp::Neg:
+            if (allow_float_neg && is_float_kind(operand_kind)) {
+                return {operand_kind, z3::expr(ctx, Z3_mk_fpa_neg(ctx, operand))};
+            }
+            if (int_bit_width(operand_kind) == 0u) {
+                return {};
+            }
+            if (check_signed_overflow && is_signed_int(operand_kind)) {
+                safe_out = safe_out && z3::bvneg_no_overflow(operand);
+            }
+            return {operand_kind, -operand};
+        case UnaryOp::BitNot:
+            if (int_bit_width(operand_kind) == 0u) {
+                return {};
+            }
+            return {operand_kind, ~operand};
+    }
+    return {};
+}
+
+inline Z3ScalarEvalResult z3_eval_binary_scalar(z3::context& ctx,
+                                                BinaryOp op,
+                                                TypeKind lhs_kind,
+                                                const z3::expr& a,
+                                                const z3::expr& b,
+                                                z3::expr& safe_out,
+                                                bool check_signed_overflow) {
+    if (is_float_kind(lhs_kind)) {
+        return {};
+    }
+    const bool is_unsigned = is_unsigned_int(lhs_kind);
+    const unsigned width = int_bit_width(lhs_kind);
+
+    switch (op) {
+        case BinaryOp::Add:
+            if (width == 0u) {
+                return {};
+            }
+            if (check_signed_overflow && is_signed_int(lhs_kind)) {
+                safe_out = safe_out &&
+                           z3::bvadd_no_overflow(a, b, /*is_signed=*/true) &&
+                           z3::bvadd_no_underflow(a, b);
+            }
+            return {lhs_kind, a + b};
+        case BinaryOp::Sub:
+            if (width == 0u) {
+                return {};
+            }
+            if (check_signed_overflow && is_signed_int(lhs_kind)) {
+                safe_out = safe_out &&
+                           z3::bvsub_no_overflow(a, b) &&
+                           z3::bvsub_no_underflow(a, b, /*is_signed=*/true);
+            }
+            return {lhs_kind, a - b};
+        case BinaryOp::Mul:
+            if (width == 0u) {
+                return {};
+            }
+            if (check_signed_overflow && is_signed_int(lhs_kind)) {
+                safe_out = safe_out &&
+                           z3::bvmul_no_overflow(a, b, /*is_signed=*/true) &&
+                           z3::bvmul_no_underflow(a, b);
+            }
+            return {lhs_kind, a * b};
+        case BinaryOp::Div: {
+            if (width == 0u) {
+                return {};
+            }
+            const z3::expr zero = ctx.bv_val(0, width);
+            safe_out = safe_out && (b != zero);
+            if (is_signed_int(lhs_kind)) {
+                safe_out = safe_out && z3::bvsdiv_no_overflow(a, b);
+            }
+            return {lhs_kind,
+                    is_unsigned ? z3::expr(ctx, Z3_mk_bvudiv(ctx, a, b))
+                                : z3::expr(ctx, Z3_mk_bvsdiv(ctx, a, b))};
+        }
+        case BinaryOp::Rem: {
+            if (width == 0u) {
+                return {};
+            }
+            const z3::expr zero = ctx.bv_val(0, width);
+            safe_out = safe_out && (b != zero);
+            if (is_signed_int(lhs_kind)) {
+                safe_out = safe_out && z3::bvsdiv_no_overflow(a, b);
+            }
+            return {lhs_kind,
+                    is_unsigned ? z3::expr(ctx, Z3_mk_bvurem(ctx, a, b))
+                                : z3::expr(ctx, Z3_mk_bvsrem(ctx, a, b))};
+        }
+        case BinaryOp::BitAnd:
+            if (width == 0u) {
+                return {};
+            }
+            return {lhs_kind, a & b};
+        case BinaryOp::BitOr:
+            if (width == 0u) {
+                return {};
+            }
+            return {lhs_kind, a | b};
+        case BinaryOp::BitXor:
+            if (width == 0u) {
+                return {};
+            }
+            return {lhs_kind, a ^ b};
+        case BinaryOp::Shl:
+        case BinaryOp::Shr: {
+            if (width == 0u) {
+                return {};
+            }
+            const z3::expr w_val = ctx.bv_val(width, width);
+            const z3::expr in_range =
+                is_unsigned
+                    ? z3::ult(b, w_val)
+                    : (z3::sge(b, ctx.bv_val(0, width)) && z3::slt(b, w_val));
+            safe_out = safe_out && in_range;
+            if (op == BinaryOp::Shl) {
+                return {lhs_kind, z3::shl(a, b)};
+            }
+            return {lhs_kind, is_unsigned ? z3::lshr(a, b) : z3::ashr(a, b)};
+        }
+        case BinaryOp::Eq:
+            return {TypeKind::Bool, a == b};
+        case BinaryOp::Neq:
+            return {TypeKind::Bool, a != b};
+        case BinaryOp::Lt:
+            if (width == 0u) {
+                return {};
+            }
+            return {TypeKind::Bool, is_unsigned ? z3::ult(a, b) : z3::slt(a, b)};
+        case BinaryOp::Lte:
+            if (width == 0u) {
+                return {};
+            }
+            return {TypeKind::Bool, is_unsigned ? z3::ule(a, b) : z3::sle(a, b)};
+        case BinaryOp::Gt:
+            if (width == 0u) {
+                return {};
+            }
+            return {TypeKind::Bool, is_unsigned ? z3::ugt(a, b) : z3::sgt(a, b)};
+        case BinaryOp::Gte:
+            if (width == 0u) {
+                return {};
+            }
+            return {TypeKind::Bool, is_unsigned ? z3::uge(a, b) : z3::sge(a, b)};
+        case BinaryOp::And:
+        case BinaryOp::Or:
+            break;
+    }
+    return {};
+}
+
 }  // namespace telos::detail

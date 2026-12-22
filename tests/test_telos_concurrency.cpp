@@ -1329,20 +1329,8 @@ void test_review_soundness_and_context_sensitivity() {
         f1.body.push_back(Stmt::ExprStmt{Expr::make_call("fn:h", {Expr::make_borrow("m_b")})});
         bad_mod.functions.push_back(std::move(f1));
 
-        FuncDecl f2;
-        f2.id = "fn:f2";
-        f2.name = "f2";
-        f2.export_c = true;
-        f2.effects = EffectBits::Lock;
-        f2.ret_type = TelosType{TypeKind::Void};
-        f2.body.push_back(Stmt::make_with_lock(
-            Expr::make_var("m_a"), "ga",
-            {Stmt::ExprStmt{Expr::make_call("fn:h", {Expr::make_borrow("m_a")})}}));
-        // Note: BorrowChecker forbids borrow(m_a) inside with_lock(m_a), so pass via param alias!
-        bad_mod.functions.push_back(std::move(f2));
-
-        // Alias m_a via mid(m) so BorrowChecker allows it and ConcurrencyAnalyzer catches DoubleLock!
-        bad_mod.functions.pop_back();
+        // Alias m_a via mid_dl(m) (BorrowChecker forbids borrow(m_a) directly inside
+        // with_lock(m_a)) so BorrowChecker allows it and ConcurrencyAnalyzer catches DoubleLock!
         FuncDecl mid;
         mid.id = "fn:mid_dl";
         mid.name = "mid_dl";

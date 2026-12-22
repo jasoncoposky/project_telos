@@ -175,28 +175,15 @@ public:
                     if (!op.expr.has_value()) {
                         return SymVal{TelosType{TypeKind::Void}, std::nullopt};
                     }
-                    switch (node.op) {
-                        case UnaryOp::Not:
-                            if (op.type.kind != TypeKind::Bool) {
-                                return SymVal{TelosType{TypeKind::Void}, std::nullopt};
-                            }
-                            return SymVal{TelosType{TypeKind::Bool}, !(*op.expr)};
-                        case UnaryOp::Neg:
-                            if (detail::is_float_kind(op.type.kind)) {
-                                return SymVal{op.type,
-                                              z3::expr(ctx_, Z3_mk_fpa_neg(ctx_, *op.expr))};
-                            }
-                            if (detail::int_bit_width(op.type.kind) == 0u) {
-                                return SymVal{TelosType{TypeKind::Void}, std::nullopt};
-                            }
-                            return SymVal{op.type, -(*op.expr)};
-                        case UnaryOp::BitNot:
-                            if (detail::int_bit_width(op.type.kind) == 0u) {
-                                return SymVal{TelosType{TypeKind::Void}, std::nullopt};
-                            }
-                            return SymVal{op.type, ~(*op.expr)};
-                    }
-                    return SymVal{TelosType{TypeKind::Void}, std::nullopt};
+                    const auto res = detail::z3_eval_unary_scalar(
+                        ctx_,
+                        node.op,
+                        op.type.kind,
+                        *op.expr,
+                        extra_pc,
+                        /*check_signed_overflow=*/false,
+                        /*allow_float_neg=*/true);
+                    return SymVal{TelosType{res.kind}, res.expr};
                 } else if constexpr (std::is_same_v<T, Expr::Binary>) {
                     if (node.lhs == nullptr || node.rhs == nullptr) {
                         return SymVal{TelosType{TypeKind::Void}, std::nullopt};
@@ -237,125 +224,15 @@ public:
                     if (!lhs.expr.has_value() || !rhs.expr.has_value()) {
                         return SymVal{TelosType{TypeKind::Void}, std::nullopt};
                     }
-                    const z3::expr& a = *lhs.expr;
-                    const z3::expr& b = *rhs.expr;
-                    if (detail::is_float_kind(lhs.type.kind)) {
-                        return SymVal{TelosType{TypeKind::Void}, std::nullopt};
-                    }
-                    const bool is_unsigned = detail::is_unsigned_int(lhs.type.kind);
-                    const unsigned width = detail::int_bit_width(lhs.type.kind);
-
-                    switch (node.op) {
-                        case BinaryOp::Add:
-                            if (width == 0u) {
-                                return SymVal{TelosType{TypeKind::Void}, std::nullopt};
-                            }
-                            return SymVal{lhs.type, a + b};
-                        case BinaryOp::Sub:
-                            if (width == 0u) {
-                                return SymVal{TelosType{TypeKind::Void}, std::nullopt};
-                            }
-                            return SymVal{lhs.type, a - b};
-                        case BinaryOp::Mul:
-                            if (width == 0u) {
-                                return SymVal{TelosType{TypeKind::Void}, std::nullopt};
-                            }
-                            return SymVal{lhs.type, a * b};
-                        case BinaryOp::Div: {
-                            if (width == 0u) {
-                                return SymVal{TelosType{TypeKind::Void}, std::nullopt};
-                            }
-                            const z3::expr zero = ctx_.bv_val(0, width);
-                            extra_pc = extra_pc && (b != zero);
-                            if (!is_unsigned) {
-                                extra_pc = extra_pc && z3::bvsdiv_no_overflow(a, b);
-                            }
-                            if (is_unsigned) {
-                                return SymVal{lhs.type,
-                                              z3::expr(ctx_, Z3_mk_bvudiv(ctx_, a, b))};
-                            }
-                            return SymVal{lhs.type, z3::expr(ctx_, Z3_mk_bvsdiv(ctx_, a, b))};
-                        }
-                        case BinaryOp::Rem: {
-                            if (width == 0u) {
-                                return SymVal{TelosType{TypeKind::Void}, std::nullopt};
-                            }
-                            const z3::expr zero = ctx_.bv_val(0, width);
-                            extra_pc = extra_pc && (b != zero);
-                            if (!is_unsigned) {
-                                extra_pc = extra_pc && z3::bvsdiv_no_overflow(a, b);
-                            }
-                            if (is_unsigned) {
-                                return SymVal{lhs.type,
-                                              z3::expr(ctx_, Z3_mk_bvurem(ctx_, a, b))};
-                            }
-                            return SymVal{lhs.type, z3::expr(ctx_, Z3_mk_bvsrem(ctx_, a, b))};
-                        }
-                        case BinaryOp::BitAnd:
-                            if (width == 0u) {
-                                return SymVal{TelosType{TypeKind::Void}, std::nullopt};
-                            }
-                            return SymVal{lhs.type, a & b};
-                        case BinaryOp::BitOr:
-                            if (width == 0u) {
-                                return SymVal{TelosType{TypeKind::Void}, std::nullopt};
-                            }
-                            return SymVal{lhs.type, a | b};
-                        case BinaryOp::BitXor:
-                            if (width == 0u) {
-                                return SymVal{TelosType{TypeKind::Void}, std::nullopt};
-                            }
-                            return SymVal{lhs.type, a ^ b};
-                        case BinaryOp::Shl:
-                        case BinaryOp::Shr: {
-                            if (width == 0u) {
-                                return SymVal{TelosType{TypeKind::Void}, std::nullopt};
-                            }
-                            const z3::expr w_val = ctx_.bv_val(width, width);
-                            const z3::expr in_range =
-                                is_unsigned
-                                    ? z3::ult(b, w_val)
-                                    : (z3::sge(b, ctx_.bv_val(0, width)) && z3::slt(b, w_val));
-                            extra_pc = extra_pc && in_range;
-                            if (node.op == BinaryOp::Shl) {
-                                return SymVal{lhs.type, z3::shl(a, b)};
-                            }
-                            return SymVal{lhs.type,
-                                          is_unsigned ? z3::lshr(a, b) : z3::ashr(a, b)};
-                        }
-                        case BinaryOp::Eq:
-                            return SymVal{TelosType{TypeKind::Bool}, a == b};
-                        case BinaryOp::Neq:
-                            return SymVal{TelosType{TypeKind::Bool}, a != b};
-                        case BinaryOp::Lt:
-                            if (width == 0u) {
-                                return SymVal{TelosType{TypeKind::Void}, std::nullopt};
-                            }
-                            return SymVal{TelosType{TypeKind::Bool},
-                                          is_unsigned ? z3::ult(a, b) : z3::slt(a, b)};
-                        case BinaryOp::Lte:
-                            if (width == 0u) {
-                                return SymVal{TelosType{TypeKind::Void}, std::nullopt};
-                            }
-                            return SymVal{TelosType{TypeKind::Bool},
-                                          is_unsigned ? z3::ule(a, b) : z3::sle(a, b)};
-                        case BinaryOp::Gt:
-                            if (width == 0u) {
-                                return SymVal{TelosType{TypeKind::Void}, std::nullopt};
-                            }
-                            return SymVal{TelosType{TypeKind::Bool},
-                                          is_unsigned ? z3::ugt(a, b) : z3::sgt(a, b)};
-                        case BinaryOp::Gte:
-                            if (width == 0u) {
-                                return SymVal{TelosType{TypeKind::Void}, std::nullopt};
-                            }
-                            return SymVal{TelosType{TypeKind::Bool},
-                                          is_unsigned ? z3::uge(a, b) : z3::sge(a, b)};
-                        case BinaryOp::And:
-                        case BinaryOp::Or:
-                            break;
-                    }
-                    return SymVal{TelosType{TypeKind::Void}, std::nullopt};
+                    const auto res = detail::z3_eval_binary_scalar(
+                        ctx_,
+                        node.op,
+                        lhs.type.kind,
+                        *lhs.expr,
+                        *rhs.expr,
+                        extra_pc,
+                        /*check_signed_overflow=*/false);
+                    return SymVal{TelosType{res.kind}, res.expr};
                 } else if constexpr (std::is_same_v<T, Expr::Call>) {
                     std::vector<SymVal> arg_vals;
                     arg_vals.reserve(node.args.size());
