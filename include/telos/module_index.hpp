@@ -27,9 +27,9 @@ struct ImportedGlobalView {
     std::string id;
     std::string name;
     std::string owner_module;
-    TelosType type{};
+    TelosType type{};  // Canonicalized: Struct/Enum names use "owner_module::local_name"
     Visibility visibility = Visibility::Public;
-    std::string linkage_name;  // "__telos_g_<owner_module>_<name>"
+    std::string linkage_name;  // "__telos_g_<mod_len>_<sanitized_mod>_<name>"
 
     bool operator==(const ImportedGlobalView&) const = default;
 };
@@ -40,14 +40,14 @@ struct ImportedFuncView {
     std::string owner_module;
     bool export_c = false;
     Visibility visibility = Visibility::Public;
-    std::vector<ParamDecl> params;
-    TelosType ret_type{};
+    std::vector<ParamDecl> params;  // Canonicalized Struct/Enum type names
+    TelosType ret_type{};           // Canonicalized Struct/Enum type names
     uint32_t effects = EffectBits::Pure;
     std::vector<Expr> requires_exprs;
     std::vector<Expr> ensures_exprs;
     TaintRole taint_role = TaintRole::None;
     TypestateOp typestate_op = TypestateOp::None;
-    std::string linkage_name;  // export_c ? name : "__telos_m_<owner_module>_<name>"
+    std::string linkage_name;  // export_c ? name : "__telos_m_<mod_len>_<sanitized_mod>_<name>"
 
     bool operator==(const ImportedFuncView&) const = default;
 };
@@ -78,6 +78,12 @@ struct ImportedModuleView {
 struct ImportedSymbolTable {
     std::unordered_map<std::string, ImportedModuleView> modules_by_alias;
 
+    // Transitive canonical type registry keyed by "owner_module::local_name".
+    // Holds all directly imported types plus transitively referenced cross-module and
+    // selective-import helper types (without exposing un-imported symbols in modules_by_alias).
+    std::unordered_map<std::string, StructDecl> canonical_structs;
+    std::unordered_map<std::string, EnumDecl> canonical_enums;
+
     [[nodiscard]] bool has_alias(std::string_view alias) const noexcept;
     [[nodiscard]] const ImportedModuleView* find_module_by_alias(std::string_view alias) const noexcept;
     [[nodiscard]] const StructDecl* find_struct(std::string_view qualified_name) const noexcept;
@@ -85,6 +91,17 @@ struct ImportedSymbolTable {
     [[nodiscard]] const ImportedGlobalView* find_global(std::string_view qualified_name) const noexcept;
     [[nodiscard]] const ImportedFuncView* find_func(std::string_view qualified_name) const noexcept;
     [[nodiscard]] std::optional<TelosType> resolve_qualified_type(std::string_view qualified_name) const;
+
+    // Resolve alias-qualified or canonical struct/enum name to canonical key/declaration.
+    [[nodiscard]] std::optional<std::string> resolve_canonical_type_key(
+        std::string_view name,
+        std::string_view current_mod_name = {}) const;
+    [[nodiscard]] const StructDecl* resolve_canonical_struct(
+        std::string_view name,
+        std::string_view current_mod_name = {}) const noexcept;
+    [[nodiscard]] const EnumDecl* resolve_canonical_enum(
+        std::string_view name,
+        std::string_view current_mod_name = {}) const noexcept;
 };
 
 struct TopoSortResult {
@@ -100,7 +117,10 @@ struct ImportBuildResult {
     std::vector<dendron::synth::RepairDiagnostic> diagnostics;
 };
 
-// Deterministic cross-module linkage symbol names.
+// Deterministic length-prefixed injective cross-module linkage symbol names:
+//   export_c == true:  <fn_name>
+//   export_c == false: __telos_m_<mod_len>_<sanitized_mod>_<fn_name>
+//   global:            __telos_g_<mod_len>_<sanitized_mod>_<global_name>
 [[nodiscard]] std::string mangle_module_func_name(std::string_view module_name,
                                                   std::string_view fn_name,
                                                   bool export_c);
@@ -120,12 +140,12 @@ struct ImportBuildResult {
 
 // Resolve a module's ImportDecls against available workspace modules.
 // ImportDecl::symbols matching convention:
-//   - "fn:<id_or_name>"     -> matches FuncDecl by exact id ("fn:...") or name after "fn:"
-//   - "g:<id_or_name>"      -> matches GlobalDecl by exact id ("g:...") or name after "g:"
-//   - "global:<name_or_id>" -> matches GlobalDecl by name or id
+//   - "fn:<id_or_name>"     -> exact id match first, then unambiguous name match
+//   - "g:<id_or_name>"      -> exact id match first, then unambiguous name match
+//   - "global:<name_or_id>" -> exact id match first, then unambiguous name/local-id match
 //   - "struct:<Name>"       -> matches StructDecl by name
 //   - "enum:<Name>"         -> matches EnumDecl by name
-//   - "<plain>"             -> matches unambiguously by exact id or name
+//   - "<plain>"             -> exact id match first, then unambiguous name match
 // Enforces UnknownImportModule, DuplicateImportAlias, UnknownImportedSymbol (with candidates),
 // CircularModuleImport (self-import), and VisibilityViolation (importing Private symbol).
 [[nodiscard]] ImportBuildResult build_imported_symbol_table(

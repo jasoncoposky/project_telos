@@ -4342,6 +4342,532 @@ void test_v5_cross_module_typecheck() {
     }
 }
 
+void test_v5_stage2_quality_regressions() {
+    using namespace telos;
+    // 1. 3-module transitive DAG (core -> mid -> app) canonical type identity,
+    //    dual aliases, colliding alias names, and transitive slice escape.
+    {
+        TelosModule core;
+        core.ir_version = 5;
+        core.module_name = "core";
+        StructDecl tok;
+        tok.name = "Token";
+        tok.fields = {FieldDecl{"id", TelosType{TypeKind::I32}}};
+        tok.visibility = Visibility::Public;
+        core.structs.push_back(tok);
+
+        StructDecl cbox;
+        cbox.name = "CoreBox";
+        cbox.fields = {FieldDecl{"b", TelosType::make_box(TelosType{TypeKind::I32})}};
+        cbox.visibility = Visibility::Public;
+        core.structs.push_back(cbox);
+
+        StructDecl cview;
+        cview.name = "CoreView";
+        cview.fields = {FieldDecl{"s", TelosType::make_slice(TelosType{TypeKind::I32})}};
+        cview.visibility = Visibility::Public;
+        core.structs.push_back(cview);
+
+        TelosModule other;
+        other.ir_version = 5;
+        other.module_name = "other";
+        StructDecl other_tok;
+        other_tok.name = "Token";
+        other_tok.fields = {FieldDecl{"id", TelosType{TypeKind::I32}}};
+        other_tok.visibility = Visibility::Public;
+        other.structs.push_back(other_tok);
+
+        TelosModule mid;
+        mid.ir_version = 5;
+        mid.module_name = "mid";
+        mid.imports.push_back({"core", "c", {}});
+
+        StructDecl holder;
+        holder.name = "Holder";
+        holder.fields = {FieldDecl{"box_f", TelosType::make_struct("c::CoreBox")}};
+        holder.visibility = Visibility::Public;
+        mid.structs.push_back(holder);
+
+        StructDecl vwrap;
+        vwrap.name = "ViewWrap";
+        vwrap.fields = {FieldDecl{"v", TelosType::make_struct("c::CoreView")}};
+        vwrap.visibility = Visibility::Public;
+        mid.structs.push_back(vwrap);
+
+        FuncDecl take_tok;
+        take_tok.id = "fn:take_token";
+        take_tok.name = "take_token";
+        take_tok.visibility = Visibility::Public;
+        take_tok.params = {ParamDecl{"x", TelosType::make_struct("c::Token")}};
+        take_tok.ret_type = TelosType{TypeKind::I32};
+        take_tok.body.push_back(Stmt::Return{Expr::make_field_get(Expr::make_var("x"), "id")});
+        mid.functions.push_back(take_tok);
+
+        std::unordered_map<std::string, const TelosModule*> avail = {
+            {"core", &core},
+            {"other", &other},
+            {"mid", &mid},
+        };
+
+        // 1a. Differing aliases (core as k vs mid's c) + dual aliases (core as k, core as k2) UNIFY!
+        {
+            TelosModule app;
+            app.ir_version = 5;
+            app.module_name = "app_ok";
+            app.imports.push_back({"core", "k", {}});
+            app.imports.push_back({"core", "k2", {}});
+            app.imports.push_back({"mid", "m", {}});
+
+            FuncDecl f;
+            f.id = "fn:run";
+            f.name = "run";
+            f.params = {ParamDecl{"t", TelosType::make_struct("k::Token")}};
+            f.ret_type = TelosType{TypeKind::I32};
+            f.body.push_back(Stmt::Let{"t2", TelosType::make_struct("k2::Token"), Expr::make_var("t")});
+            f.body.push_back(Stmt::Return{Expr::make_call("m::fn:take_token", {Expr::make_var("t2")})});
+            app.functions.push_back(f);
+
+            const auto imp = build_imported_symbol_table(app, avail);
+            CHECK(imp.ok);
+            CHECK(imp.table.resolve_canonical_type_key("k::Token") == std::optional<std::string>("core::Token"));
+            CHECK(imp.table.resolve_canonical_type_key("k2::Token") == std::optional<std::string>("core::Token"));
+            CHECK(imp.table.resolve_canonical_struct("k::Token") != nullptr);
+            CHECK(TelosTypeChecker{}.check(app, &imp.table).ok);
+        }
+
+        // 1b. Colliding alias name: app imports other as c -> c::Token != core::Token (REJECTED!)
+        {
+            TelosModule app;
+            app.ir_version = 5;
+            app.module_name = "app_collide_c";
+            app.imports.push_back({"other", "c", {}});
+            app.imports.push_back({"mid", "m", {}});
+
+            FuncDecl f;
+            f.id = "fn:bad";
+            f.name = "bad";
+            f.params = {ParamDecl{"t", TelosType::make_struct("c::Token")}};
+            f.ret_type = TelosType{TypeKind::I32};
+            f.body.push_back(Stmt::Return{Expr::make_call("m::fn:take_token", {Expr::make_var("t")})});
+            app.functions.push_back(f);
+
+            const auto imp = build_imported_symbol_table(app, avail);
+            CHECK(imp.ok);
+            const auto tc = TelosTypeChecker{}.check(app, &imp.table);
+            CHECK(!tc.ok);
+            CHECK(has_diag_code(tc.diagnostics, "TypeMismatch"));
+        }
+
+        // 1c. Alias literally named "core" bound to "other": core::Token != canonical core::Token!
+        {
+            TelosModule app;
+            app.ir_version = 5;
+            app.module_name = "app_collide_core";
+            app.imports.push_back({"other", "core", {}});
+            app.imports.push_back({"mid", "m", {}});
+
+            FuncDecl f;
+            f.id = "fn:bad";
+            f.name = "bad";
+            f.params = {ParamDecl{"t", TelosType::make_struct("core::Token")}};
+            f.ret_type = TelosType{TypeKind::I32};
+            f.body.push_back(Stmt::Return{Expr::make_call("m::fn:take_token", {Expr::make_var("t")})});
+            app.functions.push_back(f);
+
+            const auto imp = build_imported_symbol_table(app, avail);
+            CHECK(imp.ok);
+            const auto tc = TelosTypeChecker{}.check(app, &imp.table);
+            CHECK(!tc.ok);
+            CHECK(has_diag_code(tc.diagnostics, "TypeMismatch"));
+        }
+
+        // 1d. Transitive slice-bearing struct (m::ViewWrap -> core::CoreView) rejected in return!
+        {
+            TelosModule app;
+            app.ir_version = 5;
+            app.module_name = "app_trans_slice";
+            app.imports.push_back({"mid", "m", {}});
+
+            FuncDecl f;
+            f.id = "fn:bad_ret";
+            f.name = "bad_ret";
+            f.params = {ParamDecl{"w", TelosType::make_struct("m::ViewWrap")}};
+            f.ret_type = TelosType::make_struct("m::ViewWrap");
+            f.body.push_back(Stmt::Return{Expr::make_var("w")});
+            app.functions.push_back(f);
+
+            const auto imp = build_imported_symbol_table(app, avail);
+            CHECK(imp.ok);
+            const auto tc = TelosTypeChecker{}.check(app, &imp.table);
+            CHECK(!tc.ok);
+            CHECK(has_diag_code(tc.diagnostics, "EscapingBorrow"));
+        }
+    }
+
+    // 2. Selective import pulls transitive same-module helper into canonical registry WITHOUT
+    //    exposing it for direct naming in modules_by_alias!
+    {
+        TelosModule lib;
+        lib.ir_version = 5;
+        lib.module_name = "sel_lib";
+
+        StructDecl inner;
+        inner.name = "Inner";
+        inner.fields = {FieldDecl{"v", TelosType{TypeKind::I32}}};
+        inner.visibility = Visibility::Public;
+        lib.structs.push_back(inner);
+
+        StructDecl outer;
+        outer.name = "Outer";
+        outer.fields = {FieldDecl{"inner", TelosType::make_struct("Inner")}};
+        outer.visibility = Visibility::Public;
+        lib.structs.push_back(outer);
+
+        FuncDecl id_outer;
+        id_outer.id = "fn:id_outer";
+        id_outer.name = "id_outer";
+        id_outer.visibility = Visibility::Public;
+        id_outer.params = {ParamDecl{"o", TelosType::make_struct("Outer")}};
+        id_outer.ret_type = TelosType::make_struct("Outer");
+        id_outer.body.push_back(Stmt::Return{Expr::make_var("o")});
+        lib.functions.push_back(id_outer);
+
+        std::unordered_map<std::string, const TelosModule*> avail = {{"sel_lib", &lib}};
+
+        TelosModule app_ok;
+        app_ok.ir_version = 5;
+        app_ok.module_name = "sel_app_ok";
+        app_ok.imports.push_back({"sel_lib", "l", {"struct:Outer", "fn:id_outer"}});
+
+        FuncDecl f;
+        f.id = "fn:read_nested";
+        f.name = "read_nested";
+        f.params = {ParamDecl{"o", TelosType::make_struct("l::Outer")}};
+        f.ret_type = TelosType{TypeKind::I32};
+        f.body.push_back(Stmt::Return{Expr::make_field_get(
+            Expr::make_field_get(Expr::make_call("l::fn:id_outer", {Expr::make_var("o")}), "inner"),
+            "v")});
+        app_ok.functions.push_back(f);
+
+        const auto imp_ok = build_imported_symbol_table(app_ok, avail);
+        CHECK(imp_ok.ok);
+        CHECK(imp_ok.table.find_struct("l::Inner") == nullptr);
+        CHECK(imp_ok.table.canonical_structs.contains("sel_lib::Inner"));
+        CHECK(TelosTypeChecker{}.check(app_ok, &imp_ok.table).ok);
+
+        // Directly naming un-imported l::Inner must still fail!
+        TelosModule app_bad = app_ok;
+        FuncDecl g;
+        g.id = "fn:direct_inner";
+        g.name = "direct_inner";
+        g.params = {ParamDecl{"x", TelosType::make_struct("l::Inner")}};
+        g.ret_type = TelosType{TypeKind::Void};
+        g.body.push_back(Stmt::Return{std::nullopt});
+        app_bad.functions.push_back(g);
+
+        const auto tc_bad = TelosTypeChecker{}.check(app_bad, &imp_ok.table);
+        CHECK(!tc_bad.ok);
+        CHECK(has_diag_code(tc_bad.diagnostics, "UnknownImportedSymbol"));
+    }
+
+    // 3. decode_lite3 round-trip with >= 16 selective import symbols in ImportDecl::symbols
+    {
+        TelosModule mod;
+        mod.ir_version = 5;
+        mod.module_name = "many_syms_mod";
+        ImportDecl imp;
+        imp.module_name = "big_lib";
+        imp.alias = "bl";
+        for (int i = 0; i < 18; ++i) {
+            imp.symbols.push_back("fn:f" + std::to_string(i));
+        }
+        mod.imports.push_back(std::move(imp));
+
+        const auto l3 = encode_lite3(mod);
+        CHECK(l3.ok);
+        const auto dec = decode_lite3(l3.value);
+        CHECK(dec.ok);
+        CHECK(dec.value == mod);
+        CHECK(dec.value.imports.size() == 1);
+        CHECK(dec.value.imports[0].symbols.size() == 18);
+    }
+
+    // 4. compute_interface_sha256: contract-only alias rebinding invalidates hash;
+    //    public global init change does NOT invalidate hash.
+    {
+        TelosModule m1;
+        m1.ir_version = 5;
+        m1.module_name = "contract_hash_mod";
+        m1.imports.push_back({"dep_a", "dep", {}});
+
+        GlobalDecl g;
+        g.id = "g:cnt";
+        g.name = "cnt";
+        g.type = TelosType::make_atomic(TelosType{TypeKind::I64});
+        g.init = Expr::make_i64(0);
+        g.visibility = Visibility::Public;
+        m1.globals.push_back(g);
+
+        FuncDecl f;
+        f.id = "fn:guarded";
+        f.name = "guarded";
+        f.visibility = Visibility::Public;
+        f.params = {ParamDecl{"x", TelosType{TypeKind::I32}}};
+        f.ret_type = TelosType{TypeKind::I32};
+        f.requires_exprs.push_back(Expr::make_call("dep::fn:is_valid", {Expr::make_var("x")}));
+        f.body.push_back(Stmt::Return{Expr::make_var("x")});
+        m1.functions.push_back(f);
+
+        const std::string h1 = compute_interface_sha256(m1);
+
+        // Changing public global init body keeps interface_sha256 identical
+        TelosModule m_global_init = m1;
+        m_global_init.globals[0].init = Expr::make_i64(999);
+        CHECK(compute_interface_sha256(m_global_init) == h1);
+
+        // Rebinding alias used ONLY in public function's requires contract changes interface_sha256!
+        TelosModule m_rebind = m1;
+        m_rebind.imports[0].module_name = "dep_b";
+        CHECK(compute_interface_sha256(m_rebind) != h1);
+    }
+
+    // 5. resolve_topological_order: self-cycle, 3-cycle, DuplicateModuleName, permutation determinism
+    {
+        // Self-cycle
+        TelosModule self_m;
+        self_m.ir_version = 5;
+        self_m.module_name = "self_m";
+        self_m.imports.push_back({"self_m", "self_m", {}});
+        const auto self_topo = resolve_topological_order({self_m});
+        CHECK(!self_topo.ok);
+        CHECK(has_diag_code(self_topo.diagnostics, "CircularModuleImport"));
+        CHECK(!self_topo.diagnostics.empty() && self_topo.diagnostics[0].actual == "self_m -> self_m");
+
+        // 3-cycle: a -> b -> c -> a
+        TelosModule ca, cb, cc;
+        ca.ir_version = 5; ca.module_name = "a"; ca.imports.push_back({"b", "b", {}});
+        cb.ir_version = 5; cb.module_name = "b"; cb.imports.push_back({"c", "c", {}});
+        cc.ir_version = 5; cc.module_name = "c"; cc.imports.push_back({"a", "a", {}});
+        const auto c3_topo = resolve_topological_order({ca, cb, cc});
+        CHECK(!c3_topo.ok);
+        CHECK(has_diag_code(c3_topo.diagnostics, "CircularModuleImport"));
+        CHECK(!c3_topo.diagnostics.empty() &&
+              c3_topo.diagnostics[0].actual == "a -> b -> c -> a");
+
+        // DuplicateModuleName
+        TelosModule d1, d2;
+        d1.ir_version = 5; d1.module_name = "dup";
+        d2.ir_version = 5; d2.module_name = "dup";
+        const auto dup_topo = resolve_topological_order({d1, d2});
+        CHECK(!dup_topo.ok);
+        CHECK(has_diag_code(dup_topo.diagnostics, "DuplicateModuleName"));
+
+        // Permutation determinism on diamond DAG (d -> {b, c} -> a)
+        TelosModule pa, pb, pc, pd;
+        pa.ir_version = 5; pa.module_name = "a";
+        pb.ir_version = 5; pb.module_name = "b"; pb.imports.push_back({"a", "a", {}});
+        pc.ir_version = 5; pc.module_name = "c"; pc.imports.push_back({"a", "a", {}});
+        pd.ir_version = 5; pd.module_name = "d";
+        pd.imports.push_back({"c", "c", {}});
+        pd.imports.push_back({"b", "b", {}});
+
+        const auto t1 = resolve_topological_order({pa, pb, pc, pd});
+        const auto t2 = resolve_topological_order({pd, pc, pb, pa});
+        const auto t3 = resolve_topological_order({pc, pa, pd, pb});
+        CHECK(t1.ok && t2.ok && t3.ok);
+        CHECK(t1.ordered_module_names == t2.ordered_module_names);
+        CHECK(t1.ordered_module_names == t3.ordered_module_names);
+        CHECK(t1.ordered_module_names.front() == "a");
+        CHECK(t1.ordered_module_names.back() == "d");
+    }
+
+    // 6. Selective import exact-ID priority & ambiguity rejection
+    {
+        TelosModule tgt;
+        tgt.ir_version = 5;
+        tgt.module_name = "prio_tgt";
+
+        FuncDecl f1;
+        f1.id = "fn:alpha";
+        f1.name = "beta";
+        f1.visibility = Visibility::Public;
+        f1.ret_type = TelosType{TypeKind::I32};
+        f1.body.push_back(Stmt::Return{Expr::make_i32(1)});
+        tgt.functions.push_back(f1);
+
+        FuncDecl f2;
+        f2.id = "fn:other";
+        f2.name = "alpha";
+        f2.visibility = Visibility::Public;
+        f2.ret_type = TelosType{TypeKind::I64};
+        f2.body.push_back(Stmt::Return{Expr::make_i64(2)});
+        tgt.functions.push_back(f2);
+
+        FuncDecl dup1;
+        dup1.id = "fn:dup1";
+        dup1.name = "same";
+        dup1.visibility = Visibility::Public;
+        dup1.ret_type = TelosType{TypeKind::I32};
+        dup1.body.push_back(Stmt::Return{Expr::make_i32(1)});
+        tgt.functions.push_back(dup1);
+
+        FuncDecl dup2;
+        dup2.id = "fn:dup2";
+        dup2.name = "same";
+        dup2.visibility = Visibility::Public;
+        dup2.ret_type = TelosType{TypeKind::I32};
+        dup2.body.push_back(Stmt::Return{Expr::make_i32(2)});
+        tgt.functions.push_back(dup2);
+
+        std::unordered_map<std::string, const TelosModule*> avail = {{"prio_tgt", &tgt}};
+
+        TelosModule caller;
+        caller.ir_version = 5;
+        caller.module_name = "prio_caller";
+        caller.imports.push_back({"prio_tgt", "p", {"fn:alpha"}});
+        const auto imp = build_imported_symbol_table(caller, avail);
+        CHECK(imp.ok);
+        const auto* fv = imp.table.find_func("p::fn:alpha");
+        CHECK(fv != nullptr);
+        CHECK(fv != nullptr && fv->id == "fn:alpha" && fv->name == "beta");
+        CHECK(imp.table.find_func("p::fn:other") == nullptr);
+
+        TelosModule ambig;
+        ambig.ir_version = 5;
+        ambig.module_name = "ambig_caller";
+        ambig.imports.push_back({"prio_tgt", "p", {"fn:same"}});
+        const auto imp_ambig = build_imported_symbol_table(ambig, avail);
+        CHECK(!imp_ambig.ok);
+        CHECK(has_diag_code(imp_ambig.diagnostics, "UnknownImportedSymbol"));
+    }
+
+    // 7. Visibility enforcement completeness:
+    //    - Public signature leaking Private struct in ir_version 4
+    //    - Public function contracts leaking Private local fn/global/struct
+    //    - Parameter shadowing Private local global in contract does NOT false-positive
+    //    - Mismatched ImportedSymbolTable alias binding -> UnknownImportModule
+    {
+        TelosModule v4_leak;
+        v4_leak.ir_version = 4;
+        v4_leak.module_name = "v4_leak";
+        StructDecl priv_s;
+        priv_s.name = "Secret";
+        priv_s.fields = {FieldDecl{"v", TelosType{TypeKind::I32}}};
+        priv_s.visibility = Visibility::Private;
+        v4_leak.structs.push_back(priv_s);
+
+        FuncDecl pub_f;
+        pub_f.id = "fn:pub_f";
+        pub_f.name = "pub_f";
+        pub_f.visibility = Visibility::Public;
+        pub_f.ret_type = TelosType::make_struct("Secret");
+        pub_f.body.push_back(Stmt::Return{Expr::make_struct_init("Secret", {Expr::make_i32(1)})});
+        v4_leak.functions.push_back(pub_f);
+
+        const auto tc_v4 = TelosTypeChecker{}.check(v4_leak);
+        CHECK(!tc_v4.ok);
+        CHECK(has_diag_code(tc_v4.diagnostics, "VisibilityViolation"));
+
+        // Public contract referencing private function & private global & private struct
+        TelosModule c_leak;
+        c_leak.ir_version = 5;
+        c_leak.module_name = "c_leak";
+        c_leak.structs.push_back(priv_s);
+
+        GlobalDecl priv_g;
+        priv_g.id = "g:priv_g";
+        priv_g.name = "priv_g";
+        priv_g.type = TelosType::make_atomic(TelosType{TypeKind::I32});
+        priv_g.init = Expr::make_i32(0);
+        priv_g.visibility = Visibility::Private;
+        c_leak.globals.push_back(priv_g);
+
+        FuncDecl priv_fn;
+        priv_fn.id = "fn:priv_pred";
+        priv_fn.name = "priv_pred";
+        priv_fn.visibility = Visibility::Private;
+        priv_fn.params = {ParamDecl{"x", TelosType{TypeKind::I32}}};
+        priv_fn.ret_type = TelosType{TypeKind::Bool};
+        priv_fn.body.push_back(Stmt::Return{Expr::make_bool(true)});
+        c_leak.functions.push_back(priv_fn);
+
+        FuncDecl bad_contract_fn;
+        bad_contract_fn.id = "fn:bad_c";
+        bad_contract_fn.name = "bad_c";
+        bad_contract_fn.visibility = Visibility::Public;
+        bad_contract_fn.params = {ParamDecl{"x", TelosType{TypeKind::I32}}};
+        bad_contract_fn.ret_type = TelosType{TypeKind::I32};
+        bad_contract_fn.requires_exprs.push_back(
+            Expr::make_call("fn:priv_pred", {Expr::make_var("x")}));
+        bad_contract_fn.ensures_exprs.push_back(Expr::make_binary(
+            BinaryOp::Gte,
+            Expr::make_field_get(Expr::make_struct_init("Secret", {Expr::make_var("result")}), "v"),
+            Expr::make_atomic_load(Expr::make_var("priv_g"))));
+        bad_contract_fn.body.push_back(Stmt::Return{Expr::make_var("x")});
+        c_leak.functions.push_back(bad_contract_fn);
+
+        const auto tc_c = TelosTypeChecker{}.check(c_leak);
+        CHECK(!tc_c.ok);
+        size_t vis_count = 0;
+        for (const auto& d : tc_c.diagnostics) {
+            if (d.code == "VisibilityViolation") ++vis_count;
+        }
+        CHECK(vis_count >= 3);
+
+        // Parameter shadowing private global in contract -> allowed!
+        TelosModule shadow_ok;
+        shadow_ok.ir_version = 5;
+        shadow_ok.module_name = "shadow_ok";
+        shadow_ok.globals.push_back(priv_g);
+        FuncDecl ok_fn;
+        ok_fn.id = "fn:ok_shadow";
+        ok_fn.name = "ok_shadow";
+        ok_fn.visibility = Visibility::Public;
+        ok_fn.params = {ParamDecl{"priv_g", TelosType{TypeKind::I32}}};
+        ok_fn.ret_type = TelosType{TypeKind::I32};
+        ok_fn.requires_exprs.push_back(
+            Expr::make_binary(BinaryOp::Gt, Expr::make_var("priv_g"), Expr::make_i32(0)));
+        ok_fn.body.push_back(Stmt::Return{Expr::make_var("priv_g")});
+        shadow_ok.functions.push_back(ok_fn);
+        CHECK(TelosTypeChecker{}.check(shadow_ok).ok);
+
+        // Mismatched ImportedSymbolTable alias binding -> UnknownImportModule
+        TelosModule mismatch_mod;
+        mismatch_mod.ir_version = 5;
+        mismatch_mod.module_name = "mismatch_mod";
+        mismatch_mod.imports.push_back({"expected_lib", "l", {}});
+        ImportedSymbolTable bad_tbl;
+        ImportedModuleView wrong_view;
+        wrong_view.module_name = "different_lib";
+        wrong_view.alias = "l";
+        bad_tbl.modules_by_alias.emplace("l", std::move(wrong_view));
+        const auto tc_mm = TelosTypeChecker{}.check(mismatch_mod, &bad_tbl);
+        CHECK(!tc_mm.ok);
+        CHECK(has_diag_code(tc_mm.diagnostics, "UnknownImportModule"));
+    }
+
+    // 8. Injective mangling non-collision & Stmt::SliceSet v5 detection
+    {
+        CHECK(mangle_module_func_name("foo", "bar_baz", false) !=
+              mangle_module_func_name("foo_bar", "baz", false));
+        CHECK(mangle_module_global_name("foo", "bar_baz") !=
+              mangle_module_global_name("foo_bar", "baz"));
+        CHECK(mangle_module_func_name("foo", "c_export", true) == "c_export");
+
+        TelosModule ss_mod;
+        ss_mod.ir_version = 4;
+        ss_mod.module_name = "ss_mod";
+        FuncDecl f;
+        f.id = "fn:f";
+        f.name = "f";
+        f.ret_type = TelosType{TypeKind::Void};
+        f.body.push_back(Stmt::make_slice_set("l::buf", Expr::make_i64(0), Expr::make_i32(1)));
+        f.body.push_back(Stmt::Return{std::nullopt});
+        ss_mod.functions.push_back(f);
+        CHECK(uses_v5_features(ss_mod));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -4377,6 +4903,7 @@ int main() {
     test_v5_tri_format_bijection_and_backward_compat();
     test_v5_module_index_hashing_and_toposort();
     test_v5_cross_module_typecheck();
+    test_v5_stage2_quality_regressions();
 
     std::cout << "test_telos_ir: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

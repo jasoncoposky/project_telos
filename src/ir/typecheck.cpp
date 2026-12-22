@@ -278,6 +278,39 @@ private:
         }
     }
 
+    TelosType canonicalize_local_type(const TelosType& t, uint32_t depth = 0) const {
+        if (depth > kMaxTypeDepth) {
+            return t;
+        }
+        TelosType out = t;
+        if (out.kind == TypeKind::Struct) {
+            if (const auto it = direct_structs_.find(out.name); it != direct_structs_.end()) {
+                out.name = it->second;
+            }
+        } else if (out.kind == TypeKind::Enum) {
+            if (const auto it = direct_enums_.find(out.name); it != direct_enums_.end()) {
+                out.name = it->second;
+            }
+        }
+        if (out.elem) {
+            out.elem = std::make_unique<TelosType>(canonicalize_local_type(*out.elem, depth + 1));
+        }
+        if (out.err_type) {
+            out.err_type =
+                std::make_unique<TelosType>(canonicalize_local_type(*out.err_type, depth + 1));
+        }
+        return out;
+    }
+
+    std::vector<ParamDecl> canonicalize_local_params(const std::vector<ParamDecl>& params) const {
+        std::vector<ParamDecl> out;
+        out.reserve(params.size());
+        for (const auto& p : params) {
+            out.push_back(ParamDecl{p.name, canonicalize_local_type(p.type)});
+        }
+        return out;
+    }
+
     bool is_type_well_formed(const TelosType& t, bool allow_void, uint32_t depth = 0) const {
         if (depth > kMaxTypeDepth) {
             return false;
@@ -296,9 +329,9 @@ private:
             case TypeKind::StrZ:
                 return true;
             case TypeKind::Struct:
-                return !t.name.empty() && structs_.contains(t.name);
+                return !t.name.empty() && direct_structs_.contains(t.name);
             case TypeKind::Enum:
-                return !t.name.empty() && enums_.contains(t.name);
+                return !t.name.empty() && direct_enums_.contains(t.name);
             case TypeKind::Handle:
                 return !t.name.empty() && is_valid_identifier(t.name);
             case TypeKind::Result:
@@ -322,15 +355,68 @@ private:
         return false;
     }
 
+    bool is_canonical_type_well_formed(const TelosType& t,
+                                       bool allow_void,
+                                       uint32_t depth = 0) const {
+        if (depth > kMaxTypeDepth) {
+            return false;
+        }
+        switch (t.kind) {
+            case TypeKind::Void:
+                return allow_void;
+            case TypeKind::Bool:
+            case TypeKind::I32:
+            case TypeKind::I64:
+            case TypeKind::U8:
+            case TypeKind::U32:
+            case TypeKind::U64:
+            case TypeKind::F32:
+            case TypeKind::F64:
+            case TypeKind::StrZ:
+                return true;
+            case TypeKind::Struct:
+                return !t.name.empty() && canonical_structs_.contains(t.name);
+            case TypeKind::Enum:
+                return !t.name.empty() && canonical_enums_.contains(t.name);
+            case TypeKind::Handle:
+                return !t.name.empty() && is_valid_identifier(t.name);
+            case TypeKind::Result:
+                return t.elem && t.err_type &&
+                       is_canonical_type_well_formed(*t.elem, false, depth + 1) &&
+                       is_canonical_type_well_formed(*t.err_type, false, depth + 1);
+            case TypeKind::Slice:
+            case TypeKind::MutSlice:
+            case TypeKind::Box:
+            case TypeKind::Buf:
+            case TypeKind::Mutex:
+            case TypeKind::Own:
+            case TypeKind::Ref:
+            case TypeKind::MutRef:
+                return t.elem && is_canonical_type_well_formed(*t.elem, false, depth + 1);
+            case TypeKind::Atomic:
+                return t.elem && is_atomic_elem(t.elem->kind);
+            case TypeKind::ThreadHandle:
+                return t.elem &&
+                       is_canonical_type_well_formed(*t.elem, /*allow_void=*/true, depth + 1);
+        }
+        return false;
+    }
+
     bool is_valid_value_type(const TelosType& t) const {
         return t.kind != TypeKind::Void && is_type_well_formed(t, false);
     }
 
+    bool is_valid_canonical_value_type(const TelosType& t) const {
+        return t.kind != TypeKind::Void && is_canonical_type_well_formed(t, false);
+    }
+
+    // Operates on CANONICAL TelosTypes; fails closed (returns true) on unresolved aggregates
+    // or excessive nesting depth so unknown types can never smuggle slices into heap/global/return.
     bool contains_slice_type_impl(const TelosType& t,
                                   std::unordered_set<std::string>& visited,
                                   uint32_t depth) const {
         if (depth > kMaxTypeDepth) {
-            return false;
+            return true;
         }
         switch (t.kind) {
             case TypeKind::Slice:
@@ -364,11 +450,11 @@ private:
                 if (!visited.insert("struct:" + t.name).second) {
                     return false;
                 }
-                const auto it = structs_.find(t.name);
-                if (it == structs_.end()) {
-                    return false;
+                const auto it = canonical_structs_.find(t.name);
+                if (it == canonical_structs_.end()) {
+                    return true;  // Fail closed on unresolved struct
                 }
-                for (const auto& f : it->second->fields) {
+                for (const auto& f : it->second.fields) {
                     if (contains_slice_type_impl(f.type, visited, depth + 1)) {
                         return true;
                     }
@@ -379,11 +465,11 @@ private:
                 if (!visited.insert("enum:" + t.name).second) {
                     return false;
                 }
-                const auto it = enums_.find(t.name);
-                if (it == enums_.end()) {
-                    return false;
+                const auto it = canonical_enums_.find(t.name);
+                if (it == canonical_enums_.end()) {
+                    return true;  // Fail closed on unresolved enum
                 }
-                for (const auto& v : it->second->variants) {
+                for (const auto& v : it->second.variants) {
                     if (v.payload.has_value() &&
                         contains_slice_type_impl(*v.payload, visited, depth + 1)) {
                         return true;
@@ -395,9 +481,13 @@ private:
         return false;
     }
 
-    bool contains_slice_type(const TelosType& t) const {
+    bool contains_slice_type_canonical(const TelosType& canon_t) const {
         std::unordered_set<std::string> visited;
-        return contains_slice_type_impl(t, visited, 0);
+        return contains_slice_type_impl(canon_t, visited, 0);
+    }
+
+    bool contains_slice_type_local(const TelosType& local_t) const {
+        return contains_slice_type_canonical(canonicalize_local_type(local_t));
     }
 
     bool validate_type(const TelosType& t,
@@ -441,7 +531,7 @@ private:
             case TypeKind::StrZ:
                 return true;
             case TypeKind::Struct: {
-                if (t.name.empty() || !structs_.contains(t.name)) {
+                if (t.name.empty() || !direct_structs_.contains(t.name)) {
                     emit_unknown_type_diag(t.name, path, "struct", struct_name_vocab_);
                     return false;
                 }
@@ -455,7 +545,7 @@ private:
                 return true;
             }
             case TypeKind::Enum: {
-                if (t.name.empty() || !enums_.contains(t.name)) {
+                if (t.name.empty() || !direct_enums_.contains(t.name)) {
                     emit_unknown_type_diag(t.name, path, "enum", enum_name_vocab_);
                     return false;
                 }
@@ -513,7 +603,7 @@ private:
                 return validate_type(*t.elem, path + ".elem", false, true, depth + 1, "BorrowInAggregate", true);
             case TypeKind::Box:
             case TypeKind::Buf:
-            case TypeKind::Mutex:
+            case TypeKind::Mutex: {
                 if (!t.elem) {
                     diags_.push_back(make_diag(
                         ErrorCode::DomainValidationFailed, "InvalidType", path + ".elem",
@@ -522,7 +612,9 @@ private:
                         "non-void TelosType", "null"));
                     return false;
                 }
-                if (contains_slice_type(*t.elem)) {
+                const bool elem_ok = validate_type(*t.elem, path + ".elem", false, true, depth + 1,
+                                                   "BorrowInAggregate", true);
+                if (elem_ok && contains_slice_type_local(*t.elem)) {
                     diags_.push_back(make_diag(
                         ErrorCode::DomainValidationFailed, "EscapingBorrow", path + ".elem",
                         "Container type '" + std::string(primitive_type_to_string(t.kind)) +
@@ -531,7 +623,8 @@ private:
                         type_to_string(*t.elem)));
                     return false;
                 }
-                return validate_type(*t.elem, path + ".elem", false, true, depth + 1, "BorrowInAggregate", true);
+                return elem_ok;
+            }
             case TypeKind::Atomic:
                 if (!t.elem) {
                     diags_.push_back(make_diag(
@@ -548,7 +641,7 @@ private:
                     return false;
                 }
                 return true;
-            case TypeKind::MutSlice:
+            case TypeKind::MutSlice: {
                 if (forbid_borrow) {
                     diags_.push_back(make_diag(
                         ErrorCode::DomainValidationFailed,
@@ -566,7 +659,9 @@ private:
                         "MutSlice type missing element type", "non-void TelosType", "null"));
                     return false;
                 }
-                if (contains_slice_type(*t.elem)) {
+                const bool elem_ok = validate_type(*t.elem, path + ".elem", false, true, depth + 1,
+                                                   "BorrowInAggregate", true);
+                if (elem_ok && contains_slice_type_local(*t.elem)) {
                     diags_.push_back(make_diag(
                         ErrorCode::DomainValidationFailed, "EscapingBorrow", path + ".elem",
                         "mut_slice cannot hold borrowed slice type '" + type_to_string(*t.elem) +
@@ -575,9 +670,10 @@ private:
                         type_to_string(*t.elem)));
                     return false;
                 }
-                return validate_type(*t.elem, path + ".elem", false, true, depth + 1, "BorrowInAggregate", true);
+                return elem_ok;
+            }
             case TypeKind::Ref:
-            case TypeKind::MutRef:
+            case TypeKind::MutRef: {
                 if (forbid_borrow) {
                     diags_.push_back(make_diag(
                         ErrorCode::DomainValidationFailed,
@@ -595,7 +691,9 @@ private:
                         "Borrow type missing target type", "non-void TelosType", "null"));
                     return false;
                 }
-                if (t.kind == TypeKind::MutRef && contains_slice_type(*t.elem)) {
+                const bool elem_ok = validate_type(*t.elem, path + ".elem", false, true, depth + 1,
+                                                   "NestedBorrow", true);
+                if (t.kind == TypeKind::MutRef && elem_ok && contains_slice_type_local(*t.elem)) {
                     diags_.push_back(make_diag(
                         ErrorCode::DomainValidationFailed, "EscapingBorrow", path + ".elem",
                         "mut_ref cannot target type '" + type_to_string(*t.elem) +
@@ -604,7 +702,8 @@ private:
                         type_to_string(*t.elem)));
                     return false;
                 }
-                return validate_type(*t.elem, path + ".elem", false, true, depth + 1, "NestedBorrow", true);
+                return elem_ok;
+            }
             case TypeKind::ThreadHandle:
                 if (forbid_thread_handle) {
                     diags_.push_back(make_diag(
@@ -636,12 +735,12 @@ private:
         }
         switch (t.kind) {
             case TypeKind::Struct:
-                if (structs_.contains(t.name)) {
+                if (canonical_structs_.contains(t.name)) {
                     deps.push_back(t.name);
                 }
                 break;
             case TypeKind::Enum:
-                if (enums_.contains(t.name)) {
+                if (canonical_enums_.contains(t.name)) {
                     deps.push_back(t.name);
                 }
                 break;
@@ -707,7 +806,7 @@ private:
                                            const std::string& path,
                                            const std::string& owner_desc,
                                            uint32_t depth = 0) {
-        if (mod_.ir_version < 5 || depth > kMaxTypeDepth) {
+        if (depth > kMaxTypeDepth) {
             return;
         }
         if (t.kind == TypeKind::Struct && t.name.find("::") == std::string::npos) {
@@ -733,6 +832,202 @@ private:
         if (t.err_type) {
             check_public_signature_visibility(*t.err_type, path, owner_desc, depth + 1);
         }
+    }
+
+    void check_public_contract_visibility(const Expr& expr,
+                                          const std::string& path,
+                                          const std::string& owner_desc,
+                                          const std::unordered_set<std::string>& shadowed_vars,
+                                          uint32_t depth = 0) {
+        if (depth > kMaxIrDepth) {
+            return;
+        }
+        auto check_var_global = [&](const std::string& name, const std::string& vpath) {
+            if (name.find("::") == std::string::npos && !shadowed_vars.contains(name)) {
+                if (const auto it = local_global_vis_.find(name);
+                    it != local_global_vis_.end() && it->second == Visibility::Private) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::DomainValidationFailed, "VisibilityViolation", vpath,
+                        "Public " + owner_desc + " contract cannot reference private global '" +
+                            name + "'",
+                        "public global", name));
+                }
+            }
+        };
+        std::visit(
+            [&](const auto& node) {
+                using T = std::decay_t<decltype(node)>;
+                if constexpr (std::is_same_v<T, Expr::Var>) {
+                    check_var_global(node.name, path + ".name");
+                } else if constexpr (std::is_same_v<T, Expr::Borrow> ||
+                                     std::is_same_v<T, Expr::BorrowMut> ||
+                                     std::is_same_v<T, Expr::BufAsSlice> ||
+                                     std::is_same_v<T, Expr::BufAsMutSlice>) {
+                    check_var_global(node.var_name, path + ".var_name");
+                } else if constexpr (std::is_same_v<T, Expr::Call> || std::is_same_v<T, Expr::Spawn>) {
+                    if (node.callee_id.find("::") == std::string::npos) {
+                        if (const auto it = local_func_vis_.find(node.callee_id);
+                            it != local_func_vis_.end() && it->second == Visibility::Private) {
+                            diags_.push_back(make_diag(
+                                ErrorCode::DomainValidationFailed, "VisibilityViolation",
+                                path + ".callee_id",
+                                "Public " + owner_desc +
+                                    " contract cannot reference private function '" +
+                                    node.callee_id + "'",
+                                "public function", node.callee_id));
+                        }
+                    }
+                    for (size_t i = 0; i < node.args.size(); ++i) {
+                        check_public_contract_visibility(
+                            node.args[i], path + ".args[" + std::to_string(i) + "]",
+                            owner_desc, shadowed_vars, depth + 1);
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::StructInit>) {
+                    if (node.type_name.find("::") == std::string::npos) {
+                        if (const auto it = local_struct_vis_.find(node.type_name);
+                            it != local_struct_vis_.end() && it->second == Visibility::Private) {
+                            diags_.push_back(make_diag(
+                                ErrorCode::DomainValidationFailed, "VisibilityViolation",
+                                path + ".type_name",
+                                "Public " + owner_desc +
+                                    " contract cannot reference private struct '" +
+                                    node.type_name + "'",
+                                "public struct", node.type_name));
+                        }
+                    }
+                    for (size_t i = 0; i < node.field_values.size(); ++i) {
+                        check_public_contract_visibility(
+                            node.field_values[i],
+                            path + ".field_values[" + std::to_string(i) + "]",
+                            owner_desc, shadowed_vars, depth + 1);
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::EnumInit>) {
+                    if (node.enum_name.find("::") == std::string::npos) {
+                        if (const auto it = local_enum_vis_.find(node.enum_name);
+                            it != local_enum_vis_.end() && it->second == Visibility::Private) {
+                            diags_.push_back(make_diag(
+                                ErrorCode::DomainValidationFailed, "VisibilityViolation",
+                                path + ".enum_name",
+                                "Public " + owner_desc +
+                                    " contract cannot reference private enum '" +
+                                    node.enum_name + "'",
+                                "public enum", node.enum_name));
+                        }
+                    }
+                    if (node.payload) {
+                        check_public_contract_visibility(
+                            *node.payload, path + ".payload", owner_desc, shadowed_vars, depth + 1);
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::Unary>) {
+                    if (node.operand) {
+                        check_public_contract_visibility(
+                            *node.operand, path + ".operand", owner_desc, shadowed_vars, depth + 1);
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::Binary>) {
+                    if (node.lhs) {
+                        check_public_contract_visibility(
+                            *node.lhs, path + ".lhs", owner_desc, shadowed_vars, depth + 1);
+                    }
+                    if (node.rhs) {
+                        check_public_contract_visibility(
+                            *node.rhs, path + ".rhs", owner_desc, shadowed_vars, depth + 1);
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::FieldGet>) {
+                    if (node.base) {
+                        check_public_contract_visibility(
+                            *node.base, path + ".base", owner_desc, shadowed_vars, depth + 1);
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::OkExpr> ||
+                                     std::is_same_v<T, Expr::ErrExpr>) {
+                    check_public_signature_visibility(node.ok_type, path + ".ok_type", owner_desc);
+                    check_public_signature_visibility(node.err_type, path + ".err_type", owner_desc);
+                    if (node.value) {
+                        check_public_contract_visibility(
+                            *node.value, path + ".value", owner_desc, shadowed_vars, depth + 1);
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::SliceLen>) {
+                    if (node.slice) {
+                        check_public_contract_visibility(
+                            *node.slice, path + ".slice", owner_desc, shadowed_vars, depth + 1);
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
+                    if (node.slice) {
+                        check_public_contract_visibility(
+                            *node.slice, path + ".slice", owner_desc, shadowed_vars, depth + 1);
+                    }
+                    if (node.index) {
+                        check_public_contract_visibility(
+                            *node.index, path + ".index", owner_desc, shadowed_vars, depth + 1);
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::Deref>) {
+                    if (node.operand) {
+                        check_public_contract_visibility(
+                            *node.operand, path + ".operand", owner_desc, shadowed_vars, depth + 1);
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::Cast>) {
+                    check_public_signature_visibility(
+                        node.target_type, path + ".target_type", owner_desc);
+                    if (node.operand) {
+                        check_public_contract_visibility(
+                            *node.operand, path + ".operand", owner_desc, shadowed_vars, depth + 1);
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::BoxNew>) {
+                    check_public_signature_visibility(
+                        node.elem_type, path + ".elem_type", owner_desc);
+                    if (node.value) {
+                        check_public_contract_visibility(
+                            *node.value, path + ".value", owner_desc, shadowed_vars, depth + 1);
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::BufAlloc>) {
+                    check_public_signature_visibility(
+                        node.elem_type, path + ".elem_type", owner_desc);
+                    if (node.len) {
+                        check_public_contract_visibility(
+                            *node.len, path + ".len", owner_desc, shadowed_vars, depth + 1);
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
+                    if (node.buf) {
+                        check_public_contract_visibility(
+                            *node.buf, path + ".buf", owner_desc, shadowed_vars, depth + 1);
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::MutexNew> ||
+                                     std::is_same_v<T, Expr::AtomicNew>) {
+                    check_public_signature_visibility(
+                        node.elem_type, path + ".elem_type", owner_desc);
+                    if (node.init) {
+                        check_public_contract_visibility(
+                            *node.init, path + ".init", owner_desc, shadowed_vars, depth + 1);
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::AtomicLoad>) {
+                    if (node.target) {
+                        check_public_contract_visibility(
+                            *node.target, path + ".target", owner_desc, shadowed_vars, depth + 1);
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::AtomicFetchAdd>) {
+                    if (node.target) {
+                        check_public_contract_visibility(
+                            *node.target, path + ".target", owner_desc, shadowed_vars, depth + 1);
+                    }
+                    if (node.delta) {
+                        check_public_contract_visibility(
+                            *node.delta, path + ".delta", owner_desc, shadowed_vars, depth + 1);
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::AtomicCas>) {
+                    if (node.target) {
+                        check_public_contract_visibility(
+                            *node.target, path + ".target", owner_desc, shadowed_vars, depth + 1);
+                    }
+                    if (node.expected) {
+                        check_public_contract_visibility(
+                            *node.expected, path + ".expected", owner_desc, shadowed_vars, depth + 1);
+                    }
+                    if (node.desired) {
+                        check_public_contract_visibility(
+                            *node.desired, path + ".desired", owner_desc, shadowed_vars, depth + 1);
+                    }
+                }
+            },
+            expr.node);
     }
 
     void validate_imports_and_load_imported_types() {
@@ -770,12 +1065,22 @@ private:
                 continue;
             }
             seen_aliases.emplace(alias, i);
-            if (imports_ != nullptr && !imports_->has_alias(alias)) {
-                diags_.push_back(make_diag(
-                    ErrorCode::UnknownOp, "UnknownImportModule", ipath + ".module_name",
-                    "Imported module '" + imp.module_name + "' (alias '" + alias +
-                        "') not found in ImportedSymbolTable",
-                    "resolved imported module", imp.module_name));
+            if (imports_ != nullptr) {
+                const auto* view = imports_->find_module_by_alias(alias);
+                if (view == nullptr) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::UnknownOp, "UnknownImportModule", ipath + ".module_name",
+                        "Imported module '" + imp.module_name + "' (alias '" + alias +
+                            "') not found in ImportedSymbolTable",
+                        "resolved imported module", imp.module_name));
+                } else if (view->module_name != imp.module_name) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::DomainValidationFailed, "UnknownImportModule",
+                        ipath + ".module_name",
+                        "Import alias '" + alias + "' expects module '" + imp.module_name +
+                            "', but ImportedSymbolTable bound it to '" + view->module_name + "'",
+                        imp.module_name, view->module_name));
+                }
             }
         }
 
@@ -783,10 +1088,21 @@ private:
             return;
         }
 
+        // Load transitive canonical type definitions first (includes un-exported selective helpers
+        // and transitive cross-module types without exposing them in direct_structs_/direct_enums_).
+        for (const auto& [ckey, sd] : imports_->canonical_structs) {
+            canonical_structs_.emplace(ckey, sd);
+        }
+        for (const auto& [ckey, ed] : imports_->canonical_enums) {
+            canonical_enums_.emplace(ckey, ed);
+        }
+
         for (const auto& [alias, view] : imports_->modules_by_alias) {
             for (const auto& s : view.structs) {
                 const std::string qname = alias + "::" + s.name;
-                structs_.emplace(qname, &s);
+                const std::string ckey = view.module_name + "::" + s.name;
+                direct_structs_.emplace(qname, ckey);
+                canonical_structs_.try_emplace(ckey, s);
                 struct_name_order_.push_back(qname);
                 if (s.visibility != Visibility::Public) {
                     imported_private_structs_.insert(qname);
@@ -794,7 +1110,9 @@ private:
             }
             for (const auto& e : view.enums) {
                 const std::string qname = alias + "::" + e.name;
-                enums_.emplace(qname, &e);
+                const std::string ckey = view.module_name + "::" + e.name;
+                direct_enums_.emplace(qname, ckey);
+                canonical_enums_.try_emplace(ckey, e);
                 enum_name_order_.push_back(qname);
                 if (e.visibility != Visibility::Public) {
                     imported_private_enums_.insert(qname);
@@ -805,6 +1123,7 @@ private:
 
     void validate_type_decls() {
         std::unordered_map<std::string, std::string> all_type_paths;
+        std::unordered_map<std::string, std::string> canon_key_paths;
         validate_imports_and_load_imported_types();
 
         for (size_t i = 0; i < mod_.structs.size(); ++i) {
@@ -828,8 +1147,10 @@ private:
                             all_type_paths.at(s.name) + ")",
                         "unique type name", s.name));
                 } else {
+                    const std::string ckey = mod_.module_name + "::" + s.name;
                     all_type_paths.emplace(s.name, path);
-                    structs_.emplace(s.name, &s);
+                    canon_key_paths.emplace(ckey, path);
+                    direct_structs_.emplace(s.name, ckey);
                     local_struct_vis_.emplace(s.name, s.visibility);
                     struct_name_order_.push_back(s.name);
                 }
@@ -857,10 +1178,41 @@ private:
                             all_type_paths.at(e.name) + ")",
                         "unique type name", e.name));
                 } else {
+                    const std::string ckey = mod_.module_name + "::" + e.name;
                     all_type_paths.emplace(e.name, path);
-                    enums_.emplace(e.name, &e);
+                    canon_key_paths.emplace(ckey, path);
+                    direct_enums_.emplace(e.name, ckey);
                     local_enum_vis_.emplace(e.name, e.visibility);
                     enum_name_order_.push_back(e.name);
+                }
+            }
+        }
+
+        // Now that direct_structs_/direct_enums_ contain all local & imported names, populate
+        // canonical_structs_/canonical_enums_ for local declarations with canonicalized field types.
+        for (const auto& s : mod_.structs) {
+            if (!s.name.empty() && direct_structs_.contains(s.name)) {
+                const std::string ckey = direct_structs_.at(s.name);
+                if (!canonical_structs_.contains(ckey)) {
+                    StructDecl canon = s;
+                    for (auto& f : canon.fields) {
+                        f.type = canonicalize_local_type(f.type);
+                    }
+                    canonical_structs_.emplace(ckey, std::move(canon));
+                }
+            }
+        }
+        for (const auto& e : mod_.enums) {
+            if (!e.name.empty() && direct_enums_.contains(e.name)) {
+                const std::string ckey = direct_enums_.at(e.name);
+                if (!canonical_enums_.contains(ckey)) {
+                    EnumDecl canon = e;
+                    for (auto& v : canon.variants) {
+                        if (v.payload.has_value()) {
+                            v.payload = canonicalize_local_type(*v.payload);
+                        }
+                    }
+                    canonical_enums_.emplace(ckey, std::move(canon));
                 }
             }
         }
@@ -966,12 +1318,12 @@ private:
 
         auto collect_deps_for = [&](const std::string& type_name) -> std::vector<std::string> {
             std::vector<std::string> deps;
-            if (auto sit = structs_.find(type_name); sit != structs_.end()) {
-                for (const auto& f : sit->second->fields) {
+            if (auto sit = canonical_structs_.find(type_name); sit != canonical_structs_.end()) {
+                for (const auto& f : sit->second.fields) {
                     collect_value_type_deps(f.type, deps);
                 }
-            } else if (auto eit = enums_.find(type_name); eit != enums_.end()) {
-                for (const auto& v : eit->second->variants) {
+            } else if (auto eit = canonical_enums_.find(type_name); eit != canonical_enums_.end()) {
+                for (const auto& v : eit->second.variants) {
                     if (v.payload.has_value()) {
                         collect_value_type_deps(*v.payload, deps);
                     }
@@ -996,17 +1348,27 @@ private:
                 const uint8_t c = color[dep];
                 if (c == 1) {
                     if (reported_cycle.insert(frame.type_name).second) {
-                        const std::string tpath = all_type_paths.contains(frame.type_name)
-                                                      ? all_type_paths.at(frame.type_name)
+                        const std::string tpath = canon_key_paths.contains(frame.type_name)
+                                                      ? canon_key_paths.at(frame.type_name)
                                                       : "$";
+                        const std::string local_prefix = mod_.module_name + "::";
+                        auto disp = [&](const std::string& ckey) -> std::string {
+                            if (ckey.size() > local_prefix.size() &&
+                                ckey.rfind(local_prefix, 0) == 0) {
+                                return ckey.substr(local_prefix.size());
+                            }
+                            return ckey;
+                        };
+                        const std::string lhs_disp = disp(frame.type_name);
+                        const std::string rhs_disp = disp(dep);
                         diags_.push_back(make_diag(
                             ErrorCode::DomainValidationFailed,
                             "RecursiveType",
                             tpath,
-                            "Recursive value type cycle detected involving '" + frame.type_name +
-                                "' and '" + dep + "'",
+                            "Recursive value type cycle detected involving '" + lhs_disp +
+                                "' and '" + rhs_disp + "'",
                             "acyclic value type definition",
-                            frame.type_name + " -> " + dep));
+                            lhs_disp + " -> " + rhs_disp));
                     }
                 } else if (c == 0) {
                     color[dep] = 1;  // On-stack
@@ -1016,13 +1378,19 @@ private:
         };
 
         for (const auto& s : mod_.structs) {
-            if (!s.name.empty() && structs_.contains(s.name) && color[s.name] == 0) {
-                run_dfs(s.name);
+            if (!s.name.empty() && direct_structs_.contains(s.name)) {
+                const std::string& ckey = direct_structs_.at(s.name);
+                if (color[ckey] == 0) {
+                    run_dfs(ckey);
+                }
             }
         }
         for (const auto& e : mod_.enums) {
-            if (!e.name.empty() && enums_.contains(e.name) && color[e.name] == 0) {
-                run_dfs(e.name);
+            if (!e.name.empty() && direct_enums_.contains(e.name)) {
+                const std::string& ckey = direct_enums_.at(e.name);
+                if (color[ckey] == 0) {
+                    run_dfs(ckey);
+                }
             }
         }
     }
@@ -1184,16 +1552,22 @@ private:
                 push_scope();
                 const auto init_ty = check_expr(g.init, path + ".init", 1, EffectBits::Pure);
                 clear_scopes();
-                if (type_ok && g.type.elem && init_ty.has_value() && *init_ty != *g.type.elem) {
-                    diags_.push_back(make_diag(
-                        ErrorCode::TypeMismatch, "TypeMismatch", path + ".init",
-                        "Global '" + g.name + "' initializer type does not match inner type",
-                        type_to_string(*g.type.elem), type_to_string(*init_ty)));
+                if (type_ok && g.type.elem && init_ty.has_value()) {
+                    const TelosType canon_elem = canonicalize_local_type(*g.type.elem);
+                    if (*init_ty != canon_elem) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::TypeMismatch, "TypeMismatch", path + ".init",
+                            "Global '" + g.name + "' initializer type does not match inner type",
+                            type_to_string(canon_elem), type_to_string(*init_ty)));
+                    }
                 }
             }
 
             if (name_ok && type_ok) {
-                globals_by_name_.emplace(g.name, g.type);
+                globals_by_name_.emplace(g.name, canonicalize_local_type(g.type));
+            }
+            if (name_ok) {
+                local_global_vis_.emplace(g.name, g.visibility);
             }
             if (g.visibility == Visibility::Public) {
                 check_public_signature_visibility(
@@ -1225,8 +1599,8 @@ private:
                 symbols_.emplace(ext.id,
                                  SymbolInfo{
                                      ext.id,
-                                     ext.params,
-                                     ext.ret_type,
+                                     canonicalize_local_params(ext.params),
+                                     canonicalize_local_type(ext.ret_type),
                                      ext.effects & EffectBits::AllKnown,
                                      true,
                                  });
@@ -1266,7 +1640,7 @@ private:
             }
 
             validate_params(ext.params, path);
-            if (is_borrow_kind(ext.ret_type.kind) || contains_slice_type(ext.ret_type)) {
+            if (is_borrow_kind(ext.ret_type.kind)) {
                 diags_.push_back(make_diag(
                     ErrorCode::DomainValidationFailed,
                     "EscapingBorrow",
@@ -1276,9 +1650,19 @@ private:
                     "owned or copy return type without slice",
                     type_to_string(ext.ret_type)));
             } else {
-                (void)validate_type(ext.ret_type, path + ".ret_type", /*allow_void=*/true,
-                                    /*forbid_borrow=*/false, 0, "EscapingBorrow",
-                                    /*forbid_thread_handle=*/true);
+                const bool ret_ok = validate_type(ext.ret_type, path + ".ret_type", /*allow_void=*/true,
+                                                  /*forbid_borrow=*/false, 0, "EscapingBorrow",
+                                                  /*forbid_thread_handle=*/true);
+                if (ret_ok && contains_slice_type_local(ext.ret_type)) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::DomainValidationFailed,
+                        "EscapingBorrow",
+                        path + ".ret_type",
+                        "Extern function '" + ext.c_name + "' cannot return borrowed/slice type '" +
+                            type_to_string(ext.ret_type) + "'",
+                        "owned or copy return type without slice",
+                        type_to_string(ext.ret_type)));
+                }
             }
             validate_effects_field(ext.effects, path);
         }
@@ -1307,11 +1691,14 @@ private:
                 symbols_.emplace(fn.id,
                                  SymbolInfo{
                                      fn.id,
-                                     fn.params,
-                                     fn.ret_type,
+                                     canonicalize_local_params(fn.params),
+                                     canonicalize_local_type(fn.ret_type),
                                      fn.effects & EffectBits::AllKnown,
                                      false,
+                                     fn.visibility,
+                                     false,
                                  });
+                local_func_vis_.emplace(fn.id, fn.visibility);
                 symbol_id_order_.push_back(fn.id);
                 fn_index_by_id_.emplace(fn.id, i);
                 fn_id_order_.push_back(fn.id);
@@ -1373,7 +1760,7 @@ private:
                 check_public_signature_visibility(
                     fn.ret_type, path + ".ret_type", "function '" + fn.name + "'");
             }
-            if (is_borrow_kind(fn.ret_type.kind) || contains_slice_type(fn.ret_type)) {
+            if (is_borrow_kind(fn.ret_type.kind)) {
                 diags_.push_back(make_diag(
                     ErrorCode::DomainValidationFailed,
                     "EscapingBorrow",
@@ -1383,9 +1770,19 @@ private:
                     "owned or copy return type without slice",
                     type_to_string(fn.ret_type)));
             } else {
-                (void)validate_type(fn.ret_type, path + ".ret_type", /*allow_void=*/true,
-                                    /*forbid_borrow=*/false, 0, "EscapingBorrow",
-                                    /*forbid_thread_handle=*/true);
+                const bool ret_ok = validate_type(fn.ret_type, path + ".ret_type", /*allow_void=*/true,
+                                                  /*forbid_borrow=*/false, 0, "EscapingBorrow",
+                                                  /*forbid_thread_handle=*/true);
+                if (ret_ok && contains_slice_type_local(fn.ret_type)) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::DomainValidationFailed,
+                        "EscapingBorrow",
+                        path + ".ret_type",
+                        "Function '" + fn.name + "' cannot return borrowed/slice type '" +
+                            type_to_string(fn.ret_type) + "'",
+                        "owned or copy return type without slice",
+                        type_to_string(fn.ret_type)));
+                }
             }
             validate_effects_field(fn.effects, path);
         }
@@ -1478,7 +1875,7 @@ private:
             push_scope();
             for (const auto& p : ext.params) {
                 if (!p.name.empty() && is_valid_value_type(p.type) && !scopes_.back().contains(p.name)) {
-                    scopes_.back().emplace(p.name, p.type);
+                    scopes_.back().emplace(p.name, canonicalize_local_type(p.type));
                 }
             }
 
@@ -1500,7 +1897,7 @@ private:
                 bool pushed_result_scope = false;
                 if (is_valid_value_type(ext.ret_type) && !scopes_.back().contains("result")) {
                     scopes_.emplace_back();
-                    scopes_.back().emplace("result", ext.ret_type);
+                    scopes_.back().emplace("result", canonicalize_local_type(ext.ret_type));
                     pushed_result_scope = true;
                 }
                 for (size_t k = 0; k < ext.ensures_exprs.size(); ++k) {
@@ -1556,8 +1953,9 @@ private:
             if (const auto fn_it = fn_index_by_id_.find(test.target_fn_id);
                 fn_it != fn_index_by_id_.end()) {
                 const FuncDecl& local_target = mod_.functions[fn_it->second];
-                target_params = &local_target.params;
-                target_ret_type = &local_target.ret_type;
+                const SymbolInfo& sym = symbols_.at(local_target.id);
+                target_params = &sym.params;
+                target_ret_type = &sym.ret_type;
                 target_id = local_target.id;
                 target_name = local_target.name;
             } else if (const auto imp_it = imported_funcs_.find(test.target_fn_id);
@@ -1658,7 +2056,8 @@ private:
                         "literal (bool, i32, i64, u32, u64, f32, f64, str_z, or negated numeric literal)"));
                     continue;
                 }
-                if (k < target_params->size() && is_valid_value_type((*target_params)[k].type)) {
+                if (k < target_params->size() &&
+                    is_valid_canonical_value_type((*target_params)[k].type)) {
                     check_test_literal_type(
                         test.args[k],
                         (*target_params)[k].type,
@@ -1689,7 +2088,7 @@ private:
                         "no expected_ret for void function",
                         actual_desc));
                 }
-            } else if (is_valid_value_type(*target_ret_type)) {
+            } else if (is_valid_canonical_value_type(*target_ret_type)) {
                 if (!test.expected_ret.has_value()) {
                     diags_.push_back(make_diag(
                         ErrorCode::TypeMismatch,
@@ -1729,9 +2128,13 @@ private:
                 scopes_.back().emplace(gname, gtype);
             }
             push_scope();  // Scope 1: function parameters & root locals
+            std::unordered_set<std::string> param_names;
             for (const auto& p : fn.params) {
-                if (!p.name.empty() && is_valid_value_type(p.type) && !scopes_.back().contains(p.name)) {
-                    scopes_.back().emplace(p.name, p.type);
+                if (!p.name.empty()) {
+                    param_names.insert(p.name);
+                    if (is_valid_value_type(p.type) && !scopes_.back().contains(p.name)) {
+                        scopes_.back().emplace(p.name, canonicalize_local_type(p.type));
+                    }
                 }
             }
 
@@ -1748,14 +2151,20 @@ private:
                         "bool",
                         std::string(type_to_string(*ty))));
                 }
+                if (fn.visibility == Visibility::Public) {
+                    check_public_contract_visibility(
+                        fn.requires_exprs[k], r_path, "function '" + fn.name + "'", param_names);
+                }
             }
 
             // Validate ensures contracts (pure, bool, parameter scope + optional 'result')
             if (!fn.ensures_exprs.empty()) {
                 bool pushed_result_scope = false;
+                std::unordered_set<std::string> ensures_shadowed = param_names;
                 if (is_valid_value_type(fn.ret_type) && !scopes_.back().contains("result")) {
                     push_scope();
-                    scopes_.back().emplace("result", fn.ret_type);
+                    scopes_.back().emplace("result", canonicalize_local_type(fn.ret_type));
+                    ensures_shadowed.insert("result");
                     pushed_result_scope = true;
                 }
                 for (size_t k = 0; k < fn.ensures_exprs.size(); ++k) {
@@ -1769,6 +2178,11 @@ private:
                             "Postcondition expression in 'ensures' must have type 'bool'",
                             "bool",
                             std::string(type_to_string(*ty))));
+                    }
+                    if (fn.visibility == Visibility::Public) {
+                        check_public_contract_visibility(
+                            fn.ensures_exprs[k], e_path, "function '" + fn.name + "'",
+                            ensures_shadowed);
                     }
                 }
                 if (pushed_result_scope) {
@@ -1825,7 +2239,8 @@ private:
                         validate_type(node.type, path + ".type", /*allow_void=*/false,
                                       /*forbid_borrow=*/true, 0, "EscapingBorrow",
                                       /*forbid_thread_handle=*/false);
-                    if (valid_var_type && contains_slice_type(node.type)) {
+                    const TelosType canon_var_type = canonicalize_local_type(node.type);
+                    if (valid_var_type && contains_slice_type_canonical(canon_var_type)) {
                         diags_.push_back(make_diag(
                             ErrorCode::DomainValidationFailed,
                             "EscapingBorrow",
@@ -1842,13 +2257,13 @@ private:
                     if (node.init.has_value()) {
                         const auto init_ty =
                             check_expr(*node.init, path + ".init", depth + 1, allowed_effects);
-                        if (init_ty.has_value() && valid_var_type && *init_ty != node.type) {
+                        if (init_ty.has_value() && valid_var_type && *init_ty != canon_var_type) {
                             diags_.push_back(make_diag(
                                 ErrorCode::TypeMismatch,
                                 "TypeMismatch",
                                 path + ".init",
                                 "Initializer type mismatch for variable '" + node.name + "'",
-                                std::string(type_to_string(node.type)),
+                                std::string(type_to_string(canon_var_type)),
                                 std::string(type_to_string(*init_ty))));
                         }
                     }
@@ -1880,7 +2295,7 @@ private:
                                 "unique variable name in scope",
                                 node.name));
                         } else if (valid_var_type) {
-                            scopes_.back().emplace(node.name, node.type);
+                            scopes_.back().emplace(node.name, canon_var_type);
                         }
                     }
                 } else if constexpr (std::is_same_v<T, Stmt::Assign>) {
@@ -1896,7 +2311,8 @@ private:
                             "declared variable",
                             node.name,
                             rank_visible_var_candidates(node.name)));
-                    } else if (is_borrow_kind(var_ty->kind) || contains_slice_type(*var_ty)) {
+                    } else if (is_borrow_kind(var_ty->kind) ||
+                               contains_slice_type_canonical(*var_ty)) {
                         diags_.push_back(make_diag(
                             ErrorCode::DomainValidationFailed,
                             "EscapingBorrow",
@@ -2035,14 +2451,15 @@ private:
                         } else {
                             const auto val_ty =
                                 check_expr(*node.value, path + ".value", depth + 1, allowed_effects);
-                            if (val_ty.has_value() && *val_ty != fn.ret_type) {
+                            const TelosType canon_ret = canonicalize_local_type(fn.ret_type);
+                            if (val_ty.has_value() && *val_ty != canon_ret) {
                                 diags_.push_back(make_diag(
                                     ErrorCode::TypeMismatch,
                                     "TypeMismatch",
                                     path + ".value",
                                     "Return value type does not match function '" + fn.name +
                                         "' return type",
-                                    std::string(type_to_string(fn.ret_type)),
+                                    std::string(type_to_string(canon_ret)),
                                     std::string(type_to_string(*val_ty))));
                             }
                         }
@@ -2091,12 +2508,15 @@ private:
                                         node.var_name + "' requires effect 'write_mem'",
                                     "write_mem", format_effects(allowed_effects)));
                             }
-                            const auto sit = structs_.find(struct_ty->name);
-                            if (sit != structs_.end()) {
+                            const auto sit = canonical_structs_.find(struct_ty->name);
+                            if (sit == canonical_structs_.end()) {
+                                emit_unknown_type_diag(struct_ty->name, path + ".var_name",
+                                                       "struct", struct_name_vocab_);
+                            } else {
                                 const FieldDecl* found_field = nullptr;
                                 std::vector<std::string_view> field_vocab;
-                                field_vocab.reserve(sit->second->fields.size());
-                                for (const auto& f : sit->second->fields) {
+                                field_vocab.reserve(sit->second.fields.size());
+                                for (const auto& f : sit->second.fields) {
                                     field_vocab.emplace_back(f.name);
                                     if (f.name == node.field_name) {
                                         found_field = &f;
@@ -2170,11 +2590,14 @@ private:
 
                     if (sc_ty.has_value()) {
                         if (sc_ty->kind == TypeKind::Enum) {
-                            const auto eit = enums_.find(sc_ty->name);
-                            if (eit != enums_.end()) {
+                            const auto eit = canonical_enums_.find(sc_ty->name);
+                            if (eit == canonical_enums_.end()) {
+                                emit_unknown_type_diag(sc_ty->name, path + ".scrutinee", "enum",
+                                                       enum_name_vocab_);
+                            } else {
                                 scrutinee_valid = true;
                                 scrutinee_desc = "enum:" + sc_ty->name;
-                                for (const auto& v : eit->second->variants) {
+                                for (const auto& v : eit->second.variants) {
                                     expected_variants.emplace(v.name, v.payload);
                                     variant_order.push_back(v.name);
                                 }
@@ -2849,7 +3272,7 @@ private:
                     const size_t check_count = std::min(node.args.size(), callee.params.size());
                     for (size_t i = 0; i < check_count; ++i) {
                         if (arg_types[i].has_value() &&
-                            is_valid_value_type(callee.params[i].type) &&
+                            is_valid_canonical_value_type(callee.params[i].type) &&
                             *arg_types[i] != callee.params[i].type) {
                             diags_.push_back(make_diag(
                                 ErrorCode::TypeMismatch,
@@ -2877,7 +3300,7 @@ private:
                             format_effects(missing_effects)));
                     }
 
-                    if (!is_type_well_formed(callee.ret_type, /*allow_void=*/true)) {
+                    if (!is_canonical_type_well_formed(callee.ret_type, /*allow_void=*/true)) {
                         return std::nullopt;
                     }
                     return callee.ret_type;
@@ -2890,8 +3313,8 @@ private:
                             path + ".field_values[" + std::to_string(i) + "]",
                             depth + 1, allowed_effects));
                     }
-                    const auto sit = structs_.find(node.type_name);
-                    if (sit == structs_.end()) {
+                    const auto dit = direct_structs_.find(node.type_name);
+                    if (dit == direct_structs_.end()) {
                         emit_unknown_type_diag(node.type_name, path + ".type_name", "struct",
                                                struct_name_vocab_);
                         return std::nullopt;
@@ -2904,7 +3327,13 @@ private:
                             "public struct", node.type_name));
                         return std::nullopt;
                     }
-                    const StructDecl& sd = *sit->second;
+                    const auto sit = canonical_structs_.find(dit->second);
+                    if (sit == canonical_structs_.end()) {
+                        emit_unknown_type_diag(dit->second, path + ".type_name", "struct",
+                                               struct_name_vocab_);
+                        return std::nullopt;
+                    }
+                    const StructDecl& sd = sit->second;
                     if (node.field_values.size() != sd.fields.size()) {
                         diags_.push_back(make_diag(
                             ErrorCode::ArityMismatch, "ArgCountMismatch", path + ".field_values",
@@ -2915,7 +3344,8 @@ private:
                     }
                     const size_t n = std::min(node.field_values.size(), sd.fields.size());
                     for (size_t i = 0; i < n; ++i) {
-                        if (val_types[i].has_value() && is_valid_value_type(sd.fields[i].type) &&
+                        if (val_types[i].has_value() &&
+                            is_valid_canonical_value_type(sd.fields[i].type) &&
                             *val_types[i] != sd.fields[i].type) {
                             diags_.push_back(make_diag(
                                 ErrorCode::TypeMismatch, "TypeMismatch",
@@ -2925,7 +3355,7 @@ private:
                                 type_to_string(*val_types[i])));
                         }
                     }
-                    return TelosType::make_struct(node.type_name);
+                    return TelosType::make_struct(dit->second);
                 } else if constexpr (std::is_same_v<T, Expr::FieldGet>) {
                     if (!node.base) {
                         diags_.push_back(make_diag(
@@ -2954,13 +3384,15 @@ private:
                             type_to_string(*base_ty)));
                         return std::nullopt;
                     }
-                    const auto sit = structs_.find(unwrapped->name);
-                    if (sit == structs_.end()) {
+                    const auto sit = canonical_structs_.find(unwrapped->name);
+                    if (sit == canonical_structs_.end()) {
+                        emit_unknown_type_diag(unwrapped->name, path + ".base", "struct",
+                                               struct_name_vocab_);
                         return std::nullopt;
                     }
                     std::vector<std::string_view> field_vocab;
-                    field_vocab.reserve(sit->second->fields.size());
-                    for (const auto& f : sit->second->fields) {
+                    field_vocab.reserve(sit->second.fields.size());
+                    for (const auto& f : sit->second.fields) {
                         field_vocab.emplace_back(f.name);
                         if (f.name == node.field_name) {
                             return f.type;
@@ -2979,8 +3411,8 @@ private:
                         payload_ty =
                             check_expr(*node.payload, path + ".payload", depth + 1, allowed_effects);
                     }
-                    const auto eit = enums_.find(node.enum_name);
-                    if (eit == enums_.end()) {
+                    const auto dit = direct_enums_.find(node.enum_name);
+                    if (dit == direct_enums_.end()) {
                         emit_unknown_type_diag(node.enum_name, path + ".enum_name", "enum",
                                                enum_name_vocab_);
                         return std::nullopt;
@@ -2993,10 +3425,16 @@ private:
                             "public enum", node.enum_name));
                         return std::nullopt;
                     }
+                    const auto eit = canonical_enums_.find(dit->second);
+                    if (eit == canonical_enums_.end()) {
+                        emit_unknown_type_diag(dit->second, path + ".enum_name", "enum",
+                                               enum_name_vocab_);
+                        return std::nullopt;
+                    }
                     const VariantDecl* found_var = nullptr;
                     std::vector<std::string_view> var_vocab;
-                    var_vocab.reserve(eit->second->variants.size());
-                    for (const auto& v : eit->second->variants) {
+                    var_vocab.reserve(eit->second.variants.size());
+                    for (const auto& v : eit->second.variants) {
                         var_vocab.emplace_back(v.name);
                         if (v.name == node.variant_name) {
                             found_var = &v;
@@ -3032,7 +3470,7 @@ private:
                             "no payload",
                             payload_ty.has_value() ? type_to_string(*payload_ty) : "expression"));
                     }
-                    return TelosType::make_enum(node.enum_name);
+                    return TelosType::make_enum(dit->second);
                 } else if constexpr (std::is_same_v<T, Expr::OkExpr>) {
                     const bool ok_valid =
                         validate_type(node.ok_type, path + ".ok_type", /*allow_void=*/false,
@@ -3040,6 +3478,8 @@ private:
                     const bool err_valid =
                         validate_type(node.err_type, path + ".err_type", /*allow_void=*/false,
                                       /*forbid_borrow=*/true, /*depth=*/1, "BorrowInAggregate");
+                    const TelosType canon_ok = canonicalize_local_type(node.ok_type);
+                    const TelosType canon_err = canonicalize_local_type(node.err_type);
                     if (!node.value) {
                         diags_.push_back(make_diag(
                             ErrorCode::DomainValidationFailed, "NullOperand", path + ".value",
@@ -3047,17 +3487,17 @@ private:
                     } else {
                         const auto vty =
                             check_expr(*node.value, path + ".value", depth + 1, allowed_effects);
-                        if (vty.has_value() && ok_valid && *vty != node.ok_type) {
+                        if (vty.has_value() && ok_valid && *vty != canon_ok) {
                             diags_.push_back(make_diag(
                                 ErrorCode::TypeMismatch, "TypeMismatch", path + ".value",
                                 "Ok value type does not match declared ok_type",
-                                type_to_string(node.ok_type), type_to_string(*vty)));
+                                type_to_string(canon_ok), type_to_string(*vty)));
                         }
                     }
                     if (!ok_valid || !err_valid) {
                         return std::nullopt;
                     }
-                    return TelosType::make_result(node.ok_type, node.err_type);
+                    return TelosType::make_result(canon_ok, canon_err);
                 } else if constexpr (std::is_same_v<T, Expr::ErrExpr>) {
                     const bool ok_valid =
                         validate_type(node.ok_type, path + ".ok_type", /*allow_void=*/false,
@@ -3065,6 +3505,8 @@ private:
                     const bool err_valid =
                         validate_type(node.err_type, path + ".err_type", /*allow_void=*/false,
                                       /*forbid_borrow=*/true, /*depth=*/1, "BorrowInAggregate");
+                    const TelosType canon_ok = canonicalize_local_type(node.ok_type);
+                    const TelosType canon_err = canonicalize_local_type(node.err_type);
                     if (!node.value) {
                         diags_.push_back(make_diag(
                             ErrorCode::DomainValidationFailed, "NullOperand", path + ".value",
@@ -3072,17 +3514,17 @@ private:
                     } else {
                         const auto vty =
                             check_expr(*node.value, path + ".value", depth + 1, allowed_effects);
-                        if (vty.has_value() && err_valid && *vty != node.err_type) {
+                        if (vty.has_value() && err_valid && *vty != canon_err) {
                             diags_.push_back(make_diag(
                                 ErrorCode::TypeMismatch, "TypeMismatch", path + ".value",
                                 "Err value type does not match declared err_type",
-                                type_to_string(node.err_type), type_to_string(*vty)));
+                                type_to_string(canon_err), type_to_string(*vty)));
                         }
                     }
                     if (!ok_valid || !err_valid) {
                         return std::nullopt;
                     }
-                    return TelosType::make_result(node.ok_type, node.err_type);
+                    return TelosType::make_result(canon_ok, canon_err);
                 } else if constexpr (std::is_same_v<T, Expr::SliceLen>) {
                     if (!node.slice) {
                         diags_.push_back(make_diag(
@@ -3318,7 +3760,8 @@ private:
                     bool elem_ok = validate_type(
                         node.elem_type, path + ".elem_type", /*allow_void=*/false,
                         /*forbid_borrow=*/true, /*depth=*/2, "BorrowInAggregate", true);
-                    if (elem_ok && contains_slice_type(node.elem_type)) {
+                    const TelosType canon_elem = canonicalize_local_type(node.elem_type);
+                    if (elem_ok && contains_slice_type_canonical(canon_elem)) {
                         diags_.push_back(make_diag(
                             ErrorCode::DomainValidationFailed, "EscapingBorrow", path + ".elem_type",
                             "box_new cannot store borrowed slice type '" +
@@ -3333,15 +3776,15 @@ private:
                             "box_new has null value", "non-null Expr", "null"));
                     } else {
                         const auto vty = check_expr(*node.value, path + ".value", depth + 1, allowed_effects);
-                        if (elem_ok && vty.has_value() && *vty != node.elem_type) {
+                        if (elem_ok && vty.has_value() && *vty != canon_elem) {
                             diags_.push_back(make_diag(
                                 ErrorCode::TypeMismatch, "TypeMismatch", path + ".value",
                                 "box_new value type does not match elem_type",
-                                type_to_string(node.elem_type), type_to_string(*vty)));
+                                type_to_string(canon_elem), type_to_string(*vty)));
                         }
                     }
                     if (!elem_ok) return std::nullopt;
-                    return TelosType::make_result(TelosType::make_box(node.elem_type),
+                    return TelosType::make_result(TelosType::make_box(canon_elem),
                                                   TelosType{TypeKind::I32});
                 } else if constexpr (std::is_same_v<T, Expr::BufAlloc>) {
                     if ((allowed_effects & EffectBits::Alloc) == 0) {
@@ -3353,7 +3796,8 @@ private:
                     bool elem_ok = validate_type(
                         node.elem_type, path + ".elem_type", /*allow_void=*/false,
                         /*forbid_borrow=*/true, /*depth=*/2, "BorrowInAggregate", true);
-                    if (elem_ok && contains_slice_type(node.elem_type)) {
+                    const TelosType canon_elem = canonicalize_local_type(node.elem_type);
+                    if (elem_ok && contains_slice_type_canonical(canon_elem)) {
                         diags_.push_back(make_diag(
                             ErrorCode::DomainValidationFailed, "EscapingBorrow", path + ".elem_type",
                             "buf_alloc cannot store borrowed slice type '" +
@@ -3376,7 +3820,7 @@ private:
                         }
                     }
                     if (!elem_ok) return std::nullopt;
-                    return TelosType::make_result(TelosType::make_buf(node.elem_type),
+                    return TelosType::make_result(TelosType::make_buf(canon_elem),
                                                   TelosType{TypeKind::I32});
                 } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
                     if (!node.buf) {
@@ -3458,7 +3902,8 @@ private:
                     bool elem_ok = validate_type(
                         node.elem_type, path + ".elem_type", /*allow_void=*/false,
                         /*forbid_borrow=*/true, /*depth=*/1, "BorrowInAggregate", true);
-                    if (elem_ok && contains_slice_type(node.elem_type)) {
+                    const TelosType canon_elem = canonicalize_local_type(node.elem_type);
+                    if (elem_ok && contains_slice_type_canonical(canon_elem)) {
                         diags_.push_back(make_diag(
                             ErrorCode::DomainValidationFailed, "EscapingBorrow", path + ".elem_type",
                             "mutex_new cannot store borrowed slice type '" +
@@ -3473,15 +3918,15 @@ private:
                             "mutex_new has null init", "non-null Expr", "null"));
                     } else {
                         const auto ity = check_expr(*node.init, path + ".init", depth + 1, allowed_effects);
-                        if (elem_ok && ity.has_value() && *ity != node.elem_type) {
+                        if (elem_ok && ity.has_value() && *ity != canon_elem) {
                             diags_.push_back(make_diag(
                                 ErrorCode::TypeMismatch, "TypeMismatch", path + ".init",
                                 "mutex_new init type does not match elem_type",
-                                type_to_string(node.elem_type), type_to_string(*ity)));
+                                type_to_string(canon_elem), type_to_string(*ity)));
                         }
                     }
                     if (!elem_ok) return std::nullopt;
-                    return TelosType::make_mutex(node.elem_type);
+                    return TelosType::make_mutex(canon_elem);
                 } else if constexpr (std::is_same_v<T, Expr::AtomicNew>) {
                     bool elem_ok = true;
                     if (!is_atomic_elem(node.elem_type.kind)) {
@@ -3729,7 +4174,7 @@ private:
                     const size_t check_count = std::min(node.args.size(), callee.params.size());
                     for (size_t i = 0; i < check_count; ++i) {
                         if (arg_types[i].has_value() &&
-                            is_valid_value_type(callee.params[i].type) &&
+                            is_valid_canonical_value_type(callee.params[i].type) &&
                             *arg_types[i] != callee.params[i].type) {
                             diags_.push_back(make_diag(
                                 ErrorCode::TypeMismatch, "TypeMismatch",
@@ -3751,7 +4196,7 @@ private:
                             "subset of [" + format_effects(allowed_effects) + "]",
                             format_effects(missing_effects)));
                     }
-                    if (!is_type_well_formed(callee.ret_type, /*allow_void=*/true)) {
+                    if (!is_canonical_type_well_formed(callee.ret_type, /*allow_void=*/true)) {
                         return std::nullopt;
                     }
                     return TelosType::make_thread_handle(callee.ret_type);
@@ -3787,19 +4232,23 @@ private:
     const TelosModule& mod_;
     const ImportedSymbolTable* imports_ = nullptr;
     std::vector<RepairDiagnostic> diags_;
-    std::unordered_map<std::string, const StructDecl*> structs_;
+    std::unordered_map<std::string, std::string> direct_structs_;
+    std::unordered_map<std::string, StructDecl> canonical_structs_;
     std::unordered_map<std::string, Visibility> local_struct_vis_;
     std::unordered_set<std::string> imported_private_structs_;
     std::vector<std::string> struct_name_order_;
     std::vector<std::string_view> struct_name_vocab_;
-    std::unordered_map<std::string, const EnumDecl*> enums_;
+    std::unordered_map<std::string, std::string> direct_enums_;
+    std::unordered_map<std::string, EnumDecl> canonical_enums_;
     std::unordered_map<std::string, Visibility> local_enum_vis_;
     std::unordered_set<std::string> imported_private_enums_;
     std::vector<std::string> enum_name_order_;
     std::vector<std::string_view> enum_name_vocab_;
     std::unordered_map<std::string, TelosType> globals_by_name_;
+    std::unordered_map<std::string, Visibility> local_global_vis_;
     std::unordered_set<std::string> imported_private_globals_;
     std::unordered_map<std::string, SymbolInfo> symbols_;
+    std::unordered_map<std::string, Visibility> local_func_vis_;
     std::vector<std::string> symbol_id_order_;
     std::vector<std::string_view> symbol_id_vocab_;
     std::unordered_map<std::string, size_t> fn_index_by_id_;

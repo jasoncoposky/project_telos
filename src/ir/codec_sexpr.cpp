@@ -3469,7 +3469,7 @@ std::string encode_sexpr(const TelosModule& mod) {
         out.append(fn.export_c ? "true" : "false");
         out.append(") ");
         if (fn.visibility != Visibility::Private ||
-            (mod.ir_version >= 5 && fn.export_c && fn.visibility == Visibility::Private)) {
+            (fn.export_c && (mod.ir_version >= 5 || fn.visibility_explicit))) {
             out.append("(vis ");
             out.append(visibility_to_string(fn.visibility));
             out.append(") ");

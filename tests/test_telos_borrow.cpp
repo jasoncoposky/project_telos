@@ -2184,6 +2184,195 @@ void test_v5_cross_module_borrow_checks() {
     }
 }
 
+void test_v5_stage2_canonical_and_fail_closed_borrow() {
+    // 1. 3-module transitive DAG (core -> mid -> app) without app importing core:
+    //    - Transitive affine struct (m::Holder -> core::CoreBox) double-move -> UseAfterMove
+    //    - Transitive slice-bearing struct (m::ViewWrap -> core::CoreView) escape -> EscapingBorrow
+    {
+        TelosModule core;
+        core.ir_version = 5;
+        core.module_name = "core";
+
+        StructDecl cbox;
+        cbox.name = "CoreBox";
+        cbox.fields = {FieldDecl{"b", TelosType::make_box(TelosType{TypeKind::I32})}};
+        cbox.visibility = Visibility::Public;
+        core.structs.push_back(cbox);
+
+        StructDecl cview;
+        cview.name = "CoreView";
+        cview.fields = {FieldDecl{"s", TelosType::make_slice(TelosType{TypeKind::I32})}};
+        cview.visibility = Visibility::Public;
+        core.structs.push_back(cview);
+
+        TelosModule mid;
+        mid.ir_version = 5;
+        mid.module_name = "mid";
+        mid.imports.push_back({"core", "c", {}});
+
+        StructDecl holder;
+        holder.name = "Holder";
+        holder.fields = {FieldDecl{"box_f", TelosType::make_struct("c::CoreBox")}};
+        holder.visibility = Visibility::Public;
+        mid.structs.push_back(holder);
+
+        StructDecl vwrap;
+        vwrap.name = "ViewWrap";
+        vwrap.fields = {FieldDecl{"v", TelosType::make_struct("c::CoreView")}};
+        vwrap.visibility = Visibility::Public;
+        mid.structs.push_back(vwrap);
+
+        FuncDecl drop_h;
+        drop_h.id = "fn:drop_holder";
+        drop_h.name = "drop_holder";
+        drop_h.visibility = Visibility::Public;
+        drop_h.params = {ParamDecl{"h", TelosType::make_struct("Holder")}};
+        drop_h.ret_type = TelosType{TypeKind::I32};
+        drop_h.body.push_back(Stmt::Return{Expr::make_i32(1)});
+        mid.functions.push_back(drop_h);
+
+        std::unordered_map<std::string, const TelosModule*> avail = {
+            {"core", &core},
+            {"mid", &mid},
+        };
+
+        // 1a. Double-move of transitive affine struct m::Holder -> UseAfterMove
+        {
+            TelosModule app;
+            app.ir_version = 5;
+            app.module_name = "app_trans_affine";
+            app.imports.push_back({"mid", "m", {}});
+
+            FuncDecl f;
+            f.id = "fn:double_move";
+            f.name = "double_move";
+            f.params = {ParamDecl{"h", TelosType::make_struct("m::Holder")}};
+            f.ret_type = TelosType{TypeKind::I32};
+            f.body.push_back(Stmt::Let{
+                "r1", TelosType{TypeKind::I32},
+                Expr::make_call("m::fn:drop_holder", {Expr::make_var("h")})});
+            f.body.push_back(Stmt::Let{
+                "r2", TelosType{TypeKind::I32},
+                Expr::make_call("m::fn:drop_holder", {Expr::make_var("h")})});
+            f.body.push_back(Stmt::Return{
+                Expr::make_binary(BinaryOp::Add, Expr::make_var("r1"), Expr::make_var("r2"))});
+            app.functions.push_back(f);
+
+            const auto imp = build_imported_symbol_table(app, avail);
+            CHECK(imp.ok);
+            CHECK(!is_copy_type(TelosType::make_struct("m::Holder"), app, &imp.table));
+            CHECK(TelosTypeChecker{}.check(app, &imp.table).ok);
+            const auto bc = TelosBorrowChecker{}.check(app, &imp.table);
+            CHECK(!bc.ok);
+            CHECK(has_diag_code(bc.diagnostics, "UseAfterMove"));
+        }
+
+        // 1b. Transitive slice-bearing struct m::ViewWrap escaped via let/return -> EscapingBorrow
+        {
+            TelosModule app;
+            app.ir_version = 5;
+            app.module_name = "app_trans_slice_bc";
+            app.imports.push_back({"mid", "m", {}});
+
+            FuncDecl f;
+            f.id = "fn:escape_slice";
+            f.name = "escape_slice";
+            f.params = {ParamDecl{"w", TelosType::make_struct("m::ViewWrap")}};
+            f.ret_type = TelosType::make_struct("m::ViewWrap");
+            f.body.push_back(Stmt::Let{"local_w", TelosType::make_struct("m::ViewWrap"), Expr::make_var("w")});
+            f.body.push_back(Stmt::Return{Expr::make_var("local_w")});
+            app.functions.push_back(f);
+
+            const auto imp = build_imported_symbol_table(app, avail);
+            CHECK(imp.ok);
+            const auto bc = TelosBorrowChecker{}.check(app, &imp.table);
+            CHECK(!bc.ok);
+            CHECK(has_diag_code(bc.diagnostics, "EscapingBorrow"));
+        }
+    }
+
+    // 2. Selective import pulling same-module affine helper type into canonical registry
+    {
+        TelosModule lib;
+        lib.ir_version = 5;
+        lib.module_name = "sel_affine_lib";
+
+        StructDecl inner;
+        inner.name = "Inner";
+        inner.fields = {FieldDecl{"b", TelosType::make_box(TelosType{TypeKind::I32})}};
+        inner.visibility = Visibility::Public;
+        lib.structs.push_back(inner);
+
+        StructDecl outer;
+        outer.name = "Outer";
+        outer.fields = {FieldDecl{"inner", TelosType::make_struct("Inner")}};
+        outer.visibility = Visibility::Public;
+        lib.structs.push_back(outer);
+
+        FuncDecl consume;
+        consume.id = "fn:consume_outer";
+        consume.name = "consume_outer";
+        consume.visibility = Visibility::Public;
+        consume.params = {ParamDecl{"o", TelosType::make_struct("Outer")}};
+        consume.ret_type = TelosType{TypeKind::I32};
+        consume.body.push_back(Stmt::Return{Expr::make_i32(0)});
+        lib.functions.push_back(consume);
+
+        std::unordered_map<std::string, const TelosModule*> avail = {{"sel_affine_lib", &lib}};
+
+        TelosModule app;
+        app.ir_version = 5;
+        app.module_name = "sel_affine_app";
+        app.imports.push_back({"sel_affine_lib", "l", {"struct:Outer", "fn:consume_outer"}});
+
+        FuncDecl f;
+        f.id = "fn:bad_double";
+        f.name = "bad_double";
+        f.params = {ParamDecl{"o", TelosType::make_struct("l::Outer")}};
+        f.ret_type = TelosType{TypeKind::I32};
+        f.body.push_back(Stmt::Let{
+            "a", TelosType{TypeKind::I32},
+            Expr::make_call("l::fn:consume_outer", {Expr::make_var("o")})});
+        f.body.push_back(Stmt::Let{
+            "b", TelosType{TypeKind::I32},
+            Expr::make_call("l::fn:consume_outer", {Expr::make_var("o")})});
+        f.body.push_back(Stmt::Return{
+            Expr::make_binary(BinaryOp::Add, Expr::make_var("a"), Expr::make_var("b"))});
+        app.functions.push_back(f);
+
+        const auto imp = build_imported_symbol_table(app, avail);
+        CHECK(imp.ok);
+        CHECK(!is_copy_type(TelosType::make_struct("l::Outer"), app, &imp.table));
+        CHECK(TelosTypeChecker{}.check(app, &imp.table).ok);
+        const auto bc = TelosBorrowChecker{}.check(app, &imp.table);
+        CHECK(!bc.ok);
+        CHECK(has_diag_code(bc.diagnostics, "UseAfterMove"));
+    }
+
+    // 3. Fail-closed predicates on unknown/unresolved structs and enums
+    {
+        TelosModule empty_mod;
+        empty_mod.ir_version = 5;
+        empty_mod.module_name = "fail_closed_mod";
+
+        CHECK(!is_copy_type(TelosType::make_struct("UnknownStruct"), empty_mod, nullptr));
+        CHECK(!is_copy_type(TelosType::make_enum("UnknownEnum"), empty_mod, nullptr));
+
+        // Returning an unresolved struct must fail closed as EscapingBorrow in BorrowChecker
+        FuncDecl f;
+        f.id = "fn:ghost";
+        f.name = "ghost";
+        f.params = {ParamDecl{"g", TelosType::make_struct("Ghost")}};
+        f.ret_type = TelosType::make_struct("Ghost");
+        f.body.push_back(Stmt::Return{Expr::make_var("g")});
+        empty_mod.functions.push_back(f);
+
+        const auto bc = TelosBorrowChecker{}.check(empty_mod, nullptr);
+        CHECK(!bc.ok);
+        CHECK(has_diag_code(bc.diagnostics, "EscapingBorrow"));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2202,6 +2391,7 @@ int main() {
     test_v4_must_join_pinned_borrows_mut_slice_and_globals();
     test_v4_soundness_review_regressions();
     test_v5_cross_module_borrow_checks();
+    test_v5_stage2_canonical_and_fail_closed_borrow();
 
     std::cout << "test_telos_borrow: " << g_pass << " passed, " << g_fail << " failed\n";
     return g_fail == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

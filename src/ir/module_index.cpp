@@ -4,10 +4,12 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <set>
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -41,6 +43,22 @@ constexpr bool is_valid_identifier(std::string_view s) noexcept {
     return true;
 }
 
+std::string sanitize_module_for_symbol(std::string_view module_name) {
+    std::string out;
+    out.reserve(module_name.size());
+    for (unsigned char c : module_name) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '_') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            char hex[8];
+            std::snprintf(hex, sizeof(hex), "_x%02x_", static_cast<unsigned>(c));
+            out.append(hex);
+        }
+    }
+    return out;
+}
+
 RepairDiagnostic make_diag(ErrorCode err_code,
                            std::string code,
                            std::string path,
@@ -58,33 +76,6 @@ RepairDiagnostic make_diag(ErrorCode err_code,
     d.actual = std::move(actual);
     d.candidates = std::move(candidates);
     return d;
-}
-
-TelosType qualify_local_type(const TelosType& t,
-                             std::string_view alias,
-                             const std::unordered_set<std::string>& local_structs,
-                             const std::unordered_set<std::string>& local_enums,
-                             uint32_t depth = 0) {
-    if (depth > kMaxTypeDepth) {
-        return t;
-    }
-    TelosType out = t;
-    if (out.kind == TypeKind::Struct && out.name.find("::") == std::string::npos &&
-        local_structs.contains(out.name)) {
-        out.name = std::string(alias) + "::" + out.name;
-    } else if (out.kind == TypeKind::Enum && out.name.find("::") == std::string::npos &&
-               local_enums.contains(out.name)) {
-        out.name = std::string(alias) + "::" + out.name;
-    }
-    if (out.elem) {
-        out.elem = std::make_unique<TelosType>(
-            qualify_local_type(*out.elem, alias, local_structs, local_enums, depth + 1));
-    }
-    if (out.err_type) {
-        out.err_type = std::make_unique<TelosType>(
-            qualify_local_type(*out.err_type, alias, local_structs, local_enums, depth + 1));
-    }
-    return out;
 }
 
 void collect_type_aliases(const TelosType& t,
@@ -106,17 +97,219 @@ void collect_type_aliases(const TelosType& t,
     }
 }
 
+void collect_expr_aliases(const Expr& expr,
+                          std::set<std::string>& aliases,
+                          uint32_t depth = 0) {
+    if (depth > kMaxIrDepth) {
+        return;
+    }
+    auto maybe_record = [&](std::string_view s) {
+        if (const auto q = split_qualified_name(s); q.has_value()) {
+            aliases.emplace(q->alias);
+        }
+    };
+    std::visit(
+        [&](const auto& node) {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, Expr::Var>) {
+                maybe_record(node.name);
+            } else if constexpr (std::is_same_v<T, Expr::Call> || std::is_same_v<T, Expr::Spawn>) {
+                maybe_record(node.callee_id);
+                for (const auto& a : node.args) {
+                    collect_expr_aliases(a, aliases, depth + 1);
+                }
+            } else if constexpr (std::is_same_v<T, Expr::StructInit>) {
+                maybe_record(node.type_name);
+                for (const auto& fv : node.field_values) {
+                    collect_expr_aliases(fv, aliases, depth + 1);
+                }
+            } else if constexpr (std::is_same_v<T, Expr::EnumInit>) {
+                maybe_record(node.enum_name);
+                if (node.payload) {
+                    collect_expr_aliases(*node.payload, aliases, depth + 1);
+                }
+            } else if constexpr (std::is_same_v<T, Expr::Borrow> ||
+                                 std::is_same_v<T, Expr::BorrowMut> ||
+                                 std::is_same_v<T, Expr::BufAsSlice> ||
+                                 std::is_same_v<T, Expr::BufAsMutSlice>) {
+                maybe_record(node.var_name);
+            } else if constexpr (std::is_same_v<T, Expr::Unary>) {
+                if (node.operand) collect_expr_aliases(*node.operand, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::Binary>) {
+                if (node.lhs) collect_expr_aliases(*node.lhs, aliases, depth + 1);
+                if (node.rhs) collect_expr_aliases(*node.rhs, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::FieldGet>) {
+                if (node.base) collect_expr_aliases(*node.base, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::OkExpr> ||
+                                 std::is_same_v<T, Expr::ErrExpr>) {
+                collect_type_aliases(node.ok_type, aliases);
+                collect_type_aliases(node.err_type, aliases);
+                if (node.value) collect_expr_aliases(*node.value, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::SliceLen>) {
+                if (node.slice) collect_expr_aliases(*node.slice, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
+                if (node.slice) collect_expr_aliases(*node.slice, aliases, depth + 1);
+                if (node.index) collect_expr_aliases(*node.index, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::Deref>) {
+                if (node.operand) collect_expr_aliases(*node.operand, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::Cast>) {
+                collect_type_aliases(node.target_type, aliases);
+                if (node.operand) collect_expr_aliases(*node.operand, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::BoxNew>) {
+                collect_type_aliases(node.elem_type, aliases);
+                if (node.value) collect_expr_aliases(*node.value, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::BufAlloc>) {
+                collect_type_aliases(node.elem_type, aliases);
+                if (node.len) collect_expr_aliases(*node.len, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
+                if (node.buf) collect_expr_aliases(*node.buf, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::MutexNew> ||
+                                 std::is_same_v<T, Expr::AtomicNew>) {
+                collect_type_aliases(node.elem_type, aliases);
+                if (node.init) collect_expr_aliases(*node.init, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::AtomicLoad>) {
+                if (node.target) collect_expr_aliases(*node.target, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::AtomicFetchAdd>) {
+                if (node.target) collect_expr_aliases(*node.target, aliases, depth + 1);
+                if (node.delta) collect_expr_aliases(*node.delta, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::AtomicCas>) {
+                if (node.target) collect_expr_aliases(*node.target, aliases, depth + 1);
+                if (node.expected) collect_expr_aliases(*node.expected, aliases, depth + 1);
+                if (node.desired) collect_expr_aliases(*node.desired, aliases, depth + 1);
+            }
+        },
+        expr.node);
+}
+
+// Recursively resolve a TelosType in the namespace of `owner_mod` to canonical
+// "defining_module::local_name" keys and pull all transitively referenced StructDecls
+// and EnumDecls into `table.canonical_structs` / `table.canonical_enums`.
+struct CanonicalClosureBuilder {
+    const std::unordered_map<std::string, const TelosModule*>& available_modules;
+    ImportedSymbolTable& table;
+    std::unordered_set<std::string> pulled_structs;
+    std::unordered_set<std::string> pulled_enums;
+
+    static const TelosModule* resolve_alias_target(
+        const TelosModule& owner_mod,
+        std::string_view alias,
+        const std::unordered_map<std::string, const TelosModule*>& avail) noexcept {
+        for (const auto& imp : owner_mod.imports) {
+            if (imp.effective_alias() == alias) {
+                const auto it = avail.find(imp.module_name);
+                return (it != avail.end()) ? it->second : nullptr;
+            }
+        }
+        return nullptr;
+    }
+
+    static const StructDecl* find_local_struct(const TelosModule& m, std::string_view name) noexcept {
+        for (const auto& s : m.structs) {
+            if (s.name == name) return &s;
+        }
+        return nullptr;
+    }
+
+    static const EnumDecl* find_local_enum(const TelosModule& m, std::string_view name) noexcept {
+        for (const auto& e : m.enums) {
+            if (e.name == name) return &e;
+        }
+        return nullptr;
+    }
+
+    void pull_struct(const TelosModule& def_mod, const StructDecl& src, uint32_t depth) {
+        if (depth > kMaxTypeDepth) return;
+        const std::string key = def_mod.module_name + "::" + src.name;
+        if (!pulled_structs.insert(key).second) {
+            return;
+        }
+        StructDecl canon = src;
+        for (auto& f : canon.fields) {
+            f.type = canonicalize_type(f.type, def_mod, depth + 1);
+        }
+        table.canonical_structs.insert_or_assign(key, std::move(canon));
+    }
+
+    void pull_enum(const TelosModule& def_mod, const EnumDecl& src, uint32_t depth) {
+        if (depth > kMaxTypeDepth) return;
+        const std::string key = def_mod.module_name + "::" + src.name;
+        if (!pulled_enums.insert(key).second) {
+            return;
+        }
+        EnumDecl canon = src;
+        for (auto& v : canon.variants) {
+            if (v.payload.has_value()) {
+                v.payload = canonicalize_type(*v.payload, def_mod, depth + 1);
+            }
+        }
+        table.canonical_enums.insert_or_assign(key, std::move(canon));
+    }
+
+    TelosType canonicalize_type(const TelosType& t,
+                                const TelosModule& owner_mod,
+                                uint32_t depth = 0) {
+        if (depth > kMaxTypeDepth) {
+            return t;
+        }
+        TelosType out = t;
+        if (out.kind == TypeKind::Struct) {
+            if (const auto q = split_qualified_name(out.name); q.has_value()) {
+                const TelosModule* sub_mod = resolve_alias_target(owner_mod, q->alias, available_modules);
+                if (sub_mod != nullptr) {
+                    const std::string key = sub_mod->module_name + "::" + std::string(q->local);
+                    if (const StructDecl* sd = find_local_struct(*sub_mod, q->local); sd != nullptr) {
+                        pull_struct(*sub_mod, *sd, depth + 1);
+                    }
+                    out.name = key;
+                }
+            } else if (!out.name.empty()) {
+                const std::string key = owner_mod.module_name + "::" + out.name;
+                if (const StructDecl* sd = find_local_struct(owner_mod, out.name); sd != nullptr) {
+                    pull_struct(owner_mod, *sd, depth + 1);
+                }
+                out.name = key;
+            }
+        } else if (out.kind == TypeKind::Enum) {
+            if (const auto q = split_qualified_name(out.name); q.has_value()) {
+                const TelosModule* sub_mod = resolve_alias_target(owner_mod, q->alias, available_modules);
+                if (sub_mod != nullptr) {
+                    const std::string key = sub_mod->module_name + "::" + std::string(q->local);
+                    if (const EnumDecl* ed = find_local_enum(*sub_mod, q->local); ed != nullptr) {
+                        pull_enum(*sub_mod, *ed, depth + 1);
+                    }
+                    out.name = key;
+                }
+            } else if (!out.name.empty()) {
+                const std::string key = owner_mod.module_name + "::" + out.name;
+                if (const EnumDecl* ed = find_local_enum(owner_mod, out.name); ed != nullptr) {
+                    pull_enum(owner_mod, *ed, depth + 1);
+                }
+                out.name = key;
+            }
+        }
+        if (out.elem) {
+            out.elem = std::make_unique<TelosType>(
+                canonicalize_type(*out.elem, owner_mod, depth + 1));
+        }
+        if (out.err_type) {
+            out.err_type = std::make_unique<TelosType>(
+                canonicalize_type(*out.err_type, owner_mod, depth + 1));
+        }
+        return out;
+    }
+};
+
 void add_struct_to_view(ImportedModuleView& view,
+                        const TelosModule& target,
                         const StructDecl& src,
-                        std::string_view alias,
-                        const std::unordered_set<std::string>& local_structs,
-                        const std::unordered_set<std::string>& local_enums) {
+                        CanonicalClosureBuilder& closure) {
     if (view.struct_index_by_name.contains(src.name)) {
         return;
     }
+    closure.pull_struct(target, src, 0);
     StructDecl copy = src;
     for (auto& f : copy.fields) {
-        f.type = qualify_local_type(f.type, alias, local_structs, local_enums);
+        f.type = closure.canonicalize_type(f.type, target, 0);
     }
     const size_t idx = view.structs.size();
     view.struct_index_by_name.emplace(copy.name, idx);
@@ -124,17 +317,17 @@ void add_struct_to_view(ImportedModuleView& view,
 }
 
 void add_enum_to_view(ImportedModuleView& view,
+                      const TelosModule& target,
                       const EnumDecl& src,
-                      std::string_view alias,
-                      const std::unordered_set<std::string>& local_structs,
-                      const std::unordered_set<std::string>& local_enums) {
+                      CanonicalClosureBuilder& closure) {
     if (view.enum_index_by_name.contains(src.name)) {
         return;
     }
+    closure.pull_enum(target, src, 0);
     EnumDecl copy = src;
     for (auto& v : copy.variants) {
         if (v.payload.has_value()) {
-            v.payload = qualify_local_type(*v.payload, alias, local_structs, local_enums);
+            v.payload = closure.canonicalize_type(*v.payload, target, 0);
         }
     }
     const size_t idx = view.enums.size();
@@ -143,21 +336,19 @@ void add_enum_to_view(ImportedModuleView& view,
 }
 
 void add_global_to_view(ImportedModuleView& view,
+                        const TelosModule& target,
                         const GlobalDecl& src,
-                        std::string_view owner_module,
-                        std::string_view alias,
-                        const std::unordered_set<std::string>& local_structs,
-                        const std::unordered_set<std::string>& local_enums) {
+                        CanonicalClosureBuilder& closure) {
     if (view.global_index_by_id.contains(src.id)) {
         return;
     }
     ImportedGlobalView gv;
     gv.id = src.id;
     gv.name = src.name;
-    gv.owner_module = std::string(owner_module);
-    gv.type = qualify_local_type(src.type, alias, local_structs, local_enums);
+    gv.owner_module = target.module_name;
+    gv.type = closure.canonicalize_type(src.type, target, 0);
     gv.visibility = src.visibility;
-    gv.linkage_name = mangle_module_global_name(owner_module, src.name);
+    gv.linkage_name = mangle_module_global_name(target.module_name, src.name);
     const size_t idx = view.globals.size();
     view.global_index_by_id.emplace(gv.id, idx);
     if (!gv.name.empty()) {
@@ -167,34 +358,32 @@ void add_global_to_view(ImportedModuleView& view,
 }
 
 void add_func_to_view(ImportedModuleView& view,
+                      const TelosModule& target,
                       const FuncDecl& src,
-                      std::string_view owner_module,
-                      std::string_view alias,
-                      const std::unordered_set<std::string>& local_structs,
-                      const std::unordered_set<std::string>& local_enums) {
+                      CanonicalClosureBuilder& closure) {
     if (view.func_index_by_id.contains(src.id)) {
         return;
     }
     ImportedFuncView fv;
     fv.id = src.id;
     fv.name = src.name;
-    fv.owner_module = std::string(owner_module);
+    fv.owner_module = target.module_name;
     fv.export_c = src.export_c;
     fv.visibility = src.visibility;
     fv.params.reserve(src.params.size());
     for (const auto& p : src.params) {
         ParamDecl qp;
         qp.name = p.name;
-        qp.type = qualify_local_type(p.type, alias, local_structs, local_enums);
+        qp.type = closure.canonicalize_type(p.type, target, 0);
         fv.params.push_back(std::move(qp));
     }
-    fv.ret_type = qualify_local_type(src.ret_type, alias, local_structs, local_enums);
+    fv.ret_type = closure.canonicalize_type(src.ret_type, target, 0);
     fv.effects = src.effects;
     fv.requires_exprs = src.requires_exprs;
     fv.ensures_exprs = src.ensures_exprs;
     fv.taint_role = src.taint_role;
     fv.typestate_op = src.typestate_op;
-    fv.linkage_name = mangle_module_func_name(owner_module, src.name, src.export_c);
+    fv.linkage_name = mangle_module_func_name(target.module_name, src.name, src.export_c);
     const size_t idx = view.functions.size();
     view.func_index_by_id.emplace(fv.id, idx);
     if (!fv.name.empty()) {
@@ -310,6 +499,89 @@ std::optional<TelosType> ImportedSymbolTable::resolve_qualified_type(
     return std::nullopt;
 }
 
+std::optional<std::string> ImportedSymbolTable::resolve_canonical_type_key(
+    std::string_view name,
+    std::string_view current_mod_name) const {
+    if (name.find("::") != std::string_view::npos) {
+        const auto q = split_qualified_name(name);
+        if (!q.has_value()) {
+            return std::nullopt;
+        }
+        if (const auto* view = find_module_by_alias(q->alias); view != nullptr) {
+            return view->module_name + "::" + std::string(q->local);
+        }
+        const std::string key(name);
+        if (canonical_structs.contains(key) || canonical_enums.contains(key)) {
+            return key;
+        }
+        return std::nullopt;
+    }
+    if (!current_mod_name.empty() && !name.empty()) {
+        return std::string(current_mod_name) + "::" + std::string(name);
+    }
+    return std::nullopt;
+}
+
+const StructDecl* ImportedSymbolTable::resolve_canonical_struct(
+    std::string_view name,
+    std::string_view current_mod_name) const noexcept {
+    try {
+        if (const auto q = split_qualified_name(name); q.has_value()) {
+            if (const auto* view = find_module_by_alias(q->alias); view != nullptr) {
+                const std::string key = view->module_name + "::" + std::string(q->local);
+                if (const auto it = canonical_structs.find(key); it != canonical_structs.end()) {
+                    return &it->second;
+                }
+                return view->find_struct(q->local);
+            }
+            const std::string key(name);
+            if (const auto it = canonical_structs.find(key); it != canonical_structs.end()) {
+                return &it->second;
+            }
+            return nullptr;
+        }
+        if (!current_mod_name.empty() && !name.empty()) {
+            const std::string key = std::string(current_mod_name) + "::" + std::string(name);
+            if (const auto it = canonical_structs.find(key); it != canonical_structs.end()) {
+                return &it->second;
+            }
+        }
+    } catch (...) {
+        return nullptr;
+    }
+    return nullptr;
+}
+
+const EnumDecl* ImportedSymbolTable::resolve_canonical_enum(
+    std::string_view name,
+    std::string_view current_mod_name) const noexcept {
+    try {
+        if (const auto q = split_qualified_name(name); q.has_value()) {
+            if (const auto* view = find_module_by_alias(q->alias); view != nullptr) {
+                const std::string key = view->module_name + "::" + std::string(q->local);
+                if (const auto it = canonical_enums.find(key); it != canonical_enums.end()) {
+                    return &it->second;
+                }
+                return view->find_enum(q->local);
+            }
+            const std::string key(name);
+            if (const auto it = canonical_enums.find(key); it != canonical_enums.end()) {
+                return &it->second;
+            }
+            return nullptr;
+        }
+        if (!current_mod_name.empty() && !name.empty()) {
+            const std::string key = std::string(current_mod_name) + "::" + std::string(name);
+            if (const auto it = canonical_enums.find(key); it != canonical_enums.end()) {
+                return &it->second;
+            }
+        }
+    } catch (...) {
+        return nullptr;
+    }
+    return nullptr;
+}
+
 // ============================================================================
 // Linkage Naming & Content-Addressed Hashing
 // ============================================================================
@@ -320,8 +592,11 @@ std::string mangle_module_func_name(std::string_view module_name,
     if (export_c) {
         return std::string(fn_name);
     }
+    const std::string san = sanitize_module_for_symbol(module_name);
     std::string out = "__telos_m_";
-    out.append(module_name);
+    out.append(std::to_string(san.size()));
+    out.push_back('_');
+    out.append(san);
     out.push_back('_');
     out.append(fn_name);
     return out;
@@ -329,8 +604,11 @@ std::string mangle_module_func_name(std::string_view module_name,
 
 std::string mangle_module_global_name(std::string_view module_name,
                                       std::string_view global_name) {
+    const std::string san = sanitize_module_for_symbol(module_name);
     std::string out = "__telos_g_";
-    out.append(module_name);
+    out.append(std::to_string(san.size()));
+    out.push_back('_');
+    out.append(san);
     out.push_back('_');
     out.append(global_name);
     return out;
@@ -398,6 +676,12 @@ std::string compute_interface_sha256(const TelosModule& mod) {
                 collect_type_aliases(p.type, referenced_aliases);
             }
             collect_type_aliases(fn.ret_type, referenced_aliases);
+            for (const auto& req : fn.requires_exprs) {
+                collect_expr_aliases(req, referenced_aliases);
+            }
+            for (const auto& ens : fn.ensures_exprs) {
+                collect_expr_aliases(ens, referenced_aliases);
+            }
             FuncDecl f_iface;
             f_iface.id = fn.id;
             f_iface.name = fn.name;
@@ -418,7 +702,7 @@ std::string compute_interface_sha256(const TelosModule& mod) {
     std::sort(iface.functions.begin(), iface.functions.end(),
               [](const FuncDecl& a, const FuncDecl& b) { return a.id < b.id; });
 
-    // Include alias -> target module bindings ONLY for aliases referenced in public types.
+    // Include alias -> target module bindings for aliases referenced in public types or contracts.
     for (const auto& imp : mod.imports) {
         const std::string eff_alias(imp.effective_alias());
         if (referenced_aliases.contains(eff_alias)) {
@@ -596,6 +880,7 @@ ImportBuildResult build_imported_symbol_table(
         avail_vocab.emplace_back(n);
     }
 
+    CanonicalClosureBuilder closure{available_modules, res.table, {}, {}};
     std::unordered_map<std::string, size_t> seen_aliases;
 
     for (size_t i = 0; i < mod.imports.size(); ++i) {
@@ -662,14 +947,6 @@ ImportBuildResult build_imported_symbol_table(
         seen_aliases.emplace(alias, i);
 
         const TelosModule& target = *target_it->second;
-        std::unordered_set<std::string> target_local_structs;
-        for (const auto& s : target.structs) {
-            if (!s.name.empty()) target_local_structs.insert(s.name);
-        }
-        std::unordered_set<std::string> target_local_enums;
-        for (const auto& e : target.enums) {
-            if (!e.name.empty()) target_local_enums.insert(e.name);
-        }
 
         ImportedModuleView view;
         view.module_name = target.module_name;
@@ -679,28 +956,25 @@ ImportBuildResult build_imported_symbol_table(
         if (imp.symbols.empty()) {
             for (const auto& s : target.structs) {
                 if (s.visibility == Visibility::Public) {
-                    add_struct_to_view(view, s, alias, target_local_structs, target_local_enums);
+                    add_struct_to_view(view, target, s, closure);
                 }
             }
             for (const auto& e : target.enums) {
                 if (e.visibility == Visibility::Public) {
-                    add_enum_to_view(view, e, alias, target_local_structs, target_local_enums);
+                    add_enum_to_view(view, target, e, closure);
                 }
             }
             for (const auto& g : target.globals) {
                 if (g.visibility == Visibility::Public) {
-                    add_global_to_view(view, g, target.module_name, alias,
-                                       target_local_structs, target_local_enums);
+                    add_global_to_view(view, target, g, closure);
                 }
             }
             for (const auto& fn : target.functions) {
                 if (fn.visibility == Visibility::Public) {
-                    add_func_to_view(view, fn, target.module_name, alias,
-                                     target_local_structs, target_local_enums);
+                    add_func_to_view(view, target, fn, closure);
                 }
             }
         } else {
-            // Build candidate vocabulary of all Public symbols in target for edit-distance suggestions.
             std::vector<std::string> public_sym_names;
             for (const auto& s : target.structs) {
                 if (s.visibility == Visibility::Public) {
@@ -737,13 +1011,14 @@ ImportBuildResult build_imported_symbol_table(
                 const EnumDecl* matched_enum = nullptr;
                 const GlobalDecl* matched_global = nullptr;
                 const FuncDecl* matched_func = nullptr;
+                int match_count = 0;
 
                 if (sym.starts_with("struct:")) {
                     const std::string_view local = std::string_view(sym).substr(7);
                     for (const auto& s : target.structs) {
                         if (s.name == local) {
                             matched_struct = &s;
-                            break;
+                            ++match_count;
                         }
                     }
                 } else if (sym.starts_with("enum:")) {
@@ -751,65 +1026,102 @@ ImportBuildResult build_imported_symbol_table(
                     for (const auto& e : target.enums) {
                         if (e.name == local) {
                             matched_enum = &e;
-                            break;
+                            ++match_count;
                         }
                     }
                 } else if (sym.starts_with("global:")) {
-                    const std::string_view local = std::string_view(sym).substr(7);
+                    // Exact ID match first; fall back to name/local-id match only if no exact ID match.
                     for (const auto& g : target.globals) {
-                        if (g.id == sym || g.name == local || g.id == local) {
+                        if (g.id == sym) {
                             matched_global = &g;
-                            break;
+                            ++match_count;
+                        }
+                    }
+                    if (match_count == 0) {
+                        const std::string_view local = std::string_view(sym).substr(7);
+                        for (const auto& g : target.globals) {
+                            if (g.name == local || g.id == local) {
+                                matched_global = &g;
+                                ++match_count;
+                            }
                         }
                     }
                 } else if (sym.starts_with("fn:")) {
-                    const std::string_view local = std::string_view(sym).substr(3);
+                    // Exact ID match first; fall back to name match only if no exact ID match.
                     for (const auto& fn : target.functions) {
-                        if (fn.id == sym || fn.name == local) {
+                        if (fn.id == sym) {
                             matched_func = &fn;
-                            break;
+                            ++match_count;
+                        }
+                    }
+                    if (match_count == 0) {
+                        const std::string_view local = std::string_view(sym).substr(3);
+                        for (const auto& fn : target.functions) {
+                            if (fn.name == local) {
+                                matched_func = &fn;
+                                ++match_count;
+                            }
                         }
                     }
                 } else if (sym.starts_with("g:")) {
-                    const std::string_view local = std::string_view(sym).substr(2);
+                    // Exact ID match first; fall back to name match only if no exact ID match.
                     for (const auto& g : target.globals) {
-                        if (g.id == sym || g.name == local) {
+                        if (g.id == sym) {
                             matched_global = &g;
-                            break;
+                            ++match_count;
+                        }
+                    }
+                    if (match_count == 0) {
+                        const std::string_view local = std::string_view(sym).substr(2);
+                        for (const auto& g : target.globals) {
+                            if (g.name == local) {
+                                matched_global = &g;
+                                ++match_count;
+                            }
                         }
                     }
                 } else {
-                    // Plain name or custom ID: match unambiguously.
+                    // Plain name or custom ID: exact ID match first, then unambiguous name match.
                     for (const auto& fn : target.functions) {
-                        if (fn.id == sym || fn.name == sym) {
+                        if (fn.id == sym) {
                             matched_func = &fn;
-                            break;
+                            ++match_count;
                         }
                     }
                     for (const auto& g : target.globals) {
-                        if (g.id == sym || g.name == sym) {
+                        if (g.id == sym) {
                             matched_global = &g;
-                            break;
+                            ++match_count;
                         }
                     }
-                    for (const auto& s : target.structs) {
-                        if (s.name == sym) {
-                            matched_struct = &s;
-                            break;
+                    if (match_count == 0) {
+                        for (const auto& fn : target.functions) {
+                            if (fn.name == sym) {
+                                matched_func = &fn;
+                                ++match_count;
+                            }
                         }
-                    }
-                    for (const auto& e : target.enums) {
-                        if (e.name == sym) {
-                            matched_enum = &e;
-                            break;
+                        for (const auto& g : target.globals) {
+                            if (g.name == sym) {
+                                matched_global = &g;
+                                ++match_count;
+                            }
+                        }
+                        for (const auto& s : target.structs) {
+                            if (s.name == sym) {
+                                matched_struct = &s;
+                                ++match_count;
+                            }
+                        }
+                        for (const auto& e : target.enums) {
+                            if (e.name == sym) {
+                                matched_enum = &e;
+                                ++match_count;
+                            }
                         }
                     }
                 }
 
-                const int match_count = (matched_struct != nullptr ? 1 : 0) +
-                                        (matched_enum != nullptr ? 1 : 0) +
-                                        (matched_global != nullptr ? 1 : 0) +
-                                        (matched_func != nullptr ? 1 : 0);
                 if (match_count == 0) {
                     res.diagnostics.push_back(make_diag(
                         ErrorCode::UnknownOp,
@@ -827,8 +1139,8 @@ ImportBuildResult build_imported_symbol_table(
                         "UnknownImportedSymbol",
                         spath,
                         "Ambiguous imported symbol '" + sym + "' in module '" + target.module_name +
-                            "'; prefix with 'fn:', 'g:', 'struct:', or 'enum:'",
-                        "unambiguous prefixed symbol (fn:/g:/struct:/enum:)",
+                            "'; specify exact symbol id or prefix with 'fn:', 'g:', 'struct:', or 'enum:'",
+                        "unambiguous symbol id or prefixed name",
                         sym,
                         dendron::synth::rank_candidates(sym, public_vocab, 5)));
                     continue;
@@ -845,8 +1157,7 @@ ImportBuildResult build_imported_symbol_table(
                             "public struct",
                             sym));
                     } else {
-                        add_struct_to_view(view, *matched_struct, alias,
-                                           target_local_structs, target_local_enums);
+                        add_struct_to_view(view, target, *matched_struct, closure);
                     }
                 } else if (matched_enum != nullptr) {
                     if (matched_enum->visibility != Visibility::Public) {
@@ -859,8 +1170,7 @@ ImportBuildResult build_imported_symbol_table(
                             "public enum",
                             sym));
                     } else {
-                        add_enum_to_view(view, *matched_enum, alias,
-                                         target_local_structs, target_local_enums);
+                        add_enum_to_view(view, target, *matched_enum, closure);
                     }
                 } else if (matched_global != nullptr) {
                     if (matched_global->visibility != Visibility::Public) {
@@ -873,8 +1183,7 @@ ImportBuildResult build_imported_symbol_table(
                             "public global",
                             sym));
                     } else {
-                        add_global_to_view(view, *matched_global, target.module_name, alias,
-                                           target_local_structs, target_local_enums);
+                        add_global_to_view(view, target, *matched_global, closure);
                     }
                 } else if (matched_func != nullptr) {
                     if (matched_func->visibility != Visibility::Public) {
@@ -887,8 +1196,7 @@ ImportBuildResult build_imported_symbol_table(
                             "public function",
                             sym));
                     } else {
-                        add_func_to_view(view, *matched_func, target.module_name, alias,
-                                         target_local_structs, target_local_enums);
+                        add_func_to_view(view, target, *matched_func, closure);
                     }
                 }
             }

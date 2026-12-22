@@ -41,9 +41,109 @@ RepairDiagnostic make_diag(std::string code,
     return d;
 }
 
+struct BorrowTypeTables {
+    std::unordered_map<std::string, std::string> direct_structs;
+    std::unordered_map<std::string, std::string> direct_enums;
+    std::unordered_map<std::string, StructDecl> canonical_structs;
+    std::unordered_map<std::string, EnumDecl> canonical_enums;
+};
+
+TelosType canonicalize_type_with_maps(
+    const TelosType& t,
+    const std::unordered_map<std::string, std::string>& direct_structs,
+    const std::unordered_map<std::string, std::string>& direct_enums,
+    uint32_t depth = 0) {
+    if (depth > kMaxTypeDepth) {
+        return t;
+    }
+    TelosType out = t;
+    if (out.kind == TypeKind::Struct) {
+        if (const auto it = direct_structs.find(out.name); it != direct_structs.end()) {
+            out.name = it->second;
+        }
+    } else if (out.kind == TypeKind::Enum) {
+        if (const auto it = direct_enums.find(out.name); it != direct_enums.end()) {
+            out.name = it->second;
+        }
+    }
+    if (out.elem) {
+        out.elem = std::make_unique<TelosType>(
+            canonicalize_type_with_maps(*out.elem, direct_structs, direct_enums, depth + 1));
+    }
+    if (out.err_type) {
+        out.err_type = std::make_unique<TelosType>(
+            canonicalize_type_with_maps(*out.err_type, direct_structs, direct_enums, depth + 1));
+    }
+    return out;
+}
+
+BorrowTypeTables build_borrow_type_tables(const TelosModule& mod,
+                                          const ImportedSymbolTable* imports) {
+    BorrowTypeTables tables;
+    for (const auto& s : mod.structs) {
+        if (!s.name.empty()) {
+            tables.direct_structs.emplace(s.name, mod.module_name + "::" + s.name);
+        }
+    }
+    for (const auto& e : mod.enums) {
+        if (!e.name.empty()) {
+            tables.direct_enums.emplace(e.name, mod.module_name + "::" + e.name);
+        }
+    }
+    if (imports != nullptr) {
+        for (const auto& [ckey, s] : imports->canonical_structs) {
+            tables.canonical_structs.emplace(ckey, s);
+        }
+        for (const auto& [ckey, e] : imports->canonical_enums) {
+            tables.canonical_enums.emplace(ckey, e);
+        }
+        for (const auto& [alias, view] : imports->modules_by_alias) {
+            for (const auto& s : view.structs) {
+                if (!s.name.empty()) {
+                    const std::string ckey = view.module_name + "::" + s.name;
+                    tables.direct_structs.emplace(alias + "::" + s.name, ckey);
+                    tables.canonical_structs.emplace(ckey, s);
+                }
+            }
+            for (const auto& e : view.enums) {
+                if (!e.name.empty()) {
+                    const std::string ckey = view.module_name + "::" + e.name;
+                    tables.direct_enums.emplace(alias + "::" + e.name, ckey);
+                    tables.canonical_enums.emplace(ckey, e);
+                }
+            }
+        }
+    }
+    for (const auto& s : mod.structs) {
+        if (!s.name.empty()) {
+            StructDecl canon = s;
+            for (auto& f : canon.fields) {
+                f.type = canonicalize_type_with_maps(
+                    f.type, tables.direct_structs, tables.direct_enums);
+            }
+            tables.canonical_structs.insert_or_assign(
+                mod.module_name + "::" + s.name, std::move(canon));
+        }
+    }
+    for (const auto& e : mod.enums) {
+        if (!e.name.empty()) {
+            EnumDecl canon = e;
+            for (auto& v : canon.variants) {
+                if (v.payload.has_value()) {
+                    v.payload = canonicalize_type_with_maps(
+                        *v.payload, tables.direct_structs, tables.direct_enums);
+                }
+            }
+            tables.canonical_enums.insert_or_assign(
+                mod.module_name + "::" + e.name, std::move(canon));
+        }
+    }
+    return tables;
+}
+
 bool is_copy_type_impl(const TelosType& t,
-                       const std::unordered_map<std::string, const StructDecl*>& structs,
-                       const std::unordered_map<std::string, const EnumDecl*>& enums,
+                       const std::unordered_map<std::string, StructDecl>& structs,
+                       const std::unordered_map<std::string, EnumDecl>& enums,
                        std::unordered_set<std::string>& visited,
                        uint32_t depth) {
     if (depth > kMaxTypeDepth) {
@@ -84,13 +184,14 @@ bool is_copy_type_impl(const TelosType& t,
         case TypeKind::Struct: {
             const auto it = structs.find(t.name);
             if (it == structs.end()) {
-                return true;
+                // Fail closed: unknown/unresolved struct is conservatively non-Copy.
+                return false;
             }
             if (!visited.insert("S:" + t.name).second) {
-                return true;
+                return false;
             }
             bool all_copy = true;
-            for (const auto& f : it->second->fields) {
+            for (const auto& f : it->second.fields) {
                 if (!is_copy_type_impl(f.type, structs, enums, visited, depth + 1)) {
                     all_copy = false;
                     break;
@@ -102,13 +203,14 @@ bool is_copy_type_impl(const TelosType& t,
         case TypeKind::Enum: {
             const auto it = enums.find(t.name);
             if (it == enums.end()) {
-                return true;
+                // Fail closed: unknown/unresolved enum is conservatively non-Copy.
+                return false;
             }
             if (!visited.insert("E:" + t.name).second) {
-                return true;
+                return false;
             }
             bool all_copy = true;
-            for (const auto& v : it->second->variants) {
+            for (const auto& v : it->second.variants) {
                 if (v.payload.has_value() &&
                     !is_copy_type_impl(*v.payload, structs, enums, visited, depth + 1)) {
                     all_copy = false;
@@ -178,39 +280,19 @@ struct ExprCheckInfo {
 class BorrowCheckerImpl {
 public:
     BorrowCheckerImpl(const TelosModule& mod, const ImportedSymbolTable* imports)
-        : mod_(mod), imports_(imports) {
-        for (const auto& s : mod.structs) {
-            if (!s.name.empty()) {
-                structs_.emplace(s.name, &s);
-            }
-        }
-        for (const auto& e : mod.enums) {
-            if (!e.name.empty()) {
-                enums_.emplace(e.name, &e);
-            }
-        }
+        : mod_(mod), imports_(imports), types_(build_borrow_type_tables(mod, imports)) {
         for (const auto& ext : mod.externs) {
             if (!ext.id.empty()) {
-                callee_ret_types_.emplace(ext.id, ext.ret_type);
+                callee_ret_types_.emplace(ext.id, canonicalize_local_type(ext.ret_type));
             }
         }
         for (const auto& fn : mod.functions) {
             if (!fn.id.empty()) {
-                callee_ret_types_.emplace(fn.id, fn.ret_type);
+                callee_ret_types_.emplace(fn.id, canonicalize_local_type(fn.ret_type));
             }
         }
         if (imports_ != nullptr) {
             for (const auto& [alias, view] : imports_->modules_by_alias) {
-                for (const auto& s : view.structs) {
-                    if (!s.name.empty()) {
-                        structs_.emplace(alias + "::" + s.name, &s);
-                    }
-                }
-                for (const auto& e : view.enums) {
-                    if (!e.name.empty()) {
-                        enums_.emplace(alias + "::" + e.name, &e);
-                    }
-                }
                 for (const auto& fn : view.functions) {
                     if (!fn.id.empty()) {
                         callee_ret_types_.emplace(alias + "::" + fn.id, fn.ret_type);
@@ -232,7 +314,8 @@ public:
     BorrowCheckResult run() {
         for (size_t i = 0; i < mod_.globals.size(); ++i) {
             const auto& g = mod_.globals[i];
-            if (contains_slice_type(g.type)) {
+            const TelosType canon_gty = canonicalize_local_type(g.type);
+            if (contains_slice_type(canon_gty)) {
                 diags_.push_back(make_diag(
                     "EscapingBorrow",
                     "$.globals[" + std::to_string(i) + "].type",
@@ -244,7 +327,8 @@ public:
         }
         for (size_t i = 0; i < mod_.externs.size(); ++i) {
             const auto& ext = mod_.externs[i];
-            if (is_borrow_kind(ext.ret_type.kind) || contains_slice_type(ext.ret_type)) {
+            const TelosType canon_ret = canonicalize_local_type(ext.ret_type);
+            if (is_borrow_kind(canon_ret.kind) || contains_slice_type(canon_ret)) {
                 diags_.push_back(make_diag(
                     "EscapingBorrow",
                     "$.externs[" + std::to_string(i) + "].ret_type",
@@ -254,7 +338,8 @@ public:
                     type_to_string(ext.ret_type)));
             }
             for (size_t k = 0; k < ext.params.size(); ++k) {
-                if (has_forbidden_slice_container(ext.params[k].type)) {
+                const TelosType canon_pty = canonicalize_local_type(ext.params[k].type);
+                if (has_forbidden_slice_container(canon_pty)) {
                     diags_.push_back(make_diag(
                         "EscapingBorrow",
                         "$.externs[" + std::to_string(i) + "].params[" + std::to_string(k) + "].type",
@@ -275,11 +360,16 @@ public:
     }
 
 private:
+    TelosType canonicalize_local_type(const TelosType& t) const {
+        return canonicalize_type_with_maps(t, types_.direct_structs, types_.direct_enums);
+    }
+
     bool contains_slice_type_impl(const TelosType& t,
                                   std::unordered_set<std::string>& visited,
                                   uint32_t depth) const {
         if (depth > kMaxTypeDepth) {
-            return false;
+            // Fail closed: over-deep types conservatively treated as slice-bearing.
+            return true;
         }
         switch (t.kind) {
             case TypeKind::Slice:
@@ -310,38 +400,44 @@ private:
                 return (t.elem && contains_slice_type_impl(*t.elem, visited, depth + 1)) ||
                        (t.err_type && contains_slice_type_impl(*t.err_type, visited, depth + 1));
             case TypeKind::Struct: {
+                const auto it = types_.canonical_structs.find(t.name);
+                if (it == types_.canonical_structs.end()) {
+                    // Fail closed: unresolved struct cannot safely escape into box/mutex/return.
+                    return true;
+                }
                 if (!visited.insert("struct:" + t.name).second) {
                     return false;
                 }
-                const auto it = structs_.find(t.name);
-                if (it == structs_.end()) {
-                    return false;
-                }
-                for (const auto& f : it->second->fields) {
+                for (const auto& f : it->second.fields) {
                     if (contains_slice_type_impl(f.type, visited, depth + 1)) {
+                        visited.erase("struct:" + t.name);
                         return true;
                     }
                 }
+                visited.erase("struct:" + t.name);
                 return false;
             }
             case TypeKind::Enum: {
+                const auto it = types_.canonical_enums.find(t.name);
+                if (it == types_.canonical_enums.end()) {
+                    // Fail closed: unresolved enum cannot safely escape into box/mutex/return.
+                    return true;
+                }
                 if (!visited.insert("enum:" + t.name).second) {
                     return false;
                 }
-                const auto it = enums_.find(t.name);
-                if (it == enums_.end()) {
-                    return false;
-                }
-                for (const auto& v : it->second->variants) {
+                for (const auto& v : it->second.variants) {
                     if (v.payload.has_value() &&
                         contains_slice_type_impl(*v.payload, visited, depth + 1)) {
+                        visited.erase("enum:" + t.name);
                         return true;
                     }
                 }
+                visited.erase("enum:" + t.name);
                 return false;
             }
         }
-        return false;
+        return true;
     }
 
     bool contains_slice_type(const TelosType& t) const {
@@ -353,7 +449,7 @@ private:
                                             std::unordered_set<std::string>& visited,
                                             uint32_t depth) const {
         if (depth > kMaxTypeDepth) {
-            return false;
+            return true;
         }
         switch (t.kind) {
             case TypeKind::Box:
@@ -372,34 +468,38 @@ private:
                 return (t.elem && has_forbidden_slice_container_impl(*t.elem, visited, depth + 1)) ||
                        (t.err_type && has_forbidden_slice_container_impl(*t.err_type, visited, depth + 1));
             case TypeKind::Struct: {
+                const auto it = types_.canonical_structs.find(t.name);
+                if (it == types_.canonical_structs.end()) {
+                    return false;
+                }
                 if (!visited.insert("struct:" + t.name).second) {
                     return false;
                 }
-                const auto it = structs_.find(t.name);
-                if (it == structs_.end()) {
-                    return false;
-                }
-                for (const auto& f : it->second->fields) {
+                for (const auto& f : it->second.fields) {
                     if (has_forbidden_slice_container_impl(f.type, visited, depth + 1)) {
+                        visited.erase("struct:" + t.name);
                         return true;
                     }
                 }
+                visited.erase("struct:" + t.name);
                 return false;
             }
             case TypeKind::Enum: {
+                const auto it = types_.canonical_enums.find(t.name);
+                if (it == types_.canonical_enums.end()) {
+                    return false;
+                }
                 if (!visited.insert("enum:" + t.name).second) {
                     return false;
                 }
-                const auto it = enums_.find(t.name);
-                if (it == enums_.end()) {
-                    return false;
-                }
-                for (const auto& v : it->second->variants) {
+                for (const auto& v : it->second.variants) {
                     if (v.payload.has_value() &&
                         has_forbidden_slice_container_impl(*v.payload, visited, depth + 1)) {
+                        visited.erase("enum:" + t.name);
                         return true;
                     }
                 }
+                visited.erase("enum:" + t.name);
                 return false;
             }
             default:
@@ -414,7 +514,7 @@ private:
 
     bool is_copy(const TelosType& t) const {
         std::unordered_set<std::string> visited;
-        return is_copy_type_impl(t, structs_, enums_, visited, 0);
+        return is_copy_type_impl(t, types_.canonical_structs, types_.canonical_enums, visited, 0);
     }
 
     static std::optional<std::pair<size_t, VarSlot*>> lookup_var_scoped(ScopeStack& scopes,
@@ -663,11 +763,11 @@ private:
         if (unwrapped->kind != TypeKind::Struct) {
             return std::nullopt;
         }
-        const auto sit = structs_.find(unwrapped->name);
-        if (sit == structs_.end()) {
+        const auto sit = types_.canonical_structs.find(unwrapped->name);
+        if (sit == types_.canonical_structs.end()) {
             return std::nullopt;
         }
-        for (const auto& f : sit->second->fields) {
+        for (const auto& f : sit->second.fields) {
             if (f.name == field_name) {
                 return f.type;
             }
@@ -747,12 +847,15 @@ private:
                     if (!slot) return {};
                     return {TelosType::make_mut_ref(slot->type), true, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::StructInit>) {
-                    return {TelosType::make_struct(node.type_name), false, std::nullopt, {}};
+                    return {canonicalize_local_type(TelosType::make_struct(node.type_name)),
+                            false, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::EnumInit>) {
-                    return {TelosType::make_enum(node.enum_name), false, std::nullopt, {}};
+                    return {canonicalize_local_type(TelosType::make_enum(node.enum_name)),
+                            false, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::OkExpr> ||
                                      std::is_same_v<T, Expr::ErrExpr>) {
-                    return {TelosType::make_result(node.ok_type, node.err_type), false, std::nullopt, {}};
+                    return {canonicalize_local_type(TelosType::make_result(node.ok_type, node.err_type)),
+                            false, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::SliceLen> ||
                                      std::is_same_v<T, Expr::BufLen>) {
                     return {TelosType{TypeKind::I64}, false, std::nullopt, {}};
@@ -765,12 +868,16 @@ private:
                 } else if constexpr (std::is_same_v<T, Expr::LitF64>) {
                     return {TelosType{TypeKind::F64}, false, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::Cast>) {
-                    return {node.target_type, false, std::nullopt, {}};
+                    return {canonicalize_local_type(node.target_type), false, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::BoxNew>) {
-                    return {TelosType::make_result(TelosType::make_box(node.elem_type), TelosType{TypeKind::I32}),
+                    return {TelosType::make_result(
+                                TelosType::make_box(canonicalize_local_type(node.elem_type)),
+                                TelosType{TypeKind::I32}),
                             false, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::BufAlloc>) {
-                    return {TelosType::make_result(TelosType::make_buf(node.elem_type), TelosType{TypeKind::I32}),
+                    return {TelosType::make_result(
+                                TelosType::make_buf(canonicalize_local_type(node.elem_type)),
+                                TelosType{TypeKind::I32}),
                             false, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::BufAsSlice>) {
                     const VarSlot* slot = lookup_var_const(scopes, node.var_name);
@@ -797,9 +904,11 @@ private:
                     }
                     return {};
                 } else if constexpr (std::is_same_v<T, Expr::MutexNew>) {
-                    return {TelosType::make_mutex(node.elem_type), false, std::nullopt, {}};
+                    return {TelosType::make_mutex(canonicalize_local_type(node.elem_type)),
+                            false, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::AtomicNew>) {
-                    return {TelosType::make_atomic(node.elem_type), false, std::nullopt, {}};
+                    return {TelosType::make_atomic(canonicalize_local_type(node.elem_type)),
+                            false, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::AtomicLoad> ||
                                      std::is_same_v<T, Expr::AtomicFetchAdd>) {
                     if (!node.target) return {};
@@ -972,7 +1081,8 @@ private:
     }
 
     void check_function(const FuncDecl& fn, const std::string& fn_path) {
-        if (is_borrow_kind(fn.ret_type.kind) || contains_slice_type(fn.ret_type)) {
+        const TelosType canon_ret = canonicalize_local_type(fn.ret_type);
+        if (is_borrow_kind(canon_ret.kind) || contains_slice_type(canon_ret)) {
             diags_.push_back(make_diag(
                 "EscapingBorrow",
                 fn_path + ".ret_type",
@@ -982,7 +1092,8 @@ private:
                 type_to_string(fn.ret_type)));
         }
         for (size_t k = 0; k < fn.params.size(); ++k) {
-            if (has_forbidden_slice_container(fn.params[k].type)) {
+            const TelosType canon_pty = canonicalize_local_type(fn.params[k].type);
+            if (has_forbidden_slice_container(canon_pty)) {
                 diags_.push_back(make_diag(
                     "EscapingBorrow",
                     fn_path + ".params[" + std::to_string(k) + "].type",
@@ -998,7 +1109,7 @@ private:
         for (const auto& g : mod_.globals) {
             if (!g.name.empty() && !scopes.back().contains(g.name)) {
                 VarSlot gs;
-                gs.type = g.type;
+                gs.type = canonicalize_local_type(g.type);
                 gs.is_copy = false;
                 gs.state = MoveState::Owned;
                 gs.is_global = true;
@@ -1031,10 +1142,10 @@ private:
         for (const auto& p : fn.params) {
             if (!p.name.empty() && !scopes.back().contains(p.name)) {
                 VarSlot ps;
-                ps.type = p.type;
-                ps.is_copy = is_copy(p.type);
+                ps.type = canonicalize_local_type(p.type);
+                ps.is_copy = is_copy(ps.type);
                 ps.state = MoveState::Owned;
-                ps.is_thread_handle = (p.type.kind == TypeKind::ThreadHandle);
+                ps.is_thread_handle = (ps.type.kind == TypeKind::ThreadHandle);
                 scopes.back().emplace(p.name, std::move(ps));
             }
         }
@@ -1075,8 +1186,9 @@ private:
             [&](const auto& node) -> bool {
                 using T = std::decay_t<decltype(node)>;
                 if constexpr (std::is_same_v<T, Stmt::Let>) {
-                    if (is_borrow_kind(node.type.kind) || contains_slice_type(node.type) ||
-                        has_forbidden_slice_container(node.type)) {
+                    const TelosType canon_ty = canonicalize_local_type(node.type);
+                    if (is_borrow_kind(canon_ty.kind) || contains_slice_type(canon_ty) ||
+                        has_forbidden_slice_container(canon_ty)) {
                         diags_.push_back(make_diag(
                             "EscapingBorrow",
                             path + ".type",
@@ -1088,7 +1200,7 @@ private:
                     }
                     ExprCheckInfo init_info;
                     if (node.init.has_value()) {
-                        const bool allow_spawn = (node.type.kind == TypeKind::ThreadHandle);
+                        const bool allow_spawn = (canon_ty.kind == TypeKind::ThreadHandle);
                         init_info = check_expr(*node.init, path + ".init", scopes,
                                                /*allow_move=*/true, depth + 1,
                                                /*allow_buf_as_slice=*/false,
@@ -1096,9 +1208,9 @@ private:
                     }
                     if (!node.name.empty()) {
                         VarSlot slot;
-                        slot.type = node.type;
-                        slot.is_copy = is_copy(node.type);
-                        slot.is_thread_handle = (node.type.kind == TypeKind::ThreadHandle);
+                        slot.type = canon_ty;
+                        slot.is_copy = is_copy(canon_ty);
+                        slot.is_thread_handle = (canon_ty.kind == TypeKind::ThreadHandle);
                         if (slot.is_thread_handle) {
                             slot.state = node.init.has_value() ? MoveState::Owned : MoveState::Moved;
                             slot.pinned_vars = std::move(init_info.spawn_pins);
@@ -1367,8 +1479,9 @@ private:
                                     payload_ty = *sc_ty->err_type;
                                 }
                             } else if (sc_ty->kind == TypeKind::Enum) {
-                                if (auto eit = enums_.find(sc_ty->name); eit != enums_.end()) {
-                                    for (const auto& v : eit->second->variants) {
+                                if (auto eit = types_.canonical_enums.find(sc_ty->name);
+                                    eit != types_.canonical_enums.end()) {
+                                    for (const auto& v : eit->second.variants) {
                                         if (v.name == arm.variant_name && v.payload.has_value()) {
                                             payload_ty = *v.payload;
                                             break;
@@ -1697,7 +1810,8 @@ private:
                             /*allow_move=*/true,
                             depth + 1);
                     }
-                    return {TelosType::make_struct(node.type_name), false, std::nullopt};
+                    return {canonicalize_local_type(TelosType::make_struct(node.type_name)),
+                            false, std::nullopt};
                 } else if constexpr (std::is_same_v<T, Expr::FieldGet>) {
                     if (!node.base) return {};
                     // Always evaluate intermediate base without moving so Copy-leaf projection
@@ -1740,14 +1854,16 @@ private:
                         (void)check_expr(
                             *node.payload, path + ".payload", scopes, /*allow_move=*/true, depth + 1);
                     }
-                    return {TelosType::make_enum(node.enum_name), false, std::nullopt};
+                    return {canonicalize_local_type(TelosType::make_enum(node.enum_name)),
+                            false, std::nullopt};
                 } else if constexpr (std::is_same_v<T, Expr::OkExpr> ||
                                      std::is_same_v<T, Expr::ErrExpr>) {
                     if (node.value) {
                         (void)check_expr(
                             *node.value, path + ".value", scopes, /*allow_move=*/true, depth + 1);
                     }
-                    return {TelosType::make_result(node.ok_type, node.err_type), false, std::nullopt};
+                    return {canonicalize_local_type(TelosType::make_result(node.ok_type, node.err_type)),
+                            false, std::nullopt};
                 } else if constexpr (std::is_same_v<T, Expr::SliceLen>) {
                     if (node.slice) {
                         (void)check_expr(
@@ -1904,9 +2020,10 @@ private:
                     if (node.operand) {
                         (void)check_expr(*node.operand, path + ".operand", scopes, allow_move, depth + 1);
                     }
-                    return {node.target_type, false, std::nullopt, {}};
+                    return {canonicalize_local_type(node.target_type), false, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::BoxNew>) {
-                    if (contains_slice_type(node.elem_type)) {
+                    const TelosType canon_elem = canonicalize_local_type(node.elem_type);
+                    if (contains_slice_type(canon_elem)) {
                         diags_.push_back(make_diag(
                             "EscapingBorrow",
                             path + ".elem_type",
@@ -1918,11 +2035,12 @@ private:
                     if (node.value) {
                         (void)check_expr(*node.value, path + ".value", scopes, /*allow_move=*/true, depth + 1);
                     }
-                    return {TelosType::make_result(TelosType::make_box(node.elem_type),
+                    return {TelosType::make_result(TelosType::make_box(canon_elem),
                                                    TelosType{TypeKind::I32}),
                             false, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::BufAlloc>) {
-                    if (contains_slice_type(node.elem_type)) {
+                    const TelosType canon_elem = canonicalize_local_type(node.elem_type);
+                    if (contains_slice_type(canon_elem)) {
                         diags_.push_back(make_diag(
                             "EscapingBorrow",
                             path + ".elem_type",
@@ -1934,7 +2052,7 @@ private:
                     if (node.len) {
                         (void)check_expr(*node.len, path + ".len", scopes, /*allow_move=*/true, depth + 1);
                     }
-                    return {TelosType::make_result(TelosType::make_buf(node.elem_type),
+                    return {TelosType::make_result(TelosType::make_buf(canon_elem),
                                                    TelosType{TypeKind::I32}),
                             false, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
@@ -2002,7 +2120,8 @@ private:
                     }
                     return {};
                 } else if constexpr (std::is_same_v<T, Expr::MutexNew>) {
-                    if (contains_slice_type(node.elem_type)) {
+                    const TelosType canon_elem = canonicalize_local_type(node.elem_type);
+                    if (contains_slice_type(canon_elem)) {
                         diags_.push_back(make_diag(
                             "EscapingBorrow",
                             path + ".elem_type",
@@ -2014,12 +2133,13 @@ private:
                     if (node.init) {
                         (void)check_expr(*node.init, path + ".init", scopes, /*allow_move=*/true, depth + 1);
                     }
-                    return {TelosType::make_mutex(node.elem_type), false, std::nullopt, {}};
+                    return {TelosType::make_mutex(canon_elem), false, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::AtomicNew>) {
+                    const TelosType canon_elem = canonicalize_local_type(node.elem_type);
                     if (node.init) {
                         (void)check_expr(*node.init, path + ".init", scopes, /*allow_move=*/true, depth + 1);
                     }
-                    return {TelosType::make_atomic(node.elem_type), false, std::nullopt, {}};
+                    return {TelosType::make_atomic(canon_elem), false, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::AtomicLoad>) {
                     ExprCheckInfo tgt;
                     if (node.target) {
@@ -2145,8 +2265,7 @@ private:
 
     const TelosModule& mod_;
     const ImportedSymbolTable* imports_ = nullptr;
-    std::unordered_map<std::string, const StructDecl*> structs_;
-    std::unordered_map<std::string, const EnumDecl*> enums_;
+    BorrowTypeTables types_;
     std::unordered_map<std::string, TelosType> callee_ret_types_;
     std::unordered_map<std::string, std::string> global_canonical_key_;
     std::set<VarKey> active_locked_vars_;
@@ -2158,34 +2277,12 @@ private:
 bool is_copy_type(const TelosType& t,
                   const TelosModule& mod,
                   const ImportedSymbolTable* imports) {
-    std::unordered_map<std::string, const StructDecl*> structs;
-    for (const auto& s : mod.structs) {
-        if (!s.name.empty()) {
-            structs.emplace(s.name, &s);
-        }
-    }
-    std::unordered_map<std::string, const EnumDecl*> enums;
-    for (const auto& e : mod.enums) {
-        if (!e.name.empty()) {
-            enums.emplace(e.name, &e);
-        }
-    }
-    if (imports != nullptr) {
-        for (const auto& [alias, view] : imports->modules_by_alias) {
-            for (const auto& s : view.structs) {
-                if (!s.name.empty()) {
-                    structs.emplace(alias + "::" + s.name, &s);
-                }
-            }
-            for (const auto& e : view.enums) {
-                if (!e.name.empty()) {
-                    enums.emplace(alias + "::" + e.name, &e);
-                }
-            }
-        }
-    }
+    const BorrowTypeTables tables = build_borrow_type_tables(mod, imports);
+    const TelosType canon_t =
+        canonicalize_type_with_maps(t, tables.direct_structs, tables.direct_enums);
     std::unordered_set<std::string> visited;
-    return is_copy_type_impl(t, structs, enums, visited, 0);
+    return is_copy_type_impl(
+        canon_t, tables.canonical_structs, tables.canonical_enums, visited, 0);
 }
 
 BorrowCheckResult TelosBorrowChecker::check(const TelosModule& mod,

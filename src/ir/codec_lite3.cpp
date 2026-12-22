@@ -4547,7 +4547,7 @@ bool decode_import_l3(Lite3DecodeCtx& ctx,
             ok = false;
         } else {
             const uint32_t count = view.arr_size(*syms_ofs);
-            if (count > ctx.max_obj_array_elems) {
+            if (count > view.size() / 4) {
                 diags.push_back(make_diag(
                     ErrorCode::WireDecodeError, "MalformedLite3", path + ".symbols",
                     "Corrupted Lite3 'symbols' array length"));
