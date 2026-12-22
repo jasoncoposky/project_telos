@@ -3730,6 +3730,7 @@ void test_v5_tri_format_bijection_and_backward_compat() {
         CHECK(!split_qualified_name("m::").has_value());
         CHECK(!split_qualified_name("a::b::c").has_value());
         CHECK(!split_qualified_name("a::b::fn:c").has_value());
+        CHECK(!split_qualified_name("a:::b").has_value());
     }
 
     // 2. Qualified type string_to_type / type_to_string
@@ -3921,6 +3922,39 @@ void test_v5_tri_format_bijection_and_backward_compat() {
         CHECK(dp.ok);
         CHECK(dp.value == p);
     }
+
+    // 8. Regression: v5 module with only a private non-export_c function preserves ir_version=5
+    //    across JSON -> Lite3 -> S-expr -> AST round-trips!
+    {
+        TelosModule priv_v5;
+        priv_v5.ir_version = 5;
+        priv_v5.module_name = "priv_only_v5";
+        FuncDecl f;
+        f.id = "fn:hidden";
+        f.name = "hidden";
+        f.export_c = false;
+        f.visibility = Visibility::Private;
+        f.ret_type = TelosType{TypeKind::I32};
+        f.body.push_back(Stmt::Return{Expr::make_i32(7)});
+        priv_v5.functions.push_back(std::move(f));
+
+        const auto dj = decode_json(encode_json(priv_v5));
+        CHECK(dj.ok);
+        CHECK(dj.value == priv_v5);
+
+        const auto l3 = encode_lite3(dj.value);
+        CHECK(l3.ok);
+        const auto dl3 = decode_lite3(l3.value);
+        CHECK(dl3.ok);
+        CHECK(dl3.value == priv_v5);
+
+        const std::string sx = encode_sexpr(dl3.value);
+        CHECK(sx.find("(ir_version 5)") != std::string::npos);
+        const auto dsx = decode_sexpr(sx);
+        CHECK(dsx.ok);
+        CHECK(dsx.value.ir_version == 5U);
+        CHECK(dsx.value == priv_v5);
+    }
 }
 
 void test_v5_module_index_hashing_and_toposort() {
@@ -4088,6 +4122,22 @@ void test_v5_module_index_hashing_and_toposort() {
         const auto r4 = build_imported_symbol_table(c4, avail);
         CHECK(!r4.ok);
         CHECK(has_diag_code(r4.diagnostics, "UnknownImportModule"));
+
+        // Selective import of GlobalDecl whose id starts with "global:"
+        GlobalDecl pub_glob;
+        pub_glob.id = "global:counter";
+        pub_glob.name = "g_cnt";
+        pub_glob.type = TelosType::make_atomic(TelosType{TypeKind::I64});
+        pub_glob.init = Expr::make_i64(0);
+        pub_glob.visibility = Visibility::Public;
+        math.globals.push_back(pub_glob);
+
+        TelosModule c5; c5.ir_version = 5; c5.module_name = "c5";
+        c5.imports.push_back({"math", "m", {"global:counter"}});
+        const auto r5 = build_imported_symbol_table(c5, avail);
+        CHECK(r5.ok);
+        CHECK(r5.table.find_global("m::g_cnt") != nullptr);
+        CHECK(r5.table.find_global("m::global:counter") != nullptr);
     }
 }
 

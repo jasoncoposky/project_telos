@@ -757,7 +757,7 @@ ImportBuildResult build_imported_symbol_table(
                 } else if (sym.starts_with("global:")) {
                     const std::string_view local = std::string_view(sym).substr(7);
                     for (const auto& g : target.globals) {
-                        if (g.name == local || g.id == local) {
+                        if (g.id == sym || g.name == local || g.id == local) {
                             matched_global = &g;
                             break;
                         }

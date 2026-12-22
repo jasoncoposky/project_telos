@@ -3166,7 +3166,7 @@ bool decode_fn_sexpr(const SExpr& node,
             diags.push_back(make_diag(
                 ErrorCode::UnknownAttr, "UnknownClause", path + "." + cname,
                 "Unknown function clause '" + cname + "'",
-                "name | export_c | origin | params | ret | effects | taint | typestate | requires | ensures | body",
+                "name | export_c | vis | origin | params | ret | effects | taint | typestate | requires | ensures | body",
                 cname,
                 kFnClauseVocab));
             ok = false;

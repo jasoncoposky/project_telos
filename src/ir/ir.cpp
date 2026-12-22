@@ -1595,7 +1595,7 @@ std::optional<QualifiedName> split_qualified_name(std::string_view s) noexcept {
     }
     const std::string_view alias = s.substr(0, sep);
     const std::string_view local = s.substr(sep + 2);
-    if (alias.empty() || local.empty()) {
+    if (alias.empty() || local.empty() || local.front() == ':') {
         return std::nullopt;
     }
     if (local.find("::") != std::string_view::npos) {
@@ -1864,7 +1864,10 @@ bool uses_v5_features(const TelosModule& mod) noexcept {
         }
     }
     for (const auto& fn : mod.functions) {
-        if (fn.visibility != Visibility::Private || fn.visibility_explicit) return true;
+        if (fn.visibility != Visibility::Private ||
+            (fn.export_c && fn.visibility_explicit)) {
+            return true;
+        }
         if (has_qualified_ref_type(fn.ret_type)) return true;
         for (const auto& p : fn.params) {
             if (has_qualified_ref_type(p.type)) return true;
