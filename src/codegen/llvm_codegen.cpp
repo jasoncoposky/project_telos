@@ -39,6 +39,7 @@
 #include <algorithm>
 #include <bit>
 #include <cerrno>
+#include <charconv>
 #include <cstdio>
 #include <map>
 #include <memory>
@@ -303,10 +304,16 @@ std::string format_concrete_value(const ConcreteValue& v) {
             return std::to_string(v.u32_val);
         case TypeKind::U64:
             return std::to_string(v.u64_val);
-        case TypeKind::F32:
-            return std::to_string(v.f32_val);
-        case TypeKind::F64:
-            return std::to_string(v.f64_val);
+        case TypeKind::F32: {
+            char buf[64];
+            auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v.f32_val);
+            return (ec == std::errc{}) ? std::string(buf, ptr) : std::to_string(v.f32_val);
+        }
+        case TypeKind::F64: {
+            char buf[64];
+            auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v.f64_val);
+            return (ec == std::errc{}) ? std::string(buf, ptr) : std::to_string(v.f64_val);
+        }
         case TypeKind::StrZ:
             return v.str_is_null ? "<null>" : v.str_val;
         default:
@@ -621,11 +628,7 @@ bool type_contains_pointer(const TelosType& t,
 bool type_needs_drop_impl(const TelosType& t,
                           const std::unordered_map<std::string, const StructDecl*>& structs,
                           const std::unordered_map<std::string, const EnumDecl*>& enums,
-                          std::unordered_set<std::string>& visited,
-                          uint32_t depth = 0) {
-    if (depth > kMaxTypeDepth) {
-        return false;
-    }
+                          std::unordered_set<std::string>& visited) {
     switch (t.kind) {
         case TypeKind::Void:
         case TypeKind::Bool:
@@ -651,12 +654,12 @@ bool type_needs_drop_impl(const TelosType& t,
             return true;
         case TypeKind::Own:
             return t.elem != nullptr &&
-                   type_needs_drop_impl(*t.elem, structs, enums, visited, depth + 1);
+                   type_needs_drop_impl(*t.elem, structs, enums, visited);
         case TypeKind::Result:
             return (t.elem != nullptr &&
-                    type_needs_drop_impl(*t.elem, structs, enums, visited, depth + 1)) ||
+                    type_needs_drop_impl(*t.elem, structs, enums, visited)) ||
                    (t.err_type != nullptr &&
-                    type_needs_drop_impl(*t.err_type, structs, enums, visited, depth + 1));
+                    type_needs_drop_impl(*t.err_type, structs, enums, visited));
         case TypeKind::Struct: {
             if (!visited.insert("S:" + t.name).second) {
                 return false;
@@ -665,7 +668,7 @@ bool type_needs_drop_impl(const TelosType& t,
             bool res = false;
             if (it != structs.end()) {
                 for (const auto& f : it->second->fields) {
-                    if (type_needs_drop_impl(f.type, structs, enums, visited, depth + 1)) {
+                    if (type_needs_drop_impl(f.type, structs, enums, visited)) {
                         res = true;
                         break;
                     }
@@ -683,7 +686,7 @@ bool type_needs_drop_impl(const TelosType& t,
             if (it != enums.end()) {
                 for (const auto& v : it->second->variants) {
                     if (v.payload.has_value() &&
-                        type_needs_drop_impl(*v.payload, structs, enums, visited, depth + 1)) {
+                        type_needs_drop_impl(*v.payload, structs, enums, visited)) {
                         res = true;
                         break;
                     }
@@ -705,7 +708,7 @@ bool type_contains_mutable_or_drop(const TelosType& t,
         return true;
     }
     std::unordered_set<std::string> visited;
-    return type_needs_drop_impl(t, structs, enums, visited, 0);
+    return type_needs_drop_impl(t, structs, enums, visited);
 }
 
 class ModuleLowerer {
@@ -843,10 +846,20 @@ private:
         size_t scope_depth = 0;
     };
 
+    struct TempDropSlot {
+        TelosType type{};
+        llvm::AllocaInst* val_alloca = nullptr;
+        llvm::AllocaInst* live_flag = nullptr;  // entry-block i8 alloca, zeroed in entry block
+    };
+
     struct TypedValue {
         llvm::Value* val = nullptr;
         TelosType type{};
-        const VarSlot* root_slot = nullptr;
+        llvm::AllocaInst* owner_alloca = nullptr;
+        llvm::AllocaInst* owner_live_flag = nullptr;
+        TelosType owner_type{};
+        llvm::Value* place_ptr = nullptr;
+        bool is_projected = false;
         bool rooted_in_borrow = false;
     };
 
@@ -1832,7 +1845,7 @@ private:
 
     bool type_needs_drop(const TelosType& t) const {
         std::unordered_set<std::string> visited;
-        return type_needs_drop_impl(t, struct_decls_, enum_decls_, visited, 0);
+        return type_needs_drop_impl(t, struct_decls_, enum_decls_, visited);
     }
 
     llvm::Function* get_or_emit_drop_fn(const TelosType& ty) {
@@ -2149,6 +2162,91 @@ private:
         return flag;
     }
 
+    // Allocates an entry-block i8 flag initialized to 0 in the entry block so conditional
+    // evaluation (e.g., short-circuit && / || RHS) never leaves an uninitialized live flag.
+    llvm::AllocaInst* create_entry_zeroed_flag(llvm::Function* fn, const std::string& name) {
+        llvm::Type* i8_ty = llvm::Type::getInt8Ty(ctx_);
+        llvm::IRBuilder<> tmp_builder(&fn->getEntryBlock(), fn->getEntryBlock().begin());
+        llvm::AllocaInst* flag = tmp_builder.CreateAlloca(i8_ty, nullptr, name);
+        tmp_builder.CreateStore(llvm::ConstantInt::get(i8_ty, 0), flag);
+        return tag(flag);
+    }
+
+    // Registers an owned droppable rvalue on the statement-level temporary drop stack when
+    // `!allow_move` (so it remains addressable for FieldGet/Deref/SliceIndex/BufLen and is
+    // deterministically dropped at statement end unless partially moved out).
+    TypedValue finalize_rvalue(llvm::Value* val,
+                               TelosType ty,
+                               llvm::Function* cur_fn,
+                               bool allow_move,
+                               const char* label) {
+        if (allow_move || !type_needs_drop(ty)) {
+            return TypedValue{val, std::move(ty)};
+        }
+        llvm::Type* mem_ty = lower_mem_type(ty);
+        if (mem_ty == nullptr) {
+            return {};
+        }
+        llvm::AllocaInst* tmp_alloca =
+            create_entry_alloca(cur_fn, mem_ty, std::string(label) + ".tmp");
+        llvm::AllocaInst* tmp_flag =
+            create_entry_zeroed_flag(cur_fn, std::string(label) + ".tmp.live");
+        tag(builder_.CreateStore(to_mem_value(val, ty), tmp_alloca));
+        tag(builder_.CreateStore(
+            llvm::ConstantInt::get(llvm::Type::getInt8Ty(ctx_), 1), tmp_flag));
+        temp_drops_.push_back(TempDropSlot{ty, tmp_alloca, tmp_flag});
+        TypedValue tv;
+        tv.val = val;
+        tv.type = ty;
+        tv.owner_alloca = tmp_alloca;
+        tv.owner_live_flag = tmp_flag;
+        tv.owner_type = std::move(ty);
+        tv.place_ptr = tmp_alloca;
+        tv.is_projected = false;
+        tv.rooted_in_borrow = false;
+        return tv;
+    }
+
+    void flush_temp_drops(size_t mark, llvm::Function* cur_fn) {
+        const bool can_emit = (builder_.GetInsertBlock() != nullptr &&
+                               builder_.GetInsertBlock()->getTerminator() == nullptr);
+        for (size_t i = temp_drops_.size(); i > mark; --i) {
+            const auto& slot = temp_drops_[i - 1];
+            if (can_emit) {
+                emit_drop_slot_ptr(slot.val_alloca,
+                                   slot.live_flag,
+                                   slot.type,
+                                   cur_fn,
+                                   "tmp." + std::to_string(i - 1));
+            }
+        }
+        temp_drops_.resize(mark);
+    }
+
+    // Completes a partial move of a droppable leaf (`leaf_place_ptr` of `leaf_type`) out of an
+    // owned root (`owner_alloca` / `owner_live_flag` / `owner_type`):
+    // 1. Zeroes the moved-out leaf slot in place (all-zero Box/Buf/Struct/Enum/Result is a no-op
+    //    in `emit_drop_value`),
+    // 2. Drops the remaining root storage (freeing all sibling fields and outer Box shells),
+    // 3. Clears `owner_live_flag = 0`.
+    void emit_partial_move_cleanup(llvm::Value* leaf_place_ptr,
+                                   llvm::Type* leaf_mem_ty,
+                                   llvm::AllocaInst* owner_alloca,
+                                   llvm::AllocaInst* owner_live_flag,
+                                   const TelosType& owner_type,
+                                   llvm::Function* cur_fn) {
+        if (leaf_place_ptr != nullptr && leaf_mem_ty != nullptr) {
+            tag(builder_.CreateStore(llvm::Constant::getNullValue(leaf_mem_ty), leaf_place_ptr));
+        }
+        if (owner_live_flag != nullptr) {
+            tag(builder_.CreateStore(
+                llvm::ConstantInt::get(llvm::Type::getInt8Ty(ctx_), 0), owner_live_flag));
+        }
+        if (owner_alloca != nullptr && type_needs_drop(owner_type)) {
+            emit_drop_value(owner_alloca, owner_type, cur_fn, 0);
+        }
+    }
+
     bool find_struct_field(const std::string& struct_name,
                            const std::string& field_name,
                            unsigned& field_idx_out,
@@ -2243,17 +2341,25 @@ private:
                     }
                     llvm::Value* loaded =
                         tag(builder_.CreateLoad(slot->llvm_type, slot->alloca, node.name));
+                    const bool is_ref = (slot->telos_type.kind == TypeKind::Ref ||
+                                         slot->telos_type.kind == TypeKind::MutRef);
                     if (allow_move && slot->live_flag != nullptr) {
                         tag(builder_.CreateStore(
                             llvm::ConstantInt::get(llvm::Type::getInt8Ty(ctx_), 0),
                             slot->live_flag));
+                        return TypedValue{
+                            from_mem_value(loaded, slot->telos_type), slot->telos_type};
                     }
-                    const bool is_ref = (slot->telos_type.kind == TypeKind::Ref ||
-                                         slot->telos_type.kind == TypeKind::MutRef);
-                    return {from_mem_value(loaded, slot->telos_type),
-                            slot->telos_type,
-                            slot,
-                            is_ref};
+                    TypedValue tv;
+                    tv.val = from_mem_value(loaded, slot->telos_type);
+                    tv.type = slot->telos_type;
+                    tv.owner_alloca = is_ref ? nullptr : slot->alloca;
+                    tv.owner_live_flag = is_ref ? nullptr : slot->live_flag;
+                    tv.owner_type = is_ref ? TelosType{} : slot->telos_type;
+                    tv.place_ptr = slot->alloca;
+                    tv.is_projected = false;
+                    tv.rooted_in_borrow = is_ref;
+                    return tv;
                 } else if constexpr (std::is_same_v<T, Expr::Unary>) {
                     if (!node.operand) {
                         set_error("Null unary operand during LLVM lowering");
@@ -2613,14 +2719,16 @@ private:
                     if (abi.ret.kind == AbiKind::SRet) {
                         llvm::Value* loaded = tag(builder_.CreateAlignedLoad(
                             abi.ret.mem_ty, sret_alloca, abi.ret.align, "call.sret.val"));
-                        return {loaded, abi.ret.telos_type};
+                        return finalize_rvalue(
+                            loaded, abi.ret.telos_type, cur_fn, allow_move, "call.sret");
                     }
                     if (abi.ret.telos_type.kind == TypeKind::Void) {
                         return {ci, TelosType{TypeKind::Void}};
                     }
                     llvm::Value* unpacked =
                         unpack_value_from_abi(ci, abi.ret, cur_fn, "call.ret");
-                    return {unpacked, abi.ret.telos_type};
+                    return finalize_rvalue(
+                        unpacked, abi.ret.telos_type, cur_fn, allow_move, "call.ret");
                 } else if constexpr (std::is_same_v<T, Expr::StructInit>) {
                     auto dit = struct_decls_.find(node.type_name);
                     if (dit == struct_decls_.end()) {
@@ -2646,8 +2754,12 @@ private:
                         tag(builder_.CreateStore(
                             to_mem_value(fv.val, sd.fields[i].type), fptr));
                     }
-                    return {tag(builder_.CreateLoad(sty, tmp, node.type_name)),
-                            TelosType::make_struct(node.type_name)};
+                    return finalize_rvalue(
+                        tag(builder_.CreateLoad(sty, tmp, node.type_name)),
+                        TelosType::make_struct(node.type_name),
+                        cur_fn,
+                        allow_move,
+                        "struct_init");
                 } else if constexpr (std::is_same_v<T, Expr::FieldGet>) {
                     if (!node.base) {
                         set_error("Null base in FieldGet during LLVM lowering");
@@ -2659,6 +2771,7 @@ private:
                         return {};
                     }
                     llvm::Value* cur_val = bv.val;
+                    llvm::Value* cur_ptr = bv.place_ptr;
                     const TelosType* cur_ty = &bv.type;
                     bool is_ptr = false;
                     bool is_borrowed = bv.rooted_in_borrow;
@@ -2673,6 +2786,7 @@ private:
                             if (is_ptr) {
                                 cur_val = tag(builder_.CreateLoad(ptr_ty, cur_val, "field.deref"));
                             }
+                            cur_ptr = cur_val;
                             is_ptr = true;
                         }
                         cur_ty = cur_ty->elem.get();
@@ -2692,34 +2806,38 @@ private:
                         return {};
                     }
                     llvm::Value* fval = nullptr;
-                    if (is_ptr) {
+                    llvm::Value* leaf_place_ptr = nullptr;
+                    if (is_ptr || cur_ptr != nullptr) {
+                        llvm::Value* base_struct_ptr = is_ptr ? cur_val : cur_ptr;
                         llvm::Value* fptr = tag(builder_.CreateStructGEP(
-                            sty, cur_val, f_idx, "field." + node.field_name + ".ptr"));
+                            sty, base_struct_ptr, f_idx, "field." + node.field_name + ".ptr"));
                         fval = tag(builder_.CreateLoad(
                             f_mem_ty, fptr, "field." + node.field_name));
+                        leaf_place_ptr = fptr;
                     } else {
                         fval = tag(builder_.CreateExtractValue(
                             cur_val, {f_idx}, "field." + node.field_name));
                     }
                     if (allow_move && type_needs_drop(f_type) && !is_borrowed &&
-                        bv.root_slot != nullptr && bv.root_slot->live_flag != nullptr) {
-                        tag(builder_.CreateStore(
-                            llvm::ConstantInt::get(llvm::Type::getInt8Ty(ctx_), 0),
-                            bv.root_slot->live_flag));
-                    } else if (!is_borrowed && bv.root_slot == nullptr &&
-                               type_needs_drop(bv.type) && !type_needs_drop(f_type)) {
-                        llvm::Type* base_mem_ty = lower_mem_type(bv.type);
-                        if (base_mem_ty != nullptr) {
-                            llvm::AllocaInst* rval_tmp =
-                                create_entry_alloca(cur_fn, base_mem_ty, "field.rval.drop");
-                            tag(builder_.CreateStore(to_mem_value(bv.val, bv.type), rval_tmp));
-                            emit_drop_value(rval_tmp, bv.type, cur_fn, 0);
-                        }
+                        bv.owner_live_flag != nullptr) {
+                        emit_partial_move_cleanup(leaf_place_ptr,
+                                                  f_mem_ty,
+                                                  bv.owner_alloca,
+                                                  bv.owner_live_flag,
+                                                  bv.owner_type,
+                                                  cur_fn);
+                        return TypedValue{from_mem_value(fval, f_type), std::move(f_type)};
                     }
-                    return {from_mem_value(fval, f_type),
-                            std::move(f_type),
-                            bv.root_slot,
-                            is_borrowed};
+                    TypedValue tv;
+                    tv.val = from_mem_value(fval, f_type);
+                    tv.type = std::move(f_type);
+                    tv.owner_alloca = is_borrowed ? nullptr : bv.owner_alloca;
+                    tv.owner_live_flag = is_borrowed ? nullptr : bv.owner_live_flag;
+                    tv.owner_type = is_borrowed ? TelosType{} : bv.owner_type;
+                    tv.place_ptr = leaf_place_ptr;
+                    tv.is_projected = true;
+                    tv.rooted_in_borrow = is_borrowed;
+                    return tv;
                 } else if constexpr (std::is_same_v<T, Expr::EnumInit>) {
                     auto eit = enum_decls_.find(node.enum_name);
                     if (eit == enum_decls_.end()) {
@@ -2764,8 +2882,12 @@ private:
                                 : pv.type;
                         tag(builder_.CreateStore(to_mem_value(pv.val, p_ty), payload_ptr));
                     }
-                    return {tag(builder_.CreateLoad(ety, tmp, node.enum_name)),
-                            TelosType::make_enum(node.enum_name)};
+                    return finalize_rvalue(
+                        tag(builder_.CreateLoad(ety, tmp, node.enum_name)),
+                        TelosType::make_enum(node.enum_name),
+                        cur_fn,
+                        allow_move,
+                        "enum_init");
                 } else if constexpr (std::is_same_v<T, Expr::OkExpr> ||
                                      std::is_same_v<T, Expr::ErrExpr>) {
                     constexpr bool is_ok = std::is_same_v<T, Expr::OkExpr>;
@@ -2793,8 +2915,12 @@ private:
                         tag(builder_.CreateStructGEP(rty, tmp, 1, "res.payload"));
                     const TelosType& p_ty = is_ok ? node.ok_type : node.err_type;
                     tag(builder_.CreateStore(to_mem_value(pv.val, p_ty), payload_ptr));
-                    return {tag(builder_.CreateLoad(rty, tmp, is_ok ? "ok" : "err")),
-                            TelosType::make_result(node.ok_type, node.err_type)};
+                    return finalize_rvalue(
+                        tag(builder_.CreateLoad(rty, tmp, is_ok ? "ok" : "err")),
+                        TelosType::make_result(node.ok_type, node.err_type),
+                        cur_fn,
+                        allow_move,
+                        is_ok ? "ok" : "err");
                 } else if constexpr (std::is_same_v<T, Expr::SliceLen>) {
                     if (!node.slice) {
                         set_error("Null slice in SliceLen");
@@ -2867,7 +2993,13 @@ private:
                         elem_mem_ty, data_ptr, idx64, "slice.elem.ptr"));
                     llvm::Value* elem_val =
                         tag(builder_.CreateLoad(elem_mem_ty, elem_ptr, "slice.elem"));
-                    return {from_mem_value(elem_val, *elem_ty), *elem_ty};
+                    TypedValue tv;
+                    tv.val = from_mem_value(elem_val, *elem_ty);
+                    tv.type = *elem_ty;
+                    tv.place_ptr = elem_ptr;
+                    tv.is_projected = true;
+                    tv.rooted_in_borrow = true;  // Element is borrowed from slice/buf!
+                    return tv;
                 } else if constexpr (std::is_same_v<T, Expr::BufAsSlice> ||
                                      std::is_same_v<T, Expr::BufAsMutSlice>) {
                     constexpr bool is_mut = std::is_same_v<T, Expr::BufAsMutSlice>;
@@ -2983,8 +3115,12 @@ private:
                     tag(builder_.CreateBr(done_bb));
 
                     builder_.SetInsertPoint(done_bb);
-                    return {tag(builder_.CreateLoad(rty, res_alloca, "box_new")),
-                            TelosType::make_result(box_ty, err_ty)};
+                    return finalize_rvalue(
+                        tag(builder_.CreateLoad(rty, res_alloca, "box_new")),
+                        TelosType::make_result(box_ty, err_ty),
+                        cur_fn,
+                        allow_move,
+                        "box_new");
                 } else if constexpr (std::is_same_v<T, Expr::BufAlloc>) {
                     if (!node.len) {
                         set_error("Null len in BufAlloc during LLVM lowering");
@@ -3081,8 +3217,12 @@ private:
                     tag(builder_.CreateBr(done_bb));
 
                     builder_.SetInsertPoint(done_bb);
-                    return {tag(builder_.CreateLoad(rty, res_alloca, "buf_alloc")),
-                            TelosType::make_result(buf_ty, err_ty)};
+                    return finalize_rvalue(
+                        tag(builder_.CreateLoad(rty, res_alloca, "buf_alloc")),
+                        TelosType::make_result(buf_ty, err_ty),
+                        cur_fn,
+                        allow_move,
+                        "buf_alloc");
                 } else if constexpr (std::is_same_v<T, Expr::Borrow> ||
                                      std::is_same_v<T, Expr::BorrowMut>) {
                     constexpr bool is_mut = std::is_same_v<T, Expr::BorrowMut>;
@@ -3094,7 +3234,12 @@ private:
                     }
                     TelosType ref_ty = is_mut ? TelosType::make_mut_ref(slot->telos_type)
                                               : TelosType::make_ref(slot->telos_type);
-                    return {slot->alloca, std::move(ref_ty), nullptr, true};
+                    TypedValue tv;
+                    tv.val = slot->alloca;
+                    tv.type = std::move(ref_ty);
+                    tv.place_ptr = slot->alloca;
+                    tv.rooted_in_borrow = true;
+                    return tv;
                 } else if constexpr (std::is_same_v<T, Expr::Deref>) {
                     if (!node.operand) {
                         set_error("Null operand in Deref during LLVM lowering");
@@ -3121,23 +3266,25 @@ private:
                         ov.rooted_in_borrow || u_op.kind == TypeKind::Ref ||
                         u_op.kind == TypeKind::MutRef;
                     if (allow_move && u_op.kind == TypeKind::Box && type_needs_drop(*u_op.elem) &&
-                        !is_borrowed && ov.root_slot != nullptr &&
-                        ov.root_slot->live_flag != nullptr) {
-                        tag(builder_.CreateStore(
-                            llvm::ConstantInt::get(llvm::Type::getInt8Ty(ctx_), 0),
-                            ov.root_slot->live_flag));
-                        if (unwrap_own(ov.root_slot->telos_type).kind == TypeKind::Box) {
-                            tag(builder_.CreateCall(get_or_declare_free(), {ov.val}));
-                        }
-                    } else if (u_op.kind == TypeKind::Box && !is_borrowed &&
-                               ov.root_slot == nullptr) {
-                        // Anonymous rvalue box<T>: free the box shell after reading/moving *box.
-                        tag(builder_.CreateCall(get_or_declare_free(), {ov.val}));
+                        !is_borrowed && ov.owner_live_flag != nullptr) {
+                        emit_partial_move_cleanup(ov.val,
+                                                  elem_mem_ty,
+                                                  ov.owner_alloca,
+                                                  ov.owner_live_flag,
+                                                  ov.owner_type,
+                                                  cur_fn);
+                        return TypedValue{from_mem_value(raw, *u_op.elem), *u_op.elem};
                     }
-                    return {from_mem_value(raw, *u_op.elem),
-                            *u_op.elem,
-                            is_borrowed ? nullptr : ov.root_slot,
-                            is_borrowed};
+                    TypedValue tv;
+                    tv.val = from_mem_value(raw, *u_op.elem);
+                    tv.type = *u_op.elem;
+                    tv.owner_alloca = is_borrowed ? nullptr : ov.owner_alloca;
+                    tv.owner_live_flag = is_borrowed ? nullptr : ov.owner_live_flag;
+                    tv.owner_type = is_borrowed ? TelosType{} : ov.owner_type;
+                    tv.place_ptr = ov.val;
+                    tv.is_projected = true;
+                    tv.rooted_in_borrow = is_borrowed;
+                    return tv;
                 } else {
                     set_error("Unsupported v0.4 expression in LLVM lowering");
                     return {};
@@ -3189,6 +3336,7 @@ private:
                 [&](const auto& node) -> bool {
                     using T = std::decay_t<decltype(node)>;
                     if constexpr (std::is_same_v<T, Stmt::Let>) {
+                        const size_t temp_mark = temp_drops_.size();
                         llvm::Type* var_ty = lower_mem_type(node.type);
                         if (var_ty == nullptr) {
                             return false;
@@ -3199,6 +3347,7 @@ private:
                             TypedValue iv = lower_expr(
                                 *node.init, cur_fn, scopes, depth + 1, /*allow_move=*/true);
                             if (iv.val == nullptr) {
+                                temp_drops_.resize(temp_mark);
                                 return false;
                             }
                             init_val = to_mem_value(iv.val, node.type);
@@ -3206,6 +3355,10 @@ private:
                         llvm::AllocaInst* alloca = create_entry_alloca(cur_fn, var_ty, node.name);
                         if (init_val != nullptr) {
                             tag(builder_.CreateStore(init_val, alloca));
+                        } else if (type_needs_drop(node.type)) {
+                            // Zero-initialize uninitialized droppable allocas so subsequent
+                            // FieldSet/DerefAssign never drop uninitialized stack garbage.
+                            tag(builder_.CreateStore(llvm::Constant::getNullValue(var_ty), alloca));
                         }
                         llvm::AllocaInst* live_flag = register_drop_slot(
                             node.name,
@@ -3215,15 +3368,19 @@ private:
                             scopes.size() - 1,
                             /*initially_live=*/node.init.has_value());
                         scopes.back()[node.name] = VarSlot{alloca, var_ty, node.type, live_flag};
+                        flush_temp_drops(temp_mark, cur_fn);
                         return true;
                     } else if constexpr (std::is_same_v<T, Stmt::Assign>) {
+                        const size_t temp_mark = temp_drops_.size();
                         TypedValue val =
                             lower_expr(node.value, cur_fn, scopes, depth + 1, /*allow_move=*/true);
                         if (val.val == nullptr) {
+                            temp_drops_.resize(temp_mark);
                             return false;
                         }
                         const VarSlot* slot = lookup_var(scopes, node.name);
                         if (slot == nullptr) {
+                            temp_drops_.resize(temp_mark);
                             set_error("Assignment to undeclared variable during LLVM lowering: " +
                                       node.name);
                             return false;
@@ -3242,15 +3399,19 @@ private:
                                 llvm::ConstantInt::get(llvm::Type::getInt8Ty(ctx_), 1),
                                 slot->live_flag));
                         }
+                        flush_temp_drops(temp_mark, cur_fn);
                         return true;
                     } else if constexpr (std::is_same_v<T, Stmt::FieldSet>) {
+                        const size_t temp_mark = temp_drops_.size();
                         TypedValue vv =
                             lower_expr(node.value, cur_fn, scopes, depth + 1, /*allow_move=*/true);
                         if (vv.val == nullptr) {
+                            temp_drops_.resize(temp_mark);
                             return false;
                         }
                         const VarSlot* slot = lookup_var(scopes, node.var_name);
                         if (slot == nullptr) {
+                            temp_drops_.resize(temp_mark);
                             set_error("FieldSet on undeclared variable during LLVM lowering: " +
                                       node.var_name);
                             return false;
@@ -3270,16 +3431,19 @@ private:
                             struct_ty = struct_ty->elem.get();
                         }
                         if (struct_ty->kind != TypeKind::Struct) {
+                            temp_drops_.resize(temp_mark);
                             set_error("FieldSet on non-struct variable '" + node.var_name + "'");
                             return false;
                         }
                         unsigned f_idx = 0;
                         TelosType f_type{};
                         if (!find_struct_field(struct_ty->name, node.field_name, f_idx, f_type)) {
+                            temp_drops_.resize(temp_mark);
                             return false;
                         }
                         llvm::StructType* sty = lower_struct_type(struct_ty->name);
                         if (sty == nullptr) {
+                            temp_drops_.resize(temp_mark);
                             return false;
                         }
                         llvm::Value* fptr = tag(builder_.CreateStructGEP(
@@ -3288,15 +3452,19 @@ private:
                             emit_drop_value(fptr, f_type, cur_fn, 0);
                         }
                         tag(builder_.CreateStore(to_mem_value(vv.val, f_type), fptr));
+                        flush_temp_drops(temp_mark, cur_fn);
                         return true;
                     } else if constexpr (std::is_same_v<T, Stmt::DerefAssign>) {
+                        const size_t temp_mark = temp_drops_.size();
                         TypedValue vv =
                             lower_expr(node.value, cur_fn, scopes, depth + 1, /*allow_move=*/true);
                         if (vv.val == nullptr) {
+                            temp_drops_.resize(temp_mark);
                             return false;
                         }
                         const VarSlot* slot = lookup_var(scopes, node.var_name);
                         if (slot == nullptr) {
+                            temp_drops_.resize(temp_mark);
                             set_error("DerefAssign on undeclared variable during LLVM lowering: " +
                                       node.var_name);
                             return false;
@@ -3304,6 +3472,7 @@ private:
                         const TelosType& u_slot = unwrap_own(slot->telos_type);
                         if ((u_slot.kind != TypeKind::MutRef && u_slot.kind != TypeKind::Box) ||
                             !u_slot.elem) {
+                            temp_drops_.resize(temp_mark);
                             set_error("DerefAssign on non-mut_ref/box variable: " + node.var_name);
                             return false;
                         }
@@ -3316,20 +3485,25 @@ private:
                         }
                         tag(builder_.CreateStore(
                             to_mem_value(vv.val, *u_slot.elem), target_ptr));
+                        flush_temp_drops(temp_mark, cur_fn);
                         return true;
                     } else if constexpr (std::is_same_v<T, Stmt::SliceSet>) {
+                        const size_t temp_mark = temp_drops_.size();
                         TypedValue iv =
                             lower_expr(node.index, cur_fn, scopes, depth + 1, /*allow_move=*/true);
                         if (iv.val == nullptr) {
+                            temp_drops_.resize(temp_mark);
                             return false;
                         }
                         TypedValue vv =
                             lower_expr(node.value, cur_fn, scopes, depth + 1, /*allow_move=*/true);
                         if (vv.val == nullptr) {
+                            temp_drops_.resize(temp_mark);
                             return false;
                         }
                         const VarSlot* slot = lookup_var(scopes, node.var_name);
                         if (slot == nullptr) {
+                            temp_drops_.resize(temp_mark);
                             set_error("SliceSet on undeclared variable during LLVM lowering: " +
                                       node.var_name);
                             return false;
@@ -3345,12 +3519,14 @@ private:
                         }
                         if ((cur->kind != TypeKind::MutSlice && cur->kind != TypeKind::Buf) ||
                             !cur->elem) {
+                            temp_drops_.resize(temp_mark);
                             set_error("SliceSet on non-mut_slice/buf variable: " + node.var_name);
                             return false;
                         }
                         const TelosType& elem_ty = *cur->elem;
                         llvm::Type* elem_mem_ty = lower_mem_type(elem_ty);
                         if (elem_mem_ty == nullptr) {
+                            temp_drops_.resize(temp_mark);
                             return false;
                         }
                         llvm::Value* slice_val = nullptr;
@@ -3379,12 +3555,16 @@ private:
                             emit_drop_value(elem_ptr, elem_ty, cur_fn, 0);
                         }
                         tag(builder_.CreateStore(to_mem_value(vv.val, elem_ty), elem_ptr));
+                        flush_temp_drops(temp_mark, cur_fn);
                         return true;
                     } else if constexpr (std::is_same_v<T, Stmt::If>) {
+                        const size_t temp_mark = temp_drops_.size();
                         TypedValue cond = lower_expr(node.cond, cur_fn, scopes, depth + 1);
                         if (cond.val == nullptr) {
+                            temp_drops_.resize(temp_mark);
                             return false;
                         }
+                        flush_temp_drops(temp_mark, cur_fn);
                         llvm::BasicBlock* then_bb =
                             llvm::BasicBlock::Create(ctx_, "if.then", cur_fn);
                         llvm::BasicBlock* else_bb =
@@ -3462,10 +3642,13 @@ private:
                         {
                             MdScopeGuard cond_md_guard(
                                 current_md_, md_for_path(stmt_path + ".cond", current_md_));
+                            const size_t temp_mark = temp_drops_.size();
                             TypedValue cond = lower_expr(node.cond, cur_fn, scopes, depth + 1);
                             if (cond.val == nullptr) {
+                                temp_drops_.resize(temp_mark);
                                 return false;
                             }
+                            flush_temp_drops(temp_mark, cur_fn);
                             tag(builder_.CreateCondBr(cond.val, body_bb, end_bb));
                         }
 
@@ -3495,9 +3678,11 @@ private:
                             set_error("Empty Match statement during LLVM lowering");
                             return false;
                         }
+                        const size_t temp_mark = temp_drops_.size();
                         TypedValue sv = lower_expr(
                             node.scrutinee, cur_fn, scopes, depth + 1, /*allow_move=*/true);
                         if (sv.val == nullptr) {
+                            temp_drops_.resize(temp_mark);
                             return false;
                         }
                         const TelosType& sc_ty = unwrap_own(sv.type);
@@ -3506,6 +3691,7 @@ private:
                         llvm::AllocaInst* sc_alloca =
                             create_entry_alloca(cur_fn, sc_llvm_ty, "match.scrutinee");
                         tag(builder_.CreateStore(sv.val, sc_alloca));
+                        flush_temp_drops(temp_mark, cur_fn);
                         llvm::Value* tag_ptr =
                             tag(builder_.CreateStructGEP(sc_llvm_ty, sc_alloca, 0, "match.tag.ptr"));
                         llvm::Value* tag_val = tag(builder_.CreateLoad(
@@ -3648,11 +3834,14 @@ private:
                         return true;
                     } else if constexpr (std::is_same_v<T, Stmt::Return>) {
                         if (node.value.has_value()) {
+                            const size_t temp_mark = temp_drops_.size();
                             TypedValue rv = lower_expr(
                                 *node.value, cur_fn, scopes, depth + 1, /*allow_move=*/true);
                             if (rv.val == nullptr) {
+                                temp_drops_.resize(temp_mark);
                                 return false;
                             }
+                            flush_temp_drops(temp_mark, cur_fn);
                             emit_scope_drops(0, cur_fn, /*pop_slots=*/false);
                             return emit_abi_return(rv.val, cur_fn);
                         }
@@ -3660,20 +3849,14 @@ private:
                         tag(builder_.CreateRetVoid());
                         return true;
                     } else if constexpr (std::is_same_v<T, Stmt::ExprStmt>) {
+                        const size_t temp_mark = temp_drops_.size();
                         TypedValue v =
-                            lower_expr(node.expr, cur_fn, scopes, depth + 1, /*allow_move=*/true);
+                            lower_expr(node.expr, cur_fn, scopes, depth + 1, /*allow_move=*/false);
                         if (v.val == nullptr) {
+                            temp_drops_.resize(temp_mark);
                             return false;
                         }
-                        if (type_needs_drop(v.type)) {
-                            llvm::Type* mem_ty = lower_mem_type(v.type);
-                            if (mem_ty != nullptr) {
-                                llvm::AllocaInst* tmp =
-                                    create_entry_alloca(cur_fn, mem_ty, "expr_stmt.drop");
-                                tag(builder_.CreateStore(to_mem_value(v.val, v.type), tmp));
-                                emit_drop_value(tmp, v.type, cur_fn, 0);
-                            }
-                        }
+                        flush_temp_drops(temp_mark, cur_fn);
                         return true;
                     } else {
                         set_error("Unsupported v0.4 statement in LLVM lowering");
@@ -3700,6 +3883,7 @@ private:
             cur_fn_overflow_proved_ = overflow_proved_fn_ids_.contains(fn_decl.id);
             cur_sret_arg_ = nullptr;
             drop_stack_.clear();
+            temp_drops_.clear();
 
             llvm::MDNode* fn_md = nullptr;
             if (emit_node_metadata_) {
@@ -3747,6 +3931,7 @@ private:
 
             if (!lower_stmt_list(fn_decl.body, fn_path + ".body", fn, fn_md, scopes, 1)) {
                 drop_stack_.clear();
+                temp_drops_.clear();
                 return false;
             }
 
@@ -3756,12 +3941,14 @@ private:
                     tag(builder_.CreateRetVoid());
                 } else {
                     drop_stack_.clear();
+                    temp_drops_.clear();
                     set_error("Non-void function '" + fn_decl.name +
                               "' reached end of body without terminator");
                     return false;
                 }
             }
             drop_stack_.clear();
+            temp_drops_.clear();
         }
         cur_fn_abi_ = nullptr;
         cur_sret_arg_ = nullptr;
@@ -3968,6 +4155,7 @@ private:
     llvm::Argument* cur_sret_arg_ = nullptr;
     bool cur_fn_overflow_proved_ = false;
     std::vector<DropSlot> drop_stack_;
+    std::vector<TempDropSlot> temp_drops_;
     std::unordered_map<std::string, llvm::Function*> drop_fns_;
 
     unsigned telos_node_md_kind_ = 0;

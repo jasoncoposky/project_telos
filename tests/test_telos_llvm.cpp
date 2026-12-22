@@ -3109,7 +3109,28 @@ void test_v4_numerics_bitwise_mut_slice_and_raii_ir() {
         mod.functions.push_back(std::move(fn));
     }
 
-    // 5. Simple u64 JIT test function + f64 JIT test function for run_tests_jit
+    // 5. Simple u32, u64, f32, f64 JIT test functions for run_tests_jit
+    {
+        FuncDecl fn;
+        fn.id = "fn:add_u32";
+        fn.name = "add_u32";
+        fn.export_c = true;
+        fn.params = {
+            ParamDecl{"a", TelosType{TypeKind::U32}},
+            ParamDecl{"b", TelosType{TypeKind::U32}},
+        };
+        fn.ret_type = TelosType{TypeKind::U32};
+        fn.body.push_back(
+            Stmt::Return{Expr::make_binary(BinaryOp::Add, Expr::make_var("a"), Expr::make_var("b"))});
+        mod.functions.push_back(std::move(fn));
+
+        mod.tests.push_back(TestDecl{
+            "t_add_u32",
+            "fn:add_u32",
+            {Expr::make_u32(100u), Expr::make_u32(23u)},
+            Expr::make_u32(123u),
+        });
+    }
     {
         FuncDecl fn;
         fn.id = "fn:add_u64";
@@ -3129,6 +3150,27 @@ void test_v4_numerics_bitwise_mut_slice_and_raii_ir() {
             "fn:add_u64",
             {Expr::make_u64(10ULL), Expr::make_u64(32ULL)},
             Expr::make_u64(42ULL),
+        });
+    }
+    {
+        FuncDecl fn;
+        fn.id = "fn:mul_f32";
+        fn.name = "mul_f32";
+        fn.export_c = true;
+        fn.params = {
+            ParamDecl{"a", TelosType{TypeKind::F32}},
+            ParamDecl{"b", TelosType{TypeKind::F32}},
+        };
+        fn.ret_type = TelosType{TypeKind::F32};
+        fn.body.push_back(
+            Stmt::Return{Expr::make_binary(BinaryOp::Mul, Expr::make_var("a"), Expr::make_var("b"))});
+        mod.functions.push_back(std::move(fn));
+
+        mod.tests.push_back(TestDecl{
+            "t_mul_f32",
+            "fn:mul_f32",
+            {Expr::make_f32(1.5f), Expr::make_f32(4.0f)},
+            Expr::make_f32(6.0f),
         });
     }
     {
@@ -3249,14 +3291,14 @@ void test_v4_numerics_bitwise_mut_slice_and_raii_ir() {
     }
     CHECK(ir_o2.ok);
 
-    // Verify JIT test thunks work for u64 & f64!
+    // Verify JIT test thunks work for u32, u64, f32 & f64!
     const TestSuiteRunResult tres = TelosLlvmBackend::run_tests_jit(
         *ver.verified, CodegenOptions{.opt_level = OptLevel::O2});
     if (!tres.ok) {
         std::cerr << "v4_ir run_tests_jit error: " << tres.error << "\n";
     }
     CHECK(tres.ok);
-    CHECK(tres.passed_tests == 2);
+    CHECK(tres.passed_tests == 4);
     CHECK(tres.failed_tests == 0);
 }
 
@@ -3371,6 +3413,20 @@ void test_v4_c_abi_header_c11_and_cpp20() {
             Stmt::Return{Expr::make_buf_alloc(TelosType{TypeKind::I32}, Expr::make_var("n"))});
         mod.functions.push_back(std::move(fn));
     }
+    // East-const pointer qualification regression: ref<box<i32>> and slice<box<str_z>>
+    {
+        FuncDecl fn;
+        fn.id = "fn:east_const_api";
+        fn.name = "east_const_api";
+        fn.export_c = true;
+        fn.params = {
+            ParamDecl{"rb", TelosType::make_ref(TelosType::make_box(TelosType{TypeKind::I32}))},
+            ParamDecl{"sb", TelosType::make_slice(TelosType::make_box(TelosType{TypeKind::StrZ}))},
+        };
+        fn.ret_type = TelosType{TypeKind::I64};
+        fn.body.push_back(Stmt::Return{Expr::make_slice_len(Expr::make_var("sb"))});
+        mod.functions.push_back(std::move(fn));
+    }
 
     const auto ver = TelosVerifier::verify(mod);
     if (!ver.ok) {
@@ -3397,6 +3453,10 @@ void test_v4_c_abi_header_c11_and_cpp20() {
     CHECK(hdr.find("telos_result_B_i32_i32 box_api(int32_t x);") != std::string::npos);
     CHECK(hdr.find("telos_result_F_i32_i32 buf_api(int64_t n);") != std::string::npos);
     CHECK(hdr.find("telos_result_B_S4_Node_i32") != std::string::npos);
+    CHECK(hdr.find("int64_t east_const_api(int32_t* const* rb, telos_slice_B_str_z sb);") !=
+          std::string::npos);
+    CHECK(hdr.find("typedef struct telos_slice_B_str_z { const char** const* data; int64_t len; } telos_slice_B_str_z;") !=
+          std::string::npos);
 
     const auto hdr_path = tmp.dir / "v4_api.h";
     const auto c_path = tmp.dir / "use_c11.c";
@@ -3417,6 +3477,12 @@ void test_v4_c_abi_header_c11_and_cpp20() {
         "    nd.val = 7;\n"
         "    nd.next.tag = 1;\n"
         "    nd.next.payload.err = 0;\n"
+        "    int32_t v = 42;\n"
+        "    int32_t* vp = &v;\n"
+        "    const char* s = \"hi\";\n"
+        "    const char** sp = &s;\n"
+        "    telos_slice_B_str_z sb = {&sp, 1};\n"
+        "    if (0) { (void)east_const_api(&vp, sb); }\n"
         "    (void)vf; (void)vd; (void)ms; (void)bf; (void)nd;\n"
         "    return 0;\n"
         "}\n";
@@ -4191,6 +4257,849 @@ void test_v4_native_aot_numerics_mut_slice_and_raii_parity() {
     CHECK(run_o3.stdout_data == run_cl.stdout_data);
 }
 
+// ============================================================================
+// Test 12: Stage 2 Regression — Real malloc/free Allocation-Balance RAII Proof
+//          + x86-64 System V SSE Edge Cases + Numeric Edge Casts
+// ============================================================================
+
+void test_v4_raii_allocation_balance_and_sse_abi() {
+    using namespace telos;
+
+    TempDirGuard tmp("telos_v4_raii_balance");
+
+    TelosModule mod;
+    mod.ir_version = 4;
+    mod.module_name = "v4_raii_sse_reg";
+
+    const TelosType box_i32 = TelosType::make_box(TelosType{TypeKind::I32});
+    const TelosType res_box_i32 = TelosType::make_result(box_i32, TelosType{TypeKind::I32});
+    const TelosType buf_i32 = TelosType::make_buf(TelosType{TypeKind::I32});
+    const TelosType buf_box_i32 = TelosType::make_buf(box_i32);
+    const TelosType pair_ty = TelosType::make_struct("PairBox");
+
+    mod.structs.push_back(StructDecl{
+        "PairBox",
+        {{"a", box_i32}, {"b", box_i32}},
+    });
+    mod.structs.push_back(StructDecl{
+        "Vec3f",
+        {{"x", TelosType{TypeKind::F32}},
+         {"y", TelosType{TypeKind::F32}},
+         {"z", TelosType{TypeKind::F32}}},
+    });
+    mod.structs.push_back(StructDecl{
+        "FloatDouble",
+        {{"a", TelosType{TypeKind::F32}}, {"b", TelosType{TypeKind::F64}}},
+    });
+    mod.structs.push_back(StructDecl{
+        "Vec2d",
+        {{"x", TelosType{TypeKind::F64}}, {"y", TelosType{TypeKind::F64}}},
+    });
+
+    // Helper: id_buf(b: buf<i32>) -> buf<i32>
+    {
+        FuncDecl fn;
+        fn.id = "fn:id_buf";
+        fn.name = "id_buf";
+        fn.export_c = false;
+        fn.params = {ParamDecl{"b", buf_i32}};
+        fn.ret_type = buf_i32;
+        fn.body.push_back(Stmt::Return{Expr::make_var("b")});
+        mod.functions.push_back(std::move(fn));
+    }
+    // Helper: id_buf_box(b: buf<box<i32>>) -> buf<box<i32>>
+    {
+        FuncDecl fn;
+        fn.id = "fn:id_buf_box";
+        fn.name = "id_buf_box";
+        fn.export_c = false;
+        fn.params = {ParamDecl{"b", buf_box_i32}};
+        fn.ret_type = buf_box_i32;
+        fn.ensures_exprs.push_back(Expr::make_binary(
+            BinaryOp::Eq,
+            Expr::make_buf_len(Expr::make_var("result")),
+            Expr::make_buf_len(Expr::make_var("b"))));
+        fn.body.push_back(Stmt::Return{Expr::make_var("b")});
+        mod.functions.push_back(std::move(fn));
+    }
+    // Helper: id_pair(p: PairBox) -> PairBox
+    {
+        FuncDecl fn;
+        fn.id = "fn:id_pair";
+        fn.name = "id_pair";
+        fn.export_c = false;
+        fn.params = {ParamDecl{"p", pair_ty}};
+        fn.ret_type = pair_ty;
+        fn.body.push_back(Stmt::Return{Expr::make_var("p")});
+        mod.functions.push_back(std::move(fn));
+    }
+    // Helper: consume_res_box(r: result<box<i32>, i32>) -> i32
+    {
+        FuncDecl fn;
+        fn.id = "fn:consume_res_box";
+        fn.name = "consume_res_box";
+        fn.export_c = false;
+        fn.params = {ParamDecl{"r", res_box_i32}};
+        fn.ret_type = TelosType{TypeKind::I32};
+        std::vector<MatchArm> arms;
+        arms.push_back(MatchArm{
+            "Ok", std::string("b"), {Stmt::Return{Expr::make_deref(Expr::make_var("b"))}}});
+        arms.push_back(MatchArm{"Err", std::string("e"), {Stmt::Return{Expr::make_var("e")}}});
+        fn.body.push_back(Stmt::make_match(Expr::make_var("r"), std::move(arms)));
+        mod.functions.push_back(std::move(fn));
+    }
+    // Helper: make_buf_len_nonzero() -> bool (allocates a box rvalue inside short-circuit RHS)
+    {
+        FuncDecl fn;
+        fn.id = "fn:alloc_and_check_len";
+        fn.name = "alloc_and_check_len";
+        fn.export_c = false;
+        fn.effects = EffectBits::Alloc;
+        fn.ret_type = TelosType{TypeKind::Bool};
+        std::vector<MatchArm> arms;
+        arms.push_back(MatchArm{
+            "Ok",
+            std::string("b"),
+            {Stmt::Return{Expr::make_binary(
+                BinaryOp::Gt,
+                Expr::make_buf_len(Expr::make_call("fn:id_buf", {Expr::make_var("b")})),
+                Expr::make_i64(0))}},
+        });
+        arms.push_back(MatchArm{"Err", std::string("e"), {Stmt::Return{Expr::make_bool(false)}}});
+        fn.body.push_back(Stmt::make_match(
+            Expr::make_buf_alloc(TelosType{TypeKind::I32}, Expr::make_i64(3)), std::move(arms)));
+        mod.functions.push_back(std::move(fn));
+    }
+
+    // 1. raii_buf_of_boxes() -> i32
+    // Allocates buf<box<i32>>(3), fills with box(10), box(20), overwrites slot 1 with box(200)
+    // (dropping box(20)!), fills slot 2 with box(30), reads *slice_index(b, 0..2) (borrowed!),
+    // drops all 3 element boxes + buf on exit -> returns 240.
+    {
+        FuncDecl fn;
+        fn.id = "fn:raii_buf_of_boxes";
+        fn.name = "raii_buf_of_boxes";
+        fn.export_c = true;
+        fn.effects = EffectBits::Alloc;
+        fn.ret_type = TelosType{TypeKind::I32};
+
+        auto wrap_box = [&](std::string bname, int32_t v, std::vector<Stmt> inner) -> Stmt {
+            std::vector<MatchArm> arms;
+            arms.push_back(MatchArm{"Ok", std::move(bname), std::move(inner)});
+            arms.push_back(MatchArm{"Err", std::string("e"), {Stmt::Return{Expr::make_i32(-1)}}});
+            return Stmt::make_match(
+                Expr::make_box_new(TelosType{TypeKind::I32}, Expr::make_i32(v)), std::move(arms));
+        };
+
+        std::vector<Stmt> core;
+        core.push_back(Stmt::make_slice_set("b", Expr::make_i64(0), Expr::make_var("b0")));
+        core.push_back(Stmt::make_slice_set("b", Expr::make_i64(1), Expr::make_var("b1_old")));
+        core.push_back(Stmt::make_slice_set("b", Expr::make_i64(1), Expr::make_var("b1_new")));
+        core.push_back(Stmt::make_slice_set("b", Expr::make_i64(2), Expr::make_var("b2")));
+        core.push_back(Stmt::Let{
+            "sum",
+            TelosType{TypeKind::I32},
+            Expr::make_binary(
+                BinaryOp::Add,
+                Expr::make_binary(
+                    BinaryOp::Add,
+                    Expr::make_deref(Expr::make_slice_index(Expr::make_var("b"), Expr::make_i64(0))),
+                    Expr::make_deref(Expr::make_slice_index(Expr::make_var("b"), Expr::make_i64(1)))),
+                Expr::make_deref(Expr::make_slice_index(Expr::make_var("b"), Expr::make_i64(2)))),
+        });
+        core.push_back(Stmt::Return{Expr::make_var("sum")});
+
+        Stmt s3 = wrap_box("b2", 30, std::move(core));
+        Stmt s2 = wrap_box("b1_new", 200, {std::move(s3)});
+        Stmt s1 = wrap_box("b1_old", 20, {std::move(s2)});
+        Stmt s0 = wrap_box("b0", 10, {std::move(s1)});
+
+        std::vector<MatchArm> buf_arms;
+        buf_arms.push_back(MatchArm{"Ok", std::string("b"), {std::move(s0)}});
+        buf_arms.push_back(MatchArm{"Err", std::string("e"), {Stmt::Return{Expr::make_i32(-2)}}});
+        fn.body.push_back(Stmt::make_match(
+            Expr::make_buf_alloc(box_i32, Expr::make_i64(3)), std::move(buf_arms)));
+        mod.functions.push_back(std::move(fn));
+    }
+
+    // 2. raii_pair_partial_move() -> i32
+    // Moves `p.a` out of `PairBox { a: box(11), b: box(22) }` -> drops `p.b` immediately!
+    {
+        FuncDecl fn;
+        fn.id = "fn:raii_pair_partial_move";
+        fn.name = "raii_pair_partial_move";
+        fn.export_c = true;
+        fn.effects = EffectBits::Alloc;
+        fn.ret_type = TelosType{TypeKind::I32};
+
+        std::vector<Stmt> body_inner;
+        body_inner.push_back(Stmt::Let{
+            "p", pair_ty,
+            Expr::make_struct_init("PairBox", {Expr::make_var("ba"), Expr::make_var("bb")})});
+        body_inner.push_back(Stmt::Let{
+            "moved_a", box_i32, Expr::make_field_get(Expr::make_var("p"), "a")});
+        body_inner.push_back(Stmt::Return{Expr::make_deref(Expr::make_var("moved_a"))});
+
+        std::vector<MatchArm> arms_b;
+        arms_b.push_back(MatchArm{"Ok", std::string("bb"), std::move(body_inner)});
+        arms_b.push_back(MatchArm{"Err", std::string("e"), {Stmt::Return{Expr::make_i32(-1)}}});
+
+        std::vector<MatchArm> arms_a;
+        arms_a.push_back(MatchArm{
+            "Ok",
+            std::string("ba"),
+            {Stmt::make_match(
+                Expr::make_box_new(TelosType{TypeKind::I32}, Expr::make_i32(22)),
+                std::move(arms_b))},
+        });
+        arms_a.push_back(MatchArm{"Err", std::string("e"), {Stmt::Return{Expr::make_i32(-1)}}});
+
+        fn.body.push_back(Stmt::make_match(
+            Expr::make_box_new(TelosType{TypeKind::I32}, Expr::make_i32(11)), std::move(arms_a)));
+        mod.functions.push_back(std::move(fn));
+    }
+
+    // 3. raii_nested_box_deref_move() -> i32
+    // Allocates `box<box<i32>>`, moves inner `box<i32>` via `*outer` (frees outer shell!), returns 77.
+    {
+        FuncDecl fn;
+        fn.id = "fn:raii_nested_box_deref_move";
+        fn.name = "raii_nested_box_deref_move";
+        fn.export_c = true;
+        fn.effects = EffectBits::Alloc;
+        fn.ret_type = TelosType{TypeKind::I32};
+
+        std::vector<MatchArm> outer_arms;
+        outer_arms.push_back(MatchArm{
+            "Ok",
+            std::string("outer"),
+            {
+                Stmt::Let{"inner", box_i32, Expr::make_deref(Expr::make_var("outer"))},
+                Stmt::Return{Expr::make_deref(Expr::make_var("inner"))},
+            },
+        });
+        outer_arms.push_back(MatchArm{"Err", std::string("e"), {Stmt::Return{Expr::make_i32(-1)}}});
+
+        std::vector<MatchArm> inner_arms;
+        inner_arms.push_back(MatchArm{
+            "Ok",
+            std::string("b0"),
+            {Stmt::make_match(
+                Expr::make_box_new(box_i32, Expr::make_var("b0")), std::move(outer_arms))},
+        });
+        inner_arms.push_back(MatchArm{"Err", std::string("e"), {Stmt::Return{Expr::make_i32(-1)}}});
+
+        fn.body.push_back(Stmt::make_match(
+            Expr::make_box_new(TelosType{TypeKind::I32}, Expr::make_i32(77)), std::move(inner_arms)));
+        mod.functions.push_back(std::move(fn));
+    }
+
+    // 4. raii_box_pair_partial_move() -> i32
+    // Allocates `box<PairBox>`, moves `bp.a` out (drops `bp.b` AND frees `bp` heap shell!), returns 33.
+    {
+        FuncDecl fn;
+        fn.id = "fn:raii_box_pair_partial_move";
+        fn.name = "raii_box_pair_partial_move";
+        fn.export_c = true;
+        fn.effects = EffectBits::Alloc;
+        fn.ret_type = TelosType{TypeKind::I32};
+
+        std::vector<MatchArm> bp_arms;
+        bp_arms.push_back(MatchArm{
+            "Ok",
+            std::string("bp"),
+            {
+                Stmt::Let{"a", box_i32, Expr::make_field_get(Expr::make_var("bp"), "a")},
+                Stmt::Return{Expr::make_deref(Expr::make_var("a"))},
+            },
+        });
+        bp_arms.push_back(MatchArm{"Err", std::string("e"), {Stmt::Return{Expr::make_i32(-1)}}});
+
+        std::vector<MatchArm> b_arms;
+        b_arms.push_back(MatchArm{
+            "Ok",
+            std::string("bb"),
+            {Stmt::make_match(
+                Expr::make_box_new(
+                    pair_ty,
+                    Expr::make_struct_init("PairBox", {Expr::make_var("ba"), Expr::make_var("bb")})),
+                std::move(bp_arms))},
+        });
+        b_arms.push_back(MatchArm{"Err", std::string("e"), {Stmt::Return{Expr::make_i32(-1)}}});
+
+        std::vector<MatchArm> a_arms;
+        a_arms.push_back(MatchArm{
+            "Ok",
+            std::string("ba"),
+            {Stmt::make_match(
+                Expr::make_box_new(TelosType{TypeKind::I32}, Expr::make_i32(44)),
+                std::move(b_arms))},
+        });
+        a_arms.push_back(MatchArm{"Err", std::string("e"), {Stmt::Return{Expr::make_i32(-1)}}});
+
+        fn.body.push_back(Stmt::make_match(
+            Expr::make_box_new(TelosType{TypeKind::I32}, Expr::make_i32(33)), std::move(a_arms)));
+        mod.functions.push_back(std::move(fn));
+    }
+
+    // 5. raii_rvalue_temps(run_rhs: bool) -> i32
+    // Tests:
+    //  - ExprStmt { box_new<i32>(99) }
+    //  - buf_len(id_buf(b)) (rvalue Buf dropped at stmt end)
+    //  - *slice_index(id_buf_box(bb), 0) (rvalue Buf<Box<i32>> kept alive across borrow, dropped at stmt end!)
+    //  - id_pair(p).a (partial move out of rvalue PairBox!)
+    //  - short-circuit `run_rhs && alloc_and_check_len()`
+    {
+        FuncDecl fn;
+        fn.id = "fn:raii_rvalue_temps";
+        fn.name = "raii_rvalue_temps";
+        fn.export_c = true;
+        fn.effects = EffectBits::Alloc;
+        fn.params = {ParamDecl{"run_rhs", TelosType{TypeKind::Bool}}};
+        fn.ret_type = TelosType{TypeKind::I32};
+
+        // 5a. Discarded ExprStmt box_new
+        fn.body.push_back(Stmt::ExprStmt{
+            Expr::make_box_new(TelosType{TypeKind::I32}, Expr::make_i32(99))});
+
+        // 5b. Short-circuit And with droppable temp on RHS
+        fn.body.push_back(Stmt::Let{"sc", TelosType{TypeKind::I32}, Expr::make_i32(0)});
+        {
+            Stmt::If if_sc;
+            if_sc.cond = Expr::make_binary(
+                BinaryOp::And,
+                Expr::make_var("run_rhs"),
+                Expr::make_call("fn:alloc_and_check_len", {}));
+            if_sc.then_body.push_back(Stmt::Assign{"sc", Expr::make_i32(1)});
+            fn.body.push_back(std::move(if_sc));
+        }
+
+        // 5c. buf_len(id_buf(b)) + *slice_index(id_buf_box(bb), 0) + id_pair(p).a
+        std::vector<Stmt> inner_steps;
+        inner_steps.push_back(Stmt::make_slice_set("bb", Expr::make_i64(0), Expr::make_var("e0")));
+        inner_steps.push_back(Stmt::Let{
+            "v_elem",
+            TelosType{TypeKind::I32},
+            Expr::make_deref(Expr::make_slice_index(
+                Expr::make_call("fn:id_buf_box", {Expr::make_var("bb")}), Expr::make_i64(0))),
+        });
+        inner_steps.push_back(Stmt::Let{
+            "blen",
+            TelosType{TypeKind::I64},
+            Expr::make_buf_len(Expr::make_call("fn:id_buf", {Expr::make_var("b")})),
+        });
+        inner_steps.push_back(Stmt::Let{
+            "pa",
+            box_i32,
+            Expr::make_field_get(
+                Expr::make_call(
+                    "fn:id_pair",
+                    {Expr::make_struct_init("PairBox", {Expr::make_var("p0"), Expr::make_var("p1")})}),
+                "a"),
+        });
+        inner_steps.push_back(Stmt::Return{Expr::make_binary(
+            BinaryOp::Add,
+            Expr::make_binary(
+                BinaryOp::Add,
+                Expr::make_var("v_elem"),
+                Expr::make_cast(TelosType{TypeKind::I32}, Expr::make_var("blen"))),
+            Expr::make_binary(
+                BinaryOp::Add, Expr::make_deref(Expr::make_var("pa")), Expr::make_var("sc")))});
+
+        auto wrap_box = [&](std::string bname, int32_t v, std::vector<Stmt> body) -> Stmt {
+            std::vector<MatchArm> arms;
+            arms.push_back(MatchArm{"Ok", std::move(bname), std::move(body)});
+            arms.push_back(MatchArm{"Err", std::string("e"), {Stmt::Return{Expr::make_i32(-1)}}});
+            return Stmt::make_match(
+                Expr::make_box_new(TelosType{TypeKind::I32}, Expr::make_i32(v)), std::move(arms));
+        };
+
+        Stmt sp1 = wrap_box("p1", 6, std::move(inner_steps));
+        Stmt sp0 = wrap_box("p0", 5, {std::move(sp1)});
+        Stmt se0 = wrap_box("e0", 80, {std::move(sp0)});
+
+        std::vector<MatchArm> bb_arms;
+        bb_arms.push_back(MatchArm{"Ok", std::string("bb"), {std::move(se0)}});
+        bb_arms.push_back(MatchArm{"Err", std::string("e"), {Stmt::Return{Expr::make_i32(-1)}}});
+
+        std::vector<MatchArm> b_arms;
+        b_arms.push_back(MatchArm{
+            "Ok",
+            std::string("b"),
+            {Stmt::make_match(
+                Expr::make_buf_alloc(box_i32, Expr::make_i64(1)), std::move(bb_arms))},
+        });
+        b_arms.push_back(MatchArm{"Err", std::string("e"), {Stmt::Return{Expr::make_i32(-1)}}});
+
+        fn.body.push_back(Stmt::make_match(
+            Expr::make_buf_alloc(TelosType{TypeKind::I32}, Expr::make_i64(4)), std::move(b_arms)));
+        mod.functions.push_back(std::move(fn));
+    }
+
+    // 6. raii_while_early_return(stop_at: i32) -> i32
+    // Allocates box<i32> inside While body each iteration; returns early when i == stop_at.
+    {
+        FuncDecl fn;
+        fn.id = "fn:raii_while_early_return";
+        fn.name = "raii_while_early_return";
+        fn.export_c = true;
+        fn.effects = EffectBits::Alloc;
+        fn.params = {ParamDecl{"stop_at", TelosType{TypeKind::I32}}};
+        fn.ret_type = TelosType{TypeKind::I32};
+
+        fn.body.push_back(Stmt::Let{"i", TelosType{TypeKind::I32}, Expr::make_i32(0)});
+        fn.body.push_back(Stmt::Let{"acc", TelosType{TypeKind::I32}, Expr::make_i32(0)});
+
+        std::vector<Stmt> lbody;
+        lbody.push_back(Stmt::Let{
+            "bx", res_box_i32,
+            Expr::make_box_new(TelosType{TypeKind::I32}, Expr::make_var("i"))});
+        {
+            Stmt::If if_stop;
+            if_stop.cond = Expr::make_binary(BinaryOp::Eq, Expr::make_var("i"), Expr::make_var("stop_at"));
+            if_stop.then_body.push_back(Stmt::Return{Expr::make_var("acc")});
+            lbody.push_back(std::move(if_stop));
+        }
+        lbody.push_back(Stmt::Assign{
+            "acc",
+            Expr::make_binary(
+                BinaryOp::Add,
+                Expr::make_var("acc"),
+                Expr::make_call("fn:consume_res_box", {Expr::make_var("bx")}))});
+        lbody.push_back(Stmt::Assign{
+            "i", Expr::make_binary(BinaryOp::Add, Expr::make_var("i"), Expr::make_i32(1))});
+
+        fn.body.push_back(Stmt::make_while(
+            Expr::make_binary(BinaryOp::Lt, Expr::make_var("i"), Expr::make_i32(5)),
+            {Expr::make_binary(
+                BinaryOp::And,
+                Expr::make_binary(BinaryOp::Lte, Expr::make_i32(0), Expr::make_var("i")),
+                Expr::make_binary(BinaryOp::Lte, Expr::make_var("i"), Expr::make_i32(5)))},
+            Expr::make_binary(BinaryOp::Sub, Expr::make_i32(5), Expr::make_var("i")),
+            std::move(lbody)));
+        fn.body.push_back(Stmt::Return{Expr::make_var("acc")});
+        mod.functions.push_back(std::move(fn));
+    }
+
+    // 7. raii_cond_move_uninit_and_unbound_match(do_move: bool) -> i32
+    {
+        FuncDecl fn;
+        fn.id = "fn:raii_cond_move_uninit_and_unbound_match";
+        fn.name = "raii_cond_move_uninit_and_unbound_match";
+        fn.export_c = true;
+        fn.effects = EffectBits::Alloc;
+        fn.params = {ParamDecl{"do_move", TelosType{TypeKind::Bool}}};
+        fn.ret_type = TelosType{TypeKind::I32};
+
+        // 7a. Uninitialized droppable Let (zero-initialized, live_flag = 0)
+        fn.body.push_back(Stmt::Let{"uninit_r", res_box_i32, std::nullopt});
+        // 7b. Live droppable Let conditionally moved inside If
+        fn.body.push_back(Stmt::Let{
+            "r", res_box_i32, Expr::make_box_new(TelosType{TypeKind::I32}, Expr::make_i32(17))});
+        fn.body.push_back(Stmt::Let{"out", TelosType{TypeKind::I32}, Expr::make_i32(0)});
+        {
+            Stmt::If if_m;
+            if_m.cond = Expr::make_var("do_move");
+            if_m.then_body.push_back(Stmt::Assign{
+                "out", Expr::make_call("fn:consume_res_box", {Expr::make_var("r")})});
+            if_m.then_body.push_back(Stmt::Assign{
+                "uninit_r", Expr::make_box_new(TelosType{TypeKind::I32}, Expr::make_i32(3))});
+            fn.body.push_back(std::move(if_m));
+        }
+        // 7c. Unbound droppable Match arm payload (Ok arm has NO bind_name -> still freed!)
+        {
+            std::vector<MatchArm> uarms;
+            uarms.push_back(MatchArm{
+                "Ok",
+                std::nullopt,
+                {Stmt::Assign{
+                    "out", Expr::make_binary(BinaryOp::Add, Expr::make_var("out"), Expr::make_i32(100))}},
+            });
+            uarms.push_back(MatchArm{"Err", std::string("e"), {}});
+            fn.body.push_back(Stmt::make_match(
+                Expr::make_box_new(TelosType{TypeKind::I32}, Expr::make_i32(55)),
+                std::move(uarms)));
+        }
+        fn.body.push_back(Stmt::Return{Expr::make_var("out")});
+        mod.functions.push_back(std::move(fn));
+    }
+
+    // 8. SSE ABI: Vec3f (12B -> { <2 x float>, float })
+    {
+        FuncDecl fn;
+        fn.id = "fn:add_vec3f";
+        fn.name = "add_vec3f";
+        fn.export_c = true;
+        fn.params = {
+            ParamDecl{"a", TelosType::make_struct("Vec3f")},
+            ParamDecl{"b", TelosType::make_struct("Vec3f")},
+        };
+        fn.ret_type = TelosType::make_struct("Vec3f");
+        fn.body.push_back(Stmt::Return{Expr::make_struct_init(
+            "Vec3f",
+            {
+                Expr::make_binary(
+                    BinaryOp::Add,
+                    Expr::make_field_get(Expr::make_var("a"), "x"),
+                    Expr::make_field_get(Expr::make_var("b"), "x")),
+                Expr::make_binary(
+                    BinaryOp::Add,
+                    Expr::make_field_get(Expr::make_var("a"), "y"),
+                    Expr::make_field_get(Expr::make_var("b"), "y")),
+                Expr::make_binary(
+                    BinaryOp::Add,
+                    Expr::make_field_get(Expr::make_var("a"), "z"),
+                    Expr::make_field_get(Expr::make_var("b"), "z")),
+            })});
+        mod.functions.push_back(std::move(fn));
+    }
+
+    // 9. SSE ABI: FloatDouble { float a; double b; } (16B -> { float, double })
+    {
+        FuncDecl fn;
+        fn.id = "fn:scale_float_double";
+        fn.name = "scale_float_double";
+        fn.export_c = true;
+        fn.params = {ParamDecl{"fd", TelosType::make_struct("FloatDouble")}};
+        fn.ret_type = TelosType::make_struct("FloatDouble");
+        fn.body.push_back(Stmt::Return{Expr::make_struct_init(
+            "FloatDouble",
+            {
+                Expr::make_binary(
+                    BinaryOp::Mul,
+                    Expr::make_field_get(Expr::make_var("fd"), "a"),
+                    Expr::make_f32(2.0f)),
+                Expr::make_binary(
+                    BinaryOp::Add,
+                    Expr::make_field_get(Expr::make_var("fd"), "b"),
+                    Expr::make_f64(3.5)),
+            })});
+        mod.functions.push_back(std::move(fn));
+    }
+
+    // 10. SSE ABI: Result<f64, f32> ({ i64, double })
+    {
+        FuncDecl fn;
+        fn.id = "fn:make_res_df";
+        fn.name = "make_res_df";
+        fn.export_c = true;
+        fn.params = {
+            ParamDecl{"ok", TelosType{TypeKind::Bool}},
+            ParamDecl{"d", TelosType{TypeKind::F64}},
+            ParamDecl{"f", TelosType{TypeKind::F32}},
+        };
+        fn.ret_type = TelosType::make_result(TelosType{TypeKind::F64}, TelosType{TypeKind::F32});
+        Stmt::If if_ok;
+        if_ok.cond = Expr::make_var("ok");
+        if_ok.then_body.push_back(Stmt::Return{
+            Expr::make_ok(TelosType{TypeKind::F64}, TelosType{TypeKind::F32}, Expr::make_var("d"))});
+        if_ok.else_body.push_back(Stmt::Return{
+            Expr::make_err(TelosType{TypeKind::F64}, TelosType{TypeKind::F32}, Expr::make_var("f"))});
+        fn.body.push_back(std::move(if_ok));
+        mod.functions.push_back(std::move(fn));
+    }
+
+    // 11. SSE ABI register exhaustion: 7 f64s (%xmm0..%xmm6) + Vec2d (spills byval!) + f64 tail (%xmm7)
+    {
+        FuncDecl fn;
+        fn.id = "fn:sse_spill_vec2d";
+        fn.name = "sse_spill_vec2d";
+        fn.export_c = true;
+        fn.params = {
+            ParamDecl{"a0", TelosType{TypeKind::F64}},
+            ParamDecl{"a1", TelosType{TypeKind::F64}},
+            ParamDecl{"a2", TelosType{TypeKind::F64}},
+            ParamDecl{"a3", TelosType{TypeKind::F64}},
+            ParamDecl{"a4", TelosType{TypeKind::F64}},
+            ParamDecl{"a5", TelosType{TypeKind::F64}},
+            ParamDecl{"a6", TelosType{TypeKind::F64}},
+            ParamDecl{"v", TelosType::make_struct("Vec2d")},
+            ParamDecl{"tail", TelosType{TypeKind::F64}},
+        };
+        fn.ret_type = TelosType{TypeKind::F64};
+        Expr sum = Expr::make_binary(BinaryOp::Add, Expr::make_var("a0"), Expr::make_var("a1"));
+        for (const char* nm : {"a2", "a3", "a4", "a5", "a6"}) {
+            sum = Expr::make_binary(BinaryOp::Add, std::move(sum), Expr::make_var(nm));
+        }
+        sum = Expr::make_binary(
+            BinaryOp::Add, std::move(sum), Expr::make_field_get(Expr::make_var("v"), "x"));
+        sum = Expr::make_binary(
+            BinaryOp::Add, std::move(sum), Expr::make_field_get(Expr::make_var("v"), "y"));
+        sum = Expr::make_binary(BinaryOp::Add, std::move(sum), Expr::make_var("tail"));
+        fn.body.push_back(Stmt::Return{std::move(sum)});
+        mod.functions.push_back(std::move(fn));
+    }
+
+    // 12. Numeric edge casts: -0.0 negation & bool cast, u64(MSB)->f64, f64->u64, f64->f32
+    {
+        FuncDecl fn;
+        fn.id = "fn:fp_bool_cast";
+        fn.name = "fp_bool_cast";
+        fn.export_c = true;
+        fn.params = {ParamDecl{"d", TelosType{TypeKind::F64}}};
+        fn.ret_type = TelosType{TypeKind::Bool};
+        fn.body.push_back(Stmt::Return{
+            Expr::make_cast(TelosType{TypeKind::Bool}, Expr::make_unary(UnaryOp::Neg, Expr::make_var("d")))});
+        mod.functions.push_back(std::move(fn));
+    }
+    {
+        FuncDecl fn;
+        fn.id = "fn:u64_to_f64";
+        fn.name = "u64_to_f64";
+        fn.export_c = true;
+        fn.params = {ParamDecl{"u", TelosType{TypeKind::U64}}};
+        fn.ret_type = TelosType{TypeKind::F64};
+        fn.body.push_back(Stmt::Return{Expr::make_cast(TelosType{TypeKind::F64}, Expr::make_var("u"))});
+        mod.functions.push_back(std::move(fn));
+    }
+    {
+        FuncDecl fn;
+        fn.id = "fn:f64_to_u64";
+        fn.name = "f64_to_u64";
+        fn.export_c = true;
+        fn.params = {ParamDecl{"d", TelosType{TypeKind::F64}}};
+        fn.ret_type = TelosType{TypeKind::U64};
+        fn.requires_exprs.push_back(
+            Expr::make_binary(BinaryOp::Gte, Expr::make_var("d"), Expr::make_f64(0.0)));
+        fn.requires_exprs.push_back(
+            Expr::make_binary(BinaryOp::Lte, Expr::make_var("d"), Expr::make_f64(1000000.0)));
+        fn.body.push_back(Stmt::Return{Expr::make_cast(TelosType{TypeKind::U64}, Expr::make_var("d"))});
+        mod.functions.push_back(std::move(fn));
+    }
+    {
+        FuncDecl fn;
+        fn.id = "fn:f64_to_f32";
+        fn.name = "f64_to_f32";
+        fn.export_c = true;
+        fn.params = {ParamDecl{"d", TelosType{TypeKind::F64}}};
+        fn.ret_type = TelosType{TypeKind::F32};
+        fn.body.push_back(Stmt::Return{Expr::make_cast(TelosType{TypeKind::F32}, Expr::make_var("d"))});
+        mod.functions.push_back(std::move(fn));
+    }
+
+    TelosVerifyOptions vopts;
+    vopts.strict_overflow_checks = false;
+    const auto ver = TelosVerifier::verify(mod, vopts);
+    if (!ver.ok) {
+        for (const auto& d : ver.diagnostics) {
+            std::cerr << "raii_balance verify diag: " << d.code << " @ " << d.json_path << ": "
+                      << d.message << "\n";
+        }
+    }
+    CHECK(ver.ok && ver.verified.has_value());
+    if (!ver.verified.has_value()) {
+        return;
+    }
+
+    const auto hdr_path = tmp.dir / "raii_sse.h";
+    const auto obj_o2_path = tmp.dir / "raii_sse_o2.o";
+    const auto obj_o0_path = tmp.dir / "raii_sse_o0.o";
+    const auto harness_c = tmp.dir / "raii_harness.c";
+    const auto ref_c = tmp.dir / "raii_ref.c";
+    const auto exe_o2 = tmp.dir / "raii_telos_o2";
+    const auto exe_o0 = tmp.dir / "raii_telos_o0";
+    const auto exe_clang = tmp.dir / "raii_clang_o2";
+
+    const std::string hdr = TelosLlvmBackend::emit_c_header(*ver.verified);
+    CHECK(write_text_file(hdr_path, hdr));
+    CHECK(TelosLlvmBackend::emit_object(
+              *ver.verified, obj_o2_path.string(), CodegenOptions{.opt_level = OptLevel::O2})
+              .ok);
+    CHECK(TelosLlvmBackend::emit_object(
+              *ver.verified, obj_o0_path.string(), CodegenOptions{.opt_level = OptLevel::O0})
+              .ok);
+
+    // Real --wrap=malloc / --wrap=free allocation-balance & double-free detector in C11!
+    const char* harness_src =
+        "#include \"raii_sse.h\"\n"
+        "#include <inttypes.h>\n"
+        "#include <math.h>\n"
+        "#include <stdio.h>\n"
+        "#include <stdlib.h>\n"
+        "#include <string.h>\n"
+        "\n"
+        "#ifdef TRACK_ALLOCS\n"
+        "extern void* __real_malloc(size_t n);\n"
+        "extern void __real_free(void* p);\n"
+        "static void* g_live[4096];\n"
+        "static size_t g_live_n = 0;\n"
+        "static int g_allocs = 0;\n"
+        "static int g_frees = 0;\n"
+        "static int g_double_frees = 0;\n"
+        "static int g_tracking = 0;\n"
+        "void* __wrap_malloc(size_t n) {\n"
+        "    void* p = __real_malloc(n);\n"
+        "    if (g_tracking && p != NULL) {\n"
+        "        ++g_allocs;\n"
+        "        if (g_live_n < 4096) g_live[g_live_n++] = p;\n"
+        "    }\n"
+        "    return p;\n"
+        "}\n"
+        "void __wrap_free(void* p) {\n"
+        "    if (g_tracking && p != NULL) {\n"
+        "        int found = 0;\n"
+        "        for (size_t i = 0; i < g_live_n; ++i) {\n"
+        "            if (g_live[i] == p) {\n"
+        "                g_live[i] = g_live[--g_live_n];\n"
+        "                found = 1;\n"
+        "                break;\n"
+        "            }\n"
+        "        }\n"
+        "        if (!found) { ++g_double_frees; return; }\n"
+        "        ++g_frees;\n"
+        "    }\n"
+        "    __real_free(p);\n"
+        "}\n"
+        "static void reset_tracker(void) { g_live_n = 0; g_allocs = 0; g_frees = 0; g_double_frees = 0; g_tracking = 1; }\n"
+        "static int check_balanced(const char* name, int expect_min_allocs) {\n"
+        "    g_tracking = 0;\n"
+        "#ifndef REQUIRE_MIN_ALLOCS\n"
+        "    (void)expect_min_allocs;\n"
+        "#endif\n"
+        "    if (g_double_frees != 0 || g_allocs != g_frees || g_live_n != 0\n"
+        "#ifdef REQUIRE_MIN_ALLOCS\n"
+        "        || g_allocs < expect_min_allocs\n"
+        "#endif\n"
+        "    ) {\n"
+        "        fprintf(stderr, \"ALLOC IMBALANCE in %s: allocs=%d frees=%d live=%zu double_frees=%d\\n\",\n"
+        "                name, g_allocs, g_frees, g_live_n, g_double_frees);\n"
+        "        return 1;\n"
+        "    }\n"
+        "    return 0;\n"
+        "}\n"
+        "#else\n"
+        "static void reset_tracker(void) {}\n"
+        "static int check_balanced(const char* name, int expect_min_allocs) { (void)name; (void)expect_min_allocs; return 0; }\n"
+        "#endif\n"
+        "\n"
+        "int main(void) {\n"
+        "    reset_tracker();\n"
+        "    int32_t r1 = raii_buf_of_boxes();\n"
+        "    if (check_balanced(\"buf_of_boxes\", 5)) return 1;\n"
+        "    reset_tracker();\n"
+        "    int32_t r2 = raii_pair_partial_move();\n"
+        "    if (check_balanced(\"pair_partial_move\", 2)) return 2;\n"
+        "    reset_tracker();\n"
+        "    int32_t r3 = raii_nested_box_deref_move();\n"
+        "    if (check_balanced(\"nested_box_deref_move\", 2)) return 3;\n"
+        "    reset_tracker();\n"
+        "    int32_t r4 = raii_box_pair_partial_move();\n"
+        "    if (check_balanced(\"box_pair_partial_move\", 3)) return 4;\n"
+        "    reset_tracker();\n"
+        "    int32_t r5f = raii_rvalue_temps(false);\n"
+        "    if (check_balanced(\"rvalue_temps_false\", 6)) return 5;\n"
+        "    reset_tracker();\n"
+        "    int32_t r5t = raii_rvalue_temps(true);\n"
+        "    if (check_balanced(\"rvalue_temps_true\", 7)) return 6;\n"
+        "    reset_tracker();\n"
+        "    int32_t r6e = raii_while_early_return(3);\n"
+        "    if (check_balanced(\"while_early_return\", 4)) return 7;\n"
+        "    reset_tracker();\n"
+        "    int32_t r6f = raii_while_early_return(99);\n"
+        "    if (check_balanced(\"while_full\", 5)) return 8;\n"
+        "    reset_tracker();\n"
+        "    int32_t r7t = raii_cond_move_uninit_and_unbound_match(true);\n"
+        "    if (check_balanced(\"cond_move_true\", 3)) return 9;\n"
+        "    reset_tracker();\n"
+        "    int32_t r7f = raii_cond_move_uninit_and_unbound_match(false);\n"
+        "    if (check_balanced(\"cond_move_false\", 2)) return 10;\n"
+        "    printf(\"raii=%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\\n\", r1, r2, r3, r4, r5f, r5t, r6e, r6f, r7t, r7f);\n"
+        "\n"
+        "    Vec3f v3 = add_vec3f((Vec3f){1.25f, 2.5f, -3.75f}, (Vec3f){0.75f, -0.5f, 7.75f});\n"
+        "    printf(\"v3f=%.3f,%.3f,%.3f\\n\", (double)v3.x, (double)v3.y, (double)v3.z);\n"
+        "    FloatDouble fd = scale_float_double((FloatDouble){3.25f, 10.5});\n"
+        "    printf(\"fd=%.3f,%.3f\\n\", (double)fd.a, fd.b);\n"
+        "    telos_result_f64_f32 rdf1 = make_res_df(true, 9.25, 1.5f);\n"
+        "    telos_result_f64_f32 rdf2 = make_res_df(false, 9.25, -2.5f);\n"
+        "    printf(\"rdf=%d:%.3f %d:%.3f\\n\", rdf1.tag, rdf1.payload.ok, rdf2.tag, (double)rdf2.payload.err);\n"
+        "    double sp = sse_spill_vec2d(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, (Vec2d){100.5, 200.25}, 0.25);\n"
+        "    printf(\"spill=%.3f\\n\", sp);\n"
+        "    printf(\"edge=%d,%d,%d,%.1f,%\" PRIu64 \",%.4f\\n\",\n"
+        "           (int)fp_bool_cast(0.0), (int)fp_bool_cast(-0.0), (int)fp_bool_cast((double)NAN),\n"
+        "           u64_to_f64(0x8000000000000000ULL), f64_to_u64(424242.9), (double)f64_to_f32(1.5));\n"
+        "    return 0;\n"
+        "}\n";
+    CHECK(write_text_file(harness_c, harness_src));
+
+    const char* ref_src =
+        "#include \"raii_sse.h\"\n"
+        "int32_t raii_buf_of_boxes(void) { return 240; }\n"
+        "int32_t raii_pair_partial_move(void) { return 11; }\n"
+        "int32_t raii_nested_box_deref_move(void) { return 77; }\n"
+        "int32_t raii_box_pair_partial_move(void) { return 33; }\n"
+        "int32_t raii_rvalue_temps(bool run_rhs) { return 80 + 4 + 5 + (run_rhs ? 1 : 0); }\n"
+        "int32_t raii_while_early_return(int32_t stop_at) {\n"
+        "    int32_t acc = 0;\n"
+        "    for (int32_t i = 0; i < 5; ++i) { if (i == stop_at) return acc; acc += i; }\n"
+        "    return acc;\n"
+        "}\n"
+        "int32_t raii_cond_move_uninit_and_unbound_match(bool do_move) { return (do_move ? 17 : 0) + 100; }\n"
+        "Vec3f add_vec3f(Vec3f a, Vec3f b) { Vec3f r = {a.x + b.x, a.y + b.y, a.z + b.z}; return r; }\n"
+        "FloatDouble scale_float_double(FloatDouble fd) { FloatDouble r = {fd.a * 2.0f, fd.b + 3.5}; return r; }\n"
+        "telos_result_f64_f32 make_res_df(bool ok, double d, float f) {\n"
+        "    telos_result_f64_f32 r;\n"
+        "    if (ok) { r.tag = 0; r.payload.ok = d; } else { r.tag = 1; r.payload.err = f; }\n"
+        "    return r;\n"
+        "}\n"
+        "double sse_spill_vec2d(double a0, double a1, double a2, double a3, double a4, double a5, double a6, Vec2d v, double tail) {\n"
+        "    return a0 + a1 + a2 + a3 + a4 + a5 + a6 + v.x + v.y + tail;\n"
+        "}\n"
+        "bool fp_bool_cast(double d) { return (-d) != 0.0; }\n"
+        "double u64_to_f64(uint64_t u) { return (double)u; }\n"
+        "uint64_t f64_to_u64(double d) { return (uint64_t)d; }\n"
+        "float f64_to_f32(double d) { return (float)d; }\n";
+    CHECK(write_text_file(ref_c, ref_src));
+
+    // Link BOTH -O2 and -O0 Telos objects with -DTRACK_ALLOCS -Wl,--wrap=malloc -Wl,--wrap=free!
+    const ProcResult cc_o2 = spawn_process(
+        {"cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-DTRACK_ALLOCS",
+         harness_c.string(), obj_o2_path.string(),
+         "-Wl,--wrap=malloc", "-Wl,--wrap=free", "-o", exe_o2.string()},
+        true);
+    if (cc_o2.exit_code != 0) {
+        std::cerr << "raii_balance cc O2 stderr:\n" << cc_o2.stderr_data << "\n";
+    }
+    CHECK(cc_o2.spawned && cc_o2.exit_code == 0);
+
+    const ProcResult cc_o0 = spawn_process(
+        {"cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-DTRACK_ALLOCS", "-DREQUIRE_MIN_ALLOCS",
+         harness_c.string(), obj_o0_path.string(),
+         "-Wl,--wrap=malloc", "-Wl,--wrap=free", "-o", exe_o0.string()},
+        true);
+    if (cc_o0.exit_code != 0) {
+        std::cerr << "raii_balance cc O0 stderr:\n" << cc_o0.stderr_data << "\n";
+    }
+    CHECK(cc_o0.spawned && cc_o0.exit_code == 0);
+
+    const ProcResult clang_ref = spawn_process(
+        {"clang-18", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+         harness_c.string(), ref_c.string(), "-o", exe_clang.string()},
+        true);
+    if (clang_ref.exit_code != 0) {
+        std::cerr << "raii_balance clang stderr:\n" << clang_ref.stderr_data << "\n";
+    }
+    CHECK(clang_ref.spawned && clang_ref.exit_code == 0);
+
+    const ProcResult run_o2 = spawn_process({exe_o2.string()}, false);
+    const ProcResult run_o0 = spawn_process({exe_o0.string()}, false);
+    const ProcResult run_cl = spawn_process({exe_clang.string()}, false);
+    if (run_o2.exit_code != 0) {
+        std::cerr << "raii_balance O2 stderr:\n" << run_o2.stderr_data << "\n";
+    }
+    if (run_o0.exit_code != 0) {
+        std::cerr << "raii_balance O0 stderr:\n" << run_o0.stderr_data << "\n";
+    }
+    CHECK(run_o2.spawned && run_o2.exit_code == 0);
+    CHECK(run_o0.spawned && run_o0.exit_code == 0);
+    CHECK(run_cl.spawned && run_cl.exit_code == 0);
+    if (run_o2.stdout_data != run_cl.stdout_data) {
+        std::cerr << "raii_balance O2 stdout mismatch!\nTelos O2:\n" << run_o2.stdout_data
+                  << "\nClang O2:\n" << run_cl.stdout_data << "\n";
+    }
+    CHECK(run_o2.stdout_data == run_cl.stdout_data);
+    CHECK(run_o0.stdout_data == run_cl.stdout_data);
+}
+
 }  // namespace
 
 int main() {
@@ -4205,6 +5114,7 @@ int main() {
     test_v4_numerics_bitwise_mut_slice_and_raii_ir();
     test_v4_c_abi_header_c11_and_cpp20();
     test_v4_native_aot_numerics_mut_slice_and_raii_parity();
+    test_v4_raii_allocation_balance_and_sse_abi();
 
     std::cout << "test_telos_llvm: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

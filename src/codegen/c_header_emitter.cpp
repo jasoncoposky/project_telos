@@ -159,10 +159,25 @@ private:
                (t.err_type ? mangle_type_injective(*t.err_type) : std::string("void"));
     }
 
+    static bool is_c_pointer_type(const TelosType& inner) noexcept {
+        switch (inner.kind) {
+            case TypeKind::StrZ:
+            case TypeKind::Box:
+            case TypeKind::Ref:
+            case TypeKind::MutRef:
+            case TypeKind::Mutex:
+            case TypeKind::Atomic:
+            case TypeKind::ThreadHandle:
+                return true;
+            default:
+                return false;
+        }
+    }
+
     std::string c_const_ptr_to(const TelosType& elem, bool elaborated_agg) const {
         const TelosType& inner = unwrap_own(elem);
-        if (inner.kind == TypeKind::StrZ) {
-            return "const char* const*";
+        if (is_c_pointer_type(inner)) {
+            return c_type_name(inner, elaborated_agg) + " const*";
         }
         return "const " + c_type_name(inner, elaborated_agg) + "*";
     }
