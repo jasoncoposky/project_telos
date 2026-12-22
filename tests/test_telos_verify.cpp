@@ -1483,6 +1483,13 @@ void test_paths_truncated_reporting() {
         CHECK(!res.report.paths_truncated);
         if (res.verified.has_value()) {
             CHECK(!res.verified->report().paths_truncated);
+            bool saw_not_truncated_detail = false;
+            for (const auto& chk : res.verified->certificate().checks) {
+                if (chk.name == "test_soundness_and_coverage") {
+                    saw_not_truncated_detail = (chk.detail.find("(truncated)") == std::string::npos);
+                }
+            }
+            CHECK(saw_not_truncated_detail);
         }
     }
 
@@ -1528,6 +1535,13 @@ void test_paths_truncated_reporting() {
         CHECK(res.report.paths_truncated);
         if (res.verified.has_value()) {
             CHECK(res.verified->report().paths_truncated);
+            bool saw_truncated_detail = false;
+            for (const auto& chk : res.verified->certificate().checks) {
+                if (chk.name == "test_soundness_and_coverage") {
+                    saw_truncated_detail = (chk.detail.find("(truncated)") != std::string::npos);
+                }
+            }
+            CHECK(saw_truncated_detail);
         }
     }
 }

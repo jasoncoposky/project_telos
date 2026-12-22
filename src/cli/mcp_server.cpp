@@ -211,6 +211,8 @@ OrderedJson build_tools_list() {
                    {{"description", "TelosPatch as a JSON object or JSON string"}}},
                   {"output_format",
                    {{"type", "string"}, {"enum", OrderedJson::array({"sexpr", "json"})}}},
+                  {"strict_taint", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_typestate", {{"type", "boolean"}, {"default", true}}},
                   {"strict_dead_branches", {{"type", "boolean"}, {"default", true}}},
                   {"strict_dead_code", {{"type", "boolean"}, {"default", true}}},
               }},
@@ -678,7 +680,9 @@ OrderedJson tool_patch_and_verify(const Json& args) {
 
     telos::TelosVerifyOptions verify_opts;
     std::string err;
-    if (!parse_optional_bool(args, "strict_dead_branches", verify_opts.strict_dead_branches, err) ||
+    if (!parse_optional_bool(args, "strict_taint", verify_opts.strict_taint, err) ||
+        !parse_optional_bool(args, "strict_typestate", verify_opts.strict_typestate, err) ||
+        !parse_optional_bool(args, "strict_dead_branches", verify_opts.strict_dead_branches, err) ||
         !parse_optional_bool(args, "strict_dead_code", verify_opts.strict_dead_code, err)) {
         return make_tool_error(err);
     }

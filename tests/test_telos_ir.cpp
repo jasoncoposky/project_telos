@@ -2856,6 +2856,65 @@ void test_typecheck_deep_struct_chain_and_cycle() {
         }
     }
     CHECK(saw_recursive_type);
+
+    // Diamond DAG (Root -> {Left, Right} -> Leaf) exercises color == 2 re-visit and passes cleanly
+    {
+        TelosModule dag;
+        dag.ir_version = 3;
+        dag.module_name = "diamond_dag";
+        dag.structs.push_back(StructDecl{
+            "Root",
+            {FieldDecl{"l", TelosType::make_struct("Left")},
+             FieldDecl{"r", TelosType::make_struct("Right")}},
+        });
+        dag.structs.push_back(StructDecl{"Left", {FieldDecl{"leaf", TelosType::make_struct("Leaf")}}});
+        dag.structs.push_back(StructDecl{"Right", {FieldDecl{"leaf", TelosType::make_struct("Leaf")}}});
+        dag.structs.push_back(StructDecl{"Leaf", {FieldDecl{"v", TelosType{TypeKind::I32}}}});
+
+        FuncDecl f;
+        f.id = "fn:main";
+        f.name = "main";
+        f.export_c = true;
+        f.ret_type = TelosType{TypeKind::I32};
+        f.body.push_back(Stmt::Return{Expr::make_i32(0)});
+        dag.functions.push_back(std::move(f));
+
+        const auto res_dag = TelosTypeChecker{}.check(dag);
+        CHECK(res_dag.ok);
+        CHECK(res_dag.diagnostics.empty());
+    }
+
+    // Mutual Struct -> Enum -> Struct cycle must be caught as RecursiveType
+    {
+        TelosModule mutual;
+        mutual.ir_version = 3;
+        mutual.module_name = "mutual_struct_enum_cycle";
+        mutual.structs.push_back(StructDecl{"Node", {FieldDecl{"next", TelosType::make_enum("Next")}}});
+        mutual.enums.push_back(EnumDecl{
+            "Next",
+            {VariantDecl{"None", std::nullopt},
+             VariantDecl{"Wrap", TelosType::make_struct("Node")}},
+        });
+
+        FuncDecl f;
+        f.id = "fn:main";
+        f.name = "main";
+        f.export_c = true;
+        f.ret_type = TelosType{TypeKind::I32};
+        f.body.push_back(Stmt::Return{Expr::make_i32(0)});
+        mutual.functions.push_back(std::move(f));
+
+        const auto res_mut = TelosTypeChecker{}.check(mutual);
+        CHECK(!res_mut.ok);
+        bool saw_mut_cycle = false;
+        for (const auto& d : res_mut.diagnostics) {
+            if (d.code == "RecursiveType") {
+                saw_mut_cycle = true;
+                CHECK(d.actual == "Next -> Node");
+            }
+        }
+        CHECK(saw_mut_cycle);
+    }
 }
 
 }  // namespace

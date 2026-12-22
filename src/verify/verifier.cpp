@@ -939,7 +939,8 @@ TelosVerifyOutcome TelosVerifier::verify(const TelosModule& mod, TelosVerifyOpti
             chk.detail = "Audited " + std::to_string(test_audit.tests_audited) +
                          " test(s); path coverage " +
                          std::to_string(test_audit.coverage.covered_paths) + "/" +
-                         std::to_string(test_audit.coverage.total_feasible_paths);
+                         std::to_string(test_audit.coverage.total_feasible_paths) +
+                         (test_audit.coverage.truncated ? " (truncated)" : "");
             cert.checks.push_back(std::move(chk));
         }
 

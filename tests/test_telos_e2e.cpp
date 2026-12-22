@@ -2618,6 +2618,171 @@ void test_mcp_ten_tools_and_mutate_audit_loop() {
     CHECK(mcp.close_session() == 0);
 }
 
+// ============================================================================
+// Test 11: M4 Task 0 Housekeeping — paths_truncated JSON, patch --no-strict-taint & MCP parity
+// ============================================================================
+
+void test_m4_task0_housekeeping_cli_and_mcp() {
+    TempDirGuard tmp("telos_e2e_m4_task0");
+
+    const std::string base_sexpr = R"sexpr((module "patch_taint_e2e"
+  (ir_version 3)
+  (extern "extern:read_untrusted" (c_name "read_untrusted") (params) (ret str_z) (effects ffi io) (taint source))
+  (extern "extern:exec_sql" (c_name "exec_sql") (params (q str_z)) (ret i32) (effects ffi io) (taint sink))
+  (fn "fn:run_query" (name "run_query") (export_c true) (params) (ret i32) (effects ffi io)
+    (body
+      (ret (call "extern:exec_sql" (str_z "SELECT 1"))))))
+)sexpr";
+
+    telos::TelosPatch taint_patch;
+    {
+        telos::FuncDecl fn;
+        fn.id = "fn:run_query";
+        fn.name = "run_query";
+        fn.export_c = true;
+        fn.ret_type = telos::TelosType{telos::TypeKind::I32};
+        fn.effects = telos::EffectBits::Ffi | telos::EffectBits::Io;
+        fn.body.push_back(telos::Stmt::Let{
+            "raw",
+            telos::TelosType{telos::TypeKind::StrZ},
+            telos::Expr::make_call("extern:read_untrusted", {}),
+        });
+        fn.body.push_back(telos::Stmt::Return{
+            telos::Expr::make_call("extern:exec_sql", {telos::Expr::make_var("raw")}),
+        });
+        taint_patch.upsert_functions.push_back(std::move(fn));
+    }
+    const std::string patch_json_str = telos::encode_patch_json(taint_patch);
+    const auto patch_json_obj = nlohmann::json::parse(patch_json_str);
+
+    const auto base_path = tmp.dir / "base.telos";
+    const auto patch_path = tmp.dir / "taint_patch.json";
+    CHECK(write_text_file(base_path, base_sexpr));
+    CHECK(write_text_file(patch_path, patch_json_str));
+
+    // 11a. telos verify JSON output emits report.paths_truncated == false on normal module
+    {
+        const ProcResult r = run_telos({"verify", "--input", base_path.string(), "--allow-unkeyed"});
+        CHECK(r.spawned);
+        CHECK(r.exit_code == 0);
+        const auto j = nlohmann::json::parse(r.stdout_data, nullptr, false);
+        CHECK(!j.is_discarded() && j["ok"] == true);
+        CHECK(j.contains("report") && j["report"].contains("paths_truncated"));
+        CHECK(j["report"]["paths_truncated"].is_boolean());
+        CHECK(j["report"]["paths_truncated"] == false);
+    }
+
+    // 11b. telos patch fails by default on tainted patch (exit 2, TaintViolation)
+    //      and succeeds with --no-strict-taint (exit 0)
+    {
+        const ProcResult fail_r = run_telos(
+            {"patch", "--base", base_path.string(), "--patch", patch_path.string()});
+        CHECK(fail_r.spawned);
+        CHECK(fail_r.exit_code == 2);
+        const auto fj = nlohmann::json::parse(fail_r.stdout_data, nullptr, false);
+        CHECK(!fj.is_discarded() && fj["ok"] == false);
+        bool saw_taint = false;
+        for (const auto& d : fj["diagnostics"]) {
+            if (d.contains("code") && d["code"] == "TaintViolation") {
+                saw_taint = true;
+            }
+        }
+        CHECK(saw_taint);
+
+        const ProcResult ok_r = run_telos({
+            "patch",
+            "--base",
+            base_path.string(),
+            "--patch",
+            patch_path.string(),
+            "--no-strict-taint",
+        });
+        CHECK(ok_r.spawned);
+        CHECK(ok_r.exit_code == 0);
+        const auto oj = nlohmann::json::parse(ok_r.stdout_data, nullptr, false);
+        CHECK(!oj.is_discarded() && oj["ok"] == true);
+    }
+
+    // 11c. MCP telos_patch_and_verify exposes strict_taint/strict_typestate and honors strict_taint: false
+    {
+        McpSession mcp;
+        CHECK(mcp.start({"--allow-unkeyed"}, /*use_mcp_subcommand=*/true));
+
+        const auto init_resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 1},
+            {"method", "initialize"},
+            {"params", {{"protocolVersion", "2024-11-05"}, {"clientInfo", {{"name", "m4-task0-e2e"}}}}},
+        });
+        CHECK(init_resp.has_value());
+
+        const auto list_resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 2},
+            {"method", "tools/list"},
+        });
+        CHECK(list_resp.has_value());
+        if (list_resp.has_value()) {
+            bool found_patch_flags = false;
+            for (const auto& t : (*list_resp)["result"]["tools"]) {
+                if (t["name"] == "telos_patch_and_verify") {
+                    const auto& props = t["inputSchema"]["properties"];
+                    found_patch_flags =
+                        props.contains("strict_taint") && props.contains("strict_typestate");
+                }
+            }
+            CHECK(found_patch_flags);
+        }
+
+        const auto fail_resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 3},
+            {"method", "tools/call"},
+            {"params",
+             {
+                 {"name", "telos_patch_and_verify"},
+                 {"arguments", {{"base", base_sexpr}, {"patch", patch_json_obj}}},
+             }},
+        });
+        CHECK(fail_resp.has_value());
+        if (fail_resp.has_value()) {
+            const auto inner = nlohmann::json::parse(
+                (*fail_resp)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+            CHECK(!inner.is_discarded());
+            CHECK(inner["ok"] == false);
+            bool saw_taint = false;
+            for (const auto& d : inner["diagnostics"]) {
+                if (d.contains("code") && d["code"] == "TaintViolation") {
+                    saw_taint = true;
+                }
+            }
+            CHECK(saw_taint);
+        }
+
+        const auto ok_resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 4},
+            {"method", "tools/call"},
+            {"params",
+             {
+                 {"name", "telos_patch_and_verify"},
+                 {"arguments",
+                  {{"base", base_sexpr}, {"patch", patch_json_obj}, {"strict_taint", false}}},
+             }},
+        });
+        CHECK(ok_resp.has_value());
+        if (ok_resp.has_value()) {
+            CHECK((*ok_resp)["result"]["isError"] == false);
+            const auto inner = nlohmann::json::parse(
+                (*ok_resp)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+            CHECK(!inner.is_discarded());
+            CHECK(inner["ok"] == true);
+        }
+
+        CHECK(mcp.close_session() == 0);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2634,6 +2799,7 @@ int main() {
     test_cli_mutate_and_verify_ambiguity_gate();
     test_cli_verify_v3_security_and_slice_build();
     test_mcp_ten_tools_and_mutate_audit_loop();
+    test_m4_task0_housekeeping_cli_and_mcp();
 
     std::cout << "test_telos_e2e: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;
