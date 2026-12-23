@@ -2749,6 +2749,219 @@ void test_workspace_stage2_hardening_regressions() {
     }
 }
 
+// ============================================================================
+// Test 13: Milestone 5b — AtomicCas Global Shadow DFG Taint Propagation
+// ============================================================================
+
+void test_atomic_cas_global_taint_propagation() {
+    using namespace telos;
+
+    // 13a. Intra-module: Source -> AtomicCas(g:slot, 0, raw) -> AtomicLoad(g:slot) -> Sink
+    //      MUST trigger TaintViolation!
+    {
+        TelosModule mod;
+        mod.ir_version = 5;
+        mod.module_name = "cas_taint_intra";
+
+        GlobalDecl slot;
+        slot.id = "g:slot";
+        slot.name = "slot";
+        slot.type = TelosType::make_atomic(TelosType{TypeKind::I64});
+        slot.init = Expr::make_i64(0);
+        slot.visibility = Visibility::Private;
+        mod.globals.push_back(std::move(slot));
+
+        ExternFuncDecl ext_src;
+        ext_src.id = "ext:read_net";
+        ext_src.c_name = "read_net";
+        ext_src.ret_type = TelosType{TypeKind::I64};
+        ext_src.effects = EffectBits::Ffi | EffectBits::Io;
+        ext_src.taint_role = TaintRole::Source;
+        mod.externs.push_back(std::move(ext_src));
+
+        ExternFuncDecl ext_sink;
+        ext_sink.id = "ext:exec_cmd";
+        ext_sink.c_name = "exec_cmd";
+        ext_sink.params = {ParamDecl{"v", TelosType{TypeKind::I64}}};
+        ext_sink.ret_type = TelosType{TypeKind::Void};
+        ext_sink.effects = EffectBits::Ffi | EffectBits::Io;
+        ext_sink.taint_role = TaintRole::Sink;
+        mod.externs.push_back(std::move(ext_sink));
+
+        FuncDecl main_fn;
+        main_fn.id = "fn:main";
+        main_fn.name = "main";
+        main_fn.export_c = true;
+        main_fn.visibility = Visibility::Public;
+        main_fn.effects = EffectBits::Ffi | EffectBits::Io | EffectBits::Lock;
+        main_fn.ret_type = TelosType{TypeKind::I32};
+        main_fn.body.push_back(
+            Stmt::Let{"raw", TelosType{TypeKind::I64}, Expr::make_call("ext:read_net", {})});
+        main_fn.body.push_back(Stmt::ExprStmt{Expr::make_atomic_cas(
+            Expr::make_var("slot"), Expr::make_i64(0), Expr::make_var("raw"), MemoryOrder::SeqCst)});
+        main_fn.body.push_back(Stmt::Let{
+            "loaded", TelosType{TypeKind::I64},
+            Expr::make_atomic_load(Expr::make_var("slot"), MemoryOrder::SeqCst)});
+        main_fn.body.push_back(
+            Stmt::ExprStmt{Expr::make_call("ext:exec_cmd", {Expr::make_var("loaded")})});
+        main_fn.body.push_back(Stmt::Return{Expr::make_i32(0)});
+        mod.functions.push_back(std::move(main_fn));
+
+        const TelosVerifyOutcome res = TelosVerifier::verify(mod);
+        CHECK(!res.ok);
+        CHECK(res.report.taint_violations >= 1);
+        CHECK(has_diag_code(res.diagnostics, "TaintViolation"));
+    }
+
+    // 13b. Cross-module: Source -> AtomicCas(tb::bus, 0, raw) -> AtomicLoad(tb::bus) -> Sink
+    //      MUST trigger TaintViolation!
+    {
+        TelosModule shared;
+        shared.ir_version = 5;
+        shared.module_name = "cas_bus";
+        {
+            GlobalDecl bus;
+            bus.id = "g:bus";
+            bus.name = "bus";
+            bus.type = TelosType::make_atomic(TelosType{TypeKind::I64});
+            bus.init = Expr::make_i64(0);
+            bus.visibility = Visibility::Public;
+            shared.globals.push_back(std::move(bus));
+        }
+
+        TelosModule net;
+        net.ir_version = 5;
+        net.module_name = "cas_net";
+        {
+            FuncDecl read_net;
+            read_net.id = "fn:read_net";
+            read_net.name = "read_net";
+            read_net.visibility = Visibility::Public;
+            read_net.visibility_explicit = true;
+            read_net.taint_role = TaintRole::Source;
+            read_net.ret_type = TelosType{TypeKind::I64};
+            read_net.body.push_back(Stmt::Return{Expr::make_i64(99)});
+            net.functions.push_back(std::move(read_net));
+        }
+
+        TelosModule db;
+        db.ir_version = 5;
+        db.module_name = "cas_db";
+        {
+            FuncDecl exec_cmd;
+            exec_cmd.id = "fn:exec_cmd";
+            exec_cmd.name = "exec_cmd";
+            exec_cmd.visibility = Visibility::Public;
+            exec_cmd.visibility_explicit = true;
+            exec_cmd.taint_role = TaintRole::Sink;
+            exec_cmd.params = {ParamDecl{"v", TelosType{TypeKind::I64}}};
+            exec_cmd.ret_type = TelosType{TypeKind::I64};
+            exec_cmd.body.push_back(Stmt::Return{Expr::make_var("v")});
+            db.functions.push_back(std::move(exec_cmd));
+        }
+
+        TelosModule app;
+        app.ir_version = 5;
+        app.module_name = "cas_app";
+        app.imports.push_back(ImportDecl{"cas_bus", "cb", {}});
+        app.imports.push_back(ImportDecl{"cas_net", "cn", {}});
+        app.imports.push_back(ImportDecl{"cas_db", "cd", {}});
+        {
+            FuncDecl entry;
+            entry.id = "fn:main";
+            entry.name = "main";
+            entry.export_c = true;
+            entry.visibility = Visibility::Public;
+            entry.visibility_explicit = true;
+            entry.effects = EffectBits::Lock;
+            entry.ret_type = TelosType{TypeKind::I32};
+            entry.body.push_back(
+                Stmt::Let{"raw", TelosType{TypeKind::I64}, Expr::make_call("cn::fn:read_net", {})});
+            entry.body.push_back(Stmt::ExprStmt{Expr::make_atomic_cas(
+                Expr::make_var("cb::bus"), Expr::make_i64(0), Expr::make_var("raw"),
+                MemoryOrder::SeqCst)});
+            entry.body.push_back(Stmt::Let{
+                "loaded", TelosType{TypeKind::I64},
+                Expr::make_atomic_load(Expr::make_var("cb::bus"), MemoryOrder::SeqCst)});
+            entry.body.push_back(
+                Stmt::ExprStmt{Expr::make_call("cd::fn:exec_cmd", {Expr::make_var("loaded")})});
+            entry.body.push_back(Stmt::Return{Expr::make_i32(0)});
+            app.functions.push_back(std::move(entry));
+        }
+
+        const WorkspaceVerifyOutcome cross_res =
+            TelosVerifier::verify_workspace({app, db, net, shared});
+        CHECK(!cross_res.ok);
+        CHECK(cross_res.report.taint_violations >= 1);
+        CHECK(has_diag_code(cross_res.diagnostics, "TaintViolation"));
+    }
+
+    // 13c. Sanitized desired value via AtomicCas -> AtomicLoad -> Sink MUST PASS!
+    {
+        TelosModule mod;
+        mod.ir_version = 5;
+        mod.module_name = "cas_taint_sanitized";
+
+        GlobalDecl slot;
+        slot.id = "g:slot";
+        slot.name = "slot";
+        slot.type = TelosType::make_atomic(TelosType{TypeKind::I64});
+        slot.init = Expr::make_i64(0);
+        slot.visibility = Visibility::Private;
+        mod.globals.push_back(std::move(slot));
+
+        ExternFuncDecl ext_src;
+        ext_src.id = "ext:read_net";
+        ext_src.c_name = "read_net";
+        ext_src.ret_type = TelosType{TypeKind::I64};
+        ext_src.effects = EffectBits::Ffi | EffectBits::Io;
+        ext_src.taint_role = TaintRole::Source;
+        mod.externs.push_back(std::move(ext_src));
+
+        ExternFuncDecl ext_san;
+        ext_san.id = "ext:sanitize";
+        ext_san.c_name = "sanitize";
+        ext_san.params = {ParamDecl{"v", TelosType{TypeKind::I64}}};
+        ext_san.ret_type = TelosType{TypeKind::I64};
+        ext_san.effects = EffectBits::Ffi;
+        ext_san.taint_role = TaintRole::Sanitizer;
+        mod.externs.push_back(std::move(ext_san));
+
+        ExternFuncDecl ext_sink;
+        ext_sink.id = "ext:exec_cmd";
+        ext_sink.c_name = "exec_cmd";
+        ext_sink.params = {ParamDecl{"v", TelosType{TypeKind::I64}}};
+        ext_sink.ret_type = TelosType{TypeKind::Void};
+        ext_sink.effects = EffectBits::Ffi | EffectBits::Io;
+        ext_sink.taint_role = TaintRole::Sink;
+        mod.externs.push_back(std::move(ext_sink));
+
+        FuncDecl main_fn;
+        main_fn.id = "fn:main";
+        main_fn.name = "main";
+        main_fn.export_c = true;
+        main_fn.visibility = Visibility::Public;
+        main_fn.effects = EffectBits::Ffi | EffectBits::Io | EffectBits::Lock;
+        main_fn.ret_type = TelosType{TypeKind::I32};
+        main_fn.body.push_back(
+            Stmt::Let{"raw", TelosType{TypeKind::I64}, Expr::make_call("ext:read_net", {})});
+        main_fn.body.push_back(Stmt::ExprStmt{Expr::make_atomic_cas(
+            Expr::make_var("slot"), Expr::make_i64(0),
+            Expr::make_call("ext:sanitize", {Expr::make_var("raw")}), MemoryOrder::SeqCst)});
+        main_fn.body.push_back(Stmt::Let{
+            "loaded", TelosType{TypeKind::I64},
+            Expr::make_atomic_load(Expr::make_var("slot"), MemoryOrder::SeqCst)});
+        main_fn.body.push_back(
+            Stmt::ExprStmt{Expr::make_call("ext:exec_cmd", {Expr::make_var("loaded")})});
+        main_fn.body.push_back(Stmt::Return{Expr::make_i32(0)});
+        mod.functions.push_back(std::move(main_fn));
+
+        const TelosVerifyOutcome res = TelosVerifier::verify(mod);
+        CHECK(res.ok);
+        CHECK(res.report.taint_violations == 0);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2764,6 +2977,7 @@ int main() {
     test_patch_global_decl_blast_radius();
     test_workspace_cross_module_taint_typestate_concurrency_and_cache();
     test_workspace_stage2_hardening_regressions();
+    test_atomic_cas_global_taint_propagation();
 
     std::cout << "test_telos_verify: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

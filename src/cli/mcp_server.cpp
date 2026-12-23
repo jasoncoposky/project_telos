@@ -486,6 +486,9 @@ OrderedJson build_tools_list() {
                   {"emit_exe", {{"type", "string"}}},
                   {"emit_lib", {{"type", "string"}}},
                   {"emit_header", {{"type", "string"}}},
+                  {"depfile",
+                   {{"type", "string"},
+                    {"description", "Optional GCC/Ninja .d Makefile depfile output path"}}},
                   {"run_tests", {{"type", "boolean"}, {"default", false}}},
                   {"require_path_complete", {{"type", "boolean"}, {"default", false}}},
                   {"strict_overflow_all", {{"type", "boolean"}, {"default", false}}},
@@ -548,6 +551,43 @@ OrderedJson build_tools_list() {
                   {"strict_concurrency", {{"type", "boolean"}, {"default", true}}},
               }},
              {"required", OrderedJson::array({"workspace_dir", "op"})},
+             {"additionalProperties", false},
+         }},
+    });
+
+    // 16. telos_ws_run
+    tools.push_back(OrderedJson{
+        {"name", "telos_ws_run"},
+        {"description",
+         "Verify workspace (reusing warm l3kvg Z3 proof cache) and execute an entry function "
+         "natively in-process via multi-module LLVM 18 ORC LLJIT with POSIX-isolated stdout capture."},
+        {"inputSchema",
+         {
+             {"type", "object"},
+             {"properties",
+              {
+                  {"workspace_dir",
+                   {{"type", "string"}, {"description", "Workspace directory or path inside workspace"}}},
+                  {"entry_module",
+                   {{"type", "string"},
+                    {"description",
+                     "Optional entry module name (auto-detected uniquely when omitted)"}}},
+                  {"entry_fn", {{"type", "string"}, {"default", "main"}}},
+                  {"opt_level",
+                   {{"type", "string"},
+                    {"enum", OrderedJson::array({"O0", "O2", "O3"})},
+                    {"default", "O2"}}},
+                  {"cpu", {{"type", "string"}, {"description", "Optional target CPU name"}}},
+                  {"strict_dead_branches", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_dead_code", {{"type", "boolean"}, {"default", true}}},
+                  {"require_path_complete", {{"type", "boolean"}, {"default", false}}},
+                  {"strict_overflow_all", {{"type", "boolean"}, {"default", false}}},
+                  {"strict_tautological_ensures", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_taint", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_typestate", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_concurrency", {{"type", "boolean"}, {"default", true}}},
+              }},
+             {"required", OrderedJson::array({"workspace_dir"})},
              {"additionalProperties", false},
          }},
     });
@@ -1759,7 +1799,8 @@ OrderedJson tool_ws_build(const Json& args, WarmWorkspaceMap& open_workspaces) {
     if (!parse_optional_string(args, "target_triple", target_triple_opt, err) ||
         !parse_optional_string(args, "emit_exe", req.emit_exe, err) ||
         !parse_optional_string(args, "emit_lib", req.emit_lib, err) ||
-        !parse_optional_string(args, "emit_header", req.emit_header, err)) {
+        !parse_optional_string(args, "emit_header", req.emit_header, err) ||
+        !parse_optional_string(args, "depfile", req.depfile, err)) {
         return make_tool_error(err);
     }
     if (req.emit_exe.has_value() && req.emit_exe->empty()) {
@@ -1770,6 +1811,9 @@ OrderedJson tool_ws_build(const Json& args, WarmWorkspaceMap& open_workspaces) {
     }
     if (req.emit_header.has_value() && req.emit_header->empty()) {
         return make_tool_error("'emit_header' must be a non-empty path string");
+    }
+    if (req.depfile.has_value() && req.depfile->empty()) {
+        return make_tool_error("'depfile' must be a non-empty path string");
     }
     if (target_triple_opt.has_value()) {
         req.target_triple = *target_triple_opt;
@@ -1935,15 +1979,137 @@ OrderedJson tool_ws_refactor(const Json& args, WarmWorkspaceMap& open_workspaces
     return make_tool_result(workspace_refactor_outcome_to_json(ro), false);
 }
 
+OrderedJson tool_ws_run(const Json& args,
+                        WarmWorkspaceMap& open_workspaces,
+                        std::optional<std::string>& invalid_params_out) {
+    // Reject unknown properties strictly (additionalProperties: false)
+    for (auto it = args.begin(); it != args.end(); ++it) {
+        const std::string& k = it.key();
+        if (k != "workspace_dir" && k != "entry_module" && k != "entry_fn" &&
+            k != "opt_level" && k != "cpu" && k != "strict_dead_branches" &&
+            k != "strict_dead_code" && k != "require_path_complete" &&
+            k != "strict_overflow_all" && k != "strict_tautological_ensures" &&
+            k != "strict_taint" && k != "strict_typestate" && k != "strict_concurrency") {
+            invalid_params_out = "Unknown parameter '" + k + "' for telos_ws_run";
+            return {};
+        }
+    }
+
+    if (!args.contains("workspace_dir") || !args["workspace_dir"].is_string() ||
+        args["workspace_dir"].get<std::string>().empty()) {
+        invalid_params_out = "Invalid params: 'workspace_dir' must be a non-empty string";
+        return {};
+    }
+
+    std::optional<std::string> entry_module_opt;
+    std::optional<std::string> entry_fn_opt;
+    telos::TelosVerifyOptions verify_opts;
+    telos::CodegenOptions cg_opts;
+    bool explicit_opt = false;
+    std::string err;
+
+    if (!parse_optional_string(args, "entry_module", entry_module_opt, err) ||
+        !parse_optional_string(args, "entry_fn", entry_fn_opt, err) ||
+        !parse_optional_cpu(args, cg_opts.cpu, err) ||
+        !parse_ws_verify_opts(args, verify_opts, err)) {
+        invalid_params_out = "Invalid params: " + err;
+        return {};
+    }
+    if (entry_module_opt.has_value() && entry_module_opt->empty()) {
+        invalid_params_out = "Invalid params: 'entry_module' must not be empty";
+        return {};
+    }
+    if (entry_fn_opt.has_value() && entry_fn_opt->empty()) {
+        invalid_params_out = "Invalid params: 'entry_fn' must not be empty";
+        return {};
+    }
+    if (args.contains("opt_level")) {
+        if (!parse_mcp_opt_level(args, cg_opts.opt_level, err)) {
+            invalid_params_out = "Invalid params: " + err;
+            return {};
+        }
+        explicit_opt = true;
+    }
+
+    const std::string entry_fn = entry_fn_opt.value_or("main");
+
+    WarmWorkspaceLookup lk = get_or_open_warm_workspace(args, open_workspaces, /*rebuild=*/false);
+    if (!lk.ws) {
+        if (!lk.diagnostics.empty()) {
+            return make_tool_result(
+                OrderedJson{{"ok", false},
+                            {"error", lk.error},
+                            {"diagnostics", diagnostics_to_json(lk.diagnostics)}},
+                false);
+        }
+        return make_tool_error(lk.error);
+    }
+
+    if (!explicit_opt && !lk.ws->manifest().build.opt_level.empty()) {
+        if (!parse_opt_level(lk.ws->manifest().build.opt_level, cg_opts.opt_level,
+                             /*cli_flag=*/false)) {
+            return make_tool_error("Invalid manifest build.opt_level: '" +
+                                   lk.ws->manifest().build.opt_level + "'");
+        }
+    }
+    if (cg_opts.cpu.empty() && !lk.ws->manifest().build.cpu.empty()) {
+        if (!is_valid_cpu_name(lk.ws->manifest().build.cpu)) {
+            return make_tool_error("Invalid manifest build.cpu: '" +
+                                   lk.ws->manifest().build.cpu + "'");
+        }
+        cg_opts.cpu = lk.ws->manifest().build.cpu;
+    }
+
+    const auto vo = lk.ws->verify(verify_opts);
+    if (!vo.ok || !vo.verified.has_value()) {
+        return make_tool_result(workspace_verify_outcome_to_json(vo), false);
+    }
+
+    const std::optional<std::string_view> em =
+        entry_module_opt.has_value()
+            ? std::optional<std::string_view>(*entry_module_opt)
+            : std::nullopt;
+    const WorkspaceEntryResolution resolved =
+        resolve_workspace_entry_module(*vo.verified, em, entry_fn);
+    if (!resolved.ok) {
+        return make_tool_error(resolved.error);
+    }
+
+    const CapturedJitResult cap =
+        run_workspace_jit_capturing_stdout(*vo.verified, resolved.entry_module, entry_fn, cg_opts);
+    if (!cap.capture_ok) {
+        return make_tool_error("Failed to capture JIT stdout: " + cap.capture_error);
+    }
+
+    OrderedJson out = OrderedJson::object();
+    out["ok"] = cap.jit.ok;
+    out["entry_module"] = resolved.entry_module;
+    out["entry_fn"] = entry_fn;
+    out["exit_value"] = cap.jit.exit_value;
+    out["stdout"] = cap.captured_stdout;
+    out["error"] = cap.jit.error;
+    out["proof_cache_hits"] = vo.proof_cache_hits;
+    out["proof_cache_misses"] = vo.proof_cache_misses;
+    out["report"] = report_to_json(vo.report);
+    out["diagnostics"] = OrderedJson::array();
+    return make_tool_result(out, false);
+}
+
 OrderedJson handle_tool_call(const std::string& name,
                              const Json& args,
                              const dendron::synth::IBundleSealer* sealer,
                              const std::string& sealer_error,
                              const SealerConfig& server_sealer_cfg,
                              WarmWorkspaceMap& open_workspaces,
-                             bool& unknown_tool_out) {
+                             bool& unknown_tool_out,
+                             std::optional<std::string>& invalid_params_out) {
     unknown_tool_out = false;
+    invalid_params_out.reset();
     if (!args.is_object()) {
+        if (name == "telos_ws_run") {
+            invalid_params_out = "Invalid params: tool 'arguments' must be a JSON object";
+            return {};
+        }
         return make_tool_error("Tool 'arguments' must be a JSON object");
     }
 
@@ -1991,6 +2157,9 @@ OrderedJson handle_tool_call(const std::string& name,
     }
     if (name == "telos_ws_refactor") {
         return tool_ws_refactor(args, open_workspaces);
+    }
+    if (name == "telos_ws_run") {
+        return tool_ws_run(args, open_workspaces, invalid_params_out);
     }
 
     unknown_tool_out = true;
@@ -2139,11 +2308,14 @@ int run_mcp_stdio(const SealerConfig& sealer_cfg) {
                         params.contains("arguments") ? params["arguments"] : Json::object();
 
                     bool unknown_tool = false;
+                    std::optional<std::string> invalid_params_err;
                     OrderedJson tool_res = handle_tool_call(
                         tool_name, tool_args, sr.sealer.get(), sr.error, sealer_cfg,
-                        open_workspaces, unknown_tool);
+                        open_workspaces, unknown_tool, invalid_params_err);
                     if (unknown_tool) {
                         write_ok = send_rpc_error(id, -32602, "Unknown tool: " + tool_name);
+                    } else if (invalid_params_err.has_value()) {
+                        write_ok = send_rpc_error(id, -32602, *invalid_params_err);
                     } else {
                         write_ok = send_rpc_result(id, std::move(tool_res));
                     }

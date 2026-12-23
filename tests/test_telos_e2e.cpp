@@ -839,7 +839,7 @@ void test_mcp_stdio_agent_self_repair_loop() {
             CHECK((*resp)["id"] == 1);
             CHECK((*resp)["result"]["protocolVersion"] == "2024-11-05");
             CHECK((*resp)["result"]["serverInfo"]["name"] == "telos");
-            CHECK((*resp)["result"]["serverInfo"]["version"] == "0.5.0");
+            CHECK((*resp)["result"]["serverInfo"]["version"] == "0.5.1");
             CHECK((*resp)["result"]["capabilities"].contains("tools"));
             CHECK((*resp)["result"]["capabilities"].contains("resources"));
         }
@@ -918,7 +918,7 @@ void test_mcp_stdio_agent_self_repair_loop() {
         CHECK(resp.has_value());
         if (resp.has_value()) {
             const auto& tools = (*resp)["result"]["tools"];
-            CHECK(tools.is_array() && tools.size() == 15);
+            CHECK(tools.is_array() && tools.size() == 16);
             std::vector<std::string> names;
             for (const auto& t : tools) {
                 names.push_back(t["name"].get<std::string>());
@@ -1961,12 +1961,12 @@ const std::string kStrongAbsM3Sexpr = R"sexpr((module "strong_abs_m3"
 void test_cli_mutate_and_verify_ambiguity_gate() {
     TempDirGuard tmp("telos_e2e_m3_mutate");
 
-    // 8a. telos --version reports 0.5.0
+    // 8a. telos --version reports 0.5.1
     {
         const ProcResult r = run_telos({"--version"});
         CHECK(r.spawned);
         CHECK(r.exit_code == 0);
-        CHECK(r.stdout_data == "telos 0.5.0\n");
+        CHECK(r.stdout_data == "telos 0.5.1\n");
     }
 
     const auto weak_path = tmp.dir / "weak_abs.telos";
@@ -2333,7 +2333,7 @@ void test_mcp_ten_tools_and_mutate_audit_loop() {
         });
         CHECK(resp.has_value());
         if (resp.has_value()) {
-            CHECK((*resp)["result"]["serverInfo"]["version"] == "0.5.0");
+            CHECK((*resp)["result"]["serverInfo"]["version"] == "0.5.1");
         }
     }
 
@@ -2347,7 +2347,7 @@ void test_mcp_ten_tools_and_mutate_audit_loop() {
         CHECK(resp.has_value());
         if (resp.has_value()) {
             const auto& tools = (*resp)["result"]["tools"];
-            CHECK(tools.is_array() && tools.size() == 15);
+            CHECK(tools.is_array() && tools.size() == 16);
             bool found_mutate = false;
             for (const auto& t : tools) {
                 if (t["name"] == "telos_mutate_audit") {
@@ -3097,7 +3097,7 @@ void test_mcp_m4_concurrency_verify_and_jit() {
         });
         CHECK(resp.has_value());
         if (resp.has_value()) {
-            CHECK((*resp)["result"]["serverInfo"]["version"] == "0.5.0");
+            CHECK((*resp)["result"]["serverInfo"]["version"] == "0.5.1");
         }
     }
 
@@ -3112,7 +3112,7 @@ void test_mcp_m4_concurrency_verify_and_jit() {
         CHECK(resp.has_value());
         if (resp.has_value()) {
             const auto& tools = (*resp)["result"]["tools"];
-            CHECK(tools.is_array() && tools.size() == 15);
+            CHECK(tools.is_array() && tools.size() == 16);
             bool verify_has_sc = false;
             bool patch_has_sc = false;
             bool mutate_has_sc = false;
@@ -3817,7 +3817,7 @@ void test_mcp_m5a_fifteen_tools_warm_workspace_loop() {
         });
         CHECK(resp.has_value());
         if (resp.has_value()) {
-            CHECK((*resp)["result"]["serverInfo"]["version"] == "0.5.0");
+            CHECK((*resp)["result"]["serverInfo"]["version"] == "0.5.1");
         }
     }
 
@@ -3831,7 +3831,7 @@ void test_mcp_m5a_fifteen_tools_warm_workspace_loop() {
         CHECK(resp.has_value());
         if (resp.has_value()) {
             const auto& tools = (*resp)["result"]["tools"];
-            CHECK(tools.is_array() && tools.size() == 15);
+            CHECK(tools.is_array() && tools.size() == 16);
             std::vector<std::string> names;
             for (const auto& t : tools) {
                 names.push_back(t["name"].get<std::string>());
@@ -3852,6 +3852,7 @@ void test_mcp_m5a_fifteen_tools_warm_workspace_loop() {
                      "telos_ws_patch",
                      "telos_ws_build",
                      "telos_ws_refactor",
+                     "telos_ws_run",
                  }) {
                 CHECK(std::find(names.begin(), names.end(), expected) != names.end());
             }
@@ -4382,12 +4383,13 @@ void test_m5a_antigravity_plugin_integrity() {
         }
     }
 
-    // 16d. All 4 SKILL.md files with valid YAML frontmatter (name: + description:)
+    // 16d. All 5 SKILL.md files with valid YAML frontmatter (name: + description:)
     for (const char* skill_name : {
              "telos-spec-first",
              "telos-repair-loop",
              "telos-completeness-gate",
              "telos-workspace-refactor",
+             "telos-cpp-migration",
          }) {
         const auto skill_path = plugin_root / "skills" / skill_name / "SKILL.md";
         const auto txt = read_all(skill_path);
@@ -4401,6 +4403,26 @@ void test_m5a_antigravity_plugin_integrity() {
                 CHECK(fm.find(std::string("name: ") + skill_name) != std::string::npos);
                 CHECK(fm.find("description:") != std::string::npos);
             }
+            if (std::string_view(skill_name) == "telos-cpp-migration") {
+                CHECK(txt->find("insight_extract_abi_layout") != std::string::npos);
+                CHECK(txt->find("insight_plan_migration_order") != std::string::npos);
+                CHECK(txt->find("insight_lift_to_telos_ir") != std::string::npos);
+                CHECK(txt->find("insight_emit_strangler_shim") != std::string::npos);
+                CHECK(txt->find("LegacyOrigin") != std::string::npos);
+                CHECK(txt->find("TelosMacros.cmake") != std::string::npos);
+            }
+        }
+    }
+
+    // 16d-2. cmake/TelosMacros.cmake exists and defines telos_add_library, telos_add_executable & DEPFILE
+    {
+        const auto macros_path = repo_root / "cmake" / "TelosMacros.cmake";
+        const auto txt = read_all(macros_path);
+        CHECK(txt.has_value());
+        if (txt.has_value()) {
+            CHECK(txt->find("telos_add_library") != std::string::npos);
+            CHECK(txt->find("telos_add_executable") != std::string::npos);
+            CHECK(txt->find("DEPFILE") != std::string::npos);
         }
     }
 
@@ -4463,6 +4485,424 @@ void test_m5a_antigravity_plugin_integrity() {
     }
 }
 
+// ============================================================================
+// Test 17: Milestone 5b — `telos ws run`, `--depfile`, MCP #16 `telos_ws_run`,
+//          & `cmake/TelosMacros.cmake` Real Ninja Incremental Smoke Test
+// ============================================================================
+
+void test_m5b_ws_run_depfile_mcp16_and_cmake_macros() {
+    TempDirGuard tmp("telos_e2e_m5b");
+    const auto ws_dir = tmp.dir / "ws_m5b";
+
+    // Seed multi-module workspace: `math` + `app`
+    {
+        const ProcResult r = run_telos(
+            {"ws", "init", "--dir", ws_dir.string(), "--name", "m5b_ws", "--format", "sexpr"});
+        CHECK(r.spawned && r.exit_code == 0);
+
+        const char* kMathMod = R"sexpr(
+(module "math"
+  (ir_version 5)
+  (fn "fn:double_pos" (name "double_pos") (export_c true) (vis public)
+    (params (x i32)) (ret i32) (effects pure)
+    (requires (and (gt (var x) (i32 0)) (lt (var x) (i32 10000))))
+    (ensures (eq (var result) (mul (var x) (i32 2))))
+    (body (ret (add (var x) (var x)))))
+  (fn "fn:get_magic" (name "get_magic") (export_c true) (vis public)
+    (params) (ret i32) (effects pure)
+    (body (ret (i32 42)))))
+)sexpr";
+
+        const char* kAppMod = R"sexpr(
+(module "app"
+  (ir_version 5)
+  (import "math" (as "m"))
+  (extern "extern:puts" (c_name "puts") (params (s str_z)) (ret i32) (effects ffi io))
+  (fn "fn:main" (name "main") (export_c true) (vis public)
+    (params) (ret i32) (effects ffi io)
+    (body
+      (let v i32 (call "m::fn:double_pos" (i32 21)))
+      (if (eq (var v) (i32 42))
+        (then
+          (expr (call "extern:puts" (str_z "WS_OK_V2")))
+          (ret (i32 0)))
+        (else (ret (i32 1)))))))
+)sexpr";
+
+        const auto patch_path = tmp.dir / "seed_patch.json";
+        CHECK(write_text_file(
+            patch_path,
+            nlohmann::json{{"add_modules", nlohmann::json::array({kMathMod, kAppMod})}}.dump(2)));
+        const ProcResult pr =
+            run_telos({"ws", "patch", "--dir", ws_dir.string(), "--patch", patch_path.string()});
+        CHECK(pr.spawned && pr.exit_code == 0);
+    }
+
+    // 17a. `telos ws run` auto-detects unique `main`, explicit `--module`/`--fn`, & fails closed on 0/>1
+    {
+        const ProcResult r1 = run_telos({"ws", "run", "--dir", ws_dir.string(), "-O2"});
+        CHECK(r1.spawned && r1.exit_code == 0);
+        const auto j1 = nlohmann::json::parse(r1.stdout_data, nullptr, false);
+        CHECK(!j1.is_discarded() && j1["ok"] == true);
+        if (!j1.is_discarded()) {
+            CHECK(j1["entry_module"] == "app");
+            CHECK(j1["entry_fn"] == "main");
+            CHECK(j1["exit_value"] == 0);
+            CHECK(j1["stdout"] == "WS_OK_V2\n");
+        }
+
+        // Explicit --module math --fn get_magic -> exit_value 42
+        const ProcResult r2 = run_telos(
+            {"ws", "run", "--dir", ws_dir.string(), "--module", "math", "--fn", "get_magic"});
+        CHECK(r2.spawned && r2.exit_code == 0);
+        const auto j2 = nlohmann::json::parse(r2.stdout_data, nullptr, false);
+        CHECK(!j2.is_discarded() && j2["ok"] == true);
+        if (!j2.is_discarded()) {
+            CHECK(j2["entry_module"] == "math");
+            CHECK(j2["entry_fn"] == "get_magic");
+            CHECK(j2["exit_value"] == 42);
+        }
+
+        // 0 matching modules -> fail closed (exit 1)
+        const ProcResult r_none =
+            run_telos({"ws", "run", "--dir", ws_dir.string(), "--fn", "does_not_exist"});
+        CHECK(r_none.spawned && r_none.exit_code == 1);
+
+        // >1 matching modules -> fail closed (exit 1) unless --module disambiguates!
+        TempDirGuard dup_tmp("telos_e2e_m5b_dup");
+        const auto dup_ws = dup_tmp.dir / "dup_ws";
+        CHECK(run_telos({"ws", "init", "--dir", dup_ws.string(), "--name", "dup_ws"}).exit_code == 0);
+        const char* kDupA = R"sexpr(
+(module "dup_a"
+  (ir_version 5)
+  (fn "fn:entry" (name "entry") (export_c false) (vis public)
+    (params) (ret i32) (effects pure)
+    (body (ret (i32 11)))))
+)sexpr";
+        const char* kDupB = R"sexpr(
+(module "dup_b"
+  (ir_version 5)
+  (fn "fn:entry" (name "entry") (export_c false) (vis public)
+    (params) (ret i32) (effects pure)
+    (body (ret (i32 22)))))
+)sexpr";
+        const auto dup_patch = dup_tmp.dir / "dup_patch.json";
+        CHECK(write_text_file(
+            dup_patch,
+            nlohmann::json{{"add_modules", nlohmann::json::array({kDupA, kDupB})}}.dump(2)));
+        CHECK(run_telos({"ws", "patch", "--dir", dup_ws.string(), "--patch", dup_patch.string()})
+                  .exit_code == 0);
+
+        const ProcResult r_ambig =
+            run_telos({"ws", "run", "--dir", dup_ws.string(), "--fn", "entry"});
+        CHECK(r_ambig.spawned && r_ambig.exit_code == 1);
+
+        const ProcResult r_disambig = run_telos(
+            {"ws", "run", "--dir", dup_ws.string(), "--module", "dup_b", "--fn", "entry"});
+        CHECK(r_disambig.spawned && r_disambig.exit_code == 0);
+        const auto jd = nlohmann::json::parse(r_disambig.stdout_data, nullptr, false);
+        CHECK(!jd.is_discarded() && jd["ok"] == true && jd["exit_value"] == 22);
+    }
+
+    // 17b. `telos ws build --depfile <path.d>` format, space escaping, & fail-closed guards
+    {
+        const auto lib_path = tmp.dir / "libm5b.a";
+        const auto hdr_path = tmp.dir / "m5b.h";
+        const auto dep_path = tmp.dir / "m5b.d";
+        const ProcResult br = run_telos({
+            "ws", "build", "--dir", ws_dir.string(), "-O2",
+            "--emit-lib", lib_path.string(),
+            "--emit-header", hdr_path.string(),
+            "--depfile", dep_path.string(),
+        });
+        CHECK(br.spawned && br.exit_code == 0);
+        const auto bj = nlohmann::json::parse(br.stdout_data, nullptr, false);
+        CHECK(!bj.is_discarded() && bj["ok"] == true);
+        if (!bj.is_discarded()) {
+            CHECK(bj["emitted_depfile"] == dep_path.string());
+        }
+        CHECK(std::filesystem::is_regular_file(dep_path));
+        std::ifstream dfs(dep_path);
+        const std::string dep_txt((std::istreambuf_iterator<char>(dfs)),
+                                  std::istreambuf_iterator<char>());
+        const size_t colon_pos = dep_txt.find(": ");
+        CHECK(colon_pos != std::string::npos);
+        if (colon_pos != std::string::npos) {
+            const std::string targets = dep_txt.substr(0, colon_pos);
+            const std::string prereqs = dep_txt.substr(colon_pos + 2);
+            CHECK(targets.find("libm5b.a") != std::string::npos);
+            CHECK(targets.find("m5b.h") != std::string::npos);
+            CHECK(prereqs.find("telos.workspace.json") != std::string::npos);
+            CHECK(prereqs.find("modules/math.telos") != std::string::npos);
+            CHECK(prereqs.find("modules/app.telos") != std::string::npos);
+        }
+
+        // Empty --depfile "" MUST fail closed (exit 1)
+        const ProcResult empty_dep = run_telos({
+            "ws", "build", "--dir", ws_dir.string(),
+            "--emit-lib", lib_path.string(),
+            "--depfile", "",
+        });
+        CHECK(empty_dep.spawned && empty_dep.exit_code == 1);
+
+        // --depfile WITHOUT any output artifact MUST fail closed (exit 1)
+        const ProcResult no_out_dep = run_telos({
+            "ws", "build", "--dir", ws_dir.string(),
+            "--depfile", (tmp.dir / "orphan.d").string(),
+        });
+        CHECK(no_out_dep.spawned && no_out_dep.exit_code == 1);
+
+        // Space-in-path escaping (`\ `) test!
+        const auto sp_ws = tmp.dir / "my ws dir";
+        CHECK(run_telos({"ws", "init", "--dir", sp_ws.string(), "--name", "sp_ws"}).exit_code == 0);
+        const char* kSpMod = R"sexpr(
+(module "sp_mod"
+  (ir_version 5)
+  (fn "fn:one" (name "one") (export_c true) (vis public)
+    (params) (ret i32) (effects pure)
+    (body (ret (i32 1)))))
+)sexpr";
+        const auto sp_patch = tmp.dir / "sp_patch.json";
+        CHECK(write_text_file(
+            sp_patch, nlohmann::json{{"add_modules", nlohmann::json::array({kSpMod})}}.dump(2)));
+        CHECK(run_telos({"ws", "patch", "--dir", sp_ws.string(), "--patch", sp_patch.string()})
+                  .exit_code == 0);
+
+        const auto sp_out_dir = tmp.dir / "out dir with spaces";
+        std::error_code ec;
+        std::filesystem::create_directories(sp_out_dir, ec);
+        const auto sp_lib = sp_out_dir / "lib sp.a";
+        const auto sp_dep = sp_out_dir / "sp.d";
+        const ProcResult sp_br = run_telos({
+            "ws", "build", "--dir", sp_ws.string(), "-O2",
+            "--emit-lib", sp_lib.string(),
+            "--depfile", sp_dep.string(),
+        });
+        CHECK(sp_br.spawned && sp_br.exit_code == 0);
+        std::ifstream sdfs(sp_dep);
+        const std::string sp_dep_txt((std::istreambuf_iterator<char>(sdfs)),
+                                     std::istreambuf_iterator<char>());
+        CHECK(sp_dep_txt.find("my\\ ws\\ dir/telos.workspace.json") != std::string::npos);
+        CHECK(sp_dep_txt.find("out\\ dir\\ with\\ spaces/lib\\ sp.a") != std::string::npos);
+        CHECK(sp_dep_txt.find("my\\ ws\\ dir/modules/sp_mod.telos") != std::string::npos);
+    }
+
+    // 17c. MCP Tool #16 `telos_ws_run` (stdout isolation + strict -32602 arg validation) & `depfile`
+    {
+        McpSession mcp;
+        CHECK(mcp.start({"--allow-unkeyed"}, /*use_mcp_subcommand=*/true));
+
+        // Run multi-module `main` via `telos_ws_run`
+        const auto run_resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 101},
+            {"method", "tools/call"},
+            {"params",
+             {
+                 {"name", "telos_ws_run"},
+                 {"arguments", {{"workspace_dir", ws_dir.string()}, {"opt_level", "O2"}}},
+             }},
+        });
+        CHECK(run_resp.has_value());
+        if (run_resp.has_value()) {
+            CHECK(!(*run_resp).contains("error"));
+            if (!(*run_resp).contains("error") && (*run_resp).contains("result")) {
+                CHECK((*run_resp)["result"]["isError"] == false);
+                const auto inner = nlohmann::json::parse(
+                    (*run_resp)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+                CHECK(!inner.is_discarded() && inner["ok"] == true);
+                if (!inner.is_discarded()) {
+                    CHECK(inner["entry_module"] == "app");
+                    CHECK(inner["entry_fn"] == "main");
+                    CHECK(inner["exit_value"] == 0);
+                    CHECK(inner["stdout"] == "WS_OK_V2\n");
+                }
+            }
+        }
+
+        // Follow-up ping confirms ZERO JSON-RPC stdout corruption!
+        const auto ping = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 102},
+            {"method", "ping"},
+        });
+        CHECK(ping.has_value() && (*ping)["id"] == 102 && (*ping).contains("result"));
+
+        // Explicit entry_module + entry_fn
+        const auto run_magic = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 103},
+            {"method", "tools/call"},
+            {"params",
+             {
+                 {"name", "telos_ws_run"},
+                 {"arguments",
+                  {
+                      {"workspace_dir", ws_dir.string()},
+                      {"entry_module", "math"},
+                      {"entry_fn", "get_magic"},
+                  }},
+             }},
+        });
+        CHECK(run_magic.has_value());
+        if (run_magic.has_value()) {
+            CHECK((*run_magic)["result"]["isError"] == false);
+            const auto inner = nlohmann::json::parse(
+                (*run_magic)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+            CHECK(!inner.is_discarded() && inner["ok"] == true && inner["exit_value"] == 42);
+        }
+
+        // Wrong-typed args & invalid opt_level MUST return JSON-RPC -32602!
+        for (const nlohmann::json& bad_args : std::vector<nlohmann::json>{
+                 {{"workspace_dir", 12345}},
+                 {{"workspace_dir", ws_dir.string()}, {"entry_fn", 99}},
+                 {{"workspace_dir", ws_dir.string()}, {"entry_module", true}},
+                 {{"workspace_dir", ws_dir.string()}, {"opt_level", "O9"}},
+                 {{"workspace_dir", ws_dir.string()}, {"strict_taint", "false"}},
+             }) {
+            const auto err_resp = mcp.rpc_call({
+                {"jsonrpc", "2.0"},
+                {"id", 104},
+                {"method", "tools/call"},
+                {"params", {{"name", "telos_ws_run"}, {"arguments", bad_args}}},
+            });
+            CHECK(err_resp.has_value());
+            if (err_resp.has_value()) {
+                CHECK((*err_resp).contains("error"));
+                if ((*err_resp).contains("error")) {
+                    CHECK((*err_resp)["error"]["code"] == -32602);
+                }
+            }
+        }
+
+        // telos_ws_build with depfile succeeds, and empty depfile fails closed
+        const auto mcp_lib = tmp.dir / "mcp_dep.a";
+        const auto mcp_dep = tmp.dir / "mcp_dep.d";
+        const auto bd = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 105},
+            {"method", "tools/call"},
+            {"params",
+             {
+                 {"name", "telos_ws_build"},
+                 {"arguments",
+                  {
+                      {"workspace_dir", ws_dir.string()},
+                      {"emit_lib", mcp_lib.string()},
+                      {"depfile", mcp_dep.string()},
+                  }},
+             }},
+        });
+        CHECK(bd.has_value() && (*bd)["result"]["isError"] == false);
+        CHECK(std::filesystem::is_regular_file(mcp_dep));
+
+        const auto bd_empty = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 106},
+            {"method", "tools/call"},
+            {"params",
+             {
+                 {"name", "telos_ws_build"},
+                 {"arguments",
+                  {
+                      {"workspace_dir", ws_dir.string()},
+                      {"emit_lib", mcp_lib.string()},
+                      {"depfile", ""},
+                  }},
+             }},
+        });
+        CHECK(bd_empty.has_value() && (*bd_empty)["result"]["isError"] == true);
+
+        CHECK(mcp.close_session() == 0);
+    }
+
+    // 17d. Real CMake + Ninja downstream build smoke test for `cmake/TelosMacros.cmake`!
+    if (std::filesystem::exists("/usr/bin/cmake") && std::filesystem::exists("/usr/bin/ninja")) {
+        const auto proj_src = tmp.dir / "downstream_proj";
+        const auto proj_bld = tmp.dir / "downstream_bld";
+        std::error_code ec;
+        std::filesystem::create_directories(proj_src, ec);
+
+        const std::filesystem::path macros_file =
+            std::filesystem::path(TELOS_SOURCE_DIR) / "cmake" / "TelosMacros.cmake";
+        const std::string cmake_txt =
+            "cmake_minimum_required(VERSION 3.20)\n"
+            "project(telos_macros_smoke LANGUAGES C CXX)\n"
+            "set(CMAKE_CXX_STANDARD 20)\n"
+            "include(\"" + macros_file.string() + "\")\n"
+            "telos_add_library(smoke_telos\n"
+            "    WORKSPACE \"" + ws_dir.string() + "\"\n"
+            "    OPT O2\n"
+            "    TELOS_BIN \"" + std::string(TELOS_CLI_PATH) + "\"\n"
+            ")\n"
+            "telos_add_executable(smoke_telos_exe\n"
+            "    WORKSPACE \"" + ws_dir.string() + "\"\n"
+            "    OPT O2\n"
+            "    TELOS_BIN \"" + std::string(TELOS_CLI_PATH) + "\"\n"
+            ")\n"
+            "add_executable(cpp_consumer main.cpp)\n"
+            "target_link_libraries(cpp_consumer PRIVATE smoke_telos)\n";
+        const std::string main_cpp =
+            "#include \"smoke_telos.h\"\n"
+            "#include <cstdio>\n"
+            "int main() {\n"
+            "    int32_t v = double_pos(21);\n"
+            "    std::printf(\"CPP_CONSUMER=%d\\n\", v);\n"
+            "    return (v == 42 && get_magic() == 42) ? 0 : 1;\n"
+            "}\n";
+        CHECK(write_text_file(proj_src / "CMakeLists.txt", cmake_txt));
+        CHECK(write_text_file(proj_src / "main.cpp", main_cpp));
+
+        const ProcResult cfg = run_exec({
+            "/usr/bin/cmake", "-S", proj_src.string(), "-B", proj_bld.string(), "-G", "Ninja",
+        });
+        if (!cfg.spawned || cfg.exit_code != 0) {
+            std::cerr << "CMake configure stderr:\n" << cfg.stderr_data << "\n";
+        }
+        CHECK(cfg.spawned && cfg.exit_code == 0);
+
+        const ProcResult bld = run_exec({
+            "/usr/bin/cmake", "--build", proj_bld.string(),
+        });
+        if (!bld.spawned || bld.exit_code != 0) {
+            std::cerr << "CMake build stdout:\n" << bld.stdout_data
+                      << "\nstderr:\n" << bld.stderr_data << "\n";
+        }
+        CHECK(bld.spawned && bld.exit_code == 0);
+
+        const ProcResult run_cpp = run_exec({(proj_bld / "cpp_consumer").string()});
+        CHECK(run_cpp.spawned && run_cpp.exit_code == 0);
+        CHECK(run_cpp.stdout_data == "CPP_CONSUMER=42\n");
+
+        // Also build & run the Telos executable target!
+        const ProcResult bld_exe = run_exec({
+            "/usr/bin/cmake", "--build", proj_bld.string(), "--target", "smoke_telos_exe_telos_build",
+        });
+        CHECK(bld_exe.spawned && bld_exe.exit_code == 0);
+        const ProcResult run_texe = run_exec(
+            {(proj_bld / "telos_out" / "smoke_telos_exe" / "smoke_telos_exe.bin").string()});
+        CHECK(run_texe.spawned && run_texe.exit_code == 0);
+        CHECK(run_texe.stdout_data == "WS_OK_V2\n");
+
+        // Second `ninja -n` MUST be a 0-work no-op thanks to `--depfile`!
+        const ProcResult noop = run_exec({"/usr/bin/ninja", "-C", proj_bld.string(), "-n"});
+        CHECK(noop.spawned && noop.exit_code == 0);
+        CHECK(noop.stdout_data.find("ninja: no work to do.") != std::string::npos);
+
+        // Touching a `.telos` module file MUST trigger a Ninja rebuild via `--depfile`!
+        {
+            const auto mod_file = ws_dir / "modules" / "math.telos";
+            const auto now = std::filesystem::file_time_type::clock::now() + std::chrono::seconds(2);
+            std::filesystem::last_write_time(mod_file, now, ec);
+            CHECK(!ec);
+            const ProcResult dirty_chk =
+                run_exec({"/usr/bin/ninja", "-C", proj_bld.string(), "-n"});
+            CHECK(dirty_chk.spawned && dirty_chk.exit_code == 0);
+            CHECK(dirty_chk.stdout_data.find("ninja: no work to do.") == std::string::npos);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -4485,6 +4925,7 @@ int main() {
     test_cli_m5a_workspace_lifecycle();
     test_mcp_m5a_fifteen_tools_warm_workspace_loop();
     test_m5a_antigravity_plugin_integrity();
+    test_m5b_ws_run_depfile_mcp16_and_cmake_macros();
 
     std::cout << "test_telos_e2e: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

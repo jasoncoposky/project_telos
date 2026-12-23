@@ -119,13 +119,106 @@ void print_ws_usage(std::ostream& os = std::cerr) {
        << "                  [--no-strict-dead-branches] [--no-strict-dead-code]\n"
        << "  telos ws build [--dir <path>] [-O0|-O2|-O3] [--cpu <name>] [--target <triple>]\n"
        << "                 [--emit-exe <path>] [--emit-lib <path.a>] [--emit-header <path.h>]\n"
+       << "                 [--depfile <path.d>] [--entry-module <name>] [--entry-fn <name>]\n"
        << "                 [strictness flags]\n"
+       << "  telos ws run [--dir <path>] [--module <name>] [--fn <name>] [-O0|-O2|-O3]\n"
+       << "               [--cpu <name>] [strictness flags]\n"
        << "  telos ws test [--dir <path>] [--require-path-complete] [-O0|-O2|-O3] [--cpu <name>]\n"
        << "                [strictness flags]\n"
        << "  telos ws patch [--dir <path>] --patch <workspace_patch.json|-> [--dry-run]\n"
        << "                 [strictness flags]\n"
        << "  telos ws refactor [--dir <path>] <rename|move|extract|inline|dce|cluster>\n"
        << "                    [op flags] [--dry-run] [strictness flags]\n";
+}
+
+bool has_depfile_forbidden_chars(std::string_view p) noexcept {
+    for (const char c : p) {
+        if (c == '\n' || c == '\r' || c == '\0') {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string escape_depfile_path(std::string_view p) {
+    std::string out;
+    out.reserve(p.size() + 8);
+    for (size_t i = 0; i < p.size(); ++i) {
+        const char c = p[i];
+        if (c == '\\') {
+            size_t j = i;
+            while (j < p.size() && p[j] == '\\') {
+                ++j;
+            }
+            const size_t count = j - i;
+            const bool needs_double =
+                (j < p.size() && (p[j] == ' ' || p[j] == '#' || p[j] == ':'));
+            out.append(needs_double ? count * 2 : count, '\\');
+            i = j - 1;
+        } else if (c == ' ' || c == '#' || c == ':') {
+            out.push_back('\\');
+            out.push_back(c);
+        } else if (c == '$') {
+            out.append("$$");
+        } else {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+bool format_workspace_depfile(const telos::TelosWorkspace& ws,
+                              const std::vector<std::string>& targets,
+                              std::string& dep_out,
+                              std::string& err_out) {
+    if (targets.empty()) {
+        err_out = "Cannot generate depfile without at least one emitted artifact";
+        return false;
+    }
+
+    std::vector<std::string> prereqs;
+    const std::string manifest_path =
+        (ws.root_dir() / telos::kWorkspaceManifestFilename).lexically_normal().string();
+    prereqs.push_back(manifest_path);
+
+    std::vector<std::string> mod_paths;
+    mod_paths.reserve(ws.manifest().modules.size());
+    for (const auto& entry : ws.manifest().modules) {
+        std::filesystem::path resolved;
+        if (telos::is_safe_workspace_relative_path(ws.root_dir(), entry.path, &resolved)) {
+            mod_paths.push_back(resolved.lexically_normal().string());
+        } else {
+            mod_paths.push_back((ws.root_dir() / entry.path).lexically_normal().string());
+        }
+    }
+    std::sort(mod_paths.begin(), mod_paths.end());
+    mod_paths.erase(std::unique(mod_paths.begin(), mod_paths.end()), mod_paths.end());
+    for (auto& mp : mod_paths) {
+        prereqs.push_back(std::move(mp));
+    }
+
+    dep_out.clear();
+    for (size_t i = 0; i < targets.size(); ++i) {
+        if (has_depfile_forbidden_chars(targets[i])) {
+            err_out = "Depfile target path contains forbidden control characters";
+            return false;
+        }
+        if (i > 0) {
+            dep_out.push_back(' ');
+        }
+        dep_out += escape_depfile_path(targets[i]);
+    }
+    dep_out.push_back(':');
+    for (const auto& pr : prereqs) {
+        if (has_depfile_forbidden_chars(pr)) {
+            err_out = "Depfile prerequisite path contains forbidden control characters";
+            return false;
+        }
+        dep_out.push_back(' ');
+        dep_out += escape_depfile_path(pr);
+    }
+    dep_out.push_back('\n');
+    return true;
 }
 
 }  // namespace
@@ -433,6 +526,9 @@ OrderedJson workspace_build_result_to_json(const WorkspaceBuildResult& br) {
     if (!br.emitted_header.empty()) {
         obj["emitted_header"] = br.emitted_header;
     }
+    if (!br.emitted_depfile.empty()) {
+        obj["emitted_depfile"] = br.emitted_depfile;
+    }
     obj["proof_cache_hits"] = br.proof_cache_hits;
     obj["proof_cache_misses"] = br.proof_cache_misses;
     obj["report"] = report_to_json(br.report);
@@ -445,6 +541,98 @@ OrderedJson workspace_build_result_to_json(const WorkspaceBuildResult& br) {
     }
     obj["diagnostics"] = diagnostics_to_json(br.diagnostics);
     return obj;
+}
+
+// ============================================================================
+// Workspace Entry Module Resolver (shared by `telos ws run` & `telos_ws_run`)
+// ============================================================================
+
+WorkspaceEntryResolution resolve_workspace_entry_module(
+    const telos::VerifiedWorkspace& ws,
+    std::optional<std::string_view> explicit_module,
+    std::string_view entry_fn) {
+    WorkspaceEntryResolution res;
+    if (entry_fn.empty()) {
+        res.error = "Entry function name must not be empty";
+        return res;
+    }
+
+    auto has_fn = [&](const telos::TelosModule& mod, bool require_export_c) -> bool {
+        for (const auto& fn : mod.functions) {
+            if (fn.name == entry_fn || fn.id == entry_fn) {
+                if (!require_export_c || fn.export_c) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    if (explicit_module.has_value()) {
+        if (explicit_module->empty()) {
+            res.error = "Entry module name must not be empty";
+            return res;
+        }
+        const telos::VerifiedTelosModule* vm = ws.find_module(*explicit_module);
+        if (vm == nullptr) {
+            res.error =
+                "Entry module '" + std::string(*explicit_module) + "' not found in workspace";
+            return res;
+        }
+        if (!has_fn(vm->module(), /*require_export_c=*/false)) {
+            res.error = "Entry function '" + std::string(entry_fn) + "' not found in module '" +
+                        std::string(*explicit_module) + "'";
+            return res;
+        }
+        res.ok = true;
+        res.entry_module = std::string(*explicit_module);
+        return res;
+    }
+
+    std::vector<std::string> export_c_matches;
+    std::vector<std::string> all_matches;
+    for (const auto& vm : ws.ordered_modules()) {
+        if (has_fn(vm.module(), /*require_export_c=*/true)) {
+            export_c_matches.push_back(vm.module().module_name);
+        }
+        if (has_fn(vm.module(), /*require_export_c=*/false)) {
+            all_matches.push_back(vm.module().module_name);
+        }
+    }
+
+    auto join_names = [](const std::vector<std::string>& names) -> std::string {
+        std::string s;
+        for (size_t i = 0; i < names.size(); ++i) {
+            if (i > 0) s += ", ";
+            s += names[i];
+        }
+        return s;
+    };
+
+    if (export_c_matches.size() == 1) {
+        res.ok = true;
+        res.entry_module = export_c_matches.front();
+        return res;
+    }
+    if (export_c_matches.size() > 1) {
+        res.error = "Ambiguous entry function '" + std::string(entry_fn) +
+                    "': multiple modules export it (" + join_names(export_c_matches) +
+                    "); specify --module / entry_module";
+        return res;
+    }
+    if (all_matches.size() == 1) {
+        res.ok = true;
+        res.entry_module = all_matches.front();
+        return res;
+    }
+    if (all_matches.size() > 1) {
+        res.error = "Ambiguous entry function '" + std::string(entry_fn) +
+                    "': multiple modules define it (" + join_names(all_matches) +
+                    "); specify --module / entry_module";
+        return res;
+    }
+    res.error = "No module in workspace defines entry function '" + std::string(entry_fn) + "'";
+    return res;
 }
 
 // ============================================================================
@@ -489,6 +677,41 @@ WorkspaceBuildResult build_workspace_with_cache(telos::TelosWorkspace& ws,
         out.error = "'emit_header' path must not be empty";
         return out;
     }
+    if (req.depfile.has_value()) {
+        if (req.depfile->empty()) {
+            out.ok = false;
+            out.exit_code = 1;
+            out.error = "'depfile' path must not be empty";
+            return out;
+        }
+        if (!req.emit_exe.has_value() && !req.emit_lib.has_value() &&
+            !req.emit_header.has_value()) {
+            out.ok = false;
+            out.exit_code = 1;
+            out.error = "'depfile' requires at least one output artifact "
+                        "(--emit-exe, --emit-lib, or --emit-header)";
+            return out;
+        }
+    }
+    if (req.entry_module.has_value() && req.entry_module->empty()) {
+        out.ok = false;
+        out.exit_code = 1;
+        out.error = "'entry_module' must not be empty";
+        return out;
+    }
+    if (req.entry_fn.has_value() && req.entry_fn->empty()) {
+        out.ok = false;
+        out.exit_code = 1;
+        out.error = "'entry_fn' must not be empty";
+        return out;
+    }
+    if (req.emit_exe.has_value() && req.entry_fn.has_value() && *req.entry_fn != "main") {
+        out.ok = false;
+        out.exit_code = 1;
+        out.error = "Native ELF executables require entry function 'main'; "
+                    "use 'telos ws run --fn <name>' for custom entry functions";
+        return out;
+    }
 
     std::string eff_cpu = req.cpu;
     if (eff_cpu.empty() && !ws.manifest().build.cpu.empty()) {
@@ -515,6 +738,21 @@ WorkspaceBuildResult build_workspace_with_cache(telos::TelosWorkspace& ws,
     }
 
     const telos::VerifiedWorkspace& verified_ws = *vo.verified;
+    if (req.entry_module.has_value() || req.entry_fn.has_value()) {
+        const std::optional<std::string_view> em =
+            req.entry_module.has_value()
+                ? std::optional<std::string_view>(*req.entry_module)
+                : std::nullopt;
+        const std::string_view efn =
+            req.entry_fn.has_value() ? std::string_view(*req.entry_fn) : std::string_view("main");
+        const WorkspaceEntryResolution er = resolve_workspace_entry_module(verified_ws, em, efn);
+        if (!er.ok) {
+            out.ok = false;
+            out.exit_code = 1;
+            out.error = er.error;
+            return out;
+        }
+    }
     const auto hints = telos::TelosLlvmBackend::build_workspace_proof_hints(verified_ws);
 
     std::unordered_map<std::string, std::vector<std::string>> pure_term_by_mod;
@@ -643,6 +881,35 @@ WorkspaceBuildResult build_workspace_with_cache(telos::TelosWorkspace& ws,
             return out;
         }
         out.emitted_header = *req.emit_header;
+    }
+
+    if (req.depfile.has_value()) {
+        std::vector<std::string> dep_targets;
+        if (!out.emitted_exe.empty()) {
+            dep_targets.push_back(out.emitted_exe);
+        }
+        if (!out.emitted_lib.empty()) {
+            dep_targets.push_back(out.emitted_lib);
+        }
+        if (!out.emitted_header.empty()) {
+            dep_targets.push_back(out.emitted_header);
+        }
+        std::string dep_content;
+        std::string dep_err;
+        if (!format_workspace_depfile(ws, dep_targets, dep_content, dep_err)) {
+            out.ok = false;
+            out.exit_code = 1;
+            out.error = dep_err;
+            return out;
+        }
+        const auto wres = telos::write_file_atomic(std::filesystem::path(*req.depfile), dep_content);
+        if (!wres.ok) {
+            out.ok = false;
+            out.exit_code = 1;
+            out.error = "Failed writing depfile '" + *req.depfile + "': " + wres.error;
+            return out;
+        }
+        out.emitted_depfile = *req.depfile;
     }
 
     // Step 4: Optional multi-module ORC LLJIT test execution
@@ -978,6 +1245,39 @@ int ws_action_build(int argc, char** argv) {
                 return 1;
             }
             req.emit_header = std::string(p);
+        } else if (arg == "--depfile") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --depfile requires an output path (.d)\n";
+                return 1;
+            }
+            const std::string_view p = argv[++i];
+            if (p.empty()) {
+                std::cerr << "Error: --depfile path must not be empty\n";
+                return 1;
+            }
+            req.depfile = std::string(p);
+        } else if (arg == "--entry-module") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --entry-module requires a module name\n";
+                return 1;
+            }
+            const std::string_view m = argv[++i];
+            if (m.empty()) {
+                std::cerr << "Error: --entry-module must not be empty\n";
+                return 1;
+            }
+            req.entry_module = std::string(m);
+        } else if (arg == "--entry-fn") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --entry-fn requires a function name\n";
+                return 1;
+            }
+            const std::string_view f = argv[++i];
+            if (f.empty()) {
+                std::cerr << "Error: --entry-fn must not be empty\n";
+                return 1;
+            }
+            req.entry_fn = std::string(f);
         } else if (try_parse_strictness_flag(arg, req.verify_opts)) {
             // parsed
         } else {
@@ -1015,6 +1315,144 @@ int ws_action_build(int argc, char** argv) {
     OrderedJson out = workspace_build_result_to_json(bres);
     std::cout << out.dump(2) << "\n";
     return bres.exit_code;
+}
+
+int ws_action_run(int argc, char** argv) {
+    std::optional<std::string> dir_opt;
+    std::optional<std::string> module_opt;
+    std::string entry_fn = "main";
+    telos::TelosVerifyOptions verify_opts;
+    telos::CodegenOptions cg_opts;
+    bool explicit_opt = false;
+
+    for (int i = 3; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--dir" || arg == "-d") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --dir requires a path\n";
+                return 1;
+            }
+            dir_opt = argv[++i];
+        } else if (arg == "--module" || arg == "-m") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --module requires a module name\n";
+                return 1;
+            }
+            const std::string_view m = argv[++i];
+            if (m.empty()) {
+                std::cerr << "Error: --module must not be empty\n";
+                return 1;
+            }
+            module_opt = std::string(m);
+        } else if (arg == "--fn") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --fn requires a function name\n";
+                return 1;
+            }
+            const std::string_view f = argv[++i];
+            if (f.empty()) {
+                std::cerr << "Error: --fn must not be empty\n";
+                return 1;
+            }
+            entry_fn = std::string(f);
+        } else if (parse_opt_level(arg, cg_opts.opt_level, /*cli_flag=*/true)) {
+            explicit_opt = true;
+        } else if (arg == "--cpu") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --cpu requires a CPU name\n";
+                return 1;
+            }
+            const std::string_view cpu_val = argv[++i];
+            if (!is_valid_cpu_name(cpu_val)) {
+                std::cerr << "Error: invalid --cpu value '" << cpu_val << "'\n";
+                return 1;
+            }
+            cg_opts.cpu = std::string(cpu_val);
+        } else if (try_parse_strictness_flag(arg, verify_opts)) {
+            // parsed
+        } else {
+            std::cerr << "Error: unknown argument '" << arg << "' for 'ws run'\n";
+            return 1;
+        }
+    }
+
+    std::string root_err;
+    const auto root = resolve_ws_root_for_cli(dir_opt, root_err);
+    if (!root.has_value()) {
+        std::cerr << "Error: " << root_err << "\n";
+        return 1;
+    }
+
+    auto open_res = telos::TelosWorkspace::open(*root);
+    if (!open_res.ok || !open_res.workspace) {
+        if (!open_res.diagnostics.empty()) {
+            OrderedJson out = OrderedJson::object();
+            out["ok"] = false;
+            out["error"] = open_res.error;
+            out["diagnostics"] = diagnostics_to_json(open_res.diagnostics);
+            std::cout << out.dump(2) << "\n";
+            return 2;
+        }
+        std::cerr << "Error: " << open_res.error << "\n";
+        return 1;
+    }
+
+    if (!explicit_opt && !open_res.workspace->manifest().build.opt_level.empty()) {
+        if (!parse_opt_level(open_res.workspace->manifest().build.opt_level,
+                             cg_opts.opt_level, /*cli_flag=*/false)) {
+            std::cerr << "Error: Invalid manifest build.opt_level: '"
+                      << open_res.workspace->manifest().build.opt_level << "'\n";
+            return 1;
+        }
+    }
+    if (cg_opts.cpu.empty() && !open_res.workspace->manifest().build.cpu.empty()) {
+        if (!is_valid_cpu_name(open_res.workspace->manifest().build.cpu)) {
+            std::cerr << "Error: Invalid manifest build.cpu: '"
+                      << open_res.workspace->manifest().build.cpu << "'\n";
+            return 1;
+        }
+        cg_opts.cpu = open_res.workspace->manifest().build.cpu;
+    }
+
+    const auto vo = open_res.workspace->verify(verify_opts);
+    if (!vo.ok || !vo.verified.has_value()) {
+        OrderedJson out = workspace_verify_outcome_to_json(vo);
+        std::cout << out.dump(2) << "\n";
+        return 2;
+    }
+
+    const std::optional<std::string_view> em =
+        module_opt.has_value() ? std::optional<std::string_view>(*module_opt) : std::nullopt;
+    const WorkspaceEntryResolution resolved =
+        resolve_workspace_entry_module(*vo.verified, em, entry_fn);
+    if (!resolved.ok) {
+        std::cerr << "Error: " << resolved.error << "\n";
+        return 1;
+    }
+
+    const CapturedJitResult cap =
+        run_workspace_jit_capturing_stdout(*vo.verified, resolved.entry_module, entry_fn, cg_opts);
+    if (!cap.capture_ok) {
+        std::cerr << "Error: Failed to capture JIT stdout: " << cap.capture_error << "\n";
+        return 1;
+    }
+    if (!cap.jit.ok) {
+        std::cerr << "Error: Workspace JIT execution failed: " << cap.jit.error << "\n";
+        return 1;
+    }
+
+    OrderedJson out = OrderedJson::object();
+    out["ok"] = true;
+    out["entry_module"] = resolved.entry_module;
+    out["entry_fn"] = entry_fn;
+    out["exit_value"] = cap.jit.exit_value;
+    out["stdout"] = cap.captured_stdout;
+    out["proof_cache_hits"] = vo.proof_cache_hits;
+    out["proof_cache_misses"] = vo.proof_cache_misses;
+    out["report"] = report_to_json(vo.report);
+    out["diagnostics"] = OrderedJson::array();
+    std::cout << out.dump(2) << "\n";
+    return 0;
 }
 
 int ws_action_test(int argc, char** argv) {
@@ -1459,7 +1897,7 @@ int ws_action_refactor(int argc, char** argv) {
 int cmd_workspace(int argc, char** argv) {
     if (argc < 3) {
         std::cerr << "Error: 'telos ws' requires an action "
-                     "(init|sync|status|verify|build|test|patch|refactor)\n";
+                     "(init|sync|status|verify|build|run|test|patch|refactor)\n";
         print_ws_usage(std::cerr);
         return 1;
     }
@@ -1484,6 +1922,9 @@ int cmd_workspace(int argc, char** argv) {
     if (action == "build") {
         return ws_action_build(argc, argv);
     }
+    if (action == "run") {
+        return ws_action_run(argc, argv);
+    }
     if (action == "test") {
         return ws_action_test(argc, argv);
     }
@@ -1495,7 +1936,7 @@ int cmd_workspace(int argc, char** argv) {
     }
 
     std::cerr << "Error: unknown workspace action '" << action
-              << "' (expected init|sync|status|verify|build|test|patch|refactor)\n";
+              << "' (expected init|sync|status|verify|build|run|test|patch|refactor)\n";
     print_ws_usage(std::cerr);
     return 1;
 }

@@ -29,7 +29,7 @@ inline constexpr size_t kMaxMcpJsonNestingDepth =
     static_cast<size_t>(telos::kMaxIrDepth) * 4 + 64;
 inline constexpr size_t kMaxKeyFileBytes = 65536;
 inline constexpr size_t kMaxMutantsUpperBound = 128;
-inline constexpr const char* kTelosVersion = "0.5.0";
+inline constexpr const char* kTelosVersion = "0.5.1";
 
 bool check_mcp_json_nesting(std::string_view line, size_t max_depth) noexcept;
 int64_t current_time_ms();
@@ -120,6 +120,10 @@ struct CapturedJitResult {
 CapturedJitResult run_jit_capturing_stdout(const telos::VerifiedTelosModule& verified,
                                            std::string_view fn_name,
                                            const telos::CodegenOptions& opts);
+CapturedJitResult run_workspace_jit_capturing_stdout(const telos::VerifiedWorkspace& ws,
+                                                     std::string_view entry_module,
+                                                     std::string_view entry_fn,
+                                                     const telos::CodegenOptions& opts);
 
 struct CapturedTestSuiteResult {
     telos::TestSuiteRunResult run;
@@ -170,6 +174,9 @@ struct WorkspaceBuildRequest {
     std::optional<std::string> emit_exe;
     std::optional<std::string> emit_lib;
     std::optional<std::string> emit_header;
+    std::optional<std::string> depfile;
+    std::optional<std::string> entry_module;
+    std::optional<std::string> entry_fn;
     bool run_tests = false;
     bool capture_test_stdout = false;
 };
@@ -185,6 +192,7 @@ struct WorkspaceBuildResult {
     std::string emitted_exe;
     std::string emitted_lib;
     std::string emitted_header;
+    std::string emitted_depfile;
     size_t proof_cache_hits = 0;
     size_t proof_cache_misses = 0;
     telos::TelosVerificationReport report;
@@ -203,6 +211,17 @@ struct WorkspacePatchDecodeResult {
 
 WorkspacePatchDecodeResult decode_workspace_patch_json(const Json& j);
 WorkspacePatchDecodeResult decode_workspace_patch_text(std::string_view text);
+
+struct WorkspaceEntryResolution {
+    bool ok = false;
+    std::string entry_module;
+    std::string error;
+};
+
+WorkspaceEntryResolution resolve_workspace_entry_module(
+    const telos::VerifiedWorkspace& ws,
+    std::optional<std::string_view> explicit_module,
+    std::string_view entry_fn);
 
 WorkspaceBuildResult build_workspace_with_cache(telos::TelosWorkspace& ws,
                                                 const WorkspaceBuildRequest& req);

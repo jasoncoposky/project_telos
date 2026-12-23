@@ -38,13 +38,13 @@ Project Telos separates **intent** from **implementation**:
 flowchart TB
     AGENT["AI Agent / Human<br/>(JSON-Schema AST, Bijective S-Expr, or Antigravity Plugin)"]
 
-    subgraph Telos["project_telos v0.5.0 (Zero Clang Dependency · Zero Custom Runtime)"]
+    subgraph Telos["project_telos v0.5.1 (Zero Clang Dependency · Zero Custom Runtime)"]
         IR["telos_ir<br/>• TelosModule v1–v5: Imports, Visibility, Qualified alias::symbol, u32/u64/f32/f64, Bitwise/Cast,<br/>  Struct/Enum/Result, Slice/MutSlice, Box/Buf LIFO RAII, GlobalDecl, Mutex/Atomic/ThreadHandle<br/>• Canonical Lite3 / JSON + Bijective S-Expr Codecs + Module DAG &amp; interface_sha256<br/>• TelosTypeChecker (Cross-Module, Algebraic, Effects) + TelosBorrowChecker (Affine, Drop, Send/Sync)"]
         VER["telos_verify (Zero LLVM · Zero L3KVG)<br/>• GraphLowerer: Single-Module &amp; Whole-Workspace Stitched InsightGraph (CFG + DFG + Lock/Thread Edges)<br/>• Pre-Commit Barrier: IFDS Uninit &amp; Taint + IDE Typestate + Stage 3c ConcurrencyAnalyzer<br/>  (Cross-Module DeadlockCycle / DoubleLock / DataRaceHazard) + Z3 SMT + GraphStats + SDGSlicer<br/>• TelosVcProver (Modular Cross-Module Contracts &amp; IVcProofCache) + TelosTestEngine + TelosMutator<br/>• Speculative apply_and_verify_patch() &amp; VerifiedWorkspace + Sealed ExecutableBundle ('telos.ir.v1')"]
         REF["telos_refactor (Zero LLVM · Zero L3KVG)<br/>• Graph-Native Transactional Refactoring: rename_symbol, move_symbol, extract_function,<br/>  inline_function, dead_code_elimination &amp; advisory modref_cluster (ModRefClusterer)"]
         WS["telos_workspace (Zero LLVM · Isolates l3kvg)<br/>• Git-Tracked telos.workspace.json + .telos/.telos.json &lt;-&gt; Git-Ignored .telos_ws/l3kvg<br/>• Content-Addressed Z3 Proof Cache &amp; Incremental .o Cache Keys (interface_sha256)<br/>• Transactional WorkspacePatch Atomic Commit / Zero-Mutation Rollback &amp; SDGSlicer Blast Radius"]
         LLVM["telos_llvm (LLVM 18.1 · Zero L3KVG)<br/>• Type-Enforced Barrier: Accepts ONLY VerifiedTelosModule or VerifiedWorkspace<br/>• Proof-Powered IR: noalias/nonnull/readonly, nsw, inbounds GEP, willreturn, LIFO RAII Drops<br/>• Inline Hardware Atomics &amp; Zero-Malloc pthread Stack Trampolines<br/>• Incremental Multi-Module .o Emission, ELF (-pthread) / .a / Unified C ABI .h &amp; Multi-Module ORC LLJIT"]
-        CLI["telos CLI (10 Subcommands incl. telos ws) &amp; Warm [mcp] --stdio MCP Server (15 Tools)"]
+        CLI["telos CLI (10 Subcommands incl. telos ws run / --depfile) &amp; Warm [mcp] --stdio MCP Server (16 Tools)"]
 
         IR --> VER
         VER --> REF
@@ -111,7 +111,7 @@ Custom sibling paths can be passed via `-DDENDRON_DIR=/path/to/project_dendron`,
 | `test_telos_threads` | Real multi-threaded AOT ELF (`-pthread`) & ORC LLJIT execution: 4-thread shared `GlobalDecl` `mutex<i64>` (`4 × 25,000 = 100,000`), 4-thread lock-free `atomic_fetch_add` & `atomic_cas` (`100,000` with inline `atomicrmw`/`cmpxchg`), zero-malloc fork-join parallel `slice<i32>` sum (`500500`), local `ref<mutex<i64>>` + `pthread_mutex_destroy`, early `return` inside `with_lock`, and non-x86-64-Linux fail-closed guard |
 | `test_telos_tests` | Test-to-contract soundness ($T \models S$), Z3 CFG path-completeness gate, ORC JIT test thunks & test synthesis (`clamp`, `sum_to`), and `Stmt::While` AOT C ABI parity vs. `clang-18 -O2` |
 | `test_telos_mutation` | Semantic AST mutation engine, Z3 equivalent-mutant filtering, `KilledByContract` / `KilledByTest` (`ContractWeakness`) / `SpecAmbiguity` escalation with concrete distinguishing inputs and ORC JIT `orig_output` vs. `mutant_output` witnesses |
-| `test_telos_e2e` | All 10 `telos` CLI subcommands (including full `telos ws` multi-module lifecycle, incremental `.o` cache verification, `.telos_ws/` wipe + `sync` recovery, `mutate`, `-O3`/`--cpu`, 4-thread native ELF build & run), fail-closed keyed sealing policy, persistent `[mcp] --stdio` 15-tool warm workspace MCP loop, and Antigravity `plugin/telos/` integrity checks |
+| `test_telos_e2e` | All 10 `telos` CLI subcommands (including full `telos ws` 9-action multi-module lifecycle, `telos ws run`, `--depfile` escaping, incremental `.o` cache verification, `.telos_ws/` wipe + `sync` recovery, `mutate`, `-O3`/`--cpu`, 4-thread native ELF build & run), fail-closed keyed sealing policy, persistent `[mcp] --stdio` 16-tool warm workspace MCP loop (`telos_ws_run`), `cmake/TelosMacros.cmake` Ninja smoke test, and 5-skill Antigravity `plugin/telos/` integrity checks |
 
 ---
 
@@ -334,7 +334,7 @@ Sealing (`telos verify`) and unpacking `.l3b` bundles (`telos run` / `telos buil
    ./build/telos mutate --input abs.telos --fail-on-ambiguity --max-mutants 32 -O3 --cpu x86-64
    ./build/telos mutate --input abs.telos --fn fn:abs_i32 --fail-on-ambiguity
    ```
-10. **`telos ws <action>`** — Persistent multi-module `l3kvg` workspace commands (discovers `telos.workspace.json` from `--dir <path>` or walking up from CWD; all 8 actions emit structured JSON):
+10. **`telos ws <action>`** — Persistent multi-module `l3kvg` workspace commands (discovers `telos.workspace.json` from `--dir <path>` or walking up from CWD; all 9 actions emit structured JSON):
     - **`telos ws init`** — Create `telos.workspace.json`, `.gitignore` (`.telos_ws/`), and `.telos_ws/l3kvg`:
       ```bash
       ./build/telos ws init --dir ./my_ws --name my_ws --format sexpr
@@ -364,14 +364,31 @@ Sealing (`telos verify`) and unpacking `.l3b` bundles (`telos run` / `telos buil
       ./build/telos ws refactor --dir ./my_ws dce [--module lib]
       ./build/telos ws refactor --dir ./my_ws cluster --min-size 2
       ```
+    - **`telos ws run`** — Verify workspace (reusing warm `l3kvg` proof cache) and execute an entry function directly in-process via multi-module LLVM 18 ORC LLJIT (auto-detects the unique module defining `--fn`, default `main`, or accepts explicit `--module <name>`):
+      ```bash
+      ./build/telos ws run --dir ./my_ws -O2 [--module app] [--fn main] [--cpu <name>]
+      ```
     - **`telos ws test`** — Multi-module in-process ORC LLJIT test runner with captured stdout & Z3 path coverage:
       ```bash
       ./build/telos ws test --dir ./my_ws -O2 [--require-path-complete]
       ```
-    - **`telos ws build`** — Incremental content-addressed `.o` compilation + native ELF executable (`--emit-exe`), static archive (`--emit-lib`), and unified C11/C++20 header (`--emit-header`), combinable in a single invocation (also supports `--cpu <name>` and `--target <triple>`):
+    - **`telos ws build`** — Incremental content-addressed `.o` compilation + native ELF executable (`--emit-exe`), static archive (`--emit-lib`), unified C11/C++20 header (`--emit-header`), and atomic GCC/Ninja Makefile depfile (`--depfile <path.d>`), combinable in a single invocation (also supports `--cpu <name>` and `--target <triple>`):
       ```bash
-      ./build/telos ws build --dir ./my_ws -O2 [--target <triple>] --emit-exe ./app --emit-lib ./libapp.a --emit-header ./app.h
+      ./build/telos ws build --dir ./my_ws -O2 [--target <triple>] --emit-exe ./app --emit-lib ./libapp.a --emit-header ./app.h --depfile ./app.d
       ```
+
+### Transitional CMake / Ninja Integration (`cmake/TelosMacros.cmake`)
+
+For strangler-fig C/C++ migrations, include `cmake/TelosMacros.cmake` to build a verified multi-module Telos workspace directly inside an existing CMake + Ninja or Unix Makefiles project with zero-op incremental rebuilds via `--depfile`:
+
+```cmake
+include("/path/to/project_telos/cmake/TelosMacros.cmake")
+telos_add_library(my_telos_lib WORKSPACE ${CMAKE_CURRENT_SOURCE_DIR}/telos OPT O2)
+target_link_libraries(my_cpp_target PRIVATE my_telos_lib)
+
+# Or build a standalone verified executable target:
+telos_add_executable(my_telos_app WORKSPACE ${CMAKE_CURRENT_SOURCE_DIR}/telos OPT O2)
+```
 
 ---
 
@@ -394,7 +411,7 @@ Start the persistent MCP server over `stdin`/`stdout` (1 MiB bounded line framin
 | `telos://schema` | `application/schema+json` | Canonical Draft-2020-12 JSON Schema for `TelosModule` v1–v5 (`telos.ir.v1`, including `ImportDecl`, `Visibility`, and `TelosPatch`) |
 | `telos://sexpr-grammar` | `text/plain` | Canonical lossless bijective S-expression grammar specification (v0.5, including `import`, `vis`, and `alias::symbol`) |
 
-### MCP Tools (15)
+### MCP Tools (16)
 
 | Tool | Purpose |
 |---|---|
@@ -411,14 +428,15 @@ Start the persistent MCP server over `stdin`/`stdout` (1 MiB bounded line framin
 | `telos_ws_status` | Inspect warm multi-module workspace DAG, stored symbols, hashes, `l3kvg` epoch, and proof/`.o` cache counts (optional `rebuild: true`) |
 | `telos_ws_verify` | Run incremental whole-workspace verification reusing the warm `l3kvg` Z3 proof cache across turns (all strictness flags supported) |
 | `telos_ws_patch` | Apply a transactional `WorkspacePatch` with `SDGSlicer` blast radius, optional `dry_run`, and atomic commit / zero-mutation rollback |
-| `telos_ws_build` | Incrementally compile `.o` cache misses via LLVM 18, emit ELF / `.a` / unified `.h`, and optionally run multi-module ORC LLJIT tests (`run_tests: true`) with captured `stdout` |
+| `telos_ws_build` | Incrementally compile `.o` cache misses via LLVM 18, emit ELF / `.a` / unified `.h` / optional GCC/Ninja `.d` `depfile`, and optionally run multi-module ORC LLJIT tests (`run_tests: true`) with captured `stdout` |
 | `telos_ws_refactor` | Run graph-native transactional refactoring (`rename_symbol`, `move_symbol`, `extract_function`, `inline_function`, `dead_code_elimination`, or advisory `modref_cluster`) with optional `dry_run` |
+| `telos_ws_run` | Verify workspace (reusing warm `l3kvg` proof cache) and execute an entry function (`entry_module` optional, `entry_fn` default `main`) in-process via multi-module LLVM 18 ORC LLJIT with POSIX-isolated captured `stdout` |
 
 ---
 
 ## Portable Antigravity SDLC Plugin (`plugin/telos/`)
 
-Project Telos ships a self-contained, portable Antigravity plugin under `plugin/telos/` that wires the 15-tool `telos` MCP server, mandatory workspace rules, and 4 actionable SDLC skills into any Antigravity environment without mutating any Git-tracked file:
+Project Telos ships a self-contained, portable Antigravity plugin under `plugin/telos/` that wires the 16-tool `telos` MCP server, mandatory workspace rules, and 5 actionable SDLC skills into any Antigravity environment without mutating any Git-tracked file:
 
 ```text
 plugin/
@@ -431,7 +449,8 @@ plugin/
         ├── telos-spec-first/SKILL.md          # Contract-first multi-module v0.5 design
         ├── telos-repair-loop/SKILL.md         # Structured RepairDiagnostic + Z3 witness / borrow / deadlock repair loop
         ├── telos-completeness-gate/SKILL.md   # Pre-ship verify + path-complete tests + zero-SpecAmbiguity gate
-        └── telos-workspace-refactor/SKILL.md  # modref_cluster -> move_symbol / extract / inline / rename / DCE
+        ├── telos-workspace-refactor/SKILL.md  # modref_cluster -> move_symbol / extract / inline / rename / DCE
+        └── telos-cpp-migration/SKILL.md       # 5-phase strangler-fig legacy C++ -> verified Telos migration runbook
 ```
 
 Install (or uninstall) after building `build/telos`:
@@ -496,5 +515,5 @@ Telos separates **Git-committed formal source of truth** from **local derived gr
 - **Milestone 3 (`project_telos` v0.3.0) — Delivered**: Additive `TelosIR` v0.3 algebraic `struct`/`enum`/`result<T,E>`, bounds-tracked `slice<T>`, lexical affine ownership & scoped borrowing (`TelosBorrowChecker`), Z3 aggregate & `SliceOutOfBounds` VCs, `insight_analysis` IFDS Taint & IDE Typestate enforcement, proof-powered LLVM 18 lowering (`noalias`/`nsw`/`inbounds`/`willreturn`, `-O3`/`--cpu`, full C ABI `.h` parity), semantic AST mutation engine with Z3 equivalence filtering and `SpecAmbiguity` escalation, `telos mutate` CLI subcommand, and the 10-tool `--stdio` MCP server (`telos_mutate_audit`).
 - **Milestone 4 (`project_telos` v0.4.0) — Delivered**: Systems & concurrency completeness—`TelosIR` v0.4 (`u32`/`u64` wrapping unsigned arithmetic, IEEE-754 `f32`/`f64`, bitwise/shift/rem/`cast`, `mut_slice<T>`/`box<T>`/`buf<T>` with deterministic LIFO RAII drops, `GlobalDecl`, `mutex<T>`/`atomic<T>`/`thread_handle<R>`, `with_lock`/`spawn`/`join`, `LegacyOrigin` provenance), Z3 shift/float-cast/FP/mutable-buffer VCs, Stage 3c `insight::ConcurrencyAnalyzer` (`DeadlockCycle`/`DoubleLock`/`DataRaceHazard`), inline LLVM 18 hardware atomics & zero-malloc `pthread` stack trampolines (`-pthread`, zero custom runtime), CLI `--no-strict-concurrency` & MCP `strict_concurrency` parity, and 11/11 passing CTest suites.
 - **Milestone 5a (`project_telos` v0.5.0) — Delivered**: Multi-module `TelosIR` v0.5 (`ImportDecl`, `Visibility`, qualified `"alias::..."` references, `interface_sha256` & DAG sorting), persistent content-addressed `l3kvg` workspace engine (`telos_workspace` with `.telos_ws/` Z3 proof cache, incremental `.o` cache, transactional `WorkspacePatch` atomic commit/rollback, and `SDGSlicer` blast radius), graph-native transactional refactoring (`telos_refactor`: `rename_symbol`, `move_symbol`, `extract_function`, `inline_function`, `dead_code_elimination`, `modref_cluster`), incremental multi-module LLVM 18 `.o`/ELF/`.a`/unified `.h` & multi-module ORC LLJIT, `telos ws` CLI (8 actions), warm 15-tool `--stdio` MCP server, portable Antigravity plugin (`plugin/telos/` + `plugin/install.sh`), and 13/13 passing CTest suites.
-- **Milestone 5b — Next**: `project_insight` legacy C/C++ → Telos strangler-fig migration (`skills/telos-cpp-migration/SKILL.md`), starting with a `lite3-cpp` `telos` branch validated differentially against the legacy C++ test suite.
+- **Milestone 5b (`project_telos` v0.5.1) — Delivered**: Pure-Telos multi-module runner (`telos ws run` CLI + MCP tool #16 `telos_ws_run` with POSIX stdout capture), atomic GCC/Ninja Makefile depfile emission (`telos ws build --depfile <path.d>`), reusable CMake/Ninja integration (`cmake/TelosMacros.cmake`: `telos_add_library` & `telos_add_executable` with `DEPFILE`), uniform `AtomicCas` global-shadow IFDS taint propagation, and the 5th Antigravity plugin skill (`plugin/telos/skills/telos-cpp-migration/SKILL.md`) pairing with `project_insight`'s C++ migration bridge for `lite3-cpp` strangler-fig migration.
 - **Milestone 6 (`project_telos` v0.6) — Planned**: Generics / monomorphization, compiler zero-copy polish, and head-to-head C++ performance shootout.

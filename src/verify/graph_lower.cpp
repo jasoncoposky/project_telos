@@ -1457,11 +1457,22 @@ private:
                 } else if constexpr (std::is_same_v<T, Expr::AtomicCas>) {
                     insight::NodeId cur_bb = pred_bb;
                     std::vector<insight::NodeId> deps;
+                    insight::NodeId target_node = 0;
+                    insight::NodeId shadow_target = 0;
                     if (node.target) {
                         LoweredExpr t =
                             lower_expr_anf(*node.target, cur_bb, fn_sym, stmt_path, scopes, depth + 1);
                         cur_bb = t.tail_bb;
-                        if (t.value_node != 0) deps.push_back(t.value_node);
+                        if (t.value_node != 0) {
+                            target_node = t.value_node;
+                            if (auto sit = global_data_shadow_.find(t.value_node);
+                                sit != global_data_shadow_.end()) {
+                                shadow_target = sit->second;
+                                deps.push_back(shadow_target);
+                            } else {
+                                deps.push_back(t.value_node);
+                            }
+                        }
                     }
                     if (node.expected) {
                         LoweredExpr e =
@@ -1473,7 +1484,32 @@ private:
                         LoweredExpr d =
                             lower_expr_anf(*node.desired, cur_bb, fn_sym, stmt_path, scopes, depth + 1);
                         cur_bb = d.tail_bb;
-                        if (d.value_node != 0) deps.push_back(d.value_node);
+                        if (d.value_node != 0) {
+                            deps.push_back(d.value_node);
+                            if (!d.is_sanitizer_call) {
+                                if (target_node != 0 && d.value_node != target_node) {
+                                    ws_out_.graph.add_edge(
+                                        d.value_node, target_node, insight::EdgeKind::DFG);
+                                }
+                                if (shadow_target != 0 && d.value_node != shadow_target) {
+                                    ws_out_.graph.add_edge(
+                                        d.value_node, shadow_target, insight::EdgeKind::DFG);
+                                }
+                            }
+                        } else if (!d.is_sanitizer_call) {
+                            for (insight::NodeId u : d.deps) {
+                                if (u != 0) {
+                                    if (target_node != 0 && u != target_node) {
+                                        ws_out_.graph.add_edge(
+                                            u, target_node, insight::EdgeKind::DFG);
+                                    }
+                                    if (shadow_target != 0 && u != shadow_target) {
+                                        ws_out_.graph.add_edge(
+                                            u, shadow_target, insight::EdgeKind::DFG);
+                                    }
+                                }
+                            }
+                        }
                     }
                     std::sort(deps.begin(), deps.end());
                     deps.erase(std::unique(deps.begin(), deps.end()), deps.end());
