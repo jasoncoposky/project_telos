@@ -29,7 +29,7 @@ inline constexpr size_t kMaxMcpJsonNestingDepth =
     static_cast<size_t>(telos::kMaxIrDepth) * 4 + 64;
 inline constexpr size_t kMaxKeyFileBytes = 65536;
 inline constexpr size_t kMaxMutantsUpperBound = 128;
-inline constexpr const char* kTelosVersion = "0.5.2";
+inline constexpr const char* kTelosVersion = "0.5.3";
 
 bool check_mcp_json_nesting(std::string_view line, size_t max_depth) noexcept;
 int64_t current_time_ms();
@@ -235,5 +235,6 @@ OrderedJson workspace_verify_outcome_to_json(const telos::WorkspaceVerifyOutcome
 OrderedJson workspace_patch_outcome_to_json(const telos::WorkspacePatchOutcome& po);
 OrderedJson workspace_refactor_outcome_to_json(const telos::WorkspaceRefactorOutcome& ro);
 OrderedJson workspace_build_result_to_json(const WorkspaceBuildResult& br);
+OrderedJson workspace_lock_result_to_json(const telos::WorkspaceLockResult& lr, bool check_mode);
 
 }  // namespace telos::cli

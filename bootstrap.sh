@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+RUN_TESTS=0
+BUILD_DEBUG=0
+CUSTOM_BUILD_DIR=""
+
+usage() {
+    cat <<'EOF'
+Usage: ./bootstrap.sh [OPTIONS]
+
+2-step fresh-clone bootstrap for Project Telos (CMake + Ninja, zero Clang).
+
+Options:
+  --test              Run the full CTest verification suite after building
+  --debug             Build in Debug mode (uses CMake preset 'debug')
+  --build-dir <dir>   Use a custom CMake build directory instead of CMakePresets.json
+  -h, --help          Show this help message and exit
+
+Examples:
+  ./bootstrap.sh
+  ./bootstrap.sh --test
+  ./bootstrap.sh --debug --test
+  ./bootstrap.sh --build-dir /tmp/telos-build --test
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --test)
+            RUN_TESTS=1
+            shift
+            ;;
+        --debug)
+            BUILD_DEBUG=1
+            shift
+            ;;
+        --build-dir)
+            if [[ $# -lt 2 || -z "${2}" ]]; then
+                echo "Error: --build-dir requires a non-empty directory path." >&2
+                exit 1
+            fi
+            CUSTOM_BUILD_DIR="$2"
+            shift 2
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "Error: unknown argument '$1'" >&2
+            usage >&2
+            exit 1
+            ;;
+    esac
+done
+
+missing_tools=()
+missing_pkgs=()
+
+check_cmd() {
+    local cmd="$1"
+    local pkg="$2"
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        missing_tools+=("$cmd")
+        missing_pkgs+=("$pkg")
+    fi
+}
+
+check_cmd cmake cmake
+check_cmd ninja ninja-build
+check_cmd c++ g++
+
+has_llvm18=0
+if [[ -f /usr/lib/llvm-18/lib/cmake/llvm/LLVMConfig.cmake ]] ||
+   command -v llvm-config-18 >/dev/null 2>&1 ||
+   [[ -n "${LLVM_DIR:-}" && -f "${LLVM_DIR}/LLVMConfig.cmake" ]]; then
+    has_llvm18=1
+fi
+if [[ "$has_llvm18" -eq 0 ]]; then
+    missing_tools+=("llvm-18")
+    missing_pkgs+=("llvm-18-dev")
+fi
+
+has_z3=0
+if [[ -f /usr/include/z3.h || -f /usr/local/include/z3.h ]] ||
+   (command -v pkg-config >/dev/null 2>&1 && pkg-config --exists z3 2>/dev/null); then
+    has_z3=1
+fi
+if [[ "$has_z3" -eq 0 ]]; then
+    missing_tools+=("z3")
+    missing_pkgs+=("libz3-dev")
+fi
+
+if [[ ${#missing_tools[@]} -gt 0 ]]; then
+    echo "Error: missing required build dependencies: ${missing_tools[*]}" >&2
+    echo "" >&2
+    echo "Install them on Debian/Ubuntu with:" >&2
+    echo "  sudo apt-get update && sudo apt-get install -y ${missing_pkgs[*]} nlohmann-json3-dev" >&2
+    exit 1
+fi
+
+PRESET="default"
+BUILD_TYPE="Release"
+BUILD_DIR="${SCRIPT_DIR}/build-ninja"
+if [[ "$BUILD_DEBUG" -eq 1 ]]; then
+    PRESET="debug"
+    BUILD_TYPE="Debug"
+    BUILD_DIR="${SCRIPT_DIR}/build-debug"
+fi
+
+if [[ -n "$CUSTOM_BUILD_DIR" ]]; then
+    if [[ "$CUSTOM_BUILD_DIR" = /* ]]; then
+        BUILD_DIR="$CUSTOM_BUILD_DIR"
+    else
+        BUILD_DIR="$(pwd)/${CUSTOM_BUILD_DIR}"
+    fi
+    echo "==> Configuring Project Telos (${BUILD_TYPE}, Ninja) in ${BUILD_DIR}"
+    cmake -S "${SCRIPT_DIR}" -B "${BUILD_DIR}" -G Ninja -DCMAKE_BUILD_TYPE="${BUILD_TYPE}"
+    echo "==> Building Project Telos in ${BUILD_DIR}"
+    cmake --build "${BUILD_DIR}"
+    if [[ "$RUN_TESTS" -eq 1 ]]; then
+        echo "==> Running CTest suite in ${BUILD_DIR}"
+        ctest --test-dir "${BUILD_DIR}" --output-on-failure
+    fi
+else
+    echo "==> Configuring Project Telos (preset: ${PRESET})"
+    (cd "${SCRIPT_DIR}" && cmake --preset "${PRESET}")
+    echo "==> Building Project Telos (preset: ${PRESET})"
+    (cd "${SCRIPT_DIR}" && cmake --build --preset "${PRESET}")
+    if [[ "$RUN_TESTS" -eq 1 ]]; then
+        echo "==> Running CTest suite (preset: ${PRESET})"
+        if [[ "$PRESET" == "default" ]]; then
+            (cd "${SCRIPT_DIR}" && ctest --preset default)
+        else
+            ctest --test-dir "${BUILD_DIR}" --output-on-failure
+        fi
+    fi
+fi
+
+echo ""
+echo "Project Telos built successfully: ${BUILD_DIR}/telos"
+echo "Add to your shell environment:"
+echo "  export TELOS_ROOT=\"${SCRIPT_DIR}\" PATH=\"${BUILD_DIR}:\$PATH\""

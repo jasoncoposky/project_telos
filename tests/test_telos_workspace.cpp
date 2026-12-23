@@ -5,6 +5,8 @@
 #include "telos/verifier.hpp"
 #include "telos/workspace.hpp"
 
+#include <nlohmann/json.hpp>
+
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
@@ -1256,6 +1258,318 @@ void test_stage2_hardening_regressions() {
     }
 }
 
+void test_cross_workspace_dependencies_and_lockfile() {
+    using namespace telos;
+
+    // 10a. Manifest validation & backward compatibility (omit dependencies when empty)
+    {
+        TempDir tmp("dep_manifest_val");
+        WorkspaceManifest m;
+        m.schema_version = 1;
+        m.workspace_name = "plain_ws";
+        m.default_format = "sexpr";
+        CHECK(save_workspace_manifest_atomic(tmp.path, m).ok);
+        const std::string raw = read_file_text(tmp.path / kWorkspaceManifestFilename);
+        const auto parsed = nlohmann::json::parse(raw);
+        CHECK(!parsed.contains("dependencies"));
+
+        // Invalid dependency name (starts with digit / hyphen)
+        CHECK(!is_valid_workspace_dependency_name(""));
+        CHECK(!is_valid_workspace_dependency_name("123dep"));
+        CHECK(!is_valid_workspace_dependency_name("bad-dep"));
+        CHECK(is_valid_workspace_dependency_name("valid_dep_1"));
+
+        auto write_and_load = [&](std::string_view content) {
+            std::ofstream ofs(tmp.path / kWorkspaceManifestFilename,
+                              std::ios::binary | std::ios::trunc);
+            ofs << content;
+            ofs.close();
+            return load_workspace_manifest(tmp.path);
+        };
+
+        // Invalid dep name
+        CHECK(!write_and_load(R"({
+            "schema_version": 1,
+            "workspace_name": "w",
+            "default_format": "sexpr",
+            "modules": [],
+            "dependencies": [{ "name": "1bad", "path": "../lib" }]
+        })")
+                   .ok);
+
+        // Duplicate dep name
+        CHECK(!write_and_load(R"({
+            "schema_version": 1,
+            "workspace_name": "w",
+            "default_format": "sexpr",
+            "modules": [],
+            "dependencies": [
+                { "name": "dup", "path": "../lib1" },
+                { "name": "dup", "path": "../lib2" }
+            ]
+        })")
+                   .ok);
+
+        // Control char / empty dep path
+        CHECK(!write_and_load(R"({
+            "schema_version": 1,
+            "workspace_name": "w",
+            "default_format": "sexpr",
+            "modules": [],
+            "dependencies": [{ "name": "mylib", "path": "" }]
+        })")
+                   .ok);
+        CHECK(!write_and_load(R"({
+            "schema_version": 1,
+            "workspace_name": "w",
+            "default_format": "sexpr",
+            "modules": [],
+            "dependencies": [{ "name": "mylib", "path": "../lib\nbad" }]
+        })")
+                   .ok);
+
+        // Unknown field in dependencies entry
+        CHECK(!write_and_load(R"({
+            "schema_version": 1,
+            "workspace_name": "w",
+            "default_format": "sexpr",
+            "modules": [],
+            "dependencies": [{ "name": "mylib", "path": "../lib", "extra": 1 }]
+        })")
+                   .ok);
+    }
+
+    // 10b. Cross-workspace import, verify, depfile prerequisites, read-only patch guard & lockfile
+    {
+        TempDir tmp("dep_e2e_unit");
+        const auto lib_dir = tmp.path / "lib_ws";
+        const auto app_dir = tmp.path / "app_ws";
+
+        // Build lib_ws with module `core`
+        auto lib_init = TelosWorkspace::init(lib_dir, "lib_ws", "sexpr");
+        CHECK(lib_init.ok && lib_init.workspace != nullptr);
+        WorkspacePatch lib_seed;
+        lib_seed.add_modules = {make_core_module(/*add_const=*/1, /*req_min=*/0)};
+        auto lib_patch = lib_init.workspace->apply_and_verify_patch(lib_seed, strict_vc_opts());
+        CHECK(lib_patch.ok && lib_patch.committed);
+        lib_init.workspace.reset();
+
+        // Build app_ws depending on ../lib_ws with module `app` importing `core`
+        auto app_init = TelosWorkspace::init(app_dir, "app_ws", "sexpr");
+        CHECK(app_init.ok && app_init.workspace != nullptr);
+        app_init.workspace.reset();
+
+        // Write app.telos and manifest with dependencies
+        std::filesystem::create_directories(app_dir / "modules");
+        const std::string app_src = encode_sexpr(make_app_module()) + "\n";
+        CHECK(write_file_atomic(app_dir / "modules" / "app.telos", app_src).ok);
+
+        WorkspaceManifest app_man;
+        app_man.schema_version = 1;
+        app_man.workspace_name = "app_ws";
+        app_man.default_format = "sexpr";
+        app_man.modules = {{"app", "modules/app.telos"}};
+        app_man.dependencies = {
+            WorkspaceDependency{"mylib", "../lib_ws", "https://example.invalid/lib_ws.git", "abc1234"}};
+        CHECK(save_workspace_manifest_atomic(app_dir, app_man).ok);
+
+        auto app_open = TelosWorkspace::open(app_dir);
+        if (!app_open.ok) dump_diags(app_open.diagnostics, "dep_open");
+        CHECK(app_open.ok && app_open.workspace != nullptr);
+        CHECK(app_open.workspace->modules().size() == 2);
+        CHECK(app_open.workspace->resolved_dependencies().size() == 1);
+        CHECK(app_open.workspace->resolved_dependencies()[0].name == "mylib");
+
+        // Verify across workspace boundary
+        auto vres = app_open.workspace->verify(strict_vc_opts());
+        if (!vres.ok) dump_diags(vres.diagnostics, "dep_verify");
+        CHECK(vres.ok && vres.verified.has_value());
+        CHECK(vres.ordered_module_names.size() == 2);
+        CHECK(vres.ordered_module_names[0] == "core");
+        CHECK(vres.ordered_module_names[1] == "app");
+
+        // depfile prerequisites MUST contain root manifest/module AND dep manifest/module!
+        const auto prereqs = app_open.workspace->depfile_prerequisites();
+        auto has_prereq_suffix = [&](std::string_view suffix) {
+            return std::any_of(prereqs.begin(), prereqs.end(), [&](const std::filesystem::path& p) {
+                const std::string s = p.string();
+                return s.size() >= suffix.size() &&
+                       s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+            });
+        };
+        CHECK(has_prereq_suffix("app_ws/telos.workspace.json"));
+        CHECK(has_prereq_suffix("app_ws/modules/app.telos"));
+        CHECK(has_prereq_suffix("lib_ws/telos.workspace.json"));
+        CHECK(has_prereq_suffix("lib_ws/modules/core.telos"));
+
+        // Read-only safety: patching OR removing a dependency module MUST fail closed!
+        {
+            const std::string lib_before = read_file_text(lib_dir / "modules" / "core.telos");
+            WorkspacePatch bad_patch;
+            TelosPatch mp;
+            mp.remove_symbol_ids = {"fn:inc_pos"};
+            bad_patch.module_patches.emplace("core", std::move(mp));
+            auto bp_res = app_open.workspace->apply_and_verify_patch(bad_patch, strict_vc_opts());
+            CHECK(!bp_res.ok && !bp_res.committed);
+            CHECK(has_diag_code(bp_res.diagnostics, "DependencyModuleReadOnly"));
+            CHECK(read_file_text(lib_dir / "modules" / "core.telos") == lib_before);
+
+            WorkspacePatch bad_rem;
+            bad_rem.remove_modules = {"core"};
+            auto br_res = app_open.workspace->apply_and_verify_patch(bad_rem, strict_vc_opts());
+            CHECK(!br_res.ok && !br_res.committed);
+            CHECK(has_diag_code(br_res.diagnostics, "DependencyModuleReadOnly"));
+
+            WorkspacePatch bad_add;
+            bad_add.add_modules = {make_core_module()};
+            auto ba_res = app_open.workspace->apply_and_verify_patch(bad_add, strict_vc_opts());
+            CHECK(!ba_res.ok && !ba_res.committed);
+            CHECK(has_diag_code(ba_res.diagnostics, "DuplicateModuleName"));
+        }
+
+        // Lockfile lifecycle: missing -> generate -> check passes -> mutate dep -> check fails -> relock
+        {
+            auto chk0 = app_open.workspace->check_lockfile();
+            CHECK(!chk0.ok && !chk0.up_to_date);
+            CHECK(has_diag_code(chk0.diagnostics, "LockfileNotFound"));
+
+            auto gen1 = app_open.workspace->generate_lockfile(true);
+            CHECK(gen1.ok && gen1.written && gen1.up_to_date);
+            CHECK(std::filesystem::is_regular_file(app_dir / kWorkspaceLockFilename));
+            CHECK(gen1.lockfile.schema_version == 1);
+            CHECK(gen1.lockfile.workspace_name == "app_ws");
+            CHECK(gen1.lockfile.dependencies.size() == 1);
+            CHECK(gen1.lockfile.dependencies[0].name == "mylib");
+            CHECK(gen1.lockfile.dependencies[0].git == "https://example.invalid/lib_ws.git");
+            CHECK(gen1.lockfile.dependencies[0].rev == "abc1234");
+            CHECK(gen1.lockfile.dependencies[0].modules.size() == 1);
+            CHECK(gen1.lockfile.dependencies[0].modules[0].name == "core");
+            CHECK(gen1.lockfile.dependencies[0].workspace_sha256.size() == 64);
+            CHECK(gen1.lockfile.dependencies[0].interface_sha256.size() == 64);
+
+            auto chk1 = app_open.workspace->check_lockfile();
+            CHECK(chk1.ok && chk1.up_to_date && chk1.mismatches.empty());
+
+            // Mutate dependency module body on disk (add_const: 1 -> 2)
+            const std::string mutated_core =
+                encode_sexpr(make_core_module(/*add_const=*/2, /*req_min=*/0)) + "\n";
+            CHECK(write_file_atomic(lib_dir / "modules" / "core.telos", mutated_core).ok);
+
+            auto chk2 = app_open.workspace->check_lockfile();
+            CHECK(!chk2.ok && !chk2.up_to_date);
+            CHECK(!chk2.mismatches.empty());
+            CHECK(has_diag_code(chk2.diagnostics, "LockfileMismatch"));
+
+            // Re-generate lockfile -> check passes again!
+            auto gen2 = app_open.workspace->generate_lockfile(true);
+            CHECK(gen2.ok && gen2.written);
+            CHECK(gen2.lockfile.dependencies[0].workspace_sha256 !=
+                  gen1.lockfile.dependencies[0].workspace_sha256);
+
+            auto chk3 = app_open.workspace->check_lockfile();
+            CHECK(chk3.ok && chk3.up_to_date && chk3.mismatches.empty());
+
+            // Malformed JSON in telos.lock -> fails cleanly
+            CHECK(write_file_atomic(app_dir / kWorkspaceLockFilename, "{ not valid json").ok);
+            auto chk4 = app_open.workspace->check_lockfile();
+            CHECK(!chk4.ok && !chk4.up_to_date);
+            CHECK(has_diag_code(chk4.diagnostics, "InvalidLockfileJson"));
+        }
+    }
+
+    // 10c. Dependency cycle detection (A -> B -> A) & module-name collision rejection
+    {
+        TempDir tmp("dep_cycle_collision");
+        const auto ws_a = tmp.path / "ws_a";
+        const auto ws_b = tmp.path / "ws_b";
+        std::filesystem::create_directories(ws_a);
+        std::filesystem::create_directories(ws_b);
+
+        WorkspaceManifest ma;
+        ma.schema_version = 1;
+        ma.workspace_name = "ws_a";
+        ma.dependencies = {WorkspaceDependency{"dep_b", "../ws_b", {}, {}}};
+        CHECK(save_workspace_manifest_atomic(ws_a, ma).ok);
+
+        WorkspaceManifest mb;
+        mb.schema_version = 1;
+        mb.workspace_name = "ws_b";
+        mb.dependencies = {WorkspaceDependency{"dep_a", "../ws_a", {}, {}}};
+        CHECK(save_workspace_manifest_atomic(ws_b, mb).ok);
+
+        auto cyc_open = TelosWorkspace::open(ws_a);
+        CHECK(!cyc_open.ok);
+        CHECK(has_diag_code(cyc_open.diagnostics, "DependencyCycle"));
+
+        // Module name collision across root + dependency
+        const auto col_lib = tmp.path / "col_lib";
+        const auto col_app = tmp.path / "col_app";
+        std::filesystem::create_directories(col_lib / "modules");
+        std::filesystem::create_directories(col_app / "modules");
+        const std::string core_src = encode_sexpr(make_core_module()) + "\n";
+        CHECK(write_file_atomic(col_lib / "modules" / "core.telos", core_src).ok);
+        CHECK(write_file_atomic(col_app / "modules" / "core.telos", core_src).ok);
+
+        WorkspaceManifest mlib;
+        mlib.schema_version = 1;
+        mlib.workspace_name = "col_lib";
+        mlib.modules = {{"core", "modules/core.telos"}};
+        CHECK(save_workspace_manifest_atomic(col_lib, mlib).ok);
+
+        WorkspaceManifest mapp;
+        mapp.schema_version = 1;
+        mapp.workspace_name = "col_app";
+        mapp.modules = {{"core", "modules/core.telos"}};
+        mapp.dependencies = {WorkspaceDependency{"col_lib", "../col_lib", {}, {}}};
+        CHECK(save_workspace_manifest_atomic(col_app, mapp).ok);
+
+        auto col_open = TelosWorkspace::open(col_app);
+        CHECK(!col_open.ok);
+        CHECK(has_diag_code(col_open.diagnostics, "ModuleNameCollision"));
+    }
+
+    // 10d. Diamond dependency DAG (app -> left/right -> base) MUST succeed cleanly!
+    {
+        TempDir tmp("dep_diamond");
+        const auto base_dir = tmp.path / "base";
+        const auto left_dir = tmp.path / "left";
+        const auto right_dir = tmp.path / "right";
+        const auto top_dir = tmp.path / "top";
+        std::filesystem::create_directories(base_dir / "modules");
+        std::filesystem::create_directories(left_dir);
+        std::filesystem::create_directories(right_dir);
+        std::filesystem::create_directories(top_dir / "modules");
+
+        CHECK(write_file_atomic(base_dir / "modules" / "core.telos",
+                                encode_sexpr(make_core_module()) + "\n")
+                  .ok);
+        CHECK(write_file_atomic(top_dir / "modules" / "app.telos",
+                                encode_sexpr(make_app_module()) + "\n")
+                  .ok);
+
+        WorkspaceManifest mbase{1, "base", "sexpr", {{"core", "modules/core.telos"}}, {}, {}};
+        WorkspaceManifest mleft{1, "left", "sexpr", {}, {{"base", "../base", {}, {}}}, {}};
+        WorkspaceManifest mright{1, "right", "sexpr", {}, {{"base", "../base", {}, {}}}, {}};
+        WorkspaceManifest mtop{1,
+                               "top",
+                               "sexpr",
+                               {{"app", "modules/app.telos"}},
+                               {{"left", "../left", {}, {}}, {"right", "../right", {}, {}}},
+                               {}};
+        CHECK(save_workspace_manifest_atomic(base_dir, mbase).ok);
+        CHECK(save_workspace_manifest_atomic(left_dir, mleft).ok);
+        CHECK(save_workspace_manifest_atomic(right_dir, mright).ok);
+        CHECK(save_workspace_manifest_atomic(top_dir, mtop).ok);
+
+        auto top_open = TelosWorkspace::open(top_dir);
+        if (!top_open.ok) dump_diags(top_open.diagnostics, "diamond_open");
+        CHECK(top_open.ok && top_open.workspace != nullptr);
+        CHECK(top_open.workspace->modules().size() == 2);
+        auto vres = top_open.workspace->verify(strict_vc_opts());
+        CHECK(vres.ok);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1268,6 +1582,7 @@ int main() {
     test_obj_cache_and_path_traversal();
     test_sync_fail_closed_and_patch_autosync();
     test_stage2_hardening_regressions();
+    test_cross_workspace_dependencies_and_lockfile();
 
     std::cout << "test_telos_workspace: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

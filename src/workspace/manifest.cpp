@@ -2,6 +2,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstring>
@@ -62,6 +63,15 @@ std::string trim_line_end(std::string_view line) {
         line.remove_prefix(1);
     }
     return std::string(line);
+}
+
+bool has_control_chars(std::string_view sv) noexcept {
+    for (unsigned char c : sv) {
+        if (c < 0x20u || c == 0x7Fu) {
+            return true;
+        }
+    }
+    return false;
 }
 
 std::vector<RepairDiagnostic> validate_manifest(const std::filesystem::path& workspace_root,
@@ -168,6 +178,61 @@ std::vector<RepairDiagnostic> validate_manifest(const std::filesystem::path& wor
         }
     }
 
+    std::unordered_set<std::string> seen_dep_names;
+    for (size_t i = 0; i < manifest.dependencies.size(); ++i) {
+        const auto& dep = manifest.dependencies[i];
+        const std::string base = "$.dependencies[" + std::to_string(i) + "]";
+        if (dep.name.empty()) {
+            diags.push_back(make_manifest_diag(
+                ErrorCode::MissingRequiredAttr,
+                "EmptyDependencyName",
+                base + ".name",
+                "Dependency entry name must not be empty",
+                "valid Telos identifier",
+                ""));
+        } else if (!is_valid_workspace_dependency_name(dep.name)) {
+            diags.push_back(make_manifest_diag(
+                ErrorCode::DomainValidationFailed,
+                "InvalidDependencyName",
+                base + ".name",
+                "Dependency name '" + dep.name + "' is not a valid Telos identifier",
+                "ASCII [A-Za-z_][A-Za-z0-9_]*",
+                dep.name));
+        } else if (!seen_dep_names.insert(dep.name).second) {
+            diags.push_back(make_manifest_diag(
+                ErrorCode::DuplicateDefinition,
+                "DuplicateDependencyName",
+                base + ".name",
+                "Duplicate dependency name '" + dep.name + "' in workspace manifest",
+                "unique dependency name",
+                dep.name));
+        }
+
+        if (!is_valid_workspace_dependency_path(dep.path)) {
+            diags.push_back(make_manifest_diag(
+                ErrorCode::DomainValidationFailed,
+                "InvalidDependencyPath",
+                base + ".path",
+                "Dependency path '" + dep.path + "' must be non-empty without control characters",
+                "non-empty path without NUL or control characters",
+                dep.path));
+        }
+        if (has_control_chars(dep.git)) {
+            diags.push_back(make_manifest_diag(
+                ErrorCode::DomainValidationFailed,
+                "InvalidDependencyGit",
+                base + ".git",
+                "Dependency git field must not contain control characters"));
+        }
+        if (has_control_chars(dep.rev)) {
+            diags.push_back(make_manifest_diag(
+                ErrorCode::DomainValidationFailed,
+                "InvalidDependencyRev",
+                base + ".rev",
+                "Dependency rev field must not contain control characters"));
+        }
+    }
+
     return diags;
 }
 
@@ -185,6 +250,34 @@ bool is_valid_workspace_module_name(std::string_view module_name) noexcept {
         }
     }
     return true;
+}
+
+bool is_valid_workspace_dependency_name(std::string_view dep_name) noexcept {
+    if (dep_name.empty()) {
+        return false;
+    }
+    const unsigned char first = static_cast<unsigned char>(dep_name[0]);
+    const bool first_ok =
+        (first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z') || first == '_';
+    if (!first_ok) {
+        return false;
+    }
+    for (size_t i = 1; i < dep_name.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(dep_name[i]);
+        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                        (c >= '0' && c <= '9') || c == '_';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_valid_workspace_dependency_path(std::string_view dep_path) noexcept {
+    if (dep_path.empty()) {
+        return false;
+    }
+    return !has_control_chars(dep_path);
 }
 
 bool is_safe_workspace_relative_path(const std::filesystem::path& workspace_root,
@@ -531,6 +624,59 @@ ManifestResult load_workspace_manifest(const std::filesystem::path& workspace_ro
         }
     }
 
+    if (j.contains("dependencies")) {
+        if (!j["dependencies"].is_array()) {
+            res.error = "dependencies must be an array";
+            res.diagnostics.push_back(make_manifest_diag(
+                ErrorCode::TypeMismatch, "InvalidDependenciesList", "$.dependencies", res.error));
+            return res;
+        }
+        for (size_t i = 0; i < j["dependencies"].size(); ++i) {
+            const auto& entry_j = j["dependencies"][i];
+            const std::string base = "$.dependencies[" + std::to_string(i) + "]";
+            if (!entry_j.is_object() || !entry_j.contains("name") || !entry_j["name"].is_string() ||
+                !entry_j.contains("path") || !entry_j["path"].is_string()) {
+                res.error =
+                    "Each dependencies[] entry must be an object with string 'name' and 'path'";
+                res.diagnostics.push_back(make_manifest_diag(
+                    ErrorCode::TypeMismatch, "InvalidDependencyEntry", base, res.error));
+                return res;
+            }
+            for (auto it = entry_j.begin(); it != entry_j.end(); ++it) {
+                const std::string& k = it.key();
+                if (k != "name" && k != "path" && k != "git" && k != "rev") {
+                    res.error = "Unknown field '" + k + "' in dependencies[] entry";
+                    res.diagnostics.push_back(make_manifest_diag(
+                        ErrorCode::DomainValidationFailed, "UnknownDependencyField",
+                        base + "." + k, res.error));
+                    return res;
+                }
+            }
+            WorkspaceDependency dep;
+            dep.name = entry_j["name"].get<std::string>();
+            dep.path = entry_j["path"].get<std::string>();
+            if (entry_j.contains("git")) {
+                if (!entry_j["git"].is_string()) {
+                    res.error = "dependencies[].git must be a string";
+                    res.diagnostics.push_back(make_manifest_diag(
+                        ErrorCode::TypeMismatch, "InvalidDependencyGit", base + ".git", res.error));
+                    return res;
+                }
+                dep.git = entry_j["git"].get<std::string>();
+            }
+            if (entry_j.contains("rev")) {
+                if (!entry_j["rev"].is_string()) {
+                    res.error = "dependencies[].rev must be a string";
+                    res.diagnostics.push_back(make_manifest_diag(
+                        ErrorCode::TypeMismatch, "InvalidDependencyRev", base + ".rev", res.error));
+                    return res;
+                }
+                dep.rev = entry_j["rev"].get<std::string>();
+            }
+            m.dependencies.push_back(std::move(dep));
+        }
+    }
+
     if (j.contains("build")) {
         if (!j["build"].is_object()) {
             res.error = "build must be an object";
@@ -603,6 +749,22 @@ WorkspaceIoResult save_workspace_manifest_atomic(const std::filesystem::path& wo
         });
     }
     j["modules"] = std::move(mods);
+    if (!manifest.dependencies.empty()) {
+        nlohmann::json deps = nlohmann::json::array();
+        for (const auto& dep : manifest.dependencies) {
+            nlohmann::json dj = nlohmann::json::object();
+            dj["name"] = dep.name;
+            dj["path"] = dep.path;
+            if (!dep.git.empty()) {
+                dj["git"] = dep.git;
+            }
+            if (!dep.rev.empty()) {
+                dj["rev"] = dep.rev;
+            }
+            deps.push_back(std::move(dj));
+        }
+        j["dependencies"] = std::move(deps);
+    }
     j["build"] = nlohmann::json{
         {"opt_level", manifest.build.opt_level},
         {"cpu", manifest.build.cpu},
@@ -612,6 +774,206 @@ WorkspaceIoResult save_workspace_manifest_atomic(const std::filesystem::path& wo
     std::string serialized = j.dump(2);
     serialized.push_back('\n');
     return write_file_atomic(workspace_root / kWorkspaceManifestFilename, serialized);
+}
+
+std::string serialize_workspace_lockfile(const WorkspaceLockfile& lockfile) {
+    nlohmann::ordered_json j = nlohmann::ordered_json::object();
+    j["schema_version"] = lockfile.schema_version;
+    j["workspace_name"] = lockfile.workspace_name;
+
+    std::vector<LockfileDependencyEntry> sorted_deps = lockfile.dependencies;
+    std::sort(sorted_deps.begin(), sorted_deps.end(),
+              [](const LockfileDependencyEntry& a, const LockfileDependencyEntry& b) {
+                  if (a.name != b.name) return a.name < b.name;
+                  return a.path < b.path;
+              });
+
+    nlohmann::ordered_json deps_j = nlohmann::ordered_json::array();
+    for (auto& dep : sorted_deps) {
+        std::sort(dep.modules.begin(), dep.modules.end(),
+                  [](const LockfileModuleEntry& a, const LockfileModuleEntry& b) {
+                      if (a.name != b.name) return a.name < b.name;
+                      return a.path < b.path;
+                  });
+        nlohmann::ordered_json dj = nlohmann::ordered_json::object();
+        dj["name"] = dep.name;
+        dj["path"] = dep.path;
+        dj["git"] = dep.git;
+        dj["rev"] = dep.rev;
+        dj["workspace_sha256"] = dep.workspace_sha256;
+        dj["interface_sha256"] = dep.interface_sha256;
+
+        nlohmann::ordered_json mods_j = nlohmann::ordered_json::array();
+        for (const auto& mod : dep.modules) {
+            nlohmann::ordered_json mj = nlohmann::ordered_json::object();
+            mj["name"] = mod.name;
+            mj["path"] = mod.path;
+            mj["module_sha256"] = mod.module_sha256;
+            mj["interface_sha256"] = mod.interface_sha256;
+            mods_j.push_back(std::move(mj));
+        }
+        dj["modules"] = std::move(mods_j);
+        deps_j.push_back(std::move(dj));
+    }
+    j["dependencies"] = std::move(deps_j);
+
+    std::string out = j.dump(2);
+    out.push_back('\n');
+    return out;
+}
+
+WorkspaceLockResult load_workspace_lockfile(const std::filesystem::path& lockfile_path) {
+    WorkspaceLockResult res;
+    res.lockfile_path = lockfile_path;
+
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(lockfile_path, ec)) {
+        res.error = "Workspace lockfile not found at '" + lockfile_path.string() + "'";
+        res.diagnostics.push_back(make_manifest_diag(
+            ErrorCode::MissingRequiredAttr,
+            "LockfileNotFound",
+            "$",
+            res.error,
+            std::string(kWorkspaceLockFilename),
+            lockfile_path.string()));
+        return res;
+    }
+
+    std::ifstream ifs(lockfile_path, std::ios::binary);
+    if (!ifs) {
+        res.error = "Failed to open workspace lockfile '" + lockfile_path.string() + "'";
+        res.diagnostics.push_back(make_manifest_diag(
+            ErrorCode::DomainValidationFailed, "LockfileReadError", "$", res.error));
+        return res;
+    }
+
+    nlohmann::json j;
+    try {
+        ifs >> j;
+    } catch (const std::exception& e) {
+        res.error = std::string("Invalid JSON in telos.lock: ") + e.what();
+        res.diagnostics.push_back(make_manifest_diag(
+            ErrorCode::WireDecodeError, "InvalidLockfileJson", "$", res.error));
+        return res;
+    }
+
+    if (!j.is_object()) {
+        res.error = "telos.lock root must be a JSON object";
+        res.diagnostics.push_back(make_manifest_diag(
+            ErrorCode::TypeMismatch, "InvalidLockfileRoot", "$", res.error,
+            "object", j.type_name()));
+        return res;
+    }
+
+    WorkspaceLockfile lf;
+    if (!j.contains("schema_version") ||
+        (!j["schema_version"].is_number_unsigned() && !j["schema_version"].is_number_integer())) {
+        res.error = "telos.lock missing integer 'schema_version'";
+        res.diagnostics.push_back(make_manifest_diag(
+            ErrorCode::MissingRequiredAttr, "InvalidLockfileSchema", "$.schema_version", res.error));
+        return res;
+    }
+    if (j["schema_version"].is_number_unsigned()) {
+        const uint64_t sv = j["schema_version"].get<uint64_t>();
+        if (sv != 1ULL) {
+            res.error = "Unsupported telos.lock schema_version";
+            res.diagnostics.push_back(make_manifest_diag(
+                ErrorCode::DomainValidationFailed, "UnsupportedLockfileSchema",
+                "$.schema_version", res.error, "1", std::to_string(sv)));
+            return res;
+        }
+        lf.schema_version = 1u;
+    } else {
+        const int64_t sv = j["schema_version"].get<int64_t>();
+        if (sv != 1LL) {
+            res.error = "Unsupported telos.lock schema_version";
+            res.diagnostics.push_back(make_manifest_diag(
+                ErrorCode::DomainValidationFailed, "UnsupportedLockfileSchema",
+                "$.schema_version", res.error, "1", std::to_string(sv)));
+            return res;
+        }
+        lf.schema_version = 1u;
+    }
+
+    if (!j.contains("workspace_name") || !j["workspace_name"].is_string()) {
+        res.error = "telos.lock missing string 'workspace_name'";
+        res.diagnostics.push_back(make_manifest_diag(
+            ErrorCode::TypeMismatch, "InvalidLockfileWorkspaceName", "$.workspace_name", res.error));
+        return res;
+    }
+    lf.workspace_name = j["workspace_name"].get<std::string>();
+
+    if (!j.contains("dependencies") || !j["dependencies"].is_array()) {
+        res.error = "telos.lock missing array 'dependencies'";
+        res.diagnostics.push_back(make_manifest_diag(
+            ErrorCode::TypeMismatch, "InvalidLockfileDependencies", "$.dependencies", res.error));
+        return res;
+    }
+
+    for (size_t i = 0; i < j["dependencies"].size(); ++i) {
+        const auto& dj = j["dependencies"][i];
+        const std::string base = "$.dependencies[" + std::to_string(i) + "]";
+        if (!dj.is_object() ||
+            !dj.contains("name") || !dj["name"].is_string() ||
+            !dj.contains("path") || !dj["path"].is_string() ||
+            !dj.contains("workspace_sha256") || !dj["workspace_sha256"].is_string() ||
+            !dj.contains("interface_sha256") || !dj["interface_sha256"].is_string() ||
+            !dj.contains("modules") || !dj["modules"].is_array()) {
+            res.error = "Malformed dependency entry in telos.lock at " + base;
+            res.diagnostics.push_back(make_manifest_diag(
+                ErrorCode::TypeMismatch, "InvalidLockfileDependency", base, res.error));
+            return res;
+        }
+        LockfileDependencyEntry dep;
+        dep.name = dj["name"].get<std::string>();
+        dep.path = dj["path"].get<std::string>();
+        if (dj.contains("git")) {
+            if (!dj["git"].is_string()) {
+                res.error = "telos.lock dependency 'git' must be a string";
+                res.diagnostics.push_back(make_manifest_diag(
+                    ErrorCode::TypeMismatch, "InvalidLockfileDependency", base + ".git", res.error));
+                return res;
+            }
+            dep.git = dj["git"].get<std::string>();
+        }
+        if (dj.contains("rev")) {
+            if (!dj["rev"].is_string()) {
+                res.error = "telos.lock dependency 'rev' must be a string";
+                res.diagnostics.push_back(make_manifest_diag(
+                    ErrorCode::TypeMismatch, "InvalidLockfileDependency", base + ".rev", res.error));
+                return res;
+            }
+            dep.rev = dj["rev"].get<std::string>();
+        }
+        dep.workspace_sha256 = dj["workspace_sha256"].get<std::string>();
+        dep.interface_sha256 = dj["interface_sha256"].get<std::string>();
+
+        for (size_t k = 0; k < dj["modules"].size(); ++k) {
+            const auto& mj = dj["modules"][k];
+            const std::string mbase = base + ".modules[" + std::to_string(k) + "]";
+            if (!mj.is_object() ||
+                !mj.contains("name") || !mj["name"].is_string() ||
+                !mj.contains("path") || !mj["path"].is_string() ||
+                !mj.contains("module_sha256") || !mj["module_sha256"].is_string() ||
+                !mj.contains("interface_sha256") || !mj["interface_sha256"].is_string()) {
+                res.error = "Malformed module entry in telos.lock at " + mbase;
+                res.diagnostics.push_back(make_manifest_diag(
+                    ErrorCode::TypeMismatch, "InvalidLockfileModule", mbase, res.error));
+                return res;
+            }
+            dep.modules.push_back(LockfileModuleEntry{
+                mj["name"].get<std::string>(),
+                mj["path"].get<std::string>(),
+                mj["module_sha256"].get<std::string>(),
+                mj["interface_sha256"].get<std::string>(),
+            });
+        }
+        lf.dependencies.push_back(std::move(dep));
+    }
+
+    res.ok = true;
+    res.lockfile = std::move(lf);
+    return res;
 }
 
 std::optional<std::filesystem::path> find_workspace_root(const std::filesystem::path& start_dir) {

@@ -128,7 +128,8 @@ void print_ws_usage(std::ostream& os = std::cerr) {
        << "  telos ws patch [--dir <path>] --patch <workspace_patch.json|-> [--dry-run]\n"
        << "                 [strictness flags]\n"
        << "  telos ws refactor [--dir <path>] <rename|move|extract|inline|dce|cluster>\n"
-       << "                    [op flags] [--dry-run] [strictness flags]\n";
+       << "                    [op flags] [--dry-run] [strictness flags]\n"
+       << "  telos ws lock [--dir <path>] [--check]\n";
 }
 
 bool has_depfile_forbidden_chars(std::string_view p) noexcept {
@@ -176,25 +177,11 @@ bool format_workspace_depfile(const telos::TelosWorkspace& ws,
         return false;
     }
 
+    const auto prereq_paths = ws.depfile_prerequisites();
     std::vector<std::string> prereqs;
-    const std::string manifest_path =
-        (ws.root_dir() / telos::kWorkspaceManifestFilename).lexically_normal().string();
-    prereqs.push_back(manifest_path);
-
-    std::vector<std::string> mod_paths;
-    mod_paths.reserve(ws.manifest().modules.size());
-    for (const auto& entry : ws.manifest().modules) {
-        std::filesystem::path resolved;
-        if (telos::is_safe_workspace_relative_path(ws.root_dir(), entry.path, &resolved)) {
-            mod_paths.push_back(resolved.lexically_normal().string());
-        } else {
-            mod_paths.push_back((ws.root_dir() / entry.path).lexically_normal().string());
-        }
-    }
-    std::sort(mod_paths.begin(), mod_paths.end());
-    mod_paths.erase(std::unique(mod_paths.begin(), mod_paths.end()), mod_paths.end());
-    for (auto& mp : mod_paths) {
-        prereqs.push_back(std::move(mp));
+    prereqs.reserve(prereq_paths.size());
+    for (const auto& p : prereq_paths) {
+        prereqs.push_back(p.string());
     }
 
     dep_out.clear();
@@ -543,6 +530,47 @@ OrderedJson workspace_build_result_to_json(const WorkspaceBuildResult& br) {
     return obj;
 }
 
+OrderedJson workspace_lock_result_to_json(const telos::WorkspaceLockResult& lr, bool check_mode) {
+    OrderedJson obj = OrderedJson::object();
+    obj["ok"] = lr.ok;
+    obj["check"] = check_mode;
+    obj["up_to_date"] = lr.up_to_date;
+    obj["written"] = lr.written;
+    obj["lockfile"] = lr.lockfile_path.string();
+    obj["schema_version"] = lr.lockfile.schema_version;
+    obj["workspace_name"] = lr.lockfile.workspace_name;
+
+    OrderedJson deps_j = OrderedJson::array();
+    for (const auto& dep : lr.lockfile.dependencies) {
+        OrderedJson dj = OrderedJson::object();
+        dj["name"] = dep.name;
+        dj["path"] = dep.path;
+        dj["git"] = dep.git;
+        dj["rev"] = dep.rev;
+        dj["workspace_sha256"] = dep.workspace_sha256;
+        dj["interface_sha256"] = dep.interface_sha256;
+
+        OrderedJson mods_j = OrderedJson::array();
+        for (const auto& mod : dep.modules) {
+            OrderedJson mj = OrderedJson::object();
+            mj["name"] = mod.name;
+            mj["path"] = mod.path;
+            mj["module_sha256"] = mod.module_sha256;
+            mj["interface_sha256"] = mod.interface_sha256;
+            mods_j.push_back(std::move(mj));
+        }
+        dj["modules"] = std::move(mods_j);
+        deps_j.push_back(std::move(dj));
+    }
+    obj["dependencies"] = std::move(deps_j);
+    obj["mismatches"] = lr.mismatches;
+    if (!lr.error.empty()) {
+        obj["error"] = lr.error;
+    }
+    obj["diagnostics"] = diagnostics_to_json(lr.diagnostics);
+    return obj;
+}
+
 // ============================================================================
 // Workspace Entry Module Resolver (shared by `telos ws run` & `telos_ws_run`)
 // ============================================================================
@@ -708,21 +736,8 @@ WorkspaceBuildResult build_workspace_with_cache(telos::TelosWorkspace& ws,
             out.error = "Depfile target path contains forbidden control characters";
             return out;
         }
-        const std::string manifest_path =
-            (ws.root_dir() / telos::kWorkspaceManifestFilename).lexically_normal().string();
-        if (has_depfile_forbidden_chars(manifest_path)) {
-            out.ok = false;
-            out.exit_code = 1;
-            out.error = "Depfile prerequisite path contains forbidden control characters";
-            return out;
-        }
-        for (const auto& entry : ws.manifest().modules) {
-            std::filesystem::path resolved;
-            std::string mp =
-                telos::is_safe_workspace_relative_path(ws.root_dir(), entry.path, &resolved)
-                    ? resolved.lexically_normal().string()
-                    : (ws.root_dir() / entry.path).lexically_normal().string();
-            if (has_depfile_forbidden_chars(mp)) {
+        for (const auto& p : ws.depfile_prerequisites()) {
+            if (has_depfile_forbidden_chars(p.string())) {
                 out.ok = false;
                 out.exit_code = 1;
                 out.error = "Depfile prerequisite path contains forbidden control characters";
@@ -1949,12 +1964,61 @@ int ws_action_refactor(int argc, char** argv) {
     return ro.ok ? 0 : 2;
 }
 
+int ws_action_lock(int argc, char** argv) {
+    std::optional<std::string> dir_opt;
+    bool check_only = false;
+
+    for (int i = 3; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--dir" || arg == "-d") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --dir requires a path\n";
+                return 1;
+            }
+            dir_opt = argv[++i];
+        } else if (arg == "--check") {
+            check_only = true;
+        } else {
+            std::cerr << "Error: unknown argument '" << arg << "' for 'ws lock'\n";
+            return 1;
+        }
+    }
+
+    std::string root_err;
+    const auto root = resolve_ws_root_for_cli(dir_opt, root_err);
+    if (!root.has_value()) {
+        std::cerr << "Error: " << root_err << "\n";
+        return 1;
+    }
+
+    auto open_res = telos::TelosWorkspace::open(*root);
+    if (!open_res.ok || !open_res.workspace) {
+        if (!open_res.diagnostics.empty()) {
+            OrderedJson out = OrderedJson::object();
+            out["ok"] = false;
+            out["error"] = open_res.error;
+            out["diagnostics"] = diagnostics_to_json(open_res.diagnostics);
+            std::cout << out.dump(2) << "\n";
+            return 2;
+        }
+        std::cerr << "Error: " << open_res.error << "\n";
+        return 1;
+    }
+
+    const telos::WorkspaceLockResult lres = check_only
+                                                ? open_res.workspace->check_lockfile()
+                                                : open_res.workspace->generate_lockfile(true);
+    OrderedJson out = workspace_lock_result_to_json(lres, check_only);
+    std::cout << out.dump(2) << "\n";
+    return lres.ok ? 0 : 1;
+}
+
 }  // namespace
 
 int cmd_workspace(int argc, char** argv) {
     if (argc < 3) {
         std::cerr << "Error: 'telos ws' requires an action "
-                     "(init|sync|status|verify|build|run|test|patch|refactor)\n";
+                     "(init|sync|status|verify|build|run|test|patch|refactor|lock)\n";
         print_ws_usage(std::cerr);
         return 1;
     }
@@ -1991,9 +2055,12 @@ int cmd_workspace(int argc, char** argv) {
     if (action == "refactor") {
         return ws_action_refactor(argc, argv);
     }
+    if (action == "lock") {
+        return ws_action_lock(argc, argv);
+    }
 
     std::cerr << "Error: unknown workspace action '" << action
-              << "' (expected init|sync|status|verify|build|run|test|patch|refactor)\n";
+              << "' (expected init|sync|status|verify|build|run|test|patch|refactor|lock)\n";
     print_ws_usage(std::cerr);
     return 1;
 }

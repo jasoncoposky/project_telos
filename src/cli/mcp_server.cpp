@@ -592,6 +592,30 @@ OrderedJson build_tools_list() {
          }},
     });
 
+    // 17. telos_ws_lock
+    tools.push_back(OrderedJson{
+        {"name", "telos_ws_lock"},
+        {"description",
+         "Generate or verify the deterministic telos.lock file capturing resolved cross-workspace "
+         "dependencies, module SHA-256 digests, and interface SHA-256 digests."},
+        {"inputSchema",
+         {
+             {"type", "object"},
+             {"properties",
+              {
+                  {"workspace_dir",
+                   {{"type", "string"}, {"description", "Workspace directory or path inside workspace"}}},
+                  {"check",
+                   {{"type", "boolean"},
+                    {"default", false},
+                    {"description",
+                     "When true, verify existing telos.lock matches workspace dependencies without writing"}}},
+              }},
+             {"required", OrderedJson::array({"workspace_dir"})},
+             {"additionalProperties", false},
+         }},
+    });
+
     return OrderedJson{{"tools", std::move(tools)}};
 }
 
@@ -2095,6 +2119,51 @@ OrderedJson tool_ws_run(const Json& args,
     return make_tool_result(out, false);
 }
 
+OrderedJson tool_ws_lock(const Json& args,
+                         WarmWorkspaceMap& open_workspaces,
+                         std::optional<std::string>& invalid_params_out) {
+    // Reject unknown properties strictly (additionalProperties: false)
+    for (auto it = args.begin(); it != args.end(); ++it) {
+        const std::string& k = it.key();
+        if (k != "workspace_dir" && k != "check") {
+            invalid_params_out = "Unknown parameter '" + k + "' for telos_ws_lock";
+            return {};
+        }
+    }
+
+    if (!args.contains("workspace_dir") || !args["workspace_dir"].is_string() ||
+        args["workspace_dir"].get<std::string>().empty()) {
+        invalid_params_out = "Invalid params: 'workspace_dir' must be a non-empty string";
+        return {};
+    }
+
+    bool check_only = false;
+    std::string err;
+    if (!parse_optional_bool(args, "check", check_only, err)) {
+        invalid_params_out = "Invalid params: " + err;
+        return {};
+    }
+
+    WarmWorkspaceLookup lk = get_or_open_warm_workspace(args, open_workspaces, /*rebuild=*/false);
+    if (!lk.ws) {
+        if (!lk.diagnostics.empty()) {
+            return make_tool_result(
+                OrderedJson{{"ok", false},
+                            {"check", check_only},
+                            {"up_to_date", false},
+                            {"written", false},
+                            {"error", lk.error},
+                            {"diagnostics", diagnostics_to_json(lk.diagnostics)}},
+                false);
+        }
+        return make_tool_error(lk.error);
+    }
+
+    const telos::WorkspaceLockResult lres =
+        check_only ? lk.ws->check_lockfile() : lk.ws->generate_lockfile(/*write_to_disk=*/true);
+    return make_tool_result(workspace_lock_result_to_json(lres, check_only), false);
+}
+
 OrderedJson handle_tool_call(const std::string& name,
                              const Json& args,
                              const dendron::synth::IBundleSealer* sealer,
@@ -2106,7 +2175,7 @@ OrderedJson handle_tool_call(const std::string& name,
     unknown_tool_out = false;
     invalid_params_out.reset();
     if (!args.is_object()) {
-        if (name == "telos_ws_run") {
+        if (name == "telos_ws_run" || name == "telos_ws_lock") {
             invalid_params_out = "Invalid params: tool 'arguments' must be a JSON object";
             return {};
         }
@@ -2160,6 +2229,9 @@ OrderedJson handle_tool_call(const std::string& name,
     }
     if (name == "telos_ws_run") {
         return tool_ws_run(args, open_workspaces, invalid_params_out);
+    }
+    if (name == "telos_ws_lock") {
+        return tool_ws_lock(args, open_workspaces, invalid_params_out);
     }
 
     unknown_tool_out = true;

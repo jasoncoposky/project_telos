@@ -143,6 +143,58 @@ std::string compute_manifest_file_sha256(const std::filesystem::path& root_dir) 
     return dendron::synth::sha256_hex(std::string_view(*text));
 }
 
+std::string compute_effective_manifest_sha256(
+    const std::filesystem::path& root_dir,
+    const std::vector<ResolvedDependencyWorkspace>& resolved_deps) {
+    const std::string root_sha = compute_manifest_file_sha256(root_dir);
+    if (resolved_deps.empty()) {
+        return root_sha;
+    }
+    std::string payload;
+    payload.reserve(256 + resolved_deps.size() * 128);
+    append_lp(payload, "telos.ws.manifest.v1");
+    append_lp(payload, root_sha);
+    append_lp(payload, std::to_string(resolved_deps.size()));
+    for (const auto& dep : resolved_deps) {
+        append_lp(payload, dep.name);
+        append_lp(payload, dep.declared_path);
+        append_lp(payload, dep.workspace_sha256);
+    }
+    return dendron::synth::sha256_hex(std::string_view(payload));
+}
+
+std::string compute_dep_workspace_sha256(
+    const std::string& workspace_name,
+    std::string_view manifest_bytes,
+    const std::vector<ResolvedDependencyModule>& sorted_mods) {
+    std::string payload;
+    payload.reserve(256 + manifest_bytes.size() + sorted_mods.size() * 256);
+    append_lp(payload, "telos.ws.lock.v1");
+    append_lp(payload, workspace_name);
+    append_lp(payload, manifest_bytes);
+    append_lp(payload, std::to_string(sorted_mods.size()));
+    for (const auto& mod : sorted_mods) {
+        append_lp(payload, mod.name);
+        append_lp(payload, mod.rel_path);
+        append_lp(payload, mod.source_sha256);
+        append_lp(payload, mod.module_sha256);
+        append_lp(payload, mod.interface_sha256);
+    }
+    return dendron::synth::sha256_hex(std::string_view(payload));
+}
+
+std::string compute_dep_interface_sha256(const std::vector<ResolvedDependencyModule>& sorted_mods) {
+    std::string payload;
+    payload.reserve(64 + sorted_mods.size() * 96);
+    append_lp(payload, "telos.ws.iface.v1");
+    append_lp(payload, std::to_string(sorted_mods.size()));
+    for (const auto& mod : sorted_mods) {
+        append_lp(payload, mod.name);
+        append_lp(payload, mod.interface_sha256);
+    }
+    return dendron::synth::sha256_hex(std::string_view(payload));
+}
+
 std::vector<std::string> compute_dirty_cone(
     const std::vector<TelosModule>& mods,
     const std::unordered_set<std::string>& direct_dirty,
@@ -554,12 +606,17 @@ WorkspaceSyncResult TelosWorkspace::sync(bool force_rebuild) {
     std::unordered_map<std::string, std::string> next_src_hashes;
     std::unordered_map<std::string, std::string> next_iface_hashes;
     std::unordered_set<std::string> manifest_mod_names;
+    std::unordered_set<std::string> next_root_mod_names;
+    std::unordered_set<std::string> next_dep_mod_names;
+    std::unordered_map<std::string, std::string> seen_module_owner;
     std::unordered_set<std::string> direct_dirty;
     std::unordered_set<std::string> iface_changed;
 
     for (size_t i = 0; i < next_manifest.modules.size(); ++i) {
         const auto& entry = next_manifest.modules[i];
         manifest_mod_names.insert(entry.name);
+        next_root_mod_names.insert(entry.name);
+        seen_module_owner.emplace(entry.name, next_manifest.workspace_name + " (root)");
 
         std::filesystem::path resolved_path;
         if (!is_safe_workspace_relative_path(root_dir_, entry.path, &resolved_path)) {
@@ -647,7 +704,281 @@ WorkspaceSyncResult TelosWorkspace::sync(bool force_rebuild) {
         }
     }
 
-    // Fail-closed: NEVER mutate l3kvg if any module failed validation/parsing!
+    // Recursively discover and load cross-workspace dependencies (DFS with cycle detection)
+    std::vector<ResolvedDependencyWorkspace> next_resolved_deps;
+    std::unordered_map<std::string, size_t> visited_dep_by_canon;
+    std::vector<std::pair<std::filesystem::path, std::string>> visiting_stack;
+    {
+        std::error_code ec;
+        std::filesystem::path root_canon = std::filesystem::weakly_canonical(root_dir_, ec);
+        if (ec) {
+            root_canon = root_dir_;
+        }
+        visiting_stack.emplace_back(root_canon, next_manifest.workspace_name);
+    }
+
+    auto discover_deps = [&](auto&& self,
+                             const std::filesystem::path& cur_root,
+                             const WorkspaceManifest& cur_manifest,
+                             bool is_root) -> void {
+        std::vector<WorkspaceDependency> sorted_deps = cur_manifest.dependencies;
+        std::sort(sorted_deps.begin(), sorted_deps.end(),
+                  [](const WorkspaceDependency& a, const WorkspaceDependency& b) {
+                      if (a.name != b.name) return a.name < b.name;
+                      return a.path < b.path;
+                  });
+
+        for (size_t i = 0; i < sorted_deps.size(); ++i) {
+            const auto& dep = sorted_deps[i];
+            const std::string dep_jp = "$.dependencies[" + std::to_string(i) + "]";
+
+            if (!is_valid_workspace_dependency_path(dep.path)) {
+                res.diagnostics.push_back(make_ws_diag(
+                    ErrorCode::DomainValidationFailed,
+                    "InvalidDependencyPath",
+                    dep_jp + ".path",
+                    "Dependency '" + dep.name + "' has invalid path '" + dep.path + "'"));
+                continue;
+            }
+
+            std::error_code ec;
+            std::filesystem::path raw_p(dep.path);
+            std::filesystem::path joined = raw_p.is_absolute() ? raw_p : (cur_root / raw_p);
+            std::filesystem::path dep_canon = std::filesystem::weakly_canonical(joined, ec);
+            if (ec || !std::filesystem::is_directory(dep_canon, ec) ||
+                !std::filesystem::is_regular_file(dep_canon / kWorkspaceManifestFilename, ec)) {
+                res.diagnostics.push_back(make_ws_diag(
+                    ErrorCode::MissingRequiredAttr,
+                    "DependencyNotFound",
+                    dep_jp + ".path",
+                    "Dependency '" + dep.name + "' at '" + dep.path +
+                        "' does not point to a directory containing " +
+                        std::string(kWorkspaceManifestFilename),
+                    "existing directory with telos.workspace.json",
+                    dep.path));
+                continue;
+            }
+
+            // Cycle detection against active DFS stack
+            auto cyc_it = std::find_if(
+                visiting_stack.begin(), visiting_stack.end(),
+                [&](const auto& item) { return item.first == dep_canon; });
+            if (cyc_it != visiting_stack.end()) {
+                std::string chain;
+                for (auto it = cyc_it; it != visiting_stack.end(); ++it) {
+                    if (!chain.empty()) chain += " -> ";
+                    chain += it->second;
+                }
+                chain += " -> " + cyc_it->second;
+                res.diagnostics.push_back(make_ws_diag(
+                    ErrorCode::DomainValidationFailed,
+                    "DependencyCycle",
+                    dep_jp,
+                    "Circular workspace dependency detected: " + chain,
+                    "acyclic dependency graph",
+                    chain));
+                continue;
+            }
+
+            const std::string canon_key = dep_canon.string();
+            if (auto vit = visited_dep_by_canon.find(canon_key);
+                vit != visited_dep_by_canon.end()) {
+                // Diamond dependency: already loaded. If declared directly by root,
+                // prefer root's direct name/path/git/rev metadata for telos.lock.
+                if (is_root) {
+                    auto& existing = next_resolved_deps[vit->second];
+                    existing.name = dep.name;
+                    existing.declared_path = dep.path;
+                    existing.git = dep.git;
+                    existing.rev = dep.rev;
+                }
+                continue;
+            }
+
+            auto dep_man_res = load_workspace_manifest(dep_canon);
+            if (!dep_man_res.ok) {
+                for (auto& d : dep_man_res.diagnostics) {
+                    d.json_path = "dep:" + dep.name + ":" + d.json_path;
+                    res.diagnostics.push_back(std::move(d));
+                }
+                continue;
+            }
+
+            const auto dep_manifest_bytes =
+                read_file_bytes(dep_canon / kWorkspaceManifestFilename);
+            if (!dep_manifest_bytes.has_value()) {
+                res.diagnostics.push_back(make_ws_diag(
+                    ErrorCode::DomainValidationFailed,
+                    "DependencyManifestReadError",
+                    dep_jp + ".path",
+                    "Failed to read manifest for dependency '" + dep.name + "'"));
+                continue;
+            }
+
+            visiting_stack.emplace_back(dep_canon, dep.name);
+
+            ResolvedDependencyWorkspace rdw;
+            rdw.name = dep.name;
+            rdw.declared_path = dep.path;
+            rdw.git = dep.git;
+            rdw.rev = dep.rev;
+            rdw.root_dir = dep_canon;
+            rdw.workspace_name = dep_man_res.manifest.workspace_name;
+
+            const std::string owner_label =
+                dep.name + " (" + dep_man_res.manifest.workspace_name + ")";
+
+            for (size_t mi = 0; mi < dep_man_res.manifest.modules.size(); ++mi) {
+                const auto& mentry = dep_man_res.manifest.modules[mi];
+                const std::string mod_jp =
+                    "dep:" + dep.name + ":$.modules[" + std::to_string(mi) + "]";
+
+                if (auto own_it = seen_module_owner.find(mentry.name);
+                    own_it != seen_module_owner.end()) {
+                    res.diagnostics.push_back(make_ws_diag(
+                        ErrorCode::DuplicateDefinition,
+                        "ModuleNameCollision",
+                        mod_jp + ".name",
+                        "Module '" + mentry.name + "' in dependency '" + owner_label +
+                            "' collides with module already defined in '" + own_it->second + "'",
+                        "unique module name across workspace and dependencies",
+                        mentry.name));
+                    continue;
+                }
+                seen_module_owner.emplace(mentry.name, owner_label);
+
+                std::filesystem::path mod_abs;
+                if (!is_safe_workspace_relative_path(dep_canon, mentry.path, &mod_abs)) {
+                    res.diagnostics.push_back(make_ws_diag(
+                        ErrorCode::DomainValidationFailed,
+                        "UnsafeModulePath",
+                        mod_jp + ".path",
+                        "Dependency module path '" + mentry.path +
+                            "' escapes dependency workspace root"));
+                    continue;
+                }
+
+                const auto file_text = read_file_bytes(mod_abs);
+                if (!file_text.has_value()) {
+                    res.diagnostics.push_back(make_ws_diag(
+                        ErrorCode::MissingRequiredAttr,
+                        "ModuleFileNotFound",
+                        mod_jp + ".path",
+                        "Could not read dependency module file '" + mod_abs.string() + "'"));
+                    continue;
+                }
+
+                const std::string src_sha = dendron::synth::sha256_hex(std::string_view(*file_text));
+                const std::string dep_cache_tag = "@dep:" + canon_key + ":" + mentry.path;
+                const auto stored = store_->load_module(mentry.name);
+
+                TelosModule dep_mod;
+                std::string iface_sha;
+                bool loaded_from_store = false;
+                if (!cold_or_rebuild && stored.has_value() && stored->source_sha256 == src_sha &&
+                    stored->rel_path == dep_cache_tag && !stored->lite3_blob.empty()) {
+                    auto decoded = decode_lite3(std::span<const uint8_t>(
+                        stored->lite3_blob.data(), stored->lite3_blob.size()));
+                    if (decoded.ok && decoded.value.module_name == mentry.name) {
+                        dep_mod = std::move(decoded.value);
+                        iface_sha = stored->interface_sha256;
+                        loaded_from_store = true;
+                    }
+                }
+
+                if (!loaded_from_store) {
+                    auto parsed = decode_telos_auto(*file_text);
+                    if (!parsed.ok) {
+                        for (auto& d : parsed.diagnostics) {
+                            d.json_path = "dep:" + dep.name + ":" + mentry.name + ":" + d.json_path;
+                            res.diagnostics.push_back(std::move(d));
+                        }
+                        continue;
+                    }
+                    if (parsed.value.module_name != mentry.name) {
+                        res.diagnostics.push_back(make_ws_diag(
+                            ErrorCode::DomainValidationFailed,
+                            "ModuleNameMismatch",
+                            mod_jp + ".name",
+                            "Dependency manifest module name '" + mentry.name +
+                                "' does not match file module_name '" + parsed.value.module_name + "'",
+                            mentry.name,
+                            parsed.value.module_name));
+                        continue;
+                    }
+
+                    iface_sha = compute_interface_sha256(parsed.value);
+                    auto enc = encode_lite3(parsed.value);
+                    if (!enc.ok) {
+                        for (auto& d : enc.diagnostics) {
+                            res.diagnostics.push_back(std::move(d));
+                        }
+                        continue;
+                    }
+
+                    StoredModuleRecord rec;
+                    rec.module_name = mentry.name;
+                    rec.rel_path = dep_cache_tag;
+                    rec.source_sha256 = src_sha;
+                    rec.interface_sha256 = iface_sha;
+                    rec.lite3_blob.assign(enc.value.data(), enc.value.data() + enc.value.size());
+                    staged_module_records.push_back(std::move(rec));
+
+                    res.synced_modules.push_back(mentry.name);
+                    direct_dirty.insert(mentry.name);
+                    if (!stored.has_value() || stored->interface_sha256 != iface_sha) {
+                        iface_changed.insert(mentry.name);
+                    }
+                    dep_mod = std::move(parsed.value);
+                }
+
+                const std::string mod_sha = compute_module_sha256(dep_mod);
+                rdw.modules.push_back(ResolvedDependencyModule{
+                    mentry.name,
+                    mentry.path,
+                    mod_abs.lexically_normal(),
+                    src_sha,
+                    mod_sha,
+                    iface_sha,
+                });
+
+                manifest_mod_names.insert(mentry.name);
+                next_dep_mod_names.insert(mentry.name);
+                next_src_hashes.emplace(mentry.name, src_sha);
+                next_iface_hashes.emplace(mentry.name, iface_sha);
+                loaded_mods.push_back(std::move(dep_mod));
+            }
+
+            std::sort(rdw.modules.begin(), rdw.modules.end(),
+                      [](const ResolvedDependencyModule& a, const ResolvedDependencyModule& b) {
+                          if (a.name != b.name) return a.name < b.name;
+                          return a.rel_path < b.rel_path;
+                      });
+            rdw.workspace_sha256 = compute_dep_workspace_sha256(
+                rdw.workspace_name, std::string_view(*dep_manifest_bytes), rdw.modules);
+            rdw.interface_sha256 = compute_dep_interface_sha256(rdw.modules);
+
+            const size_t dep_idx = next_resolved_deps.size();
+            next_resolved_deps.push_back(std::move(rdw));
+            visited_dep_by_canon.emplace(canon_key, dep_idx);
+
+            // Recurse into transitive dependencies
+            self(self, dep_canon, dep_man_res.manifest, /*is_root=*/false);
+
+            visiting_stack.pop_back();
+        }
+    };
+
+    discover_deps(discover_deps, root_dir_, next_manifest, /*is_root=*/true);
+
+    std::sort(next_resolved_deps.begin(), next_resolved_deps.end(),
+              [](const ResolvedDependencyWorkspace& a, const ResolvedDependencyWorkspace& b) {
+                  if (a.name != b.name) return a.name < b.name;
+                  if (a.declared_path != b.declared_path) return a.declared_path < b.declared_path;
+                  return a.root_dir < b.root_dir;
+              });
+
+    // Fail-closed: NEVER mutate l3kvg if any module or dependency failed validation/parsing!
     if (!res.diagnostics.empty()) {
         res.ok = false;
         return res;
@@ -685,7 +1016,8 @@ WorkspaceSyncResult TelosWorkspace::sync(bool force_rebuild) {
         }
     }
 
-    const std::string cur_manifest_sha = compute_manifest_file_sha256(root_dir_);
+    const std::string cur_manifest_sha =
+        compute_effective_manifest_sha256(root_dir_, next_resolved_deps);
     bool store_mutated =
         cold_or_rebuild || !res.synced_modules.empty() || !res.removed_modules.empty() ||
         !existing_meta.has_value() || existing_meta->manifest_sha256 != cur_manifest_sha ||
@@ -724,6 +1056,9 @@ WorkspaceSyncResult TelosWorkspace::sync(bool force_rebuild) {
 
     manifest_ = next_manifest;
     modules_ = std::move(loaded_mods);
+    root_module_names_ = std::move(next_root_mod_names);
+    dep_module_names_ = std::move(next_dep_mod_names);
+    resolved_dependencies_ = std::move(next_resolved_deps);
     topological_order_ = std::move(topo_order);
     module_source_hashes_ = std::move(next_src_hashes);
     module_interface_hashes_ = std::move(next_iface_hashes);
@@ -924,7 +1259,7 @@ WorkspaceVerifyOutcome TelosWorkspace::verify(TelosVerifyOptions opts) {
         StoredWorkspaceMeta meta = store_->load_meta().value_or(StoredWorkspaceMeta{});
         meta.schema_version = manifest_.schema_version;
         meta.telos_version = std::string(kTelosVersion);
-        meta.manifest_sha256 = compute_manifest_file_sha256(root_dir_);
+        meta.manifest_sha256 = compute_effective_manifest_sha256(root_dir_, resolved_dependencies_);
         meta.topological_order = out.ordered_module_names;
         store_->save_meta(meta);
         store_->flush();
@@ -960,7 +1295,15 @@ WorkspacePatchOutcome TelosWorkspace::apply_and_verify_patch(const WorkspacePatc
     std::unordered_set<std::string> removed_set;
     for (size_t i = 0; i < patch.remove_modules.size(); ++i) {
         const std::string& name = patch.remove_modules[i];
-        if (!base_by_name.contains(name)) {
+        if (dep_module_names_.contains(name)) {
+            out.diagnostics.push_back(make_ws_diag(
+                ErrorCode::DomainValidationFailed,
+                "DependencyModuleReadOnly",
+                "$.remove_modules[" + std::to_string(i) + "]",
+                "Cannot remove read-only dependency module '" + name + "'"));
+            continue;
+        }
+        if (!root_module_names_.contains(name)) {
             out.diagnostics.push_back(make_ws_diag(
                 ErrorCode::DomainValidationFailed,
                 "UnknownRemoveModule",
@@ -978,7 +1321,13 @@ WorkspacePatchOutcome TelosWorkspace::apply_and_verify_patch(const WorkspacePatc
     }
 
     for (const auto& [mod_name, _] : patch.module_patches) {
-        if (!base_by_name.contains(mod_name)) {
+        if (dep_module_names_.contains(mod_name)) {
+            out.diagnostics.push_back(make_ws_diag(
+                ErrorCode::DomainValidationFailed,
+                "DependencyModuleReadOnly",
+                "$.module_patches." + mod_name,
+                "Cannot patch read-only dependency module '" + mod_name + "'"));
+        } else if (!root_module_names_.contains(mod_name)) {
             out.diagnostics.push_back(make_ws_diag(
                 ErrorCode::DomainValidationFailed,
                 "UnknownPatchModule",
@@ -994,6 +1343,9 @@ WorkspacePatchOutcome TelosWorkspace::apply_and_verify_patch(const WorkspacePatc
     }
 
     std::unordered_set<std::string> surviving_names;
+    for (const auto& dep_mod : dep_module_names_) {
+        surviving_names.insert(dep_mod);
+    }
     std::unordered_set<std::string> surviving_norm_paths;
     std::unordered_map<std::string, std::string> existing_rel_paths;
     for (const auto& entry : manifest_.modules) {
@@ -1361,7 +1713,8 @@ WorkspacePatchOutcome TelosWorkspace::apply_and_verify_patch(const WorkspacePatc
         StoredWorkspaceMeta meta = store_->load_meta().value_or(StoredWorkspaceMeta{});
         meta.schema_version = next_manifest.schema_version;
         meta.telos_version = std::string(kTelosVersion);
-        meta.manifest_sha256 = compute_manifest_file_sha256(root_dir_);
+        meta.manifest_sha256 =
+            compute_effective_manifest_sha256(root_dir_, resolved_dependencies_);
         meta.epoch += 1;
         meta.topological_order = vres.ordered_module_names;
         store_->save_meta(meta);
@@ -1402,6 +1755,10 @@ WorkspacePatchOutcome TelosWorkspace::apply_and_verify_patch(const WorkspacePatc
     // Update in-memory workspace state
     manifest_ = std::move(next_manifest);
     modules_ = std::move(staged);
+    root_module_names_.clear();
+    for (const auto& entry : manifest_.modules) {
+        root_module_names_.insert(entry.name);
+    }
     topological_order_ = vres.ordered_module_names;
     for (const auto& rem_name : out.blast_radius.removed_modules) {
         module_source_hashes_.erase(rem_name);
@@ -1684,6 +2041,277 @@ WorkspaceIoResult TelosWorkspace::record_cached_obj(const std::string& mod_name,
     store_->save_obj_cache(rec);
     store_->flush();
     return {true, {}};
+}
+
+std::vector<std::filesystem::path> TelosWorkspace::depfile_prerequisites() const {
+    std::vector<std::filesystem::path> prereqs;
+    const std::filesystem::path root_manifest =
+        (root_dir_ / kWorkspaceManifestFilename).lexically_normal();
+    prereqs.push_back(root_manifest);
+
+    std::vector<std::filesystem::path> rest;
+    rest.reserve(manifest_.modules.size() + resolved_dependencies_.size() * 4);
+    for (const auto& entry : manifest_.modules) {
+        std::filesystem::path resolved;
+        if (is_safe_workspace_relative_path(root_dir_, entry.path, &resolved)) {
+            rest.push_back(resolved.lexically_normal());
+        } else {
+            rest.push_back((root_dir_ / entry.path).lexically_normal());
+        }
+    }
+    for (const auto& dep : resolved_dependencies_) {
+        rest.push_back((dep.root_dir / kWorkspaceManifestFilename).lexically_normal());
+        for (const auto& mod : dep.modules) {
+            rest.push_back(mod.abs_path.lexically_normal());
+        }
+    }
+    std::sort(rest.begin(), rest.end());
+    rest.erase(std::unique(rest.begin(), rest.end()), rest.end());
+    for (auto& p : rest) {
+        if (p != root_manifest) {
+            prereqs.push_back(std::move(p));
+        }
+    }
+    return prereqs;
+}
+
+WorkspaceLockResult TelosWorkspace::generate_lockfile(bool write_to_disk) {
+    WorkspaceLockResult res;
+    res.lockfile_path = root_dir_ / kWorkspaceLockFilename;
+
+    auto sync_res = sync(/*force_rebuild=*/false);
+    if (!sync_res.ok) {
+        res.ok = false;
+        res.error = sync_res.diagnostics.empty() ? "Failed to sync workspace"
+                                                 : sync_res.diagnostics.front().message;
+        res.diagnostics = std::move(sync_res.diagnostics);
+        return res;
+    }
+
+    WorkspaceLockfile lf;
+    lf.schema_version = 1;
+    lf.workspace_name = manifest_.workspace_name;
+    lf.dependencies.reserve(resolved_dependencies_.size());
+
+    for (const auto& dep : resolved_dependencies_) {
+        LockfileDependencyEntry entry;
+        entry.name = dep.name;
+        entry.path = dep.declared_path;
+        entry.git = dep.git;
+        entry.rev = dep.rev;
+        entry.workspace_sha256 = dep.workspace_sha256;
+        entry.interface_sha256 = dep.interface_sha256;
+        entry.modules.reserve(dep.modules.size());
+        for (const auto& mod : dep.modules) {
+            entry.modules.push_back(LockfileModuleEntry{
+                mod.name,
+                mod.rel_path,
+                mod.module_sha256,
+                mod.interface_sha256,
+            });
+        }
+        std::sort(entry.modules.begin(), entry.modules.end(),
+                  [](const LockfileModuleEntry& a, const LockfileModuleEntry& b) {
+                      if (a.name != b.name) return a.name < b.name;
+                      return a.path < b.path;
+                  });
+        lf.dependencies.push_back(std::move(entry));
+    }
+
+    std::sort(lf.dependencies.begin(), lf.dependencies.end(),
+              [](const LockfileDependencyEntry& a, const LockfileDependencyEntry& b) {
+                  if (a.name != b.name) return a.name < b.name;
+                  return a.path < b.path;
+              });
+
+    res.lockfile = std::move(lf);
+    if (write_to_disk) {
+        const std::string serialized = serialize_workspace_lockfile(res.lockfile);
+        const auto wres = write_file_atomic(res.lockfile_path, serialized);
+        if (!wres.ok) {
+            res.ok = false;
+            res.error = wres.error;
+            res.diagnostics.push_back(make_ws_diag(
+                ErrorCode::DomainValidationFailed, "LockfileWriteFailed", "$", wres.error));
+            return res;
+        }
+        res.written = true;
+    }
+
+    res.ok = true;
+    res.up_to_date = true;
+    return res;
+}
+
+WorkspaceLockResult TelosWorkspace::check_lockfile() {
+    WorkspaceLockResult expected_res = generate_lockfile(/*write_to_disk=*/false);
+    if (!expected_res.ok) {
+        return expected_res;
+    }
+
+    WorkspaceLockResult res;
+    res.lockfile_path = expected_res.lockfile_path;
+    res.lockfile = expected_res.lockfile;
+
+    WorkspaceLockResult loaded = load_workspace_lockfile(res.lockfile_path);
+    if (!loaded.ok) {
+        res.ok = false;
+        res.up_to_date = false;
+        res.error = loaded.error;
+        res.mismatches.push_back(loaded.error);
+        res.diagnostics = std::move(loaded.diagnostics);
+        return res;
+    }
+
+    const WorkspaceLockfile& actual = loaded.lockfile;
+    const WorkspaceLockfile& expected = expected_res.lockfile;
+
+    auto record_diff = [&](std::string jp,
+                           std::string msg,
+                           std::string exp_val,
+                           std::string act_val) {
+        res.mismatches.push_back(msg);
+        res.diagnostics.push_back(make_ws_diag(
+            ErrorCode::DomainValidationFailed,
+            "LockfileMismatch",
+            std::move(jp),
+            std::move(msg),
+            std::move(exp_val),
+            std::move(act_val)));
+    };
+
+    if (actual.schema_version != expected.schema_version) {
+        record_diff("$.schema_version",
+                    "schema_version mismatch in telos.lock",
+                    std::to_string(expected.schema_version),
+                    std::to_string(actual.schema_version));
+    }
+    if (actual.workspace_name != expected.workspace_name) {
+        record_diff("$.workspace_name",
+                    "workspace_name mismatch: expected '" + expected.workspace_name + "', got '" +
+                        actual.workspace_name + "'",
+                    expected.workspace_name,
+                    actual.workspace_name);
+    }
+
+    auto dep_key = [](const LockfileDependencyEntry& d) { return d.name + '\0' + d.path; };
+    std::unordered_map<std::string, const LockfileDependencyEntry*> actual_deps;
+    for (const auto& d : actual.dependencies) {
+        actual_deps.emplace(dep_key(d), &d);
+    }
+    std::unordered_map<std::string, const LockfileDependencyEntry*> expected_deps;
+    for (const auto& d : expected.dependencies) {
+        expected_deps.emplace(dep_key(d), &d);
+    }
+
+    for (const auto& exp_dep : expected.dependencies) {
+        const std::string jp = "$.dependencies." + exp_dep.name;
+        auto ait = actual_deps.find(dep_key(exp_dep));
+        if (ait == actual_deps.end()) {
+            record_diff(jp,
+                        "Dependency '" + exp_dep.name + "' (path '" + exp_dep.path +
+                            "') is missing from telos.lock",
+                        exp_dep.name,
+                        "<missing>");
+            continue;
+        }
+        const auto& act_dep = *ait->second;
+        if (act_dep.git != exp_dep.git) {
+            record_diff(jp + ".git",
+                        "Dependency '" + exp_dep.name + "' git mismatch",
+                        exp_dep.git, act_dep.git);
+        }
+        if (act_dep.rev != exp_dep.rev) {
+            record_diff(jp + ".rev",
+                        "Dependency '" + exp_dep.name + "' rev mismatch",
+                        exp_dep.rev, act_dep.rev);
+        }
+        if (act_dep.workspace_sha256 != exp_dep.workspace_sha256) {
+            record_diff(jp + ".workspace_sha256",
+                        "Dependency '" + exp_dep.name + "' workspace_sha256 mismatch (stale lockfile)",
+                        exp_dep.workspace_sha256, act_dep.workspace_sha256);
+        }
+        if (act_dep.interface_sha256 != exp_dep.interface_sha256) {
+            record_diff(jp + ".interface_sha256",
+                        "Dependency '" + exp_dep.name + "' interface_sha256 mismatch (stale lockfile)",
+                        exp_dep.interface_sha256, act_dep.interface_sha256);
+        }
+
+        std::unordered_map<std::string, const LockfileModuleEntry*> actual_mods;
+        for (const auto& m : act_dep.modules) {
+            actual_mods.emplace(m.name, &m);
+        }
+        std::unordered_map<std::string, const LockfileModuleEntry*> expected_mods;
+        for (const auto& m : exp_dep.modules) {
+            expected_mods.emplace(m.name, &m);
+        }
+
+        for (const auto& exp_mod : exp_dep.modules) {
+            const std::string mjp = jp + ".modules." + exp_mod.name;
+            auto mit = actual_mods.find(exp_mod.name);
+            if (mit == actual_mods.end()) {
+                record_diff(mjp,
+                            "Module '" + exp_mod.name + "' in dependency '" + exp_dep.name +
+                                "' is missing from telos.lock",
+                            exp_mod.name, "<missing>");
+                continue;
+            }
+            const auto& act_mod = *mit->second;
+            if (act_mod.path != exp_mod.path) {
+                record_diff(mjp + ".path",
+                            "Module '" + exp_mod.name + "' path mismatch in dependency '" +
+                                exp_dep.name + "'",
+                            exp_mod.path, act_mod.path);
+            }
+            if (act_mod.module_sha256 != exp_mod.module_sha256) {
+                record_diff(mjp + ".module_sha256",
+                            "Module '" + exp_mod.name + "' module_sha256 mismatch in dependency '" +
+                                exp_dep.name + "'",
+                            exp_mod.module_sha256, act_mod.module_sha256);
+            }
+            if (act_mod.interface_sha256 != exp_mod.interface_sha256) {
+                record_diff(mjp + ".interface_sha256",
+                            "Module '" + exp_mod.name +
+                                "' interface_sha256 mismatch in dependency '" + exp_dep.name + "'",
+                            exp_mod.interface_sha256, act_mod.interface_sha256);
+            }
+        }
+        for (const auto& act_mod : act_dep.modules) {
+            if (!expected_mods.contains(act_mod.name)) {
+                record_diff(jp + ".modules." + act_mod.name,
+                            "Stale module '" + act_mod.name + "' in dependency '" + exp_dep.name +
+                                "' present in telos.lock",
+                            "<absent>", act_mod.name);
+            }
+        }
+    }
+
+    for (const auto& act_dep : actual.dependencies) {
+        if (!expected_deps.contains(dep_key(act_dep))) {
+            record_diff("$.dependencies." + act_dep.name,
+                        "Stale dependency '" + act_dep.name + "' (path '" + act_dep.path +
+                            "') present in telos.lock",
+                        "<absent>", act_dep.name);
+        }
+    }
+
+    if (res.mismatches.empty() && !(actual == expected)) {
+        record_diff("$",
+                    "telos.lock ordering or structure differs from canonical lockfile; run 'telos ws lock'",
+                    "canonical sorted telos.lock",
+                    "non-canonical telos.lock");
+    }
+
+    if (res.mismatches.empty()) {
+        res.ok = true;
+        res.up_to_date = true;
+    } else {
+        res.ok = false;
+        res.up_to_date = false;
+        res.error = "telos.lock is out of date (" + std::to_string(res.mismatches.size()) +
+                    " mismatch(es)): " + res.mismatches.front();
+    }
+    return res;
 }
 
 }  // namespace telos

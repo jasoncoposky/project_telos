@@ -16,11 +16,13 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace telos {
 
 inline constexpr std::string_view kWorkspaceManifestFilename = "telos.workspace.json";
+inline constexpr std::string_view kWorkspaceLockFilename = "telos.lock";
 inline constexpr std::string_view kWorkspaceStateDirName = ".telos_ws";
 
 struct WorkspaceBuildConfig {
@@ -38,14 +40,85 @@ struct WorkspaceModuleEntry {
     bool operator==(const WorkspaceModuleEntry&) const = default;
 };
 
+struct WorkspaceDependency {
+    std::string name;
+    std::string path;
+    std::string git;
+    std::string rev;
+
+    bool operator==(const WorkspaceDependency&) const = default;
+};
+
 struct WorkspaceManifest {
     uint32_t schema_version = 1;
     std::string workspace_name;
     std::string default_format = "sexpr";  // "sexpr" | "json"
     std::vector<WorkspaceModuleEntry> modules;
+    std::vector<WorkspaceDependency> dependencies;
     WorkspaceBuildConfig build;
 
     bool operator==(const WorkspaceManifest&) const = default;
+};
+
+struct LockfileModuleEntry {
+    std::string name;
+    std::string path;
+    std::string module_sha256;
+    std::string interface_sha256;
+
+    bool operator==(const LockfileModuleEntry&) const = default;
+};
+
+struct LockfileDependencyEntry {
+    std::string name;
+    std::string path;
+    std::string git;
+    std::string rev;
+    std::string workspace_sha256;
+    std::string interface_sha256;
+    std::vector<LockfileModuleEntry> modules;
+
+    bool operator==(const LockfileDependencyEntry&) const = default;
+};
+
+struct WorkspaceLockfile {
+    uint32_t schema_version = 1;
+    std::string workspace_name;
+    std::vector<LockfileDependencyEntry> dependencies;
+
+    bool operator==(const WorkspaceLockfile&) const = default;
+};
+
+struct WorkspaceLockResult {
+    bool ok = false;
+    bool up_to_date = false;
+    bool written = false;
+    std::filesystem::path lockfile_path;
+    WorkspaceLockfile lockfile;
+    std::string error;
+    std::vector<std::string> mismatches;
+    std::vector<dendron::synth::RepairDiagnostic> diagnostics;
+};
+
+struct ResolvedDependencyModule {
+    std::string name;
+    std::string rel_path;
+    std::filesystem::path abs_path;
+    std::string source_sha256;
+    std::string module_sha256;
+    std::string interface_sha256;
+};
+
+struct ResolvedDependencyWorkspace {
+    std::string name;
+    std::string declared_path;
+    std::string git;
+    std::string rev;
+    std::filesystem::path root_dir;
+    std::string workspace_name;
+    std::string workspace_sha256;
+    std::string interface_sha256;
+    std::vector<ResolvedDependencyModule> modules;
 };
 
 struct WorkspaceIoResult {
@@ -62,6 +135,10 @@ struct ManifestResult {
 
 [[nodiscard]] bool is_valid_workspace_module_name(std::string_view module_name) noexcept;
 
+[[nodiscard]] bool is_valid_workspace_dependency_name(std::string_view dep_name) noexcept;
+
+[[nodiscard]] bool is_valid_workspace_dependency_path(std::string_view dep_path) noexcept;
+
 [[nodiscard]] bool is_safe_workspace_relative_path(
     const std::filesystem::path& workspace_root,
     std::string_view rel_path,
@@ -73,6 +150,11 @@ struct ManifestResult {
 [[nodiscard]] WorkspaceIoResult save_workspace_manifest_atomic(
     const std::filesystem::path& workspace_root,
     const WorkspaceManifest& manifest);
+
+[[nodiscard]] std::string serialize_workspace_lockfile(const WorkspaceLockfile& lockfile);
+
+[[nodiscard]] WorkspaceLockResult load_workspace_lockfile(
+    const std::filesystem::path& lockfile_path);
 
 [[nodiscard]] std::optional<std::filesystem::path> find_workspace_root(
     const std::filesystem::path& start_dir = std::filesystem::current_path());
@@ -339,6 +421,13 @@ public:
     [[nodiscard]] const WorkspaceManifest& manifest() const noexcept { return manifest_; }
     [[nodiscard]] const std::filesystem::path& root_dir() const noexcept { return root_dir_; }
     [[nodiscard]] const std::vector<TelosModule>& modules() const noexcept { return modules_; }
+    [[nodiscard]] const std::vector<ResolvedDependencyWorkspace>& resolved_dependencies() const noexcept {
+        return resolved_dependencies_;
+    }
+    [[nodiscard]] std::vector<std::filesystem::path> depfile_prerequisites() const;
+
+    [[nodiscard]] WorkspaceLockResult generate_lockfile(bool write_to_disk = true);
+    [[nodiscard]] WorkspaceLockResult check_lockfile();
 
     [[nodiscard]] WorkspaceVerifyOutcome verify(TelosVerifyOptions opts = {});
 
@@ -391,6 +480,9 @@ private:
     std::unique_ptr<IWorkspaceStore> store_;
 
     std::vector<TelosModule> modules_;
+    std::unordered_set<std::string> root_module_names_;
+    std::unordered_set<std::string> dep_module_names_;
+    std::vector<ResolvedDependencyWorkspace> resolved_dependencies_;
     std::vector<std::string> topological_order_;
     std::unordered_map<std::string, std::string> module_source_hashes_;
     std::unordered_map<std::string, std::string> module_interface_hashes_;
