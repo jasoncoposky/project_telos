@@ -7760,6 +7760,78 @@ void test_v6_review_owner_scoped_generics_jit() {
     }
 }
 
+void test_m7_workspace_lto_cross_module_inlining_and_link() {
+    using namespace telos;
+    auto parse_mod = [](std::string_view src) -> TelosModule {
+        auto dec = decode_sexpr(src);
+        CHECK(dec.ok);
+        return std::move(dec.value);
+    };
+
+    const TelosModule leaf = parse_mod(R"sexpr((module "leaf"
+  (global "g:cnt" "g_cnt" (vis public) (atomic u64) (u64 40))
+  (fn "fn:bump" (name "bump") (export_c false) (vis public)
+    (params (delta u64)) (ret u64) (effects lock)
+    (body
+      (let prev u64 (atomic_fetch_add acq_rel (var g_cnt) (var delta)))
+      (ret (add (var prev) (var delta)))))
+))sexpr");
+
+    const TelosModule mid = parse_mod(R"sexpr((module "mid"
+  (import "leaf" (as "l"))
+  (fn "fn:step" (name "step") (export_c false) (vis public)
+    (params) (ret u64) (effects lock)
+    (body
+      (ret (call "l::fn:bump" (u64 2)))))
+))sexpr");
+
+    const TelosModule app = parse_mod(R"sexpr((module "app"
+  (import "mid" (as "m"))
+  (fn "fn:main" (name "main") (export_c true) (vis public)
+    (params) (ret i32) (effects lock)
+    (body
+      (let v u64 (call "m::fn:step"))
+      (ret (cast i32 (var v)))))
+))sexpr");
+
+    TelosVerifyOptions vopts;
+    auto vws = TelosVerifier::verify_workspace({leaf, mid, app}, vopts);
+    CHECK(vws.ok && vws.verified.has_value());
+    if (!vws.ok || !vws.verified.has_value()) {
+        return;
+    }
+
+    const std::filesystem::path tmp_dir =
+        std::filesystem::temp_directory_path() /
+        ("telos_m7_lto_test_" + std::to_string(static_cast<long>(::getpid())));
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    const std::string obj_path = (tmp_dir / "ws_lto.o").string();
+    const std::string exe_path = (tmp_dir / "ws_lto_exe").string();
+
+    CodegenOptions cg_opts;
+    cg_opts.opt_level = OptLevel::O3;
+    const auto cg = TelosLlvmBackend::emit_workspace_lto_object(*vws.verified, obj_path, cg_opts);
+    CHECK(cg.ok);
+    if (cg.ok) {
+        // Cross-module inlining proof: non-export_c helpers in leaf & mid are internalized & inlined!
+        CHECK(cg.llvm_ir.find("define i32 @main()") != std::string::npos);
+        CHECK(cg.llvm_ir.find("call i64 @telos__leaf__") == std::string::npos);
+        CHECK(cg.llvm_ir.find("call i64 @telos__mid__") == std::string::npos);
+
+        const auto lr = TelosLlvmBackend::link_objects_to_executable({obj_path}, exe_path);
+        CHECK(lr.ok);
+        if (lr.ok) {
+            const int rc = ::system(exe_path.c_str());
+            CHECK(WIFEXITED(rc) && WEXITSTATUS(rc) == 42);
+        }
+    }
+
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -7786,6 +7858,7 @@ int main() {
     test_v5_byte_primitives_bitcast_subslice_slice_copy_jit_and_aot();
     test_v6_monomorphized_generics_z3_jit_and_aot();
     test_v6_review_owner_scoped_generics_jit();
+    test_m7_workspace_lto_cross_module_inlining_and_link();
 
     std::cout << "test_telos_llvm: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

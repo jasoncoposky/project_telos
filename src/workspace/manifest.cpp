@@ -716,6 +716,16 @@ ManifestResult load_workspace_manifest(const std::filesystem::path& workspace_ro
             }
             m.build.artifact_kind = bj["artifact_kind"].get<std::string>();
         }
+        if (bj.contains("lto")) {
+            if (!bj["lto"].is_boolean()) {
+                res.error = "build.lto must be a boolean";
+                res.diagnostics.push_back(make_manifest_diag(
+                    ErrorCode::TypeMismatch, "InvalidBuildLto", "$.build.lto",
+                    res.error, "boolean", bj["lto"].type_name()));
+                return res;
+            }
+            m.build.lto = bj["lto"].get<bool>();
+        }
     }
 
     auto diags = validate_manifest(workspace_root, m);
@@ -766,11 +776,15 @@ WorkspaceIoResult save_workspace_manifest_atomic(const std::filesystem::path& wo
         }
         j["dependencies"] = std::move(deps);
     }
-    j["build"] = nlohmann::json{
+    nlohmann::json build_j = {
         {"opt_level", manifest.build.opt_level},
         {"cpu", manifest.build.cpu},
         {"artifact_kind", manifest.build.artifact_kind},
     };
+    if (manifest.build.lto) {
+        build_j["lto"] = true;
+    }
+    j["build"] = std::move(build_j);
 
     std::string serialized = j.dump(2);
     serialized.push_back('\n');

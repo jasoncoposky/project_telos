@@ -11,6 +11,7 @@
 #include <llvm/IR/Module.h>
 #include <llvm/IR/PassManager.h>
 #include <llvm/IR/Verifier.h>
+#include <llvm/Linker/Linker.h>
 #include <llvm/MC/TargetRegistry.h>
 #include <llvm/Passes/OptimizationLevel.h>
 #include <llvm/Passes/PassBuilder.h>
@@ -829,6 +830,145 @@ CodegenResult TelosLlvmBackend::emit_module_object(
     const CodegenOptions& opts) {
     return emit_object_impl(verified, imports, import_hints, obj_path, opts,
                             /*multimodule_mode=*/true);
+}
+
+CodegenResult TelosLlvmBackend::emit_workspace_lto_object(
+    const VerifiedWorkspace& ws,
+    const std::string& obj_path,
+    const CodegenOptions& opts) {
+    if (obj_path.empty()) {
+        return CodegenResult{false, {}, "Object output path must not be empty"};
+    }
+    if (ws.ordered_modules().empty()) {
+        return CodegenResult{false, {}, "Cannot emit workspace LTO object: workspace has zero modules"};
+    }
+
+    TargetSetup ts = create_target_machine(opts);
+    if (!ts.ok) {
+        return CodegenResult{false, {}, std::move(ts.error)};
+    }
+
+    const auto all_hints = build_workspace_proof_hints(ws);
+    const llvm::DataLayout dl = ts.tm->createDataLayout();
+
+    llvm::LLVMContext ctx;
+    auto merged = std::make_unique<llvm::Module>("telos_workspace_lto", ctx);
+    merged->setTargetTriple(ts.triple);
+    merged->setDataLayout(dl);
+
+    std::unordered_set<std::string> exported_c_symbols;
+    llvm::Linker linker(*merged);
+
+    for (const auto& vm : ws.ordered_modules()) {
+        const auto imp_it = ws.import_tables().find(vm.module().module_name);
+        const ImportedSymbolTable* imports =
+            (imp_it == ws.import_tables().end()) ? nullptr : &imp_it->second;
+
+        ModuleLowerer lowerer(vm,
+                              ctx,
+                              ts.triple,
+                              ts.cpu,
+                              dl,
+                              opts.emit_node_metadata,
+                              std::nullopt,
+                              {},
+                              imports,
+                              &all_hints,
+                              /*multimodule_mode=*/true);
+        auto lowered = lowerer.run();
+        if (!lowered.ok || !lowered.module) {
+            return CodegenResult{
+                false,
+                {},
+                "Failed lowering workspace module '" + vm.module().module_name +
+                    "' for LTO: " + lowered.error};
+        }
+
+        for (const auto& fn : vm.module().functions) {
+            if (fn.export_c) {
+                const auto name_it = lowered.fn_id_to_llvm_name.find(fn.id);
+                if (name_it != lowered.fn_id_to_llvm_name.end()) {
+                    exported_c_symbols.insert(name_it->second);
+                } else {
+                    exported_c_symbols.insert(fn.name);
+                }
+            }
+        }
+
+        if (linker.linkInModule(std::move(lowered.module))) {
+            return CodegenResult{
+                false,
+                {},
+                "LLVM IR linker failed merging workspace module '" + vm.module().module_name + "'"};
+        }
+    }
+
+    // Internalize all cross-module non-export_c definitions so LLVM's optimizer can inline
+    // and eliminate cross-module helper calls across the entire workspace.
+    for (llvm::Function& fn : *merged) {
+        if (fn.isDeclaration()) {
+            continue;
+        }
+        if (!exported_c_symbols.contains(fn.getName().str())) {
+            fn.setLinkage(llvm::GlobalValue::InternalLinkage);
+            fn.setDSOLocal(true);
+        }
+    }
+    for (llvm::GlobalVariable& gv : merged->globals()) {
+        if (gv.isDeclaration()) {
+            continue;
+        }
+        const llvm::StringRef gname = gv.getName();
+        if (gname.starts_with("llvm.")) {
+            continue;
+        }
+        gv.setLinkage(llvm::GlobalValue::InternalLinkage);
+        gv.setDSOLocal(true);
+    }
+
+    std::string verify_err;
+    llvm::raw_string_ostream verify_os(verify_err);
+    if (llvm::verifyModule(*merged, &verify_os)) {
+        verify_os.flush();
+        return CodegenResult{
+            false, {}, "Merged LTO LLVM IR verification failed: " + verify_err};
+    }
+
+    std::string opt_err;
+    if (!run_optimization_pipeline(*merged, *ts.tm, opts.opt_level, opt_err)) {
+        return CodegenResult{false, {}, std::move(opt_err)};
+    }
+
+    std::string ir_str;
+    llvm::raw_string_ostream ir_os(ir_str);
+    merged->print(ir_os, nullptr);
+    ir_os.flush();
+
+    std::error_code ec;
+    llvm::raw_fd_ostream dest(obj_path, ec, llvm::sys::fs::OF_None);
+    if (ec) {
+        return CodegenResult{
+            false, {}, "Failed to open LTO object file '" + obj_path + "': " + ec.message()};
+    }
+
+    llvm::legacy::PassManager emit_pm;
+    if (ts.tm->addPassesToEmitFile(emit_pm, dest, nullptr, llvm::CodeGenFileType::ObjectFile)) {
+        return CodegenResult{
+            false,
+            {},
+            "TargetMachine cannot emit an LTO object file for target '" + ts.triple + "'"};
+    }
+
+    emit_pm.run(*merged);
+    dest.flush();
+    if (dest.has_error()) {
+        const std::string err_msg = dest.error().message();
+        dest.clear_error();
+        return CodegenResult{
+            false, {}, "Failed writing LTO object file '" + obj_path + "': " + err_msg};
+    }
+
+    return CodegenResult{true, std::move(ir_str), {}};
 }
 
 LinkResult TelosLlvmBackend::link_executable(const std::string& obj_path,

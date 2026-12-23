@@ -9,6 +9,7 @@
 #       WORKSPACE <dir_containing_telos_workspace_json>
 #       [OPT O0|O2|O3]
 #       [CPU <cpu_name>]
+#       [LTO]
 #       [TELOS_BIN <path_to_telos>]
 #       [OUTPUT_DIR <dir>]
 #   )
@@ -19,6 +20,7 @@
 #       [ENTRY_FN <fn_name>]
 #       [OPT O0|O2|O3]
 #       [CPU <cpu_name>]
+#       [LTO]
 #       [TELOS_BIN <path_to_telos>]
 #       [OUTPUT_DIR <dir>]
 #       [EXCLUDE_FROM_ALL]
@@ -145,7 +147,7 @@ function(_telos_serialize_workspace_target ws_abs helper_target)
 endfunction()
 
 function(telos_add_library target_name)
-    set(options "")
+    set(options LTO)
     set(oneValueArgs WORKSPACE OPT CPU TELOS_BIN OUTPUT_DIR)
     set(multiValueArgs "")
     cmake_parse_arguments(ARG "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
@@ -179,6 +181,9 @@ function(telos_add_library target_name)
     )
     if(ARG_CPU)
         list(APPEND _build_cmd --cpu "${ARG_CPU}")
+    endif()
+    if(ARG_LTO)
+        list(APPEND _build_cmd --lto)
     endif()
     list(APPEND _build_cmd
         --emit-lib "${_out_lib}"
@@ -229,7 +234,7 @@ function(telos_add_library target_name)
 endfunction()
 
 function(telos_add_executable target_name)
-    set(options EXCLUDE_FROM_ALL)
+    set(options EXCLUDE_FROM_ALL LTO)
     set(oneValueArgs WORKSPACE ENTRY_MODULE ENTRY_FN OPT CPU TELOS_BIN OUTPUT_DIR)
     set(multiValueArgs "")
     cmake_parse_arguments(ARG "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
@@ -262,6 +267,9 @@ function(telos_add_executable target_name)
     )
     if(ARG_CPU)
         list(APPEND _build_cmd --cpu "${ARG_CPU}")
+    endif()
+    if(ARG_LTO)
+        list(APPEND _build_cmd --lto)
     endif()
     if(ARG_ENTRY_MODULE)
         list(APPEND _build_cmd --entry-module "${ARG_ENTRY_MODULE}")

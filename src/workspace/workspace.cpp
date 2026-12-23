@@ -2067,6 +2067,77 @@ std::string TelosWorkspace::compute_obj_cache_key(
     return dendron::synth::sha256_hex(std::string_view(payload));
 }
 
+std::string TelosWorkspace::compute_workspace_lto_cache_key(
+    const std::string& opt_level,
+    const std::string& cpu,
+    const std::unordered_map<std::string, std::vector<std::string>>& overflow_by_mod,
+    const std::unordered_map<std::string, std::vector<std::string>>& loops_by_mod,
+    std::string_view target_triple,
+    const std::unordered_map<std::string, std::vector<std::string>>*
+        pure_terminating_by_mod) const {
+    if (modules_.empty()) {
+        return {};
+    }
+
+    std::vector<const TelosModule*> sorted_mods;
+    sorted_mods.reserve(modules_.size());
+    for (const auto& m : modules_) {
+        sorted_mods.push_back(&m);
+    }
+    std::sort(sorted_mods.begin(), sorted_mods.end(),
+              [](const TelosModule* a, const TelosModule* b) {
+                  return a->module_name < b->module_name;
+              });
+
+    std::string payload;
+    payload.reserve(4096);
+    append_lp(payload, "telos.ws_lto.v1");
+    append_lp(payload, kTelosVersion);
+    append_lp(payload, opt_level);
+    append_lp(payload, cpu);
+    append_lp(payload, target_triple);
+    append_lp(payload, "modules:" + std::to_string(sorted_mods.size()));
+
+    auto append_sorted_ids = [&](std::string_view tag, const std::vector<std::string>* ids) {
+        if (ids == nullptr || ids->empty()) {
+            append_lp(payload, std::string(tag) + ":0");
+            return;
+        }
+        std::vector<std::string> copy = *ids;
+        std::sort(copy.begin(), copy.end());
+        copy.erase(std::unique(copy.begin(), copy.end()), copy.end());
+        append_lp(payload, std::string(tag) + ":" + std::to_string(copy.size()));
+        for (const auto& id : copy) {
+            append_lp(payload, id);
+        }
+    };
+
+    for (const TelosModule* mod : sorted_mods) {
+        append_lp(payload, mod->module_name);
+        auto enc = encode_lite3(*mod);
+        if (enc.ok) {
+            append_lp(payload, std::string_view(reinterpret_cast<const char*>(enc.value.data()),
+                                                enc.value.size()));
+        } else {
+            append_lp(payload, encode_json(*mod));
+        }
+
+        const auto ov_it = overflow_by_mod.find(mod->module_name);
+        append_sorted_ids("overflow", ov_it == overflow_by_mod.end() ? nullptr : &ov_it->second);
+        const auto lp_it = loops_by_mod.find(mod->module_name);
+        append_sorted_ids("loops", lp_it == loops_by_mod.end() ? nullptr : &lp_it->second);
+        if (pure_terminating_by_mod != nullptr) {
+            const auto pt_it = pure_terminating_by_mod->find(mod->module_name);
+            append_sorted_ids("pure_term",
+                              pt_it == pure_terminating_by_mod->end() ? nullptr : &pt_it->second);
+        } else {
+            append_lp(payload, "pure_term:none");
+        }
+    }
+
+    return dendron::synth::sha256_hex(std::string_view(payload));
+}
+
 std::optional<std::filesystem::path> TelosWorkspace::lookup_cached_obj(
     const std::string& mod_name,
     const std::string& obj_key) const {

@@ -5425,6 +5425,114 @@ void test_m6_v6_generics_cli_verify_and_run() {
     }
 }
 
+void test_m7_ws_lto_build_cache_and_manifest() {
+    TempDirGuard ws_tmp("telos_m7_ws_lto_e2e");
+    const auto ws_dir = ws_tmp.dir / "ws";
+    const auto mods_dir = ws_dir / "modules";
+    std::filesystem::create_directories(mods_dir);
+
+    CHECK(write_text_file(ws_dir / "telos.workspace.json", R"({
+  "schema_version": 1,
+  "workspace_name": "lto_e2e_ws",
+  "default_format": "sexpr",
+  "modules": [
+    {"name": "leaf", "path": "modules/leaf.telos"},
+    {"name": "mid",  "path": "modules/mid.telos"},
+    {"name": "app",  "path": "modules/app.telos"}
+  ],
+  "build": {"opt_level": "O3", "cpu": "generic", "artifact_kind": "exe", "lto": true}
+})"));
+
+    CHECK(write_text_file(mods_dir / "leaf.telos", R"sexpr((module "leaf"
+  (fn "fn:add_val" (name "add_val") (export_c false) (vis public)
+    (params (a i64) (b i64)) (ret i64) (effects pure)
+    (requires (gte (var a) (i64 0)) (lte (var a) (i64 100))
+              (gte (var b) (i64 0)) (lte (var b) (i64 100)))
+    (body (ret (add (var a) (var b)))))
+))sexpr"));
+
+    CHECK(write_text_file(mods_dir / "mid.telos", R"sexpr((module "mid"
+  (import "leaf" (as "l"))
+  (fn "fn:compute" (name "compute") (export_c false) (vis public)
+    (params (x i64)) (ret i64) (effects pure)
+    (requires (and (gte (var x) (i64 0)) (lte (var x) (i64 50))))
+    (body (ret (call "l::fn:add_val" (var x) (i64 22)))))
+))sexpr"));
+
+    CHECK(write_text_file(mods_dir / "app.telos", R"sexpr((module "app"
+  (import "mid" (as "m"))
+  (fn "fn:main" (name "main") (export_c true) (vis public)
+    (params) (ret i32) (effects pure)
+    (body (ret (cast i32 (call "m::fn:compute" (i64 20))))))
+))sexpr"));
+
+    const auto exe_path = ws_tmp.dir / "lto_app";
+    const auto lib_path = ws_tmp.dir / "liblto_app.a";
+    const auto hdr_path = ws_tmp.dir / "lto_app.h";
+
+    // 1. Cold build inherits build.lto=true from manifest -> 1 merged .o, lto_cache_hit=false
+    {
+        const ProcResult br = run_telos({
+            "ws", "build", "--dir", ws_dir.string(),
+            "--emit-exe", exe_path.string(),
+            "--emit-lib", lib_path.string(),
+            "--emit-header", hdr_path.string(),
+        });
+        CHECK(br.spawned && br.exit_code == 0);
+        const auto j = nlohmann::json::parse(br.stdout_data, nullptr, false);
+        CHECK(!j.is_discarded());
+        if (!j.is_discarded() && j.value("ok", false)) {
+            CHECK(j["ok"] == true);
+            CHECK(j.value("lto", false) == true);
+            CHECK(j.value("lto_cache_hit", true) == false);
+            CHECK(j["object_paths"].size() == 1);
+            CHECK(j["compiled_modules"].get<int>() == 3);
+        } else {
+            CHECK(false);
+            std::cerr << "m7 cold lto build failed:\n" << br.stdout_data << "\n" << br.stderr_data << "\n";
+        }
+        const ProcResult er = run_exec({exe_path.string()});
+        CHECK(er.spawned && er.exit_code == 42);
+    }
+
+    // 2. Warm rebuild -> lto_cache_hit=true, compiled_modules=0
+    {
+        const ProcResult br = run_telos({
+            "ws", "build", "--dir", ws_dir.string(),
+            "--emit-exe", exe_path.string(),
+        });
+        CHECK(br.spawned && br.exit_code == 0);
+        const auto j = nlohmann::json::parse(br.stdout_data, nullptr, false);
+        CHECK(!j.is_discarded());
+        if (!j.is_discarded()) {
+            CHECK(j["ok"] == true);
+            CHECK(j["lto"] == true);
+            CHECK(j["lto_cache_hit"] == true);
+            CHECK(j["compiled_modules"].get<int>() == 0);
+            CHECK(j["cached_modules"].get<int>() == 3);
+        }
+    }
+
+    // 3. Explicit --no-lto overrides manifest build.lto=true -> 3 separate .o files
+    {
+        const ProcResult br = run_telos({
+            "ws", "build", "--dir", ws_dir.string(),
+            "--no-lto",
+            "--emit-exe", exe_path.string(),
+        });
+        CHECK(br.spawned && br.exit_code == 0);
+        const auto j = nlohmann::json::parse(br.stdout_data, nullptr, false);
+        CHECK(!j.is_discarded());
+        if (!j.is_discarded()) {
+            CHECK(j["ok"] == true);
+            CHECK(j["lto"] == false);
+            CHECK(j["object_paths"].size() == 3);
+        }
+        const ProcResult er = run_exec({exe_path.string()});
+        CHECK(er.spawned && er.exit_code == 42);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -5450,6 +5558,7 @@ int main() {
     test_m5b_ws_run_depfile_mcp16_and_cmake_macros();
     test_m6a_cross_ws_deps_lockfile_mcp17_and_onboarding();
     test_m6_v6_generics_cli_verify_and_run();
+    test_m7_ws_lto_build_cache_and_manifest();
 
     std::cout << "test_telos_e2e: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

@@ -101,6 +101,11 @@ public:
         const std::string& obj_path,
         const CodegenOptions& opts = {});
 
+    [[nodiscard]] static CodegenResult emit_workspace_lto_object(
+        const VerifiedWorkspace& ws,
+        const std::string& obj_path,
+        const CodegenOptions& opts = {});
+
     [[nodiscard]] static LinkResult link_executable(
         const std::string& obj_path,
         const std::string& exe_path);

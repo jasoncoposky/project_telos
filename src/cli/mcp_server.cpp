@@ -481,6 +481,10 @@ OrderedJson build_tools_list() {
                    {{"type", "string"},
                     {"enum", OrderedJson::array({"O0", "O2", "O3"})},
                     {"default", "O2"}}},
+                  {"lto",
+                   {{"type", "boolean"},
+                    {"description",
+                     "Enable whole-workspace LLVM LTO cross-module inlining (overrides manifest build.lto)"}}},
                   {"cpu", {{"type", "string"}, {"description", "Optional target CPU name"}}},
                   {"target_triple", {{"type", "string"}}},
                   {"emit_exe", {{"type", "string"}}},
@@ -1817,6 +1821,13 @@ OrderedJson tool_ws_build(const Json& args, WarmWorkspaceMap& open_workspaces) {
             return make_tool_error(err);
         }
         req.opt_level = ol;
+    }
+    if (args.contains("lto")) {
+        bool lto_val = false;
+        if (!parse_optional_bool(args, "lto", lto_val, err)) {
+            return make_tool_error(err);
+        }
+        req.lto = lto_val;
     }
 
     std::optional<std::string> target_triple_opt;

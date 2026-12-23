@@ -55,12 +55,12 @@ Project Telos is part of a unified zero-copy data, compute, verification, and vi
 flowchart TB
     AGENT["AI Agent / Human<br/>(JSON-Schema AST, Bijective S-Expr, or Antigravity Plugin)"]
 
-    subgraph Telos["project_telos v0.6.0 (Zero Clang Dependency · Zero Custom Runtime)"]
+    subgraph Telos["project_telos v0.7.0 (Zero Clang Dependency · Zero Custom Runtime)"]
         IR["telos_ir<br/>• TelosModule v1–v6: Monomorphized Generics (type_params/type_app/type_args), Imports, Visibility, Qualified alias::symbol,<br/>  u32/u64/f32/f64, Bitwise/Cast/BitCast, Struct/Enum/Result, Slice/MutSlice/SubSlice/SliceCopy, Box/Buf RAII, GlobalDecl, Concurrency<br/>• Canonical Lite3 / JSON + Bijective S-Expr Codecs + Owner-Scoped Monomorphizer + Module DAG &amp; interface_sha256<br/>• TelosTypeChecker (Cross-Module, Algebraic, Effects) + TelosBorrowChecker (Affine, Drop, Send/Sync)"]
         VER["telos_verify (Zero LLVM · Zero L3KVG)<br/>• GraphLowerer: Single-Module &amp; Whole-Workspace Stitched InsightGraph (CFG + DFG + Lock/Thread Edges)<br/>• Pre-Commit Barrier: IFDS Uninit &amp; Taint + IDE Typestate + Stage 3c ConcurrencyAnalyzer<br/>  (Cross-Module DeadlockCycle / DoubleLock / DataRaceHazard) + Z3 SMT + GraphStats + SDGSlicer<br/>• TelosVcProver (Modular Cross-Module Contracts &amp; IVcProofCache) + TelosTestEngine + TelosMutator<br/>• Speculative apply_and_verify_patch() &amp; VerifiedWorkspace + Sealed ExecutableBundle ('telos.ir.v1')"]
         REF["telos_refactor (Zero LLVM · Zero L3KVG)<br/>• Graph-Native Transactional Refactoring: rename_symbol, move_symbol, extract_function,<br/>  inline_function, dead_code_elimination &amp; advisory modref_cluster (ModRefClusterer)"]
         WS["telos_workspace (Zero LLVM · Isolates l3kvg)<br/>• Git-Tracked telos.workspace.json + telos.lock + .telos/.telos.json &lt;-&gt; Git-Ignored .telos_ws/l3kvg<br/>• Cross-Workspace Dependencies (DFS Cycle Guard &amp; Read-Only Safety) + Content-Addressed Z3 &amp; .o Cache<br/>• Transactional WorkspacePatch Atomic Commit / Zero-Mutation Rollback &amp; SDGSlicer Blast Radius"]
-        LLVM["telos_llvm (LLVM 18.1 · Zero L3KVG)<br/>• Type-Enforced Barrier: Accepts ONLY VerifiedTelosModule or VerifiedWorkspace<br/>• Proof-Powered IR: noalias/nonnull/readonly, nsw, inbounds GEP, willreturn, LIFO RAII Drops<br/>• Inline Hardware Atomics &amp; Zero-Malloc pthread Stack Trampolines<br/>• Incremental Multi-Module .o Emission, ELF (-pthread) / .a / Unified C ABI .h &amp; Multi-Module ORC LLJIT"]
+        LLVM["telos_llvm (LLVM 18.1 · Zero L3KVG)<br/>• Type-Enforced Barrier: Accepts ONLY VerifiedTelosModule or VerifiedWorkspace<br/>• Proof-Powered IR: noalias/nonnull/readonly, nsw, inbounds GEP, willreturn, LIFO RAII Drops<br/>• Whole-Workspace LLVM LTO (--lto): Merged IR + Internalization + Cross-Module Inlining<br/>• Inline Hardware Atomics &amp; Zero-Malloc pthread Stack Trampolines<br/>• Incremental Multi-Module .o Emission, ELF (-pthread) / .a / Unified C ABI .h &amp; Multi-Module ORC LLJIT"]
         CLI["telos CLI (10 Subcommands incl. telos ws run / lock / --depfile) &amp; Warm [mcp] --stdio MCP Server (17 Tools)"]
 
         IR --> VER
@@ -399,9 +399,9 @@ Sealing (`telos verify`) and unpacking `.l3b` bundles (`telos run` / `telos buil
       ```bash
       ./build/telos ws test --dir ./my_ws -O2 [--require-path-complete]
       ```
-    - **`telos ws build`** — Incremental content-addressed `.o` compilation + native ELF executable (`--emit-exe`), static archive (`--emit-lib`), unified C11/C++20 header (`--emit-header`), and atomic GCC/Ninja Makefile depfile (`--depfile <path.d>`, automatically propagating cross-workspace dependency manifests & modules), combinable in a single invocation (also supports `--cpu <name>` and `--target <triple>`):
+    - **`telos ws build`** — Incremental content-addressed `.o` compilation OR whole-workspace LLVM LTO cross-module inlining (`--lto` / `--no-lto` / manifest `build.lto`), emitting native ELF executable (`--emit-exe`), static archive (`--emit-lib`), unified C11/C++20 header (`--emit-header`), and atomic GCC/Ninja Makefile depfile (`--depfile <path.d>`, automatically propagating cross-workspace dependency manifests & modules), combinable in a single invocation (also supports `--cpu <name>` incl. `--cpu native` and `--target <triple>`):
       ```bash
-      ./build/telos ws build --dir ./my_ws -O2 [--target <triple>] --emit-exe ./app --emit-lib ./libapp.a --emit-header ./app.h --depfile ./app.d
+      ./build/telos ws build --dir ./my_ws -O3 --lto [--cpu native] [--target <triple>] --emit-exe ./app --emit-lib ./libapp.a --emit-header ./app.h --depfile ./app.d
       ```
     - **`telos ws lock`** — Atomically generate (`telos.lock`) or verify (`--check`) deterministic SHA-256 lockfile digests (`workspace_sha256`, `interface_sha256`, per-module `module_sha256`/`interface_sha256`) across all resolved workspace dependencies (exits `0` if up to date, `1` if missing/stale/mismatched):
       ```bash
@@ -415,11 +415,11 @@ For strangler-fig C/C++ migrations, include `cmake/TelosMacros.cmake` to build a
 
 ```cmake
 include("/path/to/project_telos/cmake/TelosMacros.cmake")
-telos_add_library(my_telos_lib WORKSPACE ${CMAKE_CURRENT_SOURCE_DIR}/telos OPT O2)
+telos_add_library(my_telos_lib WORKSPACE ${CMAKE_CURRENT_SOURCE_DIR}/telos OPT O3 LTO)
 target_link_libraries(my_cpp_target PRIVATE my_telos_lib)
 
 # Or build a standalone verified executable target:
-telos_add_executable(my_telos_app WORKSPACE ${CMAKE_CURRENT_SOURCE_DIR}/telos OPT O2)
+telos_add_executable(my_telos_app WORKSPACE ${CMAKE_CURRENT_SOURCE_DIR}/telos OPT O3 LTO)
 ```
 
 ---
@@ -460,7 +460,7 @@ Start the persistent MCP server over `stdin`/`stdout` (1 MiB bounded line framin
 | `telos_ws_status` | Inspect warm multi-module workspace DAG, stored symbols, hashes, `l3kvg` epoch, and proof/`.o` cache counts (optional `rebuild: true`) |
 | `telos_ws_verify` | Run incremental whole-workspace verification reusing the warm `l3kvg` Z3 proof cache across turns (all strictness flags supported) |
 | `telos_ws_patch` | Apply a transactional `WorkspacePatch` with `SDGSlicer` blast radius, optional `dry_run`, and atomic commit / zero-mutation rollback |
-| `telos_ws_build` | Incrementally compile `.o` cache misses via LLVM 18, emit ELF / `.a` / unified `.h` / optional GCC/Ninja `.d` `depfile`, and optionally run multi-module ORC LLJIT tests (`run_tests: true`) with captured `stdout` |
+| `telos_ws_build` | Incrementally compile `.o` cache misses (or whole-workspace LLVM LTO via `lto: true`) via LLVM 18, emit ELF / `.a` / unified `.h` / optional GCC/Ninja `.d` `depfile`, and optionally run multi-module ORC LLJIT tests (`run_tests: true`) with captured `stdout` |
 | `telos_ws_refactor` | Run graph-native transactional refactoring (`rename_symbol`, `move_symbol`, `extract_function`, `inline_function`, `dead_code_elimination`, or advisory `modref_cluster`) with optional `dry_run` |
 | `telos_ws_run` | Verify workspace (reusing warm `l3kvg` proof cache) and execute an entry function (`entry_module` optional, `entry_fn` default `main`) in-process via multi-module LLVM 18 ORC LLJIT with POSIX-isolated captured `stdout` |
 | `telos_ws_lock` | Atomically write (`check: false`) or verify (`check: true`) deterministic `telos.lock` dependency SHA-256 & `interface_sha256` digests across workspace boundaries |
@@ -570,4 +570,4 @@ Telos separates **Git-committed formal source of truth** from **local derived gr
   - `(slice_copy <dst> <dst_ofs> <src> <src_ofs> <len>)` (`Stmt::SliceCopy`): Bulk byte copy requiring `read_mem` + `write_mem` (`EffectViolation`) with Z3-proved 5-way overflow-free bounds (`SliceCopyOutOfBounds`), `len > 0`-guarded lowering to `llvm.memcpy` (`slice<u8>` non-aliasing src) or `llvm.memmove` (`mut_slice<u8>` intra-buffer overlap-safe src).
 - **Milestone 6a (`project_telos` v0.5.3) — Delivered**: Cross-workspace `dependencies` in `telos.workspace.json` (DFS cycle detection, diamond DAG support, module collision rejection, read-only dependency patch safety, `--depfile` prerequisite propagation), deterministic `telos.lock` & `telos ws lock [--check]` CLI + MCP tool #17 `telos_ws_lock`, and 2-step fresh-clone onboarding via `CMakePresets.json` (v6) & executable `./bootstrap.sh`.
 - **Milestone 6 (`project_telos` v0.6.0) — Delivered**: Zero-overhead monomorphized generics (`TelosIR` v6: `TypeKind::TypeParam`, `TypeKind::TypeApp`, `type_params` on structs & functions, `type_args` on `Call` & `StructInit`, deterministic owner-scoped cross-module monomorphizer with canonical specialization identities, injective length-prefixed mangling, fail-closed depth/type-size/instantiation caps, `GenericExportCNotAllowed` guard, and private internal-linkage concrete specializations for conflict-free multi-module linking), native host CPU + feature resolution for `--cpu native` in LLVM 18 codegen, and the head-to-head Telos vs. Clang-18 `-O3` & Morphe performance shootout ([docs/benchmarks/2026-12-23-telos-v0.6.0-perf-shootout.md](docs/benchmarks/2026-12-23-telos-v0.6.0-perf-shootout.md)).
-- **Milestone 7 (`project_telos` v0.7) — Planned**: Whole-workspace LLVM ThinLTO / cross-module bitcode inlining (`telos ws build --lto`) to eliminate cross-module call boundaries in multi-module Telos libraries like Morphe.
+- **Milestone 7 (`project_telos` v0.7.0) — Delivered**: Whole-workspace LLVM LTO cross-module inlining (`TelosLlvmBackend::emit_workspace_lto_object`, `llvm::Linker` module merging + post-link internalization of all non-`export_c` definitions, content-addressed `.telos_ws/` LTO `.o` caching via `compute_workspace_lto_cache_key`, `--lto`/`--no-lto` CLI flags, manifest `build.lto`, MCP `telos_ws_build` `lto` parameter, and `TelosMacros.cmake` `LTO` keyword). Delivered **1.26x–1.49x end-to-end speedup** across Morphe's 8-module verified B-tree library with **0 cross-module calls** remaining inside `lite3_telos_find_key` and **0 leaked internal symbols**.

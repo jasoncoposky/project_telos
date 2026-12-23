@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(project_telos VERSION 0.6.0 LANGUAGES C CXX)
+project(project_telos VERSION 0.7.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -241,6 +241,7 @@ else()
         object
         targetparser
         irreader
+        linker
     )
 endif()
 

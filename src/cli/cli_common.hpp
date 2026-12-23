@@ -169,6 +169,7 @@ CapturedMutationAuditResult audit_mutations_jit_capturing_stdout(
 struct WorkspaceBuildRequest {
     telos::TelosVerifyOptions verify_opts;
     std::optional<telos::OptLevel> opt_level;
+    std::optional<bool> lto;
     std::string cpu;
     std::string target_triple;
     std::optional<std::string> emit_exe;
@@ -184,6 +185,8 @@ struct WorkspaceBuildRequest {
 struct WorkspaceBuildResult {
     bool ok = false;
     int exit_code = 0;  // 0 = ok, 2 = verification/test diagnostic, 1 = toolchain/I/O error
+    bool lto = false;
+    bool lto_cache_hit = false;
     size_t compiled_modules = 0;
     size_t cached_modules = 0;
     std::vector<std::string> compiled_module_names;

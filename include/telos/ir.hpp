@@ -12,7 +12,7 @@
 
 namespace telos {
 
-inline constexpr std::string_view kTelosVersion = "0.6.0";
+inline constexpr std::string_view kTelosVersion = "0.7.0";
 inline constexpr uint32_t kMaxIrVersion = 6;
 inline constexpr uint32_t kMaxTypeDepth = 16;
 

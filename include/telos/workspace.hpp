@@ -29,6 +29,7 @@ struct WorkspaceBuildConfig {
     std::string opt_level = "O2";
     std::string cpu = "generic";
     std::string artifact_kind = "exe";
+    bool lto = false;
 
     bool operator==(const WorkspaceBuildConfig&) const = default;
 };
@@ -450,6 +451,15 @@ public:
         std::string_view target_triple = {},
         const std::unordered_map<std::string, std::vector<std::string>>*
             imported_pure_terminating_fn_ids = nullptr) const;
+
+    [[nodiscard]] std::string compute_workspace_lto_cache_key(
+        const std::string& opt_level,
+        const std::string& cpu,
+        const std::unordered_map<std::string, std::vector<std::string>>& overflow_by_mod,
+        const std::unordered_map<std::string, std::vector<std::string>>& loops_by_mod,
+        std::string_view target_triple = {},
+        const std::unordered_map<std::string, std::vector<std::string>>*
+            pure_terminating_by_mod = nullptr) const;
 
     [[nodiscard]] std::optional<std::filesystem::path> lookup_cached_obj(
         const std::string& mod_name,

@@ -119,7 +119,7 @@ void print_ws_usage(std::ostream& os = std::cerr) {
        << "                  [--no-strict-dead-branches] [--no-strict-dead-code]\n"
        << "  telos ws build [--dir <path>] [-O0|-O2|-O3] [--cpu <name>] [--target <triple>]\n"
        << "                 [--emit-exe <path>] [--emit-lib <path.a>] [--emit-header <path.h>]\n"
-       << "                 [--depfile <path.d>] [--entry-module <name>] [--entry-fn <name>]\n"
+       << "                 [--lto|--no-lto] [--depfile <path.d>] [--entry-module <name>] [--entry-fn <name>]\n"
        << "                 [strictness flags]\n"
        << "  telos ws run [--dir <path>] [--module <name>] [--fn <name>] [-O0|-O2|-O3]\n"
        << "               [--cpu <name>] [strictness flags]\n"
@@ -499,6 +499,10 @@ OrderedJson workspace_refactor_outcome_to_json(const telos::WorkspaceRefactorOut
 OrderedJson workspace_build_result_to_json(const WorkspaceBuildResult& br) {
     OrderedJson obj = OrderedJson::object();
     obj["ok"] = br.ok;
+    obj["lto"] = br.lto;
+    if (br.lto) {
+        obj["lto_cache_hit"] = br.lto_cache_hit;
+    }
     obj["compiled_modules"] = br.compiled_modules;
     obj["cached_modules"] = br.cached_modules;
     obj["compiled_module_names"] = br.compiled_module_names;
@@ -841,8 +845,80 @@ WorkspaceBuildResult build_workspace_with_cache(telos::TelosWorkspace& ws,
     cg_opts.cpu = eff_cpu;
     cg_opts.target_triple = req.target_triple;
 
-    // Step 2: Incremental per-module .o emission with content-addressed l3kvg cache
-    for (const auto& vm : verified_ws.ordered_modules()) {
+    const bool eff_lto = req.lto.has_value() ? *req.lto : ws.manifest().build.lto;
+    out.lto = eff_lto;
+
+    // Step 2: Emit either a single whole-workspace LTO .o (cross-module inlining!) or per-module .o files
+    if (eff_lto && !verified_ws.ordered_modules().empty()) {
+        std::unordered_map<std::string, std::vector<std::string>> overflow_by_mod;
+        std::unordered_map<std::string, std::vector<std::string>> loops_by_mod;
+        overflow_by_mod.reserve(verified_ws.ordered_modules().size());
+        loops_by_mod.reserve(verified_ws.ordered_modules().size());
+        for (const auto& vm : verified_ws.ordered_modules()) {
+            const std::string& mname = vm.module().module_name;
+            overflow_by_mod.emplace(mname, vm.report().overflow_proved_fn_ids);
+            loops_by_mod.emplace(mname, vm.report().loops_proved_fn_ids);
+        }
+
+        const std::string lto_key = ws.compute_workspace_lto_cache_key(
+            eff_opt_str, key_cpu, overflow_by_mod, loops_by_mod,
+            req.target_triple, &pure_term_by_mod);
+        if (lto_key.empty()) {
+            out.ok = false;
+            out.exit_code = 1;
+            out.error = "Failed to compute workspace LTO object cache key";
+            return out;
+        }
+
+        static const std::string kLtoCacheSlot = "__workspace_lto__";
+        if (auto cached_path = ws.lookup_cached_obj(kLtoCacheSlot, lto_key);
+            cached_path.has_value()) {
+            out.lto_cache_hit = true;
+            for (const auto& vm : verified_ws.ordered_modules()) {
+                ++out.cached_modules;
+                out.cached_module_names.push_back(vm.module().module_name);
+            }
+            out.object_paths.push_back(cached_path->string());
+        } else {
+            TempObjFileGuard tmp_obj;
+            std::string tmp_err;
+            if (!tmp_obj.create(tmp_err)) {
+                out.ok = false;
+                out.exit_code = 1;
+                out.error = tmp_err;
+                return out;
+            }
+            const auto cg =
+                telos::TelosLlvmBackend::emit_workspace_lto_object(verified_ws, tmp_obj.path, cg_opts);
+            if (!cg.ok) {
+                out.ok = false;
+                out.exit_code = 1;
+                out.error = "Failed emitting whole-workspace LTO object: " + cg.error;
+                return out;
+            }
+            const auto rec =
+                ws.record_cached_obj(kLtoCacheSlot, lto_key, eff_opt_str, key_cpu, tmp_obj.path);
+            if (!rec.ok) {
+                out.ok = false;
+                out.exit_code = 1;
+                out.error = "Failed caching workspace LTO object: " + rec.error;
+                return out;
+            }
+            auto final_path = ws.lookup_cached_obj(kLtoCacheSlot, lto_key);
+            if (!final_path.has_value()) {
+                out.ok = false;
+                out.exit_code = 1;
+                out.error = "Internal error: cached workspace LTO object missing after record";
+                return out;
+            }
+            out.lto_cache_hit = false;
+            for (const auto& vm : verified_ws.ordered_modules()) {
+                ++out.compiled_modules;
+                out.compiled_module_names.push_back(vm.module().module_name);
+            }
+            out.object_paths.push_back(final_path->string());
+        }
+    } else for (const auto& vm : verified_ws.ordered_modules()) {
         const std::string& mod_name = vm.module().module_name;
         const std::string cache_key = ws.compute_obj_cache_key(
             mod_name, eff_opt_str, key_cpu,
@@ -1278,6 +1354,10 @@ int ws_action_build(int argc, char** argv) {
                 return 1;
             }
             req.cpu = std::string(cpu_val);
+        } else if (arg == "--lto") {
+            req.lto = true;
+        } else if (arg == "--no-lto") {
+            req.lto = false;
         } else if (arg == "--target") {
             if (i + 1 >= argc) {
                 std::cerr << "Error: --target requires a target triple\n";
