@@ -1,5 +1,6 @@
 #include "llvm_codegen_internal.hpp"
 
+#include <llvm/ADT/StringMap.h>
 #include <llvm/Analysis/CGSCCPassManager.h>
 #include <llvm/Analysis/LoopAnalysisManager.h>
 #include <llvm/ExecutionEngine/Orc/ExecutionUtils.h>
@@ -215,7 +216,36 @@ TargetSetup create_target_machine(const CodegenOptions& opts,
     }
 
     const llvm::Triple parsed_triple(setup.triple);
-    if (!opts.cpu.empty()) {
+    std::string features;
+    if (opts.cpu == "native") {
+        const llvm::Triple host_triple(llvm::sys::getDefaultTargetTriple());
+        if (parsed_triple.getArch() == host_triple.getArch()) {
+            std::string host_cpu = llvm::sys::getHostCPUName().str();
+            if (!host_cpu.empty() && host_cpu != "generic") {
+                setup.cpu = std::move(host_cpu);
+            } else if (parsed_triple.getArch() == llvm::Triple::x86_64) {
+                setup.cpu = "x86-64";
+            } else {
+                setup.cpu = "generic";
+            }
+            llvm::StringMap<bool> host_features;
+            if (llvm::sys::getHostCPUFeatures(host_features)) {
+                std::vector<std::string> feat_list;
+                feat_list.reserve(host_features.size());
+                for (const auto& kv : host_features) {
+                    feat_list.push_back((kv.second ? "+" : "-") + kv.first().str());
+                }
+                std::sort(feat_list.begin(), feat_list.end());
+                for (size_t i = 0; i < feat_list.size(); ++i) {
+                    if (i > 0) features.push_back(',');
+                    features += feat_list[i];
+                }
+            }
+        } else {
+            setup.error = "Cannot use --cpu native when cross-compiling for target '" + setup.triple + "'";
+            return setup;
+        }
+    } else if (!opts.cpu.empty()) {
         setup.cpu = opts.cpu;
     } else if (parsed_triple.getArch() == llvm::Triple::x86_64) {
         setup.cpu = "x86-64";
@@ -247,7 +277,7 @@ TargetSetup create_target_machine(const CodegenOptions& opts,
     setup.tm.reset(target->createTargetMachine(
         setup.triple,
         setup.cpu,
-        "",
+        features,
         topts,
         llvm::Reloc::PIC_,
         llvm::CodeModel::Small,

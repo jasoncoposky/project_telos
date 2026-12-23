@@ -294,3 +294,45 @@ target_compile_definitions(test_telos_e2e PRIVATE
 )
 add_dependencies(test_telos_e2e telos)
 add_test(NAME test_telos_e2e COMMAND test_telos_e2e)
+
+option(TELOS_BUILD_BENCHMARKS "Build optional Telos vs Clang-18 performance shootout (requires clang++)" OFF)
+if(TELOS_BUILD_BENCHMARKS)
+    find_program(TELOS_BENCH_CLANGXX NAMES clang++-18 clang++ REQUIRED)
+    set(TELOS_BENCH_OUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/benchmarks")
+    file(MAKE_DIRECTORY "${TELOS_BENCH_OUT_DIR}")
+
+    set(TELOS_BENCH_OBJ "${TELOS_BENCH_OUT_DIR}/telos_kernels.o")
+    set(TELOS_BENCH_HDR "${TELOS_BENCH_OUT_DIR}/telos_kernels.h")
+    set(TELOS_BENCH_LL  "${TELOS_BENCH_OUT_DIR}/telos_kernels.ll")
+    set(CPP_BENCH_OBJ   "${TELOS_BENCH_OUT_DIR}/cpp_kernels.o")
+
+    add_custom_command(
+        OUTPUT "${TELOS_BENCH_OBJ}" "${TELOS_BENCH_HDR}" "${TELOS_BENCH_LL}"
+        COMMAND $<TARGET_FILE:telos> build
+            --input "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/telos_kernels.telos"
+            --emit-obj "${TELOS_BENCH_OBJ}"
+            --emit-header "${TELOS_BENCH_HDR}"
+            --emit-ir "${TELOS_BENCH_LL}"
+            -O3 --cpu native --allow-unkeyed
+        DEPENDS telos "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/telos_kernels.telos"
+        COMMENT "Compiling Z3-verified Telos benchmark kernels (-O3 --cpu native)"
+    )
+
+    add_custom_command(
+        OUTPUT "${CPP_BENCH_OBJ}"
+        COMMAND "${TELOS_BENCH_CLANGXX}" -std=c++20 -O3 -march=native -c
+            "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/cpp_kernels.cpp"
+            -o "${CPP_BENCH_OBJ}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/cpp_kernels.cpp"
+        COMMENT "Compiling Clang-18 C++ benchmark kernels (-O3 -march=native)"
+    )
+
+    add_executable(bench_telos_vs_clang
+        benchmarks/bench_telos_vs_clang.cpp
+        "${TELOS_BENCH_OBJ}"
+        "${CPP_BENCH_OBJ}"
+        "${TELOS_BENCH_HDR}"
+    )
+    target_include_directories(bench_telos_vs_clang PRIVATE "${TELOS_BENCH_OUT_DIR}")
+    target_compile_options(bench_telos_vs_clang PRIVATE -O3 -march=native -Wall -Wextra)
+endif()
