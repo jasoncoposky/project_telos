@@ -1444,6 +1444,25 @@ void test_require_path_complete_skips_non_scalar_param_fns() {
     slice_fn.body.push_back(Stmt::Return{Expr::make_slice_len(Expr::make_var("buf"))});
     base.functions.push_back(std::move(slice_fn));
 
+    // Function taking scalar param but returning non-scalar result<i64, i32>
+    FuncDecl res_fn;
+    res_fn.id = "fn:checked_pos";
+    res_fn.name = "checked_pos";
+    res_fn.visibility = Visibility::Public;
+    res_fn.export_c = true;
+    res_fn.params = {ParamDecl{"x", TelosType{TypeKind::I64}}};
+    res_fn.ret_type = TelosType::make_result(TelosType{TypeKind::I64}, TelosType{TypeKind::I32});
+    {
+        Stmt::If if_s;
+        if_s.cond = Expr::make_binary(BinaryOp::Lt, Expr::make_var("x"), Expr::make_i64(0));
+        if_s.then_body.push_back(Stmt::Return{Expr::make_err(
+            TelosType{TypeKind::I64}, TelosType{TypeKind::I32}, Expr::make_i32(-1))});
+        if_s.else_body.push_back(Stmt::Return{Expr::make_ok(
+            TelosType{TypeKind::I64}, TelosType{TypeKind::I32}, Expr::make_var("x"))});
+        res_fn.body.push_back(std::move(if_s));
+    }
+    base.functions.push_back(std::move(res_fn));
+
     // Scalar helper function with 2 feasible paths
     FuncDecl scalar_fn;
     scalar_fn.id = "fn:clamp_pos";
@@ -1464,13 +1483,25 @@ void test_require_path_complete_skips_non_scalar_param_fns() {
     TelosVerifyOptions strict_opts;
     strict_opts.require_path_complete_tests = true;
 
-    // Without tests: scalar helper is uncovered (TestCoverageIncomplete),
-    // and slice<u8> function does NOT emit spurious ProofTimeout!
+    // Without tests: scalar helper is uncovered (2 UncoveredFeasiblePath),
+    // and BOTH slice<u8>-param and result<i64, i32>-return functions are cleanly skipped!
     {
         const TelosVerifyOutcome ver = TelosVerifier::verify(base, strict_opts);
         CHECK(!ver.ok);
         CHECK(find_diag(ver.diagnostics, "ProofTimeout") == nullptr);
         CHECK(count_diags(ver.diagnostics, "UncoveredFeasiblePath") == 2);
+    }
+
+    // synthesize_tests_jit cleanly synthesizes the 2 scalar tests without failing on result<i64,i32> or slice<u8>
+    {
+        const TelosVerifyOutcome ver = TelosVerifier::verify(base);
+        CHECK(ver.ok && ver.verified.has_value());
+        if (ver.verified.has_value()) {
+            const TestSynthesisResult synth = TelosLlvmBackend::synthesize_tests_jit(*ver.verified);
+            CHECK(synth.ok);
+            CHECK(synth.synthesized_tests.size() == 2);
+            CHECK(std::fabs(synth.after_coverage.coverage_pct - 100.0) < 1e-9);
+        }
     }
 
     // With tests covering both paths of scalar helper: strict require_path_complete PASSES 100%!

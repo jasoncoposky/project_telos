@@ -972,7 +972,7 @@ PathCoverageReport analyze_path_coverage(
     }
     const std::vector<const TestDecl*> empty_tests;
 
-    auto is_scalar_path_testable_param = [](TypeKind k) noexcept {
+    auto is_scalar_path_testable_type = [](TypeKind k) noexcept {
         switch (k) {
             case TypeKind::Bool:
             case TypeKind::I32:
@@ -994,17 +994,21 @@ PathCoverageReport analyze_path_coverage(
         if (!fn_filter.empty() && fn.id != fn_filter && fn.name != fn_filter) {
             continue;
         }
-        // TestDecl only accepts scalar/StrZ literal arguments; skip functions with
-        // non-scalar parameters (e.g., slice<u8>, mut_slice<u8>, structs, handles)
-        // so --require-path-complete does not emit spurious ProofTimeout errors.
-        bool all_params_scalar_testable = true;
-        for (const auto& p : fn.params) {
-            if (!is_scalar_path_testable_param(p.type.kind)) {
-                all_params_scalar_testable = false;
-                break;
+        // TestDecl only accepts scalar/StrZ literal arguments and Void/scalar/StrZ
+        // expected returns; skip functions with non-scalar parameters or returns
+        // (e.g., slice<u8>, mut_slice<u8>, result<T, E>, structs, handles) so
+        // --require-path-complete and synth-tests do not emit unfixable errors.
+        bool signature_scalar_testable =
+            (fn.ret_type.kind == TypeKind::Void || is_scalar_path_testable_type(fn.ret_type.kind));
+        if (signature_scalar_testable) {
+            for (const auto& p : fn.params) {
+                if (!is_scalar_path_testable_type(p.type.kind)) {
+                    signature_scalar_testable = false;
+                    break;
+                }
             }
         }
-        if (!all_params_scalar_testable) {
+        if (!signature_scalar_testable) {
             continue;
         }
         const auto it = tests_by_fn.find(fn.id);
