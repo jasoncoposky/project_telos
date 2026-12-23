@@ -56,6 +56,7 @@ bool type_contains_pointer(const TelosType& t,
         case TypeKind::TypeApp:
             return true;
         case TypeKind::Own:
+        case TypeKind::StackBuf:
             return t.elem != nullptr && type_contains_pointer(*t.elem, structs, enums, depth + 1);
         case TypeKind::Struct: {
             auto it = structs.find(t.name);
@@ -112,6 +113,7 @@ bool type_needs_drop_impl(const TelosType& t,
         case TypeKind::MutRef:
         case TypeKind::Atomic:
         case TypeKind::ThreadHandle:
+        case TypeKind::StackBuf:
         case TypeKind::TypeParam:
         case TypeKind::TypeApp:
             return false;
@@ -194,6 +196,7 @@ bool type_contains_interior_mutability_impl(
         case TypeKind::MutRef:
         case TypeKind::Box:
         case TypeKind::Buf:
+        case TypeKind::StackBuf:
         case TypeKind::Slice:
         case TypeKind::MutSlice:
             return t.elem != nullptr &&
@@ -345,6 +348,61 @@ llvm::StructType* ModuleLowerer::build_tagged_union_type(const std::string& llvm
     return llvm::StructType::create(ctx_, {i32_ty, payload_arr}, llvm_name);
 }
 
+unsigned ModuleLowerer::struct_field_llvm_index(const std::string& struct_name,
+                                                size_t ast_field_idx) const {
+    const std::string key = canonical_struct_key(struct_name);
+    if (auto it = struct_field_llvm_indices_.find(key);
+        it != struct_field_llvm_indices_.end() && ast_field_idx < it->second.size()) {
+        return it->second[ast_field_idx];
+    }
+    return static_cast<unsigned>(ast_field_idx);
+}
+
+uint64_t ModuleLowerer::effective_type_align(const TelosType& t, uint32_t depth) {
+    if (depth > kMaxTypeDepth) {
+        return 1;
+    }
+    const TelosType& u = unwrap_own(t);
+    const llvm::DataLayout& dl = llvm_mod_->getDataLayout();
+    switch (u.kind) {
+        case TypeKind::Void:
+            return 1;
+        case TypeKind::Struct: {
+            const std::string key = canonical_struct_key(u.name);
+            if (auto it = struct_effective_align_.find(key); it != struct_effective_align_.end()) {
+                return it->second;
+            }
+            llvm::StructType* sty = lower_struct_type(u.name, depth);
+            if (auto it = struct_effective_align_.find(key); it != struct_effective_align_.end()) {
+                return it->second;
+            }
+            return (sty != nullptr) ? dl.getABITypeAlign(sty).value() : 1u;
+        }
+        case TypeKind::StackBuf:
+            return u.elem ? effective_type_align(*u.elem, depth + 1) : 1u;
+        case TypeKind::Mutex: {
+            uint64_t al = 8u;
+            if (u.elem) {
+                al = std::max<uint64_t>(al, effective_type_align(*u.elem, depth + 1));
+            }
+            return al;
+        }
+        case TypeKind::Atomic: {
+            llvm::Type* mty = lower_mem_type(u, depth);
+            return (mty != nullptr && !mty->isVoidTy())
+                       ? std::max<uint64_t>(1u, dl.getTypeAllocSize(mty))
+                       : 1u;
+        }
+        default: {
+            llvm::Type* mty = lower_mem_type(u, depth);
+            if (mty == nullptr || mty->isVoidTy()) {
+                return 1u;
+            }
+            return dl.getABITypeAlign(mty).value();
+        }
+    }
+}
+
 llvm::StructType* ModuleLowerer::lower_struct_type(const std::string& name, uint32_t depth) {
     const std::string key = canonical_struct_key(name);
     if (auto it = struct_types_.find(key); it != struct_types_.end()) {
@@ -363,21 +421,79 @@ llvm::StructType* ModuleLowerer::lower_struct_type(const std::string& name, uint
         return nullptr;
     }
     const StructDecl& sd = *decl_it->second;
+    const llvm::DataLayout& dl = llvm_mod_->getDataLayout();
     std::vector<llvm::Type*> field_tys;
+    std::vector<uint64_t> field_eff_aligns;
+    uint64_t struct_align = std::max<uint64_t>(1u, static_cast<uint64_t>(sd.align_bytes));
+    bool needs_explicit_layout = (sd.align_bytes > 0);
+
     if (sd.fields.empty()) {
         field_tys.push_back(llvm::Type::getInt8Ty(ctx_));
     } else {
         field_tys.reserve(sd.fields.size());
+        field_eff_aligns.reserve(sd.fields.size());
         for (const auto& f : sd.fields) {
             llvm::Type* fty = lower_mem_type(f.type, depth + 1);
             if (fty == nullptr) {
                 return nullptr;
             }
+            const uint64_t nat_align = dl.getABITypeAlign(fty).value();
+            const uint64_t type_align = effective_type_align(f.type, depth + 1);
+            const uint64_t eff_align = std::max<uint64_t>(
+                {nat_align, type_align, static_cast<uint64_t>(f.align_bytes)});
+            if (f.align_bytes > 0 || eff_align > nat_align) {
+                needs_explicit_layout = true;
+            }
+            struct_align = std::max<uint64_t>(struct_align, eff_align);
             field_tys.push_back(fty);
+            field_eff_aligns.push_back(eff_align);
         }
     }
-    auto* sty = llvm::StructType::create(ctx_, field_tys, "struct." + key);
+
+    if (!needs_explicit_layout) {
+        auto* sty = llvm::StructType::create(ctx_, field_tys, "struct." + key);
+        std::vector<unsigned> indices;
+        indices.reserve(sd.fields.size());
+        for (size_t i = 0; i < sd.fields.size(); ++i) {
+            indices.push_back(static_cast<unsigned>(i));
+        }
+        struct_types_.emplace(key, sty);
+        struct_field_llvm_indices_.emplace(key, std::move(indices));
+        struct_effective_align_.emplace(key, dl.getABITypeAlign(sty).value());
+        return sty;
+    }
+
+    // Over-aligned struct or field: emit a packed LLVM struct with explicit `[K x i8]`
+    // inter-field and tail padding matching C11 `_Alignas(N)` layout byte-for-byte.
+    llvm::Type* i8_ty = llvm::Type::getInt8Ty(ctx_);
+    std::vector<llvm::Type*> packed_elems;
+    std::vector<unsigned> indices;
+    uint64_t offset = 0;
+    if (sd.fields.empty()) {
+        packed_elems.push_back(i8_ty);
+        offset = 1;
+    } else {
+        indices.reserve(sd.fields.size());
+        for (size_t i = 0; i < sd.fields.size(); ++i) {
+            const uint64_t align_i = field_eff_aligns[i];
+            const uint64_t aligned_off = (offset + align_i - 1) & ~(align_i - 1);
+            if (aligned_off > offset) {
+                packed_elems.push_back(llvm::ArrayType::get(i8_ty, aligned_off - offset));
+                offset = aligned_off;
+            }
+            indices.push_back(static_cast<unsigned>(packed_elems.size()));
+            packed_elems.push_back(field_tys[i]);
+            offset += dl.getTypeAllocSize(field_tys[i]);
+        }
+    }
+    const uint64_t tail_aligned = (offset + struct_align - 1) & ~(struct_align - 1);
+    if (tail_aligned > offset) {
+        packed_elems.push_back(llvm::ArrayType::get(i8_ty, tail_aligned - offset));
+    }
+    auto* sty = llvm::StructType::create(ctx_, packed_elems, "struct." + key, /*isPacked=*/true);
     struct_types_.emplace(key, sty);
+    struct_field_llvm_indices_.emplace(key, std::move(indices));
+    struct_effective_align_.emplace(key, struct_align);
     return sty;
 }
 
@@ -585,6 +701,21 @@ llvm::Type* ModuleLowerer::lower_mem_type(const TelosType& t, uint32_t depth) {
                 return nullptr;
             }
             return lower_buf_type(*t.elem);
+        case TypeKind::StackBuf: {
+            if (!t.elem) {
+                set_error("StackBuf type missing elem type in LLVM lowering");
+                return nullptr;
+            }
+            if (t.array_len == 0) {
+                set_error("StackBuf has zero length in LLVM lowering");
+                return nullptr;
+            }
+            llvm::Type* elem_mem = lower_mem_type(*t.elem, depth + 1);
+            if (elem_mem == nullptr) {
+                return nullptr;
+            }
+            return llvm::ArrayType::get(elem_mem, t.array_len);
+        }
         case TypeKind::Mutex:
             if (!t.elem) {
                 set_error("Mutex type missing elem type in LLVM lowering");
@@ -761,11 +892,28 @@ bool ModuleLowerer::classify_eightbytes(const TelosType& t,
             }
             const llvm::StructLayout* sl = dl.getStructLayout(sty);
             for (size_t i = 0; i < sd.fields.size(); ++i) {
+                const unsigned llvm_idx = struct_field_llvm_index(u.name, i);
                 if (!classify_eightbytes(
                         sd.fields[i].type,
-                        base_offset + sl->getElementOffset(static_cast<unsigned>(i)),
+                        base_offset + sl->getElementOffset(llvm_idx),
                         eb,
                         depth + 1)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        case TypeKind::StackBuf: {
+            if (!u.elem) {
+                return false;
+            }
+            llvm::Type* elem_ty = lower_mem_type(*u.elem, depth + 1);
+            if (elem_ty == nullptr) {
+                return false;
+            }
+            const uint64_t elem_sz = dl.getTypeAllocSize(elem_ty);
+            for (uint64_t i = 0; i < u.array_len; ++i) {
+                if (!classify_eightbytes(*u.elem, base_offset + i * elem_sz, eb, depth + 1)) {
                     return false;
                 }
             }
@@ -855,17 +1003,17 @@ std::optional<ModuleLowerer::FnAbi> ModuleLowerer::compute_fn_abi(const std::vec
     // Fail closed on C ABI boundaries passing/returning Mutex<T> or Atomic<T> by value
     // (Ref<Mutex<T>> / Ref<Atomic<T>> and internal functions remain allowed).
     if (is_c_abi_boundary) {
-        auto is_sync_by_value = [](const TelosType& ty) noexcept -> bool {
+        auto is_non_c_abi_by_value = [](const TelosType& ty) noexcept -> bool {
             const TypeKind k = unwrap_own(ty).kind;
-            return k == TypeKind::Mutex || k == TypeKind::Atomic;
+            return k == TypeKind::Mutex || k == TypeKind::Atomic || k == TypeKind::StackBuf;
         };
-        if (is_sync_by_value(ret_type)) {
+        if (is_non_c_abi_by_value(ret_type)) {
             set_error("C ABI boundary function '" + std::string(fn_name) +
                       "' cannot return '" + type_to_string(ret_type) + "' by value");
             return std::nullopt;
         }
         for (const auto& p : params) {
-            if (is_sync_by_value(p.type)) {
+            if (is_non_c_abi_by_value(p.type)) {
                 set_error("C ABI boundary function '" + std::string(fn_name) +
                           "' cannot accept '" + type_to_string(p.type) + "' by value");
                 return std::nullopt;
@@ -905,7 +1053,7 @@ std::optional<ModuleLowerer::FnAbi> ModuleLowerer::compute_fn_abi(const std::vec
     unsigned remaining_sses = 8;
     if (is_x86_64_sysv_ && is_aggregate_telos_type(ret_type)) {
         const uint64_t sz = dl.getTypeAllocSize(ret_mem_ty);
-        const llvm::Align al = dl.getABITypeAlign(ret_mem_ty);
+        const llvm::Align al(effective_type_align(ret_type));
         abi.ret.size = sz;
         abi.ret.align = al;
         const TypeKind unwrapped_k = unwrap_own(ret_type).kind;
@@ -963,7 +1111,7 @@ std::optional<ModuleLowerer::FnAbi> ModuleLowerer::compute_fn_abi(const std::vec
 
         if (is_x86_64_sysv_ && is_aggregate_telos_type(p.type)) {
             const uint64_t sz = dl.getTypeAllocSize(p_mem_ty);
-            const llvm::Align al = dl.getABITypeAlign(p_mem_ty);
+            const llvm::Align al(effective_type_align(p.type));
             pabi.size = sz;
             pabi.align = al;
             const TypeKind unwrapped_k = unwrap_own(p.type).kind;
@@ -1613,18 +1761,21 @@ ModuleLowerer::ConstTypedVal ModuleLowerer::lower_const_init_ssa(const Expr& exp
                     return {};
                 }
                 const StructDecl& sd = *dit->second;
-                std::vector<llvm::Constant*> fields;
-                if (sd.fields.empty()) {
-                    fields.push_back(llvm::ConstantInt::get(llvm::Type::getInt8Ty(ctx_), 0));
-                } else {
-                    fields.reserve(sd.fields.size());
+                std::vector<llvm::Constant*> fields(sty->getNumElements(), nullptr);
+                for (unsigned idx = 0; idx < sty->getNumElements(); ++idx) {
+                    fields[idx] = llvm::Constant::getNullValue(sty->getElementType(idx));
+                }
+                if (!sd.fields.empty()) {
                     for (size_t i = 0; i < sd.fields.size() && i < node.field_values.size();
                          ++i) {
                         ConstTypedVal fv = lower_const_init_ssa(node.field_values[i], depth + 1);
                         if (fv.val == nullptr) {
                             return {};
                         }
-                        fields.push_back(const_to_mem(fv.val, sd.fields[i].type));
+                        const unsigned llvm_idx = struct_field_llvm_index(node.type_name, i);
+                        if (llvm_idx < fields.size()) {
+                            fields[llvm_idx] = const_to_mem(fv.val, sd.fields[i].type);
+                        }
                     }
                 }
                 return {llvm::ConstantStruct::get(sty, fields),
@@ -1707,6 +1858,7 @@ llvm::Value* ModuleLowerer::pack_value_for_abi(llvm::Value* mem_val,
         return mem_val;
     }
     llvm::AllocaInst* tmp = create_entry_alloca(cur_fn, abi.mem_ty, label + ".abi");
+    tmp->setAlignment(abi.align);
     tag(builder_.CreateStore(llvm::ConstantAggregateZero::get(abi.mem_ty), tmp));
     tag(builder_.CreateStore(mem_val, tmp));
     const llvm::Align safe_align(std::min<uint64_t>(abi.align.value(), 8));
@@ -1747,6 +1899,7 @@ llvm::Value* ModuleLowerer::unpack_value_from_abi(llvm::Value* abi_val,
         return tag(builder_.CreateAlignedLoad(abi.mem_ty, abi_val, abi.align, label + ".byval"));
     }
     llvm::AllocaInst* tmp = create_entry_alloca(cur_fn, abi.mem_ty, label + ".unpack");
+    tmp->setAlignment(abi.align);
     const llvm::Align safe_align(std::min<uint64_t>(abi.align.value(), 8));
 
     if (abi.kind == AbiKind::CoerceInt) {

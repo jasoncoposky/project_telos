@@ -779,8 +779,8 @@ bool ModuleLowerer::declare_globals() {
                 linkage,
                 gv_init,
                 llvm_name);
-            const uint64_t align_bytes =
-                std::max<uint64_t>(8u, dl.getABITypeAlign(mty).value());
+            const uint64_t align_bytes = std::max<uint64_t>(
+                {8u, dl.getABITypeAlign(mty).value(), effective_type_align(inner_ty)});
             gv->setAlignment(llvm::Align(align_bytes));
             global_ptrs_.emplace(g.name, GlobalSlot{gv, mty, g.type});
         } else if (g.type.kind == TypeKind::Atomic) {
@@ -1181,6 +1181,21 @@ llvm::Function* ModuleLowerer::get_or_declare_malloc() {
     return fn;
 }
 
+llvm::Function* ModuleLowerer::get_or_declare_posix_memalign() {
+    if (auto* existing = llvm_mod_->getFunction("posix_memalign")) {
+        return existing;
+    }
+    llvm::Type* i32_ty = llvm::Type::getInt32Ty(ctx_);
+    llvm::Type* i64_ty = llvm::Type::getInt64Ty(ctx_);
+    llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(ctx_);
+    auto* fty = llvm::FunctionType::get(i32_ty, {ptr_ty, i64_ty, i64_ty}, /*isVarArg=*/false);
+    auto* fn = llvm::Function::Create(
+        fty, llvm::Function::ExternalLinkage, "posix_memalign", llvm_mod_.get());
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr("target-cpu", cpu_);
+    return fn;
+}
+
 llvm::Function* ModuleLowerer::get_or_declare_free() {
     if (auto* existing = llvm_mod_->getFunction("free")) {
         return existing;
@@ -1398,8 +1413,9 @@ void ModuleLowerer::emit_drop_value_inline(llvm::Value* val_ptr,
             const auto& fields = dit->second->fields;
             for (size_t i = fields.size(); i-- > 0;) {
                 if (type_needs_drop(fields[i].type)) {
+                    const unsigned llvm_idx = struct_field_llvm_index(u.name, i);
                     llvm::Value* fptr = tag(builder_.CreateStructGEP(
-                        sty, val_ptr, static_cast<unsigned>(i),
+                        sty, val_ptr, llvm_idx,
                         "drop.field." + fields[i].name));
                     emit_drop_value(fptr, fields[i].type, cur_fn, depth + 1);
                 }
@@ -1711,7 +1727,7 @@ bool ModuleLowerer::find_struct_field(const std::string& struct_name,
     const auto& fields = sit->second->fields;
     for (size_t i = 0; i < fields.size(); ++i) {
         if (fields[i].name == field_name) {
-            field_idx_out = static_cast<unsigned>(i);
+            field_idx_out = struct_field_llvm_index(struct_name, i);
             field_type_out = fields[i].type;
             return true;
         }
@@ -1732,6 +1748,37 @@ llvm::Value* ModuleLowerer::load_slice_or_buf_value(const TypedValue& sv,
             is_ref = true;
         }
         cur = cur->elem.get();
+    }
+    if (cur->kind == TypeKind::StackBuf && cur->elem) {
+        elem_out = cur->elem.get();
+        llvm::Value* data_ptr = nullptr;
+        if (is_ref) {
+            data_ptr = sv.val;
+        } else if (sv.place_ptr != nullptr) {
+            data_ptr = sv.place_ptr;
+        } else {
+            llvm::Function* cur_fn = builder_.GetInsertBlock()->getParent();
+            llvm::Type* arr_ty = lower_mem_type(*cur);
+            if (arr_ty == nullptr) {
+                return nullptr;
+            }
+            llvm::AllocaInst* tmp = create_entry_alloca(cur_fn, arr_ty, "stack_buf.tmp");
+            const uint64_t eff_al = effective_type_align(*cur);
+            if (eff_al > 1) {
+                tmp->setAlignment(llvm::Align(eff_al));
+            }
+            tag(builder_.CreateStore(sv.val, tmp));
+            data_ptr = tmp;
+        }
+        llvm::StructType* sty = lower_slice_type(*elem_out);
+        llvm::Value* desc = llvm::PoisonValue::get(sty);
+        desc = tag(builder_.CreateInsertValue(desc, data_ptr, {0}, "stack_buf.data"));
+        desc = tag(builder_.CreateInsertValue(
+            desc,
+            llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx_), cur->array_len),
+            {1},
+            "stack_buf.len"));
+        return desc;
     }
     if ((cur->kind != TypeKind::Slice && cur->kind != TypeKind::MutSlice &&
          cur->kind != TypeKind::Buf) ||
@@ -2060,6 +2107,19 @@ ModuleLowerer::TypedValue ModuleLowerer::lower_expr(const Expr& expr,
                     }
                     set_error("Undeclared variable during LLVM lowering: " + node.name);
                     return {};
+                }
+                if (!allow_move && unwrap_own(slot->telos_type).kind == TypeKind::StackBuf) {
+                    // Never load an entire `[N x T]` stack array by value for read-only views.
+                    TypedValue tv;
+                    tv.val = slot->alloca;
+                    tv.type = slot->telos_type;
+                    tv.owner_alloca = slot->alloca;
+                    tv.owner_live_flag = slot->live_flag;
+                    tv.owner_type = slot->telos_type;
+                    tv.place_ptr = slot->alloca;
+                    tv.is_projected = false;
+                    tv.rooted_in_borrow = false;
+                    return tv;
                 }
                 llvm::Value* loaded =
                     tag(builder_.CreateLoad(slot->llvm_type, slot->alloca, node.name));
@@ -2408,6 +2468,7 @@ ModuleLowerer::TypedValue ModuleLowerer::lower_expr(const Expr& expr,
                 llvm::AllocaInst* sret_alloca = nullptr;
                 if (abi.ret.kind == AbiKind::SRet) {
                     sret_alloca = create_entry_alloca(cur_fn, abi.ret.mem_ty, "call.sret");
+                    sret_alloca->setAlignment(abi.ret.align);
                     call_args.push_back(sret_alloca);
                 }
 
@@ -2482,6 +2543,11 @@ ModuleLowerer::TypedValue ModuleLowerer::lower_expr(const Expr& expr,
                 const StructDecl& sd = *dit->second;
                 llvm::AllocaInst* tmp =
                     create_entry_alloca(cur_fn, sty, "struct_init." + node.type_name);
+                const uint64_t eff_al =
+                    effective_type_align(TelosType::make_struct(node.type_name));
+                if (eff_al > 1) {
+                    tmp->setAlignment(llvm::Align(eff_al));
+                }
                 tag(builder_.CreateStore(llvm::ConstantAggregateZero::get(sty), tmp));
                 for (size_t i = 0; i < node.field_values.size() && i < sd.fields.size(); ++i) {
                     TypedValue fv = lower_expr(
@@ -2489,8 +2555,9 @@ ModuleLowerer::TypedValue ModuleLowerer::lower_expr(const Expr& expr,
                     if (fv.val == nullptr) {
                         return {};
                     }
+                    const unsigned llvm_idx = struct_field_llvm_index(node.type_name, i);
                     llvm::Value* fptr = tag(builder_.CreateStructGEP(
-                        sty, tmp, static_cast<unsigned>(i), sd.fields[i].name));
+                        sty, tmp, llvm_idx, sd.fields[i].name));
                     tag(builder_.CreateStore(
                         to_mem_value(fv.val, sd.fields[i].type), fptr));
                 }
@@ -2549,6 +2616,19 @@ ModuleLowerer::TypedValue ModuleLowerer::lower_expr(const Expr& expr,
                     }
                     llvm::Value* fptr = tag(builder_.CreateStructGEP(
                         sty, bp.ptr, f_idx, "field." + node.field_name + ".ptr"));
+                    if (!allow_move && unwrap_own(f_type).kind == TypeKind::StackBuf) {
+                        TypedValue tv;
+                        tv.val = fptr;
+                        tv.type = std::move(f_type);
+                        tv.owner_alloca = bp.rooted_in_borrow ? nullptr : bp.owner_alloca;
+                        tv.owner_live_flag = bp.rooted_in_borrow ? nullptr : bp.owner_live_flag;
+                        tv.owner_type =
+                            bp.rooted_in_borrow ? TelosType{} : std::move(bp.owner_type);
+                        tv.place_ptr = fptr;
+                        tv.is_projected = true;
+                        tv.rooted_in_borrow = bp.rooted_in_borrow;
+                        return tv;
+                    }
                     llvm::Value* fval = tag(builder_.CreateLoad(
                         f_mem_ty, fptr, "field." + node.field_name));
                     if (allow_move && type_needs_drop(f_type) && !bp.rooted_in_borrow &&
@@ -2923,23 +3003,40 @@ ModuleLowerer::TypedValue ModuleLowerer::lower_expr(const Expr& expr,
                     }
                     cur = cur->elem.get();
                 }
-                if (cur->kind != TypeKind::Buf || !cur->elem) {
+                if ((cur->kind != TypeKind::Buf && cur->kind != TypeKind::StackBuf) ||
+                    !cur->elem) {
                     set_error("BufAsSlice/BufAsMutSlice on non-buf variable: " + node.var_name);
                     return {};
                 }
-                llvm::StructType* bty = lower_buf_type(*cur->elem);
-                llvm::Value* buf_val = nullptr;
-                if (is_ref) {
-                    llvm::Value* buf_ptr = tag(builder_.CreateLoad(
-                        llvm::PointerType::getUnqual(ctx_), slot->alloca, node.var_name + ".ptr"));
-                    buf_val = tag(builder_.CreateLoad(bty, buf_ptr, node.var_name + ".buf"));
+                llvm::Value* data_ptr = nullptr;
+                llvm::Value* len_val = nullptr;
+                if (cur->kind == TypeKind::StackBuf) {
+                    if (is_ref) {
+                        data_ptr = tag(builder_.CreateLoad(
+                            llvm::PointerType::getUnqual(ctx_),
+                            slot->alloca,
+                            node.var_name + ".ptr"));
+                    } else {
+                        data_ptr = slot->alloca;
+                    }
+                    len_val =
+                        llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx_), cur->array_len);
                 } else {
-                    buf_val = tag(builder_.CreateLoad(bty, slot->alloca, node.var_name + ".buf"));
+                    llvm::StructType* bty = lower_buf_type(*cur->elem);
+                    llvm::Value* buf_val = nullptr;
+                    if (is_ref) {
+                        llvm::Value* buf_ptr = tag(builder_.CreateLoad(
+                            llvm::PointerType::getUnqual(ctx_),
+                            slot->alloca,
+                            node.var_name + ".ptr"));
+                        buf_val = tag(builder_.CreateLoad(bty, buf_ptr, node.var_name + ".buf"));
+                    } else {
+                        buf_val =
+                            tag(builder_.CreateLoad(bty, slot->alloca, node.var_name + ".buf"));
+                    }
+                    data_ptr = tag(builder_.CreateExtractValue(buf_val, {0}, "buf.data"));
+                    len_val = tag(builder_.CreateExtractValue(buf_val, {1}, "buf.len"));
                 }
-                llvm::Value* data_ptr =
-                    tag(builder_.CreateExtractValue(buf_val, {0}, "buf.data"));
-                llvm::Value* len_val =
-                    tag(builder_.CreateExtractValue(buf_val, {1}, "buf.len"));
                 llvm::StructType* target_sty = is_mut ? lower_mut_slice_type(*cur->elem)
                                                       : lower_slice_type(*cur->elem);
                 llvm::Value* res = llvm::PoisonValue::get(target_sty);
@@ -2976,12 +3073,33 @@ ModuleLowerer::TypedValue ModuleLowerer::lower_expr(const Expr& expr,
                 llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(ctx_);
 
                 llvm::Value* mem_val = to_mem_value(vv.val, node.elem_type);
-                llvm::Value* raw_ptr = tag(builder_.CreateCall(
-                    get_or_declare_malloc(),
-                    {llvm::ConstantInt::get(i64_ty, alloc_bytes)},
-                    "box.raw"));
-                llvm::Value* is_null = tag(builder_.CreateICmpEQ(
-                    raw_ptr, llvm::ConstantPointerNull::get(ptr_ty), "box.isnull"));
+                const uint64_t box_eff_align = effective_type_align(node.elem_type);
+                llvm::Value* raw_ptr = nullptr;
+                llvm::Value* alloc_failed = nullptr;
+                if (box_eff_align > 16) {
+                    llvm::AllocaInst* out_slot =
+                        create_entry_alloca(cur_fn, ptr_ty, "box.aligned_out");
+                    tag(builder_.CreateStore(llvm::ConstantPointerNull::get(ptr_ty), out_slot));
+                    llvm::Value* rc = tag(builder_.CreateCall(
+                        get_or_declare_posix_memalign(),
+                        {out_slot,
+                         llvm::ConstantInt::get(i64_ty, box_eff_align),
+                         llvm::ConstantInt::get(i64_ty, alloc_bytes)},
+                        "box.memalign"));
+                    raw_ptr = tag(builder_.CreateLoad(ptr_ty, out_slot, "box.raw"));
+                    llvm::Value* bad_rc = tag(builder_.CreateICmpNE(
+                        rc, llvm::ConstantInt::getSigned(i32_ty, 0), "box.rc.err"));
+                    llvm::Value* is_null = tag(builder_.CreateICmpEQ(
+                        raw_ptr, llvm::ConstantPointerNull::get(ptr_ty), "box.isnull"));
+                    alloc_failed = tag(builder_.CreateOr(bad_rc, is_null, "box.fail"));
+                } else {
+                    raw_ptr = tag(builder_.CreateCall(
+                        get_or_declare_malloc(),
+                        {llvm::ConstantInt::get(i64_ty, alloc_bytes)},
+                        "box.raw"));
+                    alloc_failed = tag(builder_.CreateICmpEQ(
+                        raw_ptr, llvm::ConstantPointerNull::get(ptr_ty), "box.isnull"));
+                }
 
                 llvm::AllocaInst* res_alloca =
                     create_entry_alloca(cur_fn, rty, "box_new.res");
@@ -2990,7 +3108,7 @@ ModuleLowerer::TypedValue ModuleLowerer::lower_expr(const Expr& expr,
                 llvm::BasicBlock* ok_bb = llvm::BasicBlock::Create(ctx_, "box.ok", cur_fn);
                 llvm::BasicBlock* err_bb = llvm::BasicBlock::Create(ctx_, "box.err", cur_fn);
                 llvm::BasicBlock* done_bb = llvm::BasicBlock::Create(ctx_, "box.done", cur_fn);
-                tag(builder_.CreateCondBr(is_null, err_bb, ok_bb));
+                tag(builder_.CreateCondBr(alloc_failed, err_bb, ok_bb));
 
                 builder_.SetInsertPoint(ok_bb);
                 tag(builder_.CreateStore(mem_val, raw_ptr));
@@ -3089,11 +3207,32 @@ ModuleLowerer::TypedValue ModuleLowerer::lower_expr(const Expr& expr,
                     total_bytes, llvm::ConstantInt::get(i64_ty, 0), "buf.zero"));
                 llvm::Value* req_bytes = tag(builder_.CreateSelect(
                     is_zero, llvm::ConstantInt::get(i64_ty, 1), total_bytes, "buf.req"));
-                llvm::Value* raw_ptr = tag(builder_.CreateCall(
-                    get_or_declare_malloc(), {req_bytes}, "buf.raw"));
-                llvm::Value* is_null = tag(builder_.CreateICmpEQ(
-                    raw_ptr, llvm::ConstantPointerNull::get(ptr_ty), "buf.isnull"));
-                tag(builder_.CreateCondBr(is_null, err_bb, ok_bb));
+                const uint64_t req_align = std::max<uint64_t>(
+                    static_cast<uint64_t>(node.align_bytes),
+                    effective_type_align(node.elem_type));
+                llvm::Value* raw_ptr = nullptr;
+                llvm::Value* alloc_failed = nullptr;
+                if (req_align > 16) {
+                    llvm::AllocaInst* out_slot =
+                        create_entry_alloca(cur_fn, ptr_ty, "buf.aligned_out");
+                    tag(builder_.CreateStore(llvm::ConstantPointerNull::get(ptr_ty), out_slot));
+                    llvm::Value* rc = tag(builder_.CreateCall(
+                        get_or_declare_posix_memalign(),
+                        {out_slot, llvm::ConstantInt::get(i64_ty, req_align), req_bytes},
+                        "buf.memalign"));
+                    raw_ptr = tag(builder_.CreateLoad(ptr_ty, out_slot, "buf.raw"));
+                    llvm::Value* bad_rc = tag(builder_.CreateICmpNE(
+                        rc, llvm::ConstantInt::getSigned(i32_ty, 0), "buf.rc.err"));
+                    llvm::Value* is_null = tag(builder_.CreateICmpEQ(
+                        raw_ptr, llvm::ConstantPointerNull::get(ptr_ty), "buf.isnull"));
+                    alloc_failed = tag(builder_.CreateOr(bad_rc, is_null, "buf.fail"));
+                } else {
+                    raw_ptr = tag(builder_.CreateCall(
+                        get_or_declare_malloc(), {req_bytes}, "buf.raw"));
+                    alloc_failed = tag(builder_.CreateICmpEQ(
+                        raw_ptr, llvm::ConstantPointerNull::get(ptr_ty), "buf.isnull"));
+                }
+                tag(builder_.CreateCondBr(alloc_failed, err_bb, ok_bb));
 
                 builder_.SetInsertPoint(ok_bb);
                 if (type_needs_drop(node.elem_type)) {
@@ -3129,6 +3268,13 @@ ModuleLowerer::TypedValue ModuleLowerer::lower_expr(const Expr& expr,
                     allow_move,
                     "buf_alloc",
                     scopes.size() - 1);
+            } else if constexpr (std::is_same_v<T, Expr::StackBufZero>) {
+                const TelosType sb_ty = TelosType::make_stack_buf(node.elem_type, node.len);
+                llvm::Type* arr_ty = lower_mem_type(sb_ty);
+                if (arr_ty == nullptr) {
+                    return {};
+                }
+                return TypedValue{llvm::ConstantAggregateZero::get(arr_ty), sb_ty};
             } else if constexpr (std::is_same_v<T, Expr::Borrow> ||
                                  std::is_same_v<T, Expr::BorrowMut>) {
                 constexpr bool is_mut = std::is_same_v<T, Expr::BorrowMut>;
@@ -3419,6 +3565,7 @@ ModuleLowerer::TypedValue ModuleLowerer::lower_expr(const Expr& expr,
                     if (abi.ret.kind == AbiKind::SRet) {
                         sret_alloca =
                             create_entry_alloca(tramp_fn, abi.ret.mem_ty, "tramp.sret");
+                        sret_alloca->setAlignment(abi.ret.align);
                         call_args.push_back(sret_alloca);
                     }
 
@@ -3626,9 +3773,14 @@ bool ModuleLowerer::lower_stmt_list(const std::vector<Stmt>& stmts,
                     if (var_ty == nullptr) {
                         return false;
                     }
+                    // Fast zero-copy path for `let x : stack_buf<T,N> = stack_buf_zero(T, N)`:
+                    // zero-initialize the `[N x T]` entry alloca directly in place!
+                    const bool is_stack_buf_zero_init =
+                        node.init.has_value() &&
+                        std::holds_alternative<Expr::StackBufZero>(node.init->node);
                     // Evaluate initializer BEFORE binding `node.name` into current scope.
                     llvm::Value* init_val = nullptr;
-                    if (node.init.has_value()) {
+                    if (node.init.has_value() && !is_stack_buf_zero_init) {
                         TypedValue iv = lower_expr(
                             *node.init, cur_fn, scopes, depth + 1, /*allow_move=*/true);
                         if (iv.val == nullptr) {
@@ -3639,16 +3791,33 @@ bool ModuleLowerer::lower_stmt_list(const std::vector<Stmt>& stmts,
                     }
                     llvm::AllocaInst* alloca = create_entry_alloca(cur_fn, var_ty, node.name);
                     const TypeKind unwrapped_let_k = unwrap_own(node.type).kind;
+                    uint64_t let_align = effective_type_align(node.type);
                     if (unwrapped_let_k == TypeKind::Atomic) {
                         const uint64_t sz = std::max<uint64_t>(
                             1u, llvm_mod_->getDataLayout().getTypeAllocSize(var_ty));
-                        alloca->setAlignment(llvm::Align(sz));
+                        let_align = std::max<uint64_t>(let_align, sz);
                     } else if (unwrapped_let_k == TypeKind::Mutex) {
                         const uint64_t al = std::max<uint64_t>(
                             8u, llvm_mod_->getDataLayout().getABITypeAlign(var_ty).value());
-                        alloca->setAlignment(llvm::Align(al));
+                        let_align = std::max<uint64_t>(let_align, al);
                     }
-                    if (init_val != nullptr) {
+                    if (let_align > 1) {
+                        alloca->setAlignment(llvm::Align(let_align));
+                    }
+                    if (is_stack_buf_zero_init) {
+                        const uint64_t total_bytes =
+                            llvm_mod_->getDataLayout().getTypeAllocSize(var_ty);
+                        if (total_bytes <= 64) {
+                            tag(builder_.CreateStore(
+                                llvm::ConstantAggregateZero::get(var_ty), alloca));
+                        } else {
+                            tag(builder_.CreateMemSet(
+                                alloca,
+                                builder_.getInt8(0),
+                                llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx_), total_bytes),
+                                alloca->getAlign()));
+                        }
+                    } else if (init_val != nullptr) {
                         tag(builder_.CreateStore(init_val, alloca));
                     } else if (type_needs_drop(node.type)) {
                         // Zero-initialize uninitialized droppable allocas so subsequent
@@ -3687,8 +3856,23 @@ bool ModuleLowerer::lower_stmt_list(const std::vector<Stmt>& stmts,
                                            cur_fn,
                                            node.name + ".overwrite");
                     }
-                    tag(builder_.CreateStore(
-                        to_mem_value(val.val, slot->telos_type), slot->alloca));
+                    if (std::holds_alternative<Expr::StackBufZero>(node.value.node)) {
+                        const uint64_t total_bytes =
+                            llvm_mod_->getDataLayout().getTypeAllocSize(slot->llvm_type);
+                        if (total_bytes > 64) {
+                            tag(builder_.CreateMemSet(
+                                slot->alloca,
+                                builder_.getInt8(0),
+                                llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx_), total_bytes),
+                                slot->alloca->getAlign()));
+                        } else {
+                            tag(builder_.CreateStore(
+                                llvm::ConstantAggregateZero::get(slot->llvm_type), slot->alloca));
+                        }
+                    } else {
+                        tag(builder_.CreateStore(
+                            to_mem_value(val.val, slot->telos_type), slot->alloca));
+                    }
                     if (slot->live_flag != nullptr) {
                         tag(builder_.CreateStore(
                             llvm::ConstantInt::get(llvm::Type::getInt8Ty(ctx_), 1),
@@ -3812,7 +3996,8 @@ bool ModuleLowerer::lower_stmt_list(const std::vector<Stmt>& stmts,
                         }
                         cur = cur->elem.get();
                     }
-                    if ((cur->kind != TypeKind::MutSlice && cur->kind != TypeKind::Buf) ||
+                    if ((cur->kind != TypeKind::MutSlice && cur->kind != TypeKind::Buf &&
+                         cur->kind != TypeKind::StackBuf) ||
                         !cur->elem) {
                         temp_drops_.resize(temp_mark);
                         set_error("SliceSet on non-mut_slice/buf variable: " + node.var_name);
@@ -3824,20 +4009,33 @@ bool ModuleLowerer::lower_stmt_list(const std::vector<Stmt>& stmts,
                         temp_drops_.resize(temp_mark);
                         return false;
                     }
-                    llvm::Value* slice_val = nullptr;
-                    if (is_mut_ref) {
-                        llvm::StructType* bty = lower_buf_type(elem_ty);
-                        llvm::Value* buf_ptr = tag(builder_.CreateLoad(
-                            llvm::PointerType::getUnqual(ctx_),
-                            slot->alloca,
-                            node.var_name + ".ptr"));
-                        slice_val = tag(builder_.CreateLoad(bty, buf_ptr, node.var_name + ".buf"));
+                    llvm::Value* data_ptr = nullptr;
+                    if (cur->kind == TypeKind::StackBuf) {
+                        if (is_mut_ref) {
+                            data_ptr = tag(builder_.CreateLoad(
+                                llvm::PointerType::getUnqual(ctx_),
+                                slot->alloca,
+                                node.var_name + ".ptr"));
+                        } else {
+                            data_ptr = slot->alloca;
+                        }
                     } else {
-                        slice_val = tag(builder_.CreateLoad(
-                            slot->llvm_type, slot->alloca, node.var_name + ".load"));
+                        llvm::Value* slice_val = nullptr;
+                        if (is_mut_ref) {
+                            llvm::StructType* bty = lower_buf_type(elem_ty);
+                            llvm::Value* buf_ptr = tag(builder_.CreateLoad(
+                                llvm::PointerType::getUnqual(ctx_),
+                                slot->alloca,
+                                node.var_name + ".ptr"));
+                            slice_val =
+                                tag(builder_.CreateLoad(bty, buf_ptr, node.var_name + ".buf"));
+                        } else {
+                            slice_val = tag(builder_.CreateLoad(
+                                slot->llvm_type, slot->alloca, node.var_name + ".load"));
+                        }
+                        data_ptr =
+                            tag(builder_.CreateExtractValue(slice_val, {0}, "mut_slice.data"));
                     }
-                    llvm::Value* data_ptr =
-                        tag(builder_.CreateExtractValue(slice_val, {0}, "mut_slice.data"));
                     llvm::Value* idx64 = iv.val;
                     if (unwrap_own(iv.type).kind == TypeKind::I32) {
                         idx64 = tag(builder_.CreateSExt(
@@ -3882,27 +4080,41 @@ bool ModuleLowerer::lower_stmt_list(const std::vector<Stmt>& stmts,
                         }
                         cur = cur->elem.get();
                     }
-                    if ((cur->kind != TypeKind::MutSlice && cur->kind != TypeKind::Buf) ||
+                    if ((cur->kind != TypeKind::MutSlice && cur->kind != TypeKind::Buf &&
+                         cur->kind != TypeKind::StackBuf) ||
                         !cur->elem || cur->elem->kind != TypeKind::U8) {
                         temp_drops_.resize(temp_mark);
                         set_error("SliceStoreLe requires mut_slice<u8>/buf<u8> variable: " +
                                   node.var_name);
                         return false;
                     }
-                    llvm::Value* slice_val = nullptr;
-                    if (is_mut_ref) {
-                        llvm::StructType* bty = lower_buf_type(*cur->elem);
-                        llvm::Value* buf_ptr = tag(builder_.CreateLoad(
-                            llvm::PointerType::getUnqual(ctx_),
-                            slot->alloca,
-                            node.var_name + ".ptr"));
-                        slice_val = tag(builder_.CreateLoad(bty, buf_ptr, node.var_name + ".buf"));
+                    llvm::Value* data_ptr = nullptr;
+                    if (cur->kind == TypeKind::StackBuf) {
+                        if (is_mut_ref) {
+                            data_ptr = tag(builder_.CreateLoad(
+                                llvm::PointerType::getUnqual(ctx_),
+                                slot->alloca,
+                                node.var_name + ".ptr"));
+                        } else {
+                            data_ptr = slot->alloca;
+                        }
                     } else {
-                        slice_val = tag(builder_.CreateLoad(
-                            slot->llvm_type, slot->alloca, node.var_name + ".load"));
+                        llvm::Value* slice_val = nullptr;
+                        if (is_mut_ref) {
+                            llvm::StructType* bty = lower_buf_type(*cur->elem);
+                            llvm::Value* buf_ptr = tag(builder_.CreateLoad(
+                                llvm::PointerType::getUnqual(ctx_),
+                                slot->alloca,
+                                node.var_name + ".ptr"));
+                            slice_val =
+                                tag(builder_.CreateLoad(bty, buf_ptr, node.var_name + ".buf"));
+                        } else {
+                            slice_val = tag(builder_.CreateLoad(
+                                slot->llvm_type, slot->alloca, node.var_name + ".load"));
+                        }
+                        data_ptr =
+                            tag(builder_.CreateExtractValue(slice_val, {0}, "slice_le.data"));
                     }
-                    llvm::Value* data_ptr =
-                        tag(builder_.CreateExtractValue(slice_val, {0}, "slice_le.data"));
                     llvm::Value* ofs64 = ov.val;
                     if (unwrap_own(ov.type).kind == TypeKind::I32) {
                         ofs64 = tag(builder_.CreateSExt(
@@ -4498,6 +4710,100 @@ bool ModuleLowerer::lower_stmt_list(const std::vector<Stmt>& stmts,
     return true;
 }
 
+bool ModuleLowerer::is_pure_assume_expr(const Expr& expr,
+                                        const ScopeStack& scopes,
+                                        uint32_t depth) const noexcept {
+    if (depth > kMaxIrDepth) {
+        return false;
+    }
+    return std::visit(
+        [&](const auto& node) -> bool {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, Expr::LitBool> ||
+                          std::is_same_v<T, Expr::LitI32> ||
+                                 std::is_same_v<T, Expr::LitI64> ||
+                                 std::is_same_v<T, Expr::LitU32> ||
+                                 std::is_same_v<T, Expr::LitU64>) {
+                return true;
+            } else if constexpr (std::is_same_v<T, Expr::Var>) {
+                const VarSlot* slot = lookup_var(scopes, node.name);
+                return slot != nullptr && !is_float_kind(unwrap_own(slot->telos_type).kind);
+            } else if constexpr (std::is_same_v<T, Expr::Unary>) {
+                return node.operand != nullptr &&
+                       is_pure_assume_expr(*node.operand, scopes, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::Binary>) {
+                if (!node.lhs || !node.rhs) {
+                    return false;
+                }
+                // Exclude potentially trapping / UB ops (Div, Rem, Shl, Shr) from assume lowering.
+                switch (node.op) {
+                    case BinaryOp::Div:
+                    case BinaryOp::Rem:
+                    case BinaryOp::Shl:
+                    case BinaryOp::Shr:
+                        return false;
+                    default:
+                        return is_pure_assume_expr(*node.lhs, scopes, depth + 1) &&
+                               is_pure_assume_expr(*node.rhs, scopes, depth + 1);
+                }
+            } else if constexpr (std::is_same_v<T, Expr::SliceLen>) {
+                return node.slice != nullptr &&
+                       is_pure_assume_expr(*node.slice, scopes, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
+                return node.buf != nullptr && is_pure_assume_expr(*node.buf, scopes, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::FieldGet>) {
+                return node.base != nullptr && is_pure_assume_expr(*node.base, scopes, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::Cast>) {
+                // Allow pure integer/bool casts (skip float conversions that can poison).
+                const TypeKind tk = unwrap_own(node.target_type).kind;
+                if (is_float_kind(tk)) {
+                    return false;
+                }
+                return node.operand != nullptr &&
+                       is_pure_assume_expr(*node.operand, scopes, depth + 1);
+            } else {
+                return false;
+            }
+        },
+        expr.node);
+}
+
+void ModuleLowerer::emit_requires_assumptions(const FuncDecl& fn_decl,
+                                              llvm::Function* fn,
+                                              const ScopeStack& scopes) {
+    if (fn_decl.requires_exprs.empty()) {
+        return;
+    }
+    const bool saved_overflow = cur_fn_overflow_proved_;
+    cur_fn_overflow_proved_ = false;  // Never emit nsw poison inside speculative assume clauses.
+
+    auto emit_clause = [&](auto& self, const Expr& clause, uint32_t depth) -> void {
+        if (depth > kMaxIrDepth) {
+            return;
+        }
+        if (const auto* bin = std::get_if<Expr::Binary>(&clause.node);
+            bin != nullptr && bin->op == BinaryOp::And && bin->lhs && bin->rhs) {
+            self(self, *bin->lhs, depth + 1);
+            self(self, *bin->rhs, depth + 1);
+            return;
+        }
+        if (!is_pure_assume_expr(clause, scopes, 0)) {
+            return;
+        }
+        const size_t temp_mark = temp_drops_.size();
+        TypedValue cv = lower_expr(clause, fn, scopes, 0, /*allow_move=*/false);
+        flush_temp_drops(temp_mark, fn);
+        if (cv.val != nullptr && cv.val->getType()->isIntegerTy(1)) {
+            tag(builder_.CreateAssumption(cv.val));
+        }
+    };
+
+    for (const auto& req : fn_decl.requires_exprs) {
+        emit_clause(emit_clause, req, 0);
+    }
+    cur_fn_overflow_proved_ = saved_overflow;
+}
+
 bool ModuleLowerer::lower_function_bodies() {
     for (size_t i = 0; i < mod_ir_.functions.size(); ++i) {
         const auto& fn_decl = mod_ir_.functions[i];
@@ -4543,6 +4849,10 @@ bool ModuleLowerer::lower_function_bodies() {
             MdScopeGuard param_md_guard(current_md_, md_for_path(p_path, fn_md));
 
             llvm::AllocaInst* alloca = create_entry_alloca(fn, pabi.mem_ty, p.name);
+            const uint64_t p_eff_align = effective_type_align(p.type);
+            if (p_eff_align > 1) {
+                alloca->setAlignment(llvm::Align(p_eff_align));
+            }
             if (pabi.kind == AbiKind::Direct) {
                 tag(builder_.CreateStore(to_mem_value(&(*arg_it), p.type), alloca));
             } else if (pabi.kind == AbiKind::DirectSlice) {
@@ -4556,6 +4866,8 @@ bool ModuleLowerer::lower_function_bodies() {
                 p.name, p.type, alloca, fn, 0, /*initially_live=*/true);
             scopes.back()[p.name] = VarSlot{alloca, pabi.mem_ty, p.type, live_flag};
         }
+
+        emit_requires_assumptions(fn_decl, fn, scopes);
 
         if (!lower_stmt_list(fn_decl.body, fn_path + ".body", fn, fn_md, scopes, 1)) {
             drop_stack_.clear();

@@ -1369,6 +1369,18 @@ private:
                 }
                 return sv;
             }
+            case TypeKind::StackBuf: {
+                SymVal sv;
+                sv.type = type;
+                sv.slice_len = ctx_.bv_val(static_cast<uint64_t>(type.array_len), 64);
+                if (type.elem) {
+                    if (auto elem_sort = scalar_z3_sort(*type.elem, depth + 1); elem_sort.has_value()) {
+                        const z3::sort arr_sort = ctx_.array_sort(ctx_.bv_sort(64), *elem_sort);
+                        sv.slice_data = ctx_.constant((sym_name + "_data").c_str(), arr_sort);
+                    }
+                }
+                return sv;
+            }
         }
         return SymVal{};
     }
@@ -2385,7 +2397,8 @@ private:
                     const TelosType elem_type =
                         ((slice_ty->kind == TypeKind::Slice ||
                           slice_ty->kind == TypeKind::MutSlice ||
-                          slice_ty->kind == TypeKind::Buf) &&
+                          slice_ty->kind == TypeKind::Buf ||
+                          slice_ty->kind == TypeKind::StackBuf) &&
                          slice_ty->elem != nullptr)
                             ? *slice_ty->elem
                             : TelosType{TypeKind::Void};
@@ -2883,6 +2896,25 @@ private:
                         }
                     }
                     return res_sv;
+                } else if constexpr (std::is_same_v<T, Expr::StackBufZero>) {
+                    SymVal sv;
+                    sv.type = TelosType::make_stack_buf(node.elem_type, node.len);
+                    sv.slice_len = ctx_.bv_val(static_cast<uint64_t>(node.len), 64);
+                    if (auto elem_sort = scalar_z3_sort(node.elem_type, 0); elem_sort.has_value()) {
+                        if (elem_sort->is_bool()) {
+                            sv.slice_data = z3::const_array(ctx_.bv_sort(64), ctx_.bool_val(false));
+                        } else if (elem_sort->is_bv()) {
+                            sv.slice_data = z3::const_array(
+                                ctx_.bv_sort(64), ctx_.bv_val(0, elem_sort->bv_size()));
+                        } else {
+                            const z3::sort arr_sort = ctx_.array_sort(ctx_.bv_sort(64), *elem_sort);
+                            const std::string arr_name =
+                                "sb_zero_f" + std::to_string(fn_idx_) + "_" +
+                                std::to_string(++fresh_counter_);
+                            sv.slice_data = ctx_.constant(arr_name.c_str(), arr_sort);
+                        }
+                    }
+                    return sv;
                 } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
                     if (node.buf == nullptr) {
                         return SymVal{};
@@ -2918,7 +2950,8 @@ private:
                         unwrapped = unwrapped->elem.get();
                     }
                     SymVal out = *found;
-                    if (unwrapped->kind == TypeKind::Buf && unwrapped->elem != nullptr) {
+                    if ((unwrapped->kind == TypeKind::Buf || unwrapped->kind == TypeKind::StackBuf) &&
+                        unwrapped->elem != nullptr) {
                         out.type = std::is_same_v<T, Expr::BufAsSlice>
                                        ? TelosType::make_slice(*unwrapped->elem)
                                        : TelosType::make_mut_slice(*unwrapped->elem);
@@ -3918,7 +3951,8 @@ private:
                    unwrapped_ty->elem != nullptr) {
                 unwrapped_ty = unwrapped_ty->elem.get();
             }
-            if ((unwrapped_ty->kind == TypeKind::MutSlice || unwrapped_ty->kind == TypeKind::Buf) &&
+            if ((unwrapped_ty->kind == TypeKind::MutSlice || unwrapped_ty->kind == TypeKind::Buf ||
+                 unwrapped_ty->kind == TypeKind::StackBuf) &&
                 !length_may_change.contains(name) && cur->slice_len.has_value()) {
                 SymVal updated = *cur;
                 if (updated.slice_data.has_value()) {

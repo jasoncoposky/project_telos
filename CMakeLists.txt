@@ -261,6 +261,11 @@ target_link_libraries(test_telos_llvm PRIVATE telos_llvm)
 target_compile_options(test_telos_llvm PRIVATE -Wall -Wextra)
 add_test(NAME test_telos_llvm COMMAND test_telos_llvm)
 
+add_executable(test_telos_memory tests/test_telos_memory.cpp)
+target_link_libraries(test_telos_memory PRIVATE telos_llvm)
+target_compile_options(test_telos_memory PRIVATE -Wall -Wextra)
+add_test(NAME test_telos_memory COMMAND test_telos_memory)
+
 add_executable(test_telos_threads tests/test_telos_threads.cpp)
 target_link_libraries(test_telos_threads PRIVATE telos_llvm Threads::Threads)
 target_compile_options(test_telos_threads PRIVATE -Wall -Wextra)

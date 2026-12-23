@@ -12,8 +12,8 @@
 
 namespace telos {
 
-inline constexpr std::string_view kTelosVersion = "0.7.0";
-inline constexpr uint32_t kMaxIrVersion = 6;
+inline constexpr std::string_view kTelosVersion = "0.8.0";
+inline constexpr uint32_t kMaxIrVersion = 7;
 inline constexpr uint32_t kMaxTypeDepth = 16;
 
 enum class TypeKind : uint8_t {
@@ -43,14 +43,17 @@ enum class TypeKind : uint8_t {
     ThreadHandle,
     TypeParam,
     TypeApp,
+    StackBuf,
 };
 
 struct TelosType {
     TypeKind kind = TypeKind::Void;
     std::string name;                    // Struct / Enum / Handle / TypeParam / TypeApp name
-    std::unique_ptr<TelosType> elem;     // Slice<T>, Own<T>, Ref<T>, MutRef<T>, Result ok T
+    std::unique_ptr<TelosType> elem;     // Slice<T>, Own<T>, Ref<T>, MutRef<T>, StackBuf<T,N>, Result ok T
     std::unique_ptr<TelosType> err_type; // Result err E
     std::vector<TelosType> type_args;    // TypeApp<T, U, ...>
+    uint64_t array_len = 0;              // StackBuf<T, N> static length N
+    bool is_linear = false;              // Linear must-consume Handle<Tag>
 
     TelosType() = default;
     TelosType(TypeKind k) : kind(k) {}
@@ -71,9 +74,11 @@ struct TelosType {
     static TelosType make_ref(TelosType elem_t);
     static TelosType make_mut_ref(TelosType elem_t);
     static TelosType make_handle(std::string tag);
+    static TelosType make_linear_handle(std::string tag);
     static TelosType make_mut_slice(TelosType elem_t);
     static TelosType make_box(TelosType elem_t);
     static TelosType make_buf(TelosType elem_t);
+    static TelosType make_stack_buf(TelosType elem_t, uint64_t len);
     static TelosType make_mutex(TelosType elem_t);
     static TelosType make_atomic(TelosType elem_t);
     static TelosType make_thread_handle(TelosType ret_t);
@@ -122,6 +127,7 @@ struct QualifiedName {
 struct FieldDecl {
     std::string name;
     TelosType type{};
+    uint32_t align_bytes = 0;
 
     bool operator==(const FieldDecl&) const = default;
 };
@@ -131,6 +137,8 @@ struct StructDecl {
     std::vector<FieldDecl> fields;
     Visibility visibility = Visibility::Private;
     std::vector<std::string> type_params{};
+    uint32_t align_bytes = 0;
+    bool is_linear = false;
 
     bool operator==(const StructDecl&) const = default;
 };
@@ -388,8 +396,16 @@ struct Expr {
     struct BufAlloc {
         TelosType elem_type{};
         std::unique_ptr<Expr> len;
+        uint32_t align_bytes = 0;
 
         bool operator==(const BufAlloc& other) const;
+    };
+
+    struct StackBufZero {
+        TelosType elem_type{};
+        uint64_t len = 0;
+
+        bool operator==(const StackBufZero&) const = default;
     };
 
     struct BufLen {
@@ -491,6 +507,7 @@ struct Expr {
         BitCast,
         BoxNew,
         BufAlloc,
+        StackBufZero,
         BufLen,
         BufAsSlice,
         BufAsMutSlice,
@@ -533,6 +550,7 @@ struct Expr {
     Expr(BitCast v);
     Expr(BoxNew v);
     Expr(BufAlloc v);
+    Expr(StackBufZero v);
     Expr(BufLen v);
     Expr(BufAsSlice v);
     Expr(BufAsMutSlice v);
@@ -587,7 +605,8 @@ struct Expr {
     static Expr make_cast(TelosType target_type, Expr operand);
     static Expr make_bitcast(TelosType target_type, Expr operand);
     static Expr make_box_new(TelosType elem_type, Expr value);
-    static Expr make_buf_alloc(TelosType elem_type, Expr len);
+    static Expr make_buf_alloc(TelosType elem_type, Expr len, uint32_t align_bytes = 0);
+    static Expr make_stack_buf_zero(TelosType elem_type, uint64_t len);
     static Expr make_buf_len(Expr buf);
     static Expr make_buf_as_slice(std::string var_name);
     static Expr make_buf_as_mut_slice(std::string var_name);
@@ -939,6 +958,7 @@ struct TelosPatch {
 [[nodiscard]] bool uses_v4_features(const TelosModule& mod) noexcept;
 [[nodiscard]] bool uses_v5_features(const TelosModule& mod) noexcept;
 [[nodiscard]] bool uses_v6_features(const TelosModule& mod) noexcept;
+[[nodiscard]] bool uses_v7_features(const TelosModule& mod) noexcept;
 
 [[nodiscard]] TelosModule make_hello_world_module();
 

@@ -22,10 +22,10 @@ using dendron::ErrorCode;
 using dendron::synth::RepairDiagnostic;
 using dendron::synth::SynthStage;
 
-inline constexpr std::array<std::string_view, 26> kTypeVocab = {{
+inline constexpr std::array<std::string_view, 28> kTypeVocab = {{
     "void", "bool", "i32", "i64", "u8", "str_z", "u32", "u64", "f32", "f64",
-    "struct", "enum", "result", "slice", "own", "ref", "mut_ref", "handle",
-    "mut_slice", "box", "buf", "mutex", "atomic", "thread_handle",
+    "struct", "enum", "result", "slice", "own", "ref", "mut_ref", "handle", "linear_handle",
+    "mut_slice", "box", "buf", "stack_buf", "mutex", "atomic", "thread_handle",
     "type_param", "type_app",
 }};
 
@@ -49,7 +49,7 @@ inline constexpr std::array<std::string_view, 8> kEffectVocab = {{
     "alloc", "ffi", "io", "lock", "pure", "read_mem", "thread", "write_mem",
 }};
 
-inline constexpr std::array<std::string_view, 58> kExprHeadVocab = {{
+inline constexpr std::array<std::string_view, 59> kExprHeadVocab = {{
     "bool", "i32", "i64", "u32", "u64", "f32", "f64", "str_z", "var",
     "neg", "not", "~",
     "add", "sub", "mul", "div", "%", "&", "|", "^", "<<", ">>",
@@ -57,7 +57,7 @@ inline constexpr std::array<std::string_view, 58> kExprHeadVocab = {{
     "call", "struct_init", "field", "enum_init", "ok", "err",
     "slice_len", "slice_index", "subslice", "slice_load_u32_le", "slice_load_u64_le",
     "borrow", "borrow_mut", "deref",
-    "cast", "bitcast", "box_new", "buf_alloc", "buf_len", "buf_as_slice", "buf_as_mut_slice",
+    "cast", "bitcast", "box_new", "buf_alloc", "stack_buf_zero", "buf_len", "buf_as_slice", "buf_as_mut_slice",
     "mutex_new", "atomic_new", "atomic_load", "atomic_fetch_add", "atomic_cas",
     "spawn", "join",
 }};
@@ -303,8 +303,19 @@ void encode_type_sexpr(const TelosType& t, std::string& out, uint32_t depth = 0)
             out.push_back(')');
             return;
         case TypeKind::Handle:
-            out.append("(handle ");
+            out.append(t.is_linear ? "(linear_handle " : "(handle ");
             append_escaped_string(out, t.name);
+            out.push_back(')');
+            return;
+        case TypeKind::StackBuf:
+            out.append("(stack_buf ");
+            if (t.elem) {
+                encode_type_sexpr(*t.elem, out, depth + 1);
+            } else {
+                out.append("void");
+            }
+            out.push_back(' ');
+            out.append(std::to_string(t.array_len));
             out.push_back(')');
             return;
         case TypeKind::TypeParam:
@@ -622,6 +633,17 @@ void encode_expr_sexpr_into(const Expr& expr, std::string& out, uint32_t depth =
                 } else {
                     out.append("(i64 0)");
                 }
+                if (node.align_bytes > 0) {
+                    out.append(" (align ");
+                    out.append(std::to_string(node.align_bytes));
+                    out.push_back(')');
+                }
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::StackBufZero>) {
+                out.append("(stack_buf_zero ");
+                encode_type_sexpr(node.elem_type, out);
+                out.push_back(' ');
+                out.append(std::to_string(node.len));
                 out.push_back(')');
             } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
                 out.append("(buf_len ");
@@ -1195,6 +1217,45 @@ bool expect_atom_or_string(const SExpr& node,
     return true;
 }
 
+bool expect_u64(const SExpr& node,
+                const std::string& path,
+                uint64_t& out,
+                std::vector<RepairDiagnostic>& diags) {
+    if (node.kind != SExpr::Kind::Atom || node.text.empty()) {
+        diags.push_back(make_diag(
+            ErrorCode::AttrTypeMismatch, "TypeMismatch", path,
+            "Expected non-negative integer atom at line " + std::to_string(node.line), "u64"));
+        return false;
+    }
+    uint64_t val = 0;
+    const auto [ptr, ec] =
+        std::from_chars(node.text.data(), node.text.data() + node.text.size(), val);
+    if (ec != std::errc{} || ptr != node.text.data() + node.text.size()) {
+        diags.push_back(make_diag(
+            ErrorCode::AttrTypeMismatch, "TypeMismatch", path,
+            "Invalid non-negative integer '" + node.text + "' at line " + std::to_string(node.line),
+            "u64", node.text));
+        return false;
+    }
+    out = val;
+    return true;
+}
+
+bool expect_bool(const SExpr& node,
+                 const std::string& path,
+                 bool& out,
+                 std::vector<RepairDiagnostic>& diags) {
+    if (node.kind == SExpr::Kind::Atom && (node.text == "true" || node.text == "false")) {
+        out = (node.text == "true");
+        return true;
+    }
+    diags.push_back(make_diag(
+        ErrorCode::AttrTypeMismatch, "TypeMismatch", path,
+        "Expected boolean atom 'true' or 'false' at line " + std::to_string(node.line),
+        "true | false", node.text));
+    return false;
+}
+
 bool decode_type_sexpr(const SExpr& node,
                        const std::string& path,
                        TelosType& out,
@@ -1238,7 +1299,7 @@ bool decode_type_sexpr(const SExpr& node,
         return false;
     }
     const std::string& head = node.items[0].text;
-    if (head == "struct" || head == "enum" || head == "handle") {
+    if (head == "struct" || head == "enum" || head == "handle" || head == "linear_handle") {
         if (node.items.size() != 2) {
             diags.push_back(make_diag(
                 ErrorCode::ArityMismatch, "ArityMismatch", path,
@@ -1258,9 +1319,27 @@ bool decode_type_sexpr(const SExpr& node,
             out = TelosType::make_struct(std::move(name));
         } else if (head == "enum") {
             out = TelosType::make_enum(std::move(name));
+        } else if (head == "linear_handle") {
+            out = TelosType::make_linear_handle(std::move(name));
         } else {
             out = TelosType::make_handle(std::move(name));
         }
+        return true;
+    }
+    if (head == "stack_buf") {
+        if (node.items.size() != 3) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(stack_buf <elem_type> <len>) expects 2 arguments",
+                "2", std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        TelosType elem;
+        uint64_t len = 0;
+        bool ok = decode_type_sexpr(node.items[1], path + ".elem", elem, diags, type_depth + 1);
+        ok = expect_u64(node.items[2], path + ".len", len, diags) && ok;
+        if (!ok) return false;
+        out = TelosType::make_stack_buf(std::move(elem), len);
         return true;
     }
     if (head == "type_param") {
@@ -1555,6 +1634,8 @@ bool decode_struct_sexpr(const SExpr& node,
     bool ok = expect_string(node.items[1], path + ".name", out.name, diags);
     bool seen_vis = false;
     bool seen_type_params = false;
+    bool seen_align = false;
+    bool seen_linear = false;
     out.fields.reserve(node.items.size() - 2);
     for (size_t i = 2; i < node.items.size(); ++i) {
         const auto& f = node.items[i];
@@ -1584,18 +1665,82 @@ bool decode_struct_sexpr(const SExpr& node,
             }
             continue;
         }
+        if (f.kind == SExpr::Kind::List && !f.items.empty() &&
+            f.items[0].kind == SExpr::Kind::Atom && f.items[0].text == "align") {
+            if (seen_align) {
+                diags.push_back(make_diag(
+                    ErrorCode::DuplicateDefinition, "DuplicateClause", path + ".align",
+                    "Duplicate (align ...) clause in struct"));
+                ok = false;
+            } else if (f.items.size() != 2) {
+                diags.push_back(make_diag(
+                    ErrorCode::ArityMismatch, "ArityMismatch", path + ".align",
+                    "(align <u32>) expects 1 integer argument", "1",
+                    std::to_string(f.items.size() - 1)));
+                ok = false;
+            } else {
+                seen_align = true;
+                uint64_t av = 0;
+                if (expect_u64(f.items[1], path + ".align", av, diags) && av <= UINT32_MAX) {
+                    out.align_bytes = static_cast<uint32_t>(av);
+                } else {
+                    ok = false;
+                }
+            }
+            continue;
+        }
+        if (f.kind == SExpr::Kind::List && !f.items.empty() &&
+            f.items[0].kind == SExpr::Kind::Atom && f.items[0].text == "linear") {
+            if (seen_linear) {
+                diags.push_back(make_diag(
+                    ErrorCode::DuplicateDefinition, "DuplicateClause", path + ".linear",
+                    "Duplicate (linear ...) clause in struct"));
+                ok = false;
+            } else if (f.items.size() == 1) {
+                seen_linear = true;
+                out.is_linear = true;
+            } else if (f.items.size() == 2) {
+                seen_linear = true;
+                ok = expect_bool(f.items[1], path + ".linear", out.is_linear, diags) && ok;
+            } else {
+                diags.push_back(make_diag(
+                    ErrorCode::ArityMismatch, "ArityMismatch", path + ".linear",
+                    "(linear [true|false]) expects 0 or 1 bool argument", "0 or 1",
+                    std::to_string(f.items.size() - 1)));
+                ok = false;
+            }
+            continue;
+        }
         const std::string fpath = path + ".fields[" + std::to_string(out.fields.size()) + "]";
-        if (f.kind != SExpr::Kind::List || f.items.size() != 3 ||
+        if (f.kind != SExpr::Kind::List || (f.items.size() != 3 && f.items.size() != 4) ||
             f.items[0].kind != SExpr::Kind::Atom || f.items[0].text != "field") {
             diags.push_back(make_diag(
                 ErrorCode::WireDecodeError, "InvalidField", fpath,
-                "Struct field must have form (field <name> <type>)", "(field <name> <type>)"));
+                "Struct field must have form (field <name> <type> [(align <N>)])",
+                "(field <name> <type>)"));
             ok = false;
             continue;
         }
         FieldDecl decl;
         bool f_ok = expect_atom(f.items[1], fpath + ".name", decl.name, diags);
         f_ok = decode_type_sexpr(f.items[2], fpath + ".type", decl.type, diags) && f_ok;
+        if (f.items.size() == 4) {
+            const auto& al = f.items[3];
+            if (al.kind != SExpr::Kind::List || al.items.size() != 2 ||
+                al.items[0].kind != SExpr::Kind::Atom || al.items[0].text != "align") {
+                diags.push_back(make_diag(
+                    ErrorCode::WireDecodeError, "InvalidFieldAlign", fpath + ".align",
+                    "Field 4th argument must have form (align <N>)", "(align <N>)"));
+                f_ok = false;
+            } else {
+                uint64_t av = 0;
+                if (expect_u64(al.items[1], fpath + ".align", av, diags) && av <= UINT32_MAX) {
+                    decl.align_bytes = static_cast<uint32_t>(av);
+                } else {
+                    f_ok = false;
+                }
+            }
+        }
         if (f_ok) {
             out.fields.push_back(std::move(decl));
         } else {
@@ -2324,19 +2469,54 @@ bool decode_expr_sexpr(const SExpr& node,
     }
 
     if (head == "buf_alloc") {
-        if (node.items.size() != 3) {
+        if (node.items.size() != 3 && node.items.size() != 4) {
             diags.push_back(make_diag(
                 ErrorCode::ArityMismatch, "ArityMismatch", path,
-                "(buf_alloc <type> <len>) expects 2 arguments", "2",
+                "(buf_alloc <type> <len> [(align <N>)]) expects 2 or 3 arguments", "2 or 3",
                 std::to_string(node.items.size() - 1)));
             return false;
         }
         TelosType elem_t;
         Expr len;
+        uint32_t align_bytes = 0;
         bool ok = decode_type_sexpr(node.items[1], path + ".elem_type", elem_t, diags, /*type_depth=*/2);
         ok = decode_expr_sexpr(node.items[2], path + ".len", depth + 1, len, diags) && ok;
+        if (node.items.size() == 4) {
+            const auto& al = node.items[3];
+            if (al.kind != SExpr::Kind::List || al.items.size() != 2 ||
+                al.items[0].kind != SExpr::Kind::Atom || al.items[0].text != "align") {
+                diags.push_back(make_diag(
+                    ErrorCode::WireDecodeError, "InvalidAlign", path + ".align",
+                    "buf_alloc 3rd argument must have form (align <N>)", "(align <N>)"));
+                ok = false;
+            } else {
+                uint64_t av = 0;
+                if (expect_u64(al.items[1], path + ".align", av, diags) && av <= UINT32_MAX) {
+                    align_bytes = static_cast<uint32_t>(av);
+                } else {
+                    ok = false;
+                }
+            }
+        }
         if (!ok) return false;
-        out = Expr::make_buf_alloc(std::move(elem_t), std::move(len));
+        out = Expr::make_buf_alloc(std::move(elem_t), std::move(len), align_bytes);
+        return true;
+    }
+
+    if (head == "stack_buf_zero") {
+        if (node.items.size() != 3) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(stack_buf_zero <type> <len>) expects 2 arguments", "2",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        TelosType elem_t;
+        uint64_t len = 0;
+        bool ok = decode_type_sexpr(node.items[1], path + ".elem_type", elem_t, diags, /*type_depth=*/2);
+        ok = expect_u64(node.items[2], path + ".len", len, diags) && ok;
+        if (!ok) return false;
+        out = Expr::make_stack_buf_zero(std::move(elem_t), len);
         return true;
     }
 
@@ -3762,11 +3942,24 @@ std::string encode_sexpr(const TelosModule& mod) {
             }
             out.push_back(')');
         }
+        if (s.align_bytes > 0) {
+            out.append(" (align ");
+            out.append(std::to_string(s.align_bytes));
+            out.push_back(')');
+        }
+        if (s.is_linear) {
+            out.append(" (linear true)");
+        }
         for (const auto& f : s.fields) {
             out.append(" (field ");
             out.append(f.name);
             out.push_back(' ');
             encode_type_sexpr(f.type, out);
+            if (f.align_bytes > 0) {
+                out.append(" (align ");
+                out.append(std::to_string(f.align_bytes));
+                out.push_back(')');
+            }
             out.push_back(')');
         }
         out.push_back(')');
@@ -4021,7 +4214,7 @@ CodecResult<TelosModule> decode_sexpr(std::string_view sexpr) {
                     ErrorCode::ArityMismatch,
                     "ArityMismatch",
                     "$.ir_version",
-                    "(ir_version <1|2|3|4|5|6>) expects exactly 1 integer argument",
+                    "(ir_version <1..7>) expects exactly 1 integer argument",
                     "1",
                     std::to_string(decl.items.size() - 1)));
                 continue;
@@ -4030,13 +4223,13 @@ CodecResult<TelosModule> decode_sexpr(std::string_view sexpr) {
             if (!parse_signed_int_atom(decl.items[1], "$.ir_version", "ir_version", v, res.diagnostics)) {
                 continue;
             }
-            if (v < 1 || v > 6) {
+            if (v < 1 || v > static_cast<int32_t>(kMaxIrVersion)) {
                 res.diagnostics.push_back(make_diag(
                     ErrorCode::EnumConstraintViolation,
                     "UnsupportedIrVersion",
                     "$.ir_version",
-                    "Unsupported TelosIR version; expected 1, 2, 3, 4, 5, or 6",
-                    "1 | 2 | 3 | 4 | 5 | 6",
+                    "Unsupported TelosIR version; expected 1..7",
+                    "1 | 2 | 3 | 4 | 5 | 6 | 7",
                     std::to_string(v)));
                 continue;
             }
@@ -4106,14 +4299,17 @@ CodecResult<TelosModule> decode_sexpr(std::string_view sexpr) {
         res.value.ir_version = *explicit_ir_version;
     } else {
         res.value.ir_version =
-            uses_v6_features(res.value)
-                ? 6U
-                : (uses_v5_features(res.value)
-                       ? 5U
-                       : (uses_v4_features(res.value)
-                              ? 4U
-                              : (uses_v3_features(res.value) ? 3U
-                                                             : (uses_v2_features(res.value) ? 2U : 1U))));
+            uses_v7_features(res.value)
+                ? 7U
+                : (uses_v6_features(res.value)
+                       ? 6U
+                       : (uses_v5_features(res.value)
+                              ? 5U
+                              : (uses_v4_features(res.value)
+                                     ? 4U
+                                     : (uses_v3_features(res.value)
+                                            ? 3U
+                                            : (uses_v2_features(res.value) ? 2U : 1U)))));
     }
 
     if (res.value.ir_version >= 5) {

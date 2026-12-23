@@ -592,6 +592,8 @@ bool rewrite_expr(Expr& expr,
                 bool ch = rewrite_type(node.elem_type, rules);
                 if (node.len) ch |= rewrite_expr(*node.len, rules, shadows, depth + 1);
                 return ch;
+            } else if constexpr (std::is_same_v<T, Expr::StackBufZero>) {
+                return rewrite_type(node.elem_type, rules);
             } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
                 return node.buf ? rewrite_expr(*node.buf, rules, shadows, depth + 1) : false;
             } else if constexpr (std::is_same_v<T, Expr::MutexNew> ||
@@ -1728,6 +1730,8 @@ void collect_refs_in_expr(const Expr& expr,
             } else if constexpr (std::is_same_v<T, Expr::BufAlloc>) {
                 collect_refs_in_type(node.elem_type, owner_mod, refs);
                 if (node.len) collect_refs_in_expr(*node.len, owner_mod, shadows, refs, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::StackBufZero>) {
+                collect_refs_in_type(node.elem_type, owner_mod, refs);
             } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
                 if (node.buf) collect_refs_in_expr(*node.buf, owner_mod, shadows, refs, depth + 1);
             } else if constexpr (std::is_same_v<T, Expr::MutexNew> ||

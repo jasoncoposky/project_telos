@@ -694,6 +694,7 @@ private:
             case TypeKind::MutRef:
             case TypeKind::Box:
             case TypeKind::Buf:
+            case TypeKind::StackBuf:
             case TypeKind::Mutex:
             case TypeKind::Atomic:
             case TypeKind::ThreadHandle:
@@ -842,6 +843,8 @@ private:
                 } else if constexpr (std::is_same_v<T, Expr::BufAlloc>) {
                     validate_type_refs(node.elem_type, scope, ctx, path + ".elem_type");
                     if (node.len) validate_expr_refs(*node.len, scope, ctx, path + ".len", depth + 1);
+                } else if constexpr (std::is_same_v<T, Expr::StackBufZero>) {
+                    validate_type_refs(node.elem_type, scope, ctx, path + ".elem_type");
                 } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
                     if (node.buf) validate_expr_refs(*node.buf, scope, ctx, path + ".buf", depth + 1);
                 } else if constexpr (std::is_same_v<T, Expr::MutexNew> || std::is_same_v<T, Expr::AtomicNew>) {
@@ -1100,9 +1103,23 @@ private:
                     break;
                 }
                 case TypeKind::Handle:
-                    out.append("NH");
+                    out.append(t.is_linear ? "NLH" : "NH");
                     append_segment(out, t.name);
                     break;
+                case TypeKind::StackBuf: {
+                    out.append("SB");
+                    out.append(std::to_string(t.array_len));
+                    out.push_back('_');
+                    if (t.elem) {
+                        if (const auto st = append_canonical_type(out, *t.elem, depth + 1);
+                            st != MangleStatus::Ok) {
+                            return st;
+                        }
+                    } else {
+                        out.append("void");
+                    }
+                    break;
+                }
                 case TypeKind::Result: {
                     out.append("Res_");
                     for (const auto* part : {t.elem.get(), t.err_type.get()}) {
@@ -1725,6 +1742,7 @@ private:
             case TypeKind::MutRef:
             case TypeKind::Box:
             case TypeKind::Buf:
+            case TypeKind::StackBuf:
             case TypeKind::Mutex:
             case TypeKind::Atomic:
             case TypeKind::ThreadHandle: {
@@ -1973,7 +1991,10 @@ private:
                     Expr len = node.len ? substitute_expr(*node.len, subst, ctx, path + ".len",
                                                           expr_depth + 1, mono_depth)
                                         : Expr::make_i64(0);
-                    return Expr::make_buf_alloc(std::move(et), std::move(len));
+                    return Expr::make_buf_alloc(std::move(et), std::move(len), node.align_bytes);
+                } else if constexpr (std::is_same_v<T, Expr::StackBufZero>) {
+                    TelosType et = substitute_type(node.elem_type, subst, ctx, path + ".elem_type", 0, mono_depth);
+                    return Expr::make_stack_buf_zero(std::move(et), node.len);
                 } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
                     return Expr::make_buf_len(
                         node.buf ? substitute_expr(*node.buf, subst, ctx, path + ".buf",

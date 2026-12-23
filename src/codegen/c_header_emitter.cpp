@@ -98,6 +98,20 @@ public:
             << "#endif\n"
             << "#endif\n"
             << "\n"
+            << "#ifndef TELOS_ALIGNAS\n"
+            << "#if defined(__cplusplus) && __cplusplus >= 201103L\n"
+            << "#define TELOS_ALIGNAS(N) alignas(N)\n"
+            << "#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L\n"
+            << "#define TELOS_ALIGNAS(N) _Alignas(N)\n"
+            << "#elif defined(__GNUC__) || defined(__clang__)\n"
+            << "#define TELOS_ALIGNAS(N) __attribute__((aligned(N)))\n"
+            << "#elif defined(_MSC_VER)\n"
+            << "#define TELOS_ALIGNAS(N) __declspec(align(N))\n"
+            << "#else\n"
+            << "#define TELOS_ALIGNAS(N)\n"
+            << "#endif\n"
+            << "#endif\n"
+            << "\n"
             << "#ifdef __cplusplus\n"
             << "extern \"C\" {\n"
             << "#endif\n"
@@ -248,6 +262,8 @@ private:
                 const std::string bname = c_buf_typedef_name(t);
                 return elaborated_agg ? ("struct " + bname) : bname;
             }
+            case TypeKind::StackBuf:
+                return t.elem ? c_type_name(*t.elem, elaborated_agg) : std::string("uint8_t");
             case TypeKind::Result: {
                 const std::string rname = c_result_typedef_name(t);
                 return elaborated_agg ? ("struct " + rname) : rname;
@@ -299,6 +315,7 @@ private:
             case TypeKind::MutSlice:
             case TypeKind::Box:
             case TypeKind::Buf:
+            case TypeKind::StackBuf:
             case TypeKind::Mutex:
             case TypeKind::Atomic:
                 return t.elem && reaches_in_progress(*t.elem, seen, depth + 1);
@@ -434,6 +451,7 @@ private:
             case TypeKind::Own:
             case TypeKind::Ref:
             case TypeKind::MutRef:
+            case TypeKind::StackBuf:
                 if (t.elem) emit_type_deps(*t.elem, depth + 1);
                 break;
             case TypeKind::Box:
@@ -554,11 +572,29 @@ private:
             defs_ << "typedef struct " << sd.name << " {";
         }
         if (sd.fields.empty()) {
+            if (sd.align_bytes > 0) {
+                defs_ << " TELOS_ALIGNAS(" << sd.align_bytes << ")";
+            }
             defs_ << " uint8_t _telos_empty;";
         } else {
-            for (const auto& f : sd.fields) {
-                defs_ << " " << c_type_name(f.type, /*elaborated_agg=*/true) << " "
-                      << sanitize_ident_for_c(f.name) << ";";
+            for (size_t i = 0; i < sd.fields.size(); ++i) {
+                const auto& f = sd.fields[i];
+                uint32_t field_align = f.align_bytes;
+                if (i == 0 && sd.align_bytes > field_align) {
+                    field_align = sd.align_bytes;
+                }
+                defs_ << " ";
+                if (field_align > 0) {
+                    defs_ << "TELOS_ALIGNAS(" << field_align << ") ";
+                }
+                const TelosType& uf = unwrap_own(f.type);
+                if (uf.kind == TypeKind::StackBuf && uf.elem) {
+                    defs_ << c_type_name(*uf.elem, /*elaborated_agg=*/true) << " "
+                          << sanitize_ident_for_c(f.name) << "[" << uf.array_len << "];";
+                } else {
+                    defs_ << c_type_name(f.type, /*elaborated_agg=*/true) << " "
+                          << sanitize_ident_for_c(f.name) << ";";
+                }
             }
         }
         if (was_fwd) {

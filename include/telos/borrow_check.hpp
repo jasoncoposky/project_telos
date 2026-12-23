@@ -18,6 +18,10 @@ struct BorrowCheckResult {
                                 const TelosModule& mod,
                                 const ImportedSymbolTable* imports = nullptr);
 
+[[nodiscard]] bool is_linear_type(const TelosType& t,
+                                  const TelosModule& mod,
+                                  const ImportedSymbolTable* imports = nullptr);
+
 class TelosBorrowChecker {
 public:
     [[nodiscard]] BorrowCheckResult check(const TelosModule& mod,

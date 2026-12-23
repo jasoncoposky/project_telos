@@ -183,6 +183,8 @@ void collect_expr_aliases(const Expr& expr,
             } else if constexpr (std::is_same_v<T, Expr::BufAlloc>) {
                 collect_type_aliases(node.elem_type, aliases);
                 if (node.len) collect_expr_aliases(*node.len, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::StackBufZero>) {
+                collect_type_aliases(node.elem_type, aliases);
             } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
                 if (node.buf) collect_expr_aliases(*node.buf, aliases, depth + 1);
             } else if constexpr (std::is_same_v<T, Expr::MutexNew> ||

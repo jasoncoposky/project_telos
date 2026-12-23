@@ -30,16 +30,16 @@ using dendron::ErrorCode;
 using dendron::synth::RepairDiagnostic;
 using dendron::synth::SynthStage;
 
-inline constexpr std::array<std::string_view, 26> kTypeVocab = {{
+inline constexpr std::array<std::string_view, 28> kTypeVocab = {{
     "void", "bool", "i32", "i64", "u8", "str_z", "u32", "u64", "f32", "f64",
-    "struct", "enum", "result", "slice", "own", "ref", "mut_ref", "handle",
-    "mut_slice", "box", "buf", "mutex", "atomic", "thread_handle",
+    "struct", "enum", "result", "slice", "own", "ref", "mut_ref", "handle", "linear_handle",
+    "mut_slice", "box", "buf", "stack_buf", "mutex", "atomic", "thread_handle",
     "type_param", "type_app",
 }};
 
-inline constexpr std::array<std::string_view, 16> kCompoundTypeVocab = {{
-    "struct", "enum", "result", "slice", "own", "ref", "mut_ref", "handle",
-    "mut_slice", "box", "buf", "mutex", "atomic", "thread_handle",
+inline constexpr std::array<std::string_view, 18> kCompoundTypeVocab = {{
+    "struct", "enum", "result", "slice", "own", "ref", "mut_ref", "handle", "linear_handle",
+    "mut_slice", "box", "buf", "stack_buf", "mutex", "atomic", "thread_handle",
     "type_param", "type_app",
 }};
 
@@ -72,12 +72,12 @@ inline constexpr std::array<std::string_view, 18> kBinaryOpVocab = {{
     "eq", "neq", "lt", "lte", "gt", "gte", "and", "or",
 }};
 
-inline constexpr std::array<std::string_view, 38> kExprKindVocab = {{
+inline constexpr std::array<std::string_view, 39> kExprKindVocab = {{
     "lit_bool", "lit_i32", "lit_i64", "lit_str_z", "var", "unary", "binary", "call",
     "struct_init", "field_get", "enum_init", "ok", "err",
     "slice_len", "slice_index", "subslice", "slice_load_le", "borrow", "borrow_mut", "deref",
     "lit_u32", "lit_u64", "lit_f32", "lit_f64", "cast", "bitcast",
-    "box_new", "buf_alloc", "buf_len", "buf_as_slice", "buf_as_mut_slice",
+    "box_new", "buf_alloc", "stack_buf_zero", "buf_len", "buf_as_slice", "buf_as_mut_slice",
     "mutex_new", "atomic_new", "atomic_load", "atomic_fetch_add", "atomic_cas",
     "spawn", "join",
 }};
@@ -255,13 +255,19 @@ OrderedJson encode_type_json(const TelosType& t) {
         return OrderedJson(std::string(primitive_type_to_string(t.kind)));
     }
     OrderedJson obj = OrderedJson::object();
-    obj["kind"] = std::string(primitive_type_to_string(t.kind));
+    obj["kind"] = (t.kind == TypeKind::Handle && t.is_linear)
+                      ? std::string("linear_handle")
+                      : std::string(primitive_type_to_string(t.kind));
     switch (t.kind) {
         case TypeKind::Struct:
         case TypeKind::Enum:
         case TypeKind::Handle:
         case TypeKind::TypeParam:
             obj["name"] = t.name;
+            break;
+        case TypeKind::StackBuf:
+            obj["elem"] = t.elem ? encode_type_json(*t.elem) : OrderedJson("void");
+            obj["len"] = t.array_len;
             break;
         case TypeKind::TypeApp: {
             obj["name"] = t.name;
@@ -323,11 +329,20 @@ OrderedJson encode_struct_json(const StructDecl& s, bool emit_vis = false) {
         }
         obj["type_params"] = std::move(tparams);
     }
+    if (s.align_bytes > 0) {
+        obj["align"] = s.align_bytes;
+    }
+    if (s.is_linear) {
+        obj["linear"] = true;
+    }
     OrderedJson fields = OrderedJson::array();
     for (const auto& f : s.fields) {
         OrderedJson fobj = OrderedJson::object();
         fobj["name"] = f.name;
         fobj["type"] = encode_type_json(f.type);
+        if (f.align_bytes > 0) {
+            fobj["align"] = f.align_bytes;
+        }
         fields.push_back(std::move(fobj));
     }
     obj["fields"] = std::move(fields);
@@ -495,6 +510,13 @@ OrderedJson encode_expr_json(const Expr& expr) {
                 obj["kind"] = "buf_alloc";
                 obj["elem_type"] = encode_type_json(node.elem_type);
                 obj["len"] = node.len ? encode_expr_json(*node.len) : OrderedJson(nullptr);
+                if (node.align_bytes > 0) {
+                    obj["align"] = node.align_bytes;
+                }
+            } else if constexpr (std::is_same_v<T, Expr::StackBufZero>) {
+                obj["kind"] = "stack_buf_zero";
+                obj["elem_type"] = encode_type_json(node.elem_type);
+                obj["len"] = node.len;
             } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
                 obj["kind"] = "buf_len";
                 obj["buf"] = node.buf ? encode_expr_json(*node.buf) : OrderedJson(nullptr);
@@ -899,7 +921,8 @@ bool decode_type_value(const Json& val,
     if (!decode_required_string(val, "kind", path, kind, diags)) {
         return false;
     }
-    if (kind == "struct" || kind == "enum" || kind == "handle" || kind == "type_param") {
+    if (kind == "struct" || kind == "enum" || kind == "handle" || kind == "linear_handle" ||
+        kind == "type_param") {
         static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "name"}};
         bool ok = reject_unknown_keys(val, kKeys, path, diags);
         std::string name;
@@ -914,9 +937,39 @@ bool decode_type_value(const Json& val,
             out = TelosType::make_enum(std::move(name));
         } else if (kind == "handle") {
             out = TelosType::make_handle(std::move(name));
+        } else if (kind == "linear_handle") {
+            out = TelosType::make_linear_handle(std::move(name));
         } else {
             out = TelosType::make_type_param(std::move(name));
         }
+        return true;
+    }
+    if (kind == "stack_buf") {
+        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "elem", "len"}};
+        bool ok = reject_unknown_keys(val, kKeys, path, diags);
+        TelosType elem;
+        auto it = val.find("elem");
+        if (it == val.end()) {
+            diags.push_back(make_diag(
+                ErrorCode::MissingRequiredAttr, "MissingField", path + ".elem",
+                "Compound type 'stack_buf' requires 'elem'", "TelosType"));
+            ok = false;
+        } else {
+            ok = decode_type_value(*it, path + ".elem", elem, diags, type_depth + 1) && ok;
+        }
+        uint64_t len = 0;
+        auto lit = val.find("len");
+        if (lit == val.end() || (!lit->is_number_unsigned() && (!lit->is_number_integer() || lit->get<int64_t>() < 0))) {
+            diags.push_back(make_diag(
+                lit == val.end() ? ErrorCode::MissingRequiredAttr : ErrorCode::AttrTypeMismatch,
+                lit == val.end() ? "MissingField" : "TypeMismatch",
+                path + ".len", "Compound type 'stack_buf' requires non-negative integer 'len'", "u64"));
+            ok = false;
+        } else {
+            len = lit->get<uint64_t>();
+        }
+        if (!ok) return false;
+        out = TelosType::make_stack_buf(std::move(elem), len);
         return true;
     }
     if (kind == "type_app") {
@@ -1276,11 +1329,33 @@ bool decode_struct_json(const Json& j,
             "StructDecl must be a JSON object", "object", j.type_name()));
         return false;
     }
-    static constexpr std::array<std::string_view, 4> kKeys = {{"name", "fields", "visibility", "type_params"}};
+    static constexpr std::array<std::string_view, 6> kKeys = {
+        {"name", "fields", "visibility", "type_params", "align", "linear"}};
     bool ok = reject_unknown_keys(j, kKeys, path, diags);
     ok = decode_required_string(j, "name", path, out.name, diags) && ok;
     ok = decode_visibility_field(j, path, out.visibility, nullptr, diags) && ok;
     ok = decode_type_params_json(j, path, out.type_params, diags) && ok;
+    if (auto ait = j.find("align"); ait != j.end()) {
+        if ((!ait->is_number_unsigned() && (!ait->is_number_integer() || ait->get<int64_t>() < 0)) ||
+            ait->get<uint64_t>() > UINT32_MAX) {
+            diags.push_back(make_diag(
+                ErrorCode::AttrTypeMismatch, "TypeMismatch", path + ".align",
+                "StructDecl 'align' must be a u32 integer", "u32", ait->type_name()));
+            ok = false;
+        } else {
+            out.align_bytes = static_cast<uint32_t>(ait->get<uint64_t>());
+        }
+    }
+    if (auto lit = j.find("linear"); lit != j.end()) {
+        if (!lit->is_boolean()) {
+            diags.push_back(make_diag(
+                ErrorCode::AttrTypeMismatch, "TypeMismatch", path + ".linear",
+                "StructDecl 'linear' must be a boolean", "bool", lit->type_name()));
+            ok = false;
+        } else {
+            out.is_linear = lit->get<bool>();
+        }
+    }
     auto fit = j.find("fields");
     if (fit == j.end() || !fit->is_array()) {
         diags.push_back(make_diag(
@@ -1290,7 +1365,7 @@ bool decode_struct_json(const Json& j,
             fit == j.end() ? "missing" : fit->type_name()));
         return false;
     }
-    static constexpr std::array<std::string_view, 2> kFieldKeys = {{"name", "type"}};
+    static constexpr std::array<std::string_view, 3> kFieldKeys = {{"name", "type", "align"}};
     out.fields.reserve(fit->size());
     for (size_t i = 0; i < fit->size(); ++i) {
         const auto& f = (*fit)[i];
@@ -1313,6 +1388,17 @@ bool decode_struct_json(const Json& j,
             f_ok = false;
         } else {
             f_ok = decode_type_value(*tit, fpath + ".type", decl.type, diags) && f_ok;
+        }
+        if (auto fait = f.find("align"); fait != f.end()) {
+            if ((!fait->is_number_unsigned() && (!fait->is_number_integer() || fait->get<int64_t>() < 0)) ||
+                fait->get<uint64_t>() > UINT32_MAX) {
+                diags.push_back(make_diag(
+                    ErrorCode::AttrTypeMismatch, "TypeMismatch", fpath + ".align",
+                    "FieldDecl 'align' must be a u32 integer", "u32", fait->type_name()));
+                f_ok = false;
+            } else {
+                decl.align_bytes = static_cast<uint32_t>(fait->get<uint64_t>());
+            }
         }
         if (f_ok) {
             out.fields.push_back(std::move(decl));
@@ -2283,10 +2369,11 @@ bool decode_expr_json(const Json& j,
     }
 
     if (kind == "buf_alloc") {
-        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "elem_type", "len"}};
+        static constexpr std::array<std::string_view, 4> kKeys = {{"kind", "elem_type", "len", "align"}};
         bool ok = reject_unknown_keys(j, kKeys, path, diags);
         TelosType elem_t;
         Expr len;
+        uint32_t align_bytes = 0;
         auto et_it = j.find("elem_type");
         if (et_it == j.end()) {
             diags.push_back(make_diag(
@@ -2305,8 +2392,49 @@ bool decode_expr_json(const Json& j,
         } else {
             ok = decode_expr_json(*len_it, path + ".len", depth + 1, len, diags) && ok;
         }
+        if (auto ait = j.find("align"); ait != j.end()) {
+            if ((!ait->is_number_unsigned() && (!ait->is_number_integer() || ait->get<int64_t>() < 0)) ||
+                ait->get<uint64_t>() > UINT32_MAX) {
+                diags.push_back(make_diag(
+                    ErrorCode::AttrTypeMismatch, "TypeMismatch", path + ".align",
+                    "buf_alloc 'align' must be a u32 integer", "u32", ait->type_name()));
+                ok = false;
+            } else {
+                align_bytes = static_cast<uint32_t>(ait->get<uint64_t>());
+            }
+        }
         if (!ok) return false;
-        out = Expr::make_buf_alloc(std::move(elem_t), std::move(len));
+        out = Expr::make_buf_alloc(std::move(elem_t), std::move(len), align_bytes);
+        return true;
+    }
+
+    if (kind == "stack_buf_zero") {
+        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "elem_type", "len"}};
+        bool ok = reject_unknown_keys(j, kKeys, path, diags);
+        TelosType elem_t;
+        uint64_t len = 0;
+        auto et_it = j.find("elem_type");
+        if (et_it == j.end()) {
+            diags.push_back(make_diag(
+                ErrorCode::MissingRequiredAttr, "MissingField", path + ".elem_type",
+                "stack_buf_zero requires 'elem_type'", "TelosType"));
+            ok = false;
+        } else {
+            ok = decode_type_value(*et_it, path + ".elem_type", elem_t, diags, /*type_depth=*/2) && ok;
+        }
+        auto len_it = j.find("len");
+        if (len_it == j.end() ||
+            (!len_it->is_number_unsigned() && (!len_it->is_number_integer() || len_it->get<int64_t>() < 0))) {
+            diags.push_back(make_diag(
+                len_it == j.end() ? ErrorCode::MissingRequiredAttr : ErrorCode::AttrTypeMismatch,
+                len_it == j.end() ? "MissingField" : "TypeMismatch",
+                path + ".len", "stack_buf_zero requires non-negative integer 'len'", "u64"));
+            ok = false;
+        } else {
+            len = len_it->get<uint64_t>();
+        }
+        if (!ok) return false;
+        out = Expr::make_stack_buf_zero(std::move(elem_t), len);
         return true;
     }
 
@@ -3477,6 +3605,8 @@ inline constexpr lite3cpp::HashedKey kL3TargetFnId("target_fn_id");
 inline constexpr lite3cpp::HashedKey kL3ExpectedRet("expected_ret");
 inline constexpr lite3cpp::HashedKey kL3Synthesized("synthesized");
 inline constexpr lite3cpp::HashedKey kL3Structs("structs");
+inline constexpr lite3cpp::HashedKey kL3Align("align");
+inline constexpr lite3cpp::HashedKey kL3Linear("linear");
 inline constexpr lite3cpp::HashedKey kL3Enums("enums");
 inline constexpr lite3cpp::HashedKey kL3Fields("fields");
 inline constexpr lite3cpp::HashedKey kL3Variants("variants");
@@ -3574,7 +3704,10 @@ bool encode_compound_type_l3(lite3cpp::Buffer& buf,
                              const std::string& path,
                              uint32_t type_depth,
                              std::vector<RepairDiagnostic>& diags) {
-    buf.set_str(t_ofs, kL3Kind, primitive_type_to_string(t.kind));
+    buf.set_str(t_ofs, kL3Kind,
+                (t.kind == TypeKind::Handle && t.is_linear)
+                    ? std::string_view("linear_handle")
+                    : primitive_type_to_string(t.kind));
     switch (t.kind) {
         case TypeKind::Struct:
         case TypeKind::Enum:
@@ -3585,6 +3718,15 @@ bool encode_compound_type_l3(lite3cpp::Buffer& buf,
             }
             buf.set_str(t_ofs, kL3Name, t.name);
             return check_encode_size_l3(buf, 0, path, diags);
+        case TypeKind::StackBuf: {
+            const TelosType default_void{TypeKind::Void};
+            if (!encode_type_l3(buf, t_ofs, kL3Elem, t.elem ? *t.elem : default_void,
+                                path + ".elem", type_depth + 1, diags)) {
+                return false;
+            }
+            buf.set_i64(t_ofs, kL3Len, static_cast<int64_t>(t.array_len));
+            return check_encode_size_l3(buf, 0, path, diags);
+        }
         case TypeKind::TypeApp: {
             if (!check_encode_size_l3(buf, t.name.size(), path + ".name", diags)) {
                 return false;
@@ -3749,6 +3891,12 @@ bool encode_struct_l3(lite3cpp::Buffer& buf,
     if (!encode_type_params_l3(buf, obj_ofs, s.type_params, path, diags)) {
         return false;
     }
+    if (s.align_bytes > 0) {
+        buf.set_i64(obj_ofs, kL3Align, static_cast<int64_t>(s.align_bytes));
+    }
+    if (s.is_linear) {
+        buf.set_bool(obj_ofs, kL3Linear, true);
+    }
     const size_t arr_ofs = buf.set_arr(obj_ofs, kL3Fields);
     for (size_t i = 0; i < s.fields.size(); ++i) {
         const std::string fpath = path + ".fields[" + std::to_string(i) + "]";
@@ -3759,6 +3907,9 @@ bool encode_struct_l3(lite3cpp::Buffer& buf,
         buf.set_str(f_ofs, kL3Name, s.fields[i].name);
         if (!encode_type_l3(buf, f_ofs, kL3Type, s.fields[i].type, fpath + ".type", 0, diags)) {
             return false;
+        }
+        if (s.fields[i].align_bytes > 0) {
+            buf.set_i64(f_ofs, kL3Align, static_cast<int64_t>(s.fields[i].align_bytes));
         }
     }
     return check_encode_size_l3(buf, 0, path, diags);
@@ -4136,8 +4287,19 @@ bool encode_expr_l3(lite3cpp::Buffer& buf,
                                     path + ".elem_type", 2, diags)) {
                     return false;
                 }
+                if (node.align_bytes > 0) {
+                    buf.set_i64(obj_ofs, kL3Align, static_cast<int64_t>(node.align_bytes));
+                }
                 const size_t l_ofs = buf.set_obj(obj_ofs, kL3Len);
                 return encode_expr_l3(buf, l_ofs, *node.len, path + ".len", depth + 1, diags);
+            } else if constexpr (std::is_same_v<T, Expr::StackBufZero>) {
+                buf.set_str(obj_ofs, kL3Kind, "stack_buf_zero");
+                if (!encode_type_l3(buf, obj_ofs, kL3ElemType, node.elem_type,
+                                    path + ".elem_type", 2, diags)) {
+                    return false;
+                }
+                buf.set_i64(obj_ofs, kL3Len, static_cast<int64_t>(node.len));
+                return check_encode_size_l3(buf, 0, path, diags);
             } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
                 if (!node.buf) {
                     diags.push_back(make_diag(
@@ -4839,7 +5001,8 @@ bool decode_compound_type_l3(Lite3DecodeCtx& ctx,
     if (!decode_required_string_l3(view, t_ofs, kL3Kind, field_path, kind, diags)) {
         return false;
     }
-    if (kind == "struct" || kind == "enum" || kind == "handle" || kind == "type_param") {
+    if (kind == "struct" || kind == "enum" || kind == "handle" || kind == "linear_handle" ||
+        kind == "type_param") {
         static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "name"}};
         bool ok = reject_unknown_keys_l3(view, t_ofs, kKeys, field_path, diags);
         std::string name;
@@ -4854,9 +5017,27 @@ bool decode_compound_type_l3(Lite3DecodeCtx& ctx,
             out = TelosType::make_enum(std::move(name));
         } else if (kind == "handle") {
             out = TelosType::make_handle(std::move(name));
+        } else if (kind == "linear_handle") {
+            out = TelosType::make_linear_handle(std::move(name));
         } else {
             out = TelosType::make_type_param(std::move(name));
         }
+        return true;
+    }
+    if (kind == "stack_buf") {
+        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "elem", "len"}};
+        bool ok = reject_unknown_keys_l3(view, t_ofs, kKeys, field_path, diags);
+        TelosType elem;
+        ok = decode_type_field_l3(ctx, t_ofs, kL3Elem, field_path, elem, type_depth + 1) && ok;
+        const auto len_v = view.try_get_i64(t_ofs, kL3Len);
+        if (!len_v.has_value() || *len_v < 0) {
+            diags.push_back(make_diag(
+                ErrorCode::MissingRequiredAttr, "MissingField", field_path + ".len",
+                "stack_buf requires non-negative integer 'len'", "u64"));
+            ok = false;
+        }
+        if (!ok) return false;
+        out = TelosType::make_stack_buf(std::move(elem), static_cast<uint64_t>(*len_v));
         return true;
     }
     if (kind == "type_app") {
@@ -5323,11 +5504,34 @@ bool decode_struct_l3(Lite3DecodeCtx& ctx,
     const auto& view = ctx.view;
     auto& diags = ctx.diags;
     if (!ctx.consume_node(path)) return false;
-    static constexpr std::array<std::string_view, 4> kKeys = {{"name", "fields", "visibility", "type_params"}};
+    static constexpr std::array<std::string_view, 6> kKeys = {
+        {"name", "fields", "visibility", "type_params", "align", "linear"}};
     bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
     ok = decode_required_string_l3(view, obj_ofs, kL3Name, path, out.name, diags) && ok;
     ok = decode_visibility_l3(ctx, obj_ofs, path, out.visibility) && ok;
     ok = decode_type_params_l3(ctx, obj_ofs, path, out.type_params) && ok;
+    if (view.get_type_noexcept(obj_ofs, kL3Align) != lite3cpp::Type::Invalid) {
+        const auto av = view.try_get_i64(obj_ofs, kL3Align);
+        if (!av.has_value() || *av < 0 || *av > static_cast<int64_t>(UINT32_MAX)) {
+            diags.push_back(make_diag(
+                ErrorCode::AttrTypeMismatch, "TypeMismatch", path + ".align",
+                "StructDecl 'align' must be a u32 integer", "u32"));
+            ok = false;
+        } else {
+            out.align_bytes = static_cast<uint32_t>(*av);
+        }
+    }
+    if (view.get_type_noexcept(obj_ofs, kL3Linear) != lite3cpp::Type::Invalid) {
+        const auto lv = view.try_get_bool(obj_ofs, kL3Linear);
+        if (!lv.has_value()) {
+            diags.push_back(make_diag(
+                ErrorCode::AttrTypeMismatch, "TypeMismatch", path + ".linear",
+                "StructDecl 'linear' must be a boolean", "bool"));
+            ok = false;
+        } else {
+            out.is_linear = *lv;
+        }
+    }
     const auto arr_ofs = view.try_get_arr(obj_ofs, kL3Fields);
     if (!arr_ofs.has_value()) {
         diags.push_back(make_diag(
@@ -5342,7 +5546,7 @@ bool decode_struct_l3(Lite3DecodeCtx& ctx,
             "Corrupted Lite3 'fields' array length"));
         return false;
     }
-    static constexpr std::array<std::string_view, 2> kFieldKeys = {{"name", "type"}};
+    static constexpr std::array<std::string_view, 3> kFieldKeys = {{"name", "type", "align"}};
     out.fields.reserve(std::min<size_t>(count, 64));
     for (uint32_t i = 0; i < count; ++i) {
         if (ctx.diag_limit_reached()) return false;
@@ -5360,6 +5564,17 @@ bool decode_struct_l3(Lite3DecodeCtx& ctx,
         FieldDecl fd;
         f_ok = decode_required_string_l3(view, *f_ofs, kL3Name, fpath, fd.name, diags) && f_ok;
         f_ok = decode_type_field_l3(ctx, *f_ofs, kL3Type, fpath, fd.type) && f_ok;
+        if (view.get_type_noexcept(*f_ofs, kL3Align) != lite3cpp::Type::Invalid) {
+            const auto fav = view.try_get_i64(*f_ofs, kL3Align);
+            if (!fav.has_value() || *fav < 0 || *fav > static_cast<int64_t>(UINT32_MAX)) {
+                diags.push_back(make_diag(
+                    ErrorCode::AttrTypeMismatch, "TypeMismatch", fpath + ".align",
+                    "FieldDecl 'align' must be a u32 integer", "u32"));
+                f_ok = false;
+            } else {
+                fd.align_bytes = static_cast<uint32_t>(*fav);
+            }
+        }
         if (f_ok) {
             out.fields.push_back(std::move(fd));
         } else {
@@ -6243,9 +6458,10 @@ bool decode_expr_l3(Lite3DecodeCtx& ctx,
     }
 
     if (kind == "buf_alloc") {
-        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "elem_type", "len"}};
+        static constexpr std::array<std::string_view, 4> kKeys = {{"kind", "elem_type", "len", "align"}};
         bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
         TelosType elem_t;
+        uint32_t align_bytes = 0;
         ok = decode_type_field_l3(ctx, obj_ofs, kL3ElemType, path, elem_t, /*type_depth=*/2) && ok;
         const auto l_ofs = view.try_get_obj(obj_ofs, kL3Len);
         Expr len;
@@ -6257,8 +6473,36 @@ bool decode_expr_l3(Lite3DecodeCtx& ctx,
         } else {
             ok = decode_expr_l3(ctx, *l_ofs, path + ".len", depth + 1, len) && ok;
         }
+        if (view.get_type_noexcept(obj_ofs, kL3Align) != lite3cpp::Type::Invalid) {
+            const auto av = view.try_get_i64(obj_ofs, kL3Align);
+            if (!av.has_value() || *av < 0 || *av > static_cast<int64_t>(UINT32_MAX)) {
+                diags.push_back(make_diag(
+                    ErrorCode::AttrTypeMismatch, "TypeMismatch", path + ".align",
+                    "buf_alloc 'align' must be a u32 integer", "u32"));
+                ok = false;
+            } else {
+                align_bytes = static_cast<uint32_t>(*av);
+            }
+        }
         if (!ok) return false;
-        out = Expr::make_buf_alloc(std::move(elem_t), std::move(len));
+        out = Expr::make_buf_alloc(std::move(elem_t), std::move(len), align_bytes);
+        return true;
+    }
+
+    if (kind == "stack_buf_zero") {
+        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "elem_type", "len"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        TelosType elem_t;
+        ok = decode_type_field_l3(ctx, obj_ofs, kL3ElemType, path, elem_t, /*type_depth=*/2) && ok;
+        const auto len_v = view.try_get_i64(obj_ofs, kL3Len);
+        if (!len_v.has_value() || *len_v < 0) {
+            diags.push_back(make_diag(
+                ErrorCode::MissingRequiredAttr, "MissingField", path + ".len",
+                "stack_buf_zero requires non-negative integer 'len'", "u64"));
+            ok = false;
+        }
+        if (!ok) return false;
+        out = Expr::make_stack_buf_zero(std::move(elem_t), static_cast<uint64_t>(*len_v));
         return true;
     }
 
@@ -7465,13 +7709,13 @@ CodecResult<TelosModule> decode_lite3_view(const lite3cpp::BufferView& view) {
     if (ver_t == lite3cpp::Type::Invalid) {
         res.diagnostics.push_back(make_diag(
             ErrorCode::MissingRequiredAttr, "MissingField", "$.ir_version",
-            "Missing required field 'ir_version'", "1 | 2 | 3 | 4 | 5 | 6"));
+            "Missing required field 'ir_version'", "1 | 2 | 3 | 4 | 5 | 6 | 7"));
     } else {
         const auto ver = view.try_get_i64(0, kL3IrVersion);
-        if (!ver.has_value() || (*ver < 1 || *ver > 6)) {
+        if (!ver.has_value() || (*ver < 1 || *ver > static_cast<int64_t>(kMaxIrVersion))) {
             res.diagnostics.push_back(make_diag(
                 ErrorCode::EnumConstraintViolation, "UnsupportedIrVersion", "$.ir_version",
-                "Unsupported TelosIR version; expected 1, 2, 3, 4, 5, or 6", "1 | 2 | 3 | 4 | 5 | 6",
+                "Unsupported TelosIR version; expected 1..7", "1 | 2 | 3 | 4 | 5 | 6 | 7",
                 ver.has_value() ? std::to_string(*ver) : std::string(l3_type_name(ver_t))));
         } else {
             res.value.ir_version = static_cast<uint32_t>(*ver);
@@ -7864,14 +8108,14 @@ CodecResult<TelosModule> decode_json(std::string_view json) {
             "MissingField",
             "$.ir_version",
             "Missing required field 'ir_version'",
-            "1 | 2 | 3 | 4 | 5 | 6"));
+            "1 | 2 | 3 | 4 | 5 | 6 | 7"));
     } else if (!ver_it->is_number_integer()) {
         res.diagnostics.push_back(make_diag(
             ErrorCode::EnumConstraintViolation,
             "UnsupportedIrVersion",
             "$.ir_version",
-            "Unsupported TelosIR version; expected 1, 2, 3, 4, 5, or 6",
-            "1 | 2 | 3 | 4 | 5 | 6",
+            "Unsupported TelosIR version; expected 1..7",
+            "1 | 2 | 3 | 4 | 5 | 6 | 7",
             ver_it->dump()));
     } else {
         const auto check_ver = [&](int64_t expected) {
@@ -7891,13 +8135,15 @@ CodecResult<TelosModule> decode_json(std::string_view json) {
             res.value.ir_version = 5U;
         } else if (check_ver(6)) {
             res.value.ir_version = 6U;
+        } else if (check_ver(7)) {
+            res.value.ir_version = 7U;
         } else {
             res.diagnostics.push_back(make_diag(
                 ErrorCode::EnumConstraintViolation,
                 "UnsupportedIrVersion",
                 "$.ir_version",
-                "Unsupported TelosIR version; expected 1, 2, 3, 4, 5, or 6",
-                "1 | 2 | 3 | 4 | 5 | 6",
+                "Unsupported TelosIR version; expected 1..7",
+                "1 | 2 | 3 | 4 | 5 | 6 | 7",
                 ver_it->dump()));
         }
     }

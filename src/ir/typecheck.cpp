@@ -1,5 +1,6 @@
 #include "telos/typecheck.hpp"
 
+#include "telos/borrow_check.hpp"
 #include "telos/codec.hpp"
 
 #include <algorithm>
@@ -343,6 +344,7 @@ private:
             case TypeKind::MutSlice:
             case TypeKind::Box:
             case TypeKind::Buf:
+            case TypeKind::StackBuf:
             case TypeKind::Mutex:
             case TypeKind::Own:
             case TypeKind::Ref:
@@ -392,6 +394,7 @@ private:
             case TypeKind::MutSlice:
             case TypeKind::Box:
             case TypeKind::Buf:
+            case TypeKind::StackBuf:
             case TypeKind::Mutex:
             case TypeKind::Own:
             case TypeKind::Ref:
@@ -462,6 +465,7 @@ private:
                 case TypeKind::MutSlice:
                 case TypeKind::Box:
                 case TypeKind::Buf:
+                case TypeKind::StackBuf:
                 case TypeKind::Mutex:
                 case TypeKind::ThreadHandle:
                     if (t.elem) {
@@ -651,6 +655,37 @@ private:
                 }
                 return elem_ok;
             }
+            case TypeKind::StackBuf: {
+                bool ok = true;
+                if (t.array_len < 1 || t.array_len > 1048576ULL) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::DomainValidationFailed, "InvalidStackBufLen", path + ".len",
+                        "stack_buf length must be in [1, 1048576] (got " +
+                            std::to_string(t.array_len) + ")",
+                        "1..1048576", std::to_string(t.array_len)));
+                    ok = false;
+                }
+                if (!t.elem) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::DomainValidationFailed, "InvalidType", path + ".elem",
+                        "stack_buf missing inner element type", "scalar or copy TelosType", "null"));
+                    return false;
+                }
+                const bool elem_ok = validate_type(*t.elem, path + ".elem", false, true, depth + 1,
+                                                   "BorrowInAggregate", true);
+                if (elem_ok) {
+                    const TelosType ce = canonicalize_local_type(*t.elem);
+                    if (contains_slice_type_canonical(ce) || !is_copy_type(*t.elem, mod_, imports_)) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "InvalidStackBufElem", path + ".elem",
+                            "stack_buf element type '" + type_to_string(*t.elem) +
+                                "' must be a scalar or Copy type without slices",
+                            "scalar or Copy type", type_to_string(*t.elem)));
+                        ok = false;
+                    }
+                }
+                return ok && elem_ok;
+            }
             case TypeKind::Atomic:
                 if (!t.elem) {
                     diags_.push_back(make_diag(
@@ -788,6 +823,7 @@ private:
             case TypeKind::Own:
             case TypeKind::Mutex:
             case TypeKind::Atomic:
+            case TypeKind::StackBuf:
                 if (t.elem) collect_value_type_deps(*t.elem, deps, depth + 1);
                 break;
             case TypeKind::Slice:
@@ -1290,14 +1326,31 @@ private:
             enum_name_vocab_.emplace_back(n);
         }
 
-        // Validate struct fields
+        // Validate struct fields & alignment
+        auto is_valid_align = [](uint32_t a) noexcept {
+            return a == 0 || (a >= 1 && a <= 4096 && (a & (a - 1)) == 0);
+        };
         for (size_t i = 0; i < mod_.structs.size(); ++i) {
             const auto& s = mod_.structs[i];
             const std::string path = "$.structs[" + std::to_string(i) + "]";
+            if (!is_valid_align(s.align_bytes)) {
+                diags_.push_back(make_diag(
+                    ErrorCode::DomainValidationFailed, "InvalidAlignment", path + ".align",
+                    "Struct '" + s.name + "' alignment " + std::to_string(s.align_bytes) +
+                        " must be a power of two in [1, 4096]",
+                    "power of 2 in [1, 4096]", std::to_string(s.align_bytes)));
+            }
             std::unordered_set<std::string> seen_fields;
             for (size_t j = 0; j < s.fields.size(); ++j) {
                 const auto& f = s.fields[j];
                 const std::string fpath = path + ".fields[" + std::to_string(j) + "]";
+                if (!is_valid_align(f.align_bytes)) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::DomainValidationFailed, "InvalidAlignment", fpath + ".align",
+                        "Field '" + f.name + "' alignment " + std::to_string(f.align_bytes) +
+                            " must be a power of two in [1, 4096]",
+                        "power of 2 in [1, 4096]", std::to_string(f.align_bytes)));
+                }
                 if (f.name.empty()) {
                     diags_.push_back(make_diag(
                         ErrorCode::MissingRequiredAttr, "EmptyFieldName", fpath + ".name",
@@ -1502,7 +1555,17 @@ private:
                 "InvalidIrVersion",
                 "$.ir_version",
                 "Unsupported Telos IR version " + std::to_string(mod_.ir_version),
-                "1 | 2 | 3 | 4 | 5 | 6",
+                "1 | 2 | 3 | 4 | 5 | 6 | 7",
+                std::to_string(mod_.ir_version)));
+        }
+        if (uses_v7_features(mod_) && mod_.ir_version < 7) {
+            diags_.push_back(make_diag(
+                ErrorCode::EnumConstraintViolation,
+                "InvalidIrVersion",
+                "$.ir_version",
+                "Systems memory primitives (align, stack_buf, linear_handle/struct) require ir_version >= 7 (found ir_version " +
+                    std::to_string(mod_.ir_version) + ")",
+                "7",
                 std::to_string(mod_.ir_version)));
         }
         if (uses_v6_features(mod_)) {
@@ -2802,20 +2865,22 @@ private:
                         if (var_ty->kind == TypeKind::MutSlice && var_ty->elem) {
                             elem_ty = var_ty->elem.get();
                             requires_write_mem = true;
-                        } else if (var_ty->kind == TypeKind::Buf && var_ty->elem) {
+                        } else if ((var_ty->kind == TypeKind::Buf || var_ty->kind == TypeKind::StackBuf) && var_ty->elem) {
                             elem_ty = var_ty->elem.get();
                         } else if (var_ty->kind == TypeKind::Own && var_ty->elem &&
-                                   var_ty->elem->kind == TypeKind::Buf && var_ty->elem->elem) {
+                                   (var_ty->elem->kind == TypeKind::Buf || var_ty->elem->kind == TypeKind::StackBuf) &&
+                                   var_ty->elem->elem) {
                             elem_ty = var_ty->elem->elem.get();
                         } else if (var_ty->kind == TypeKind::MutRef && var_ty->elem &&
-                                   var_ty->elem->kind == TypeKind::Buf && var_ty->elem->elem) {
+                                   (var_ty->elem->kind == TypeKind::Buf || var_ty->elem->kind == TypeKind::StackBuf) &&
+                                   var_ty->elem->elem) {
                             elem_ty = var_ty->elem->elem.get();
                             requires_write_mem = true;
                         } else {
                             diags_.push_back(make_diag(
                                 ErrorCode::TypeMismatch, "TypeMismatch", path + ".var_name",
-                                "slice_set requires 'mut_slice<T>' or owned 'buf<T>' variable",
-                                "mut_slice<T> | buf<T>", type_to_string(*var_ty)));
+                                "slice_set requires 'mut_slice<T>', 'buf<T>', or 'stack_buf<T,N>' variable",
+                                "mut_slice<T> | buf<T> | stack_buf<T,N>", type_to_string(*var_ty)));
                         }
                         const bool guard_authorized =
                             is_lock_guard_var(node.var_name) &&
@@ -2866,20 +2931,22 @@ private:
                         if (var_ty->kind == TypeKind::MutSlice && var_ty->elem) {
                             elem_ty = var_ty->elem.get();
                             requires_write_mem = true;
-                        } else if (var_ty->kind == TypeKind::Buf && var_ty->elem) {
+                        } else if ((var_ty->kind == TypeKind::Buf || var_ty->kind == TypeKind::StackBuf) && var_ty->elem) {
                             elem_ty = var_ty->elem.get();
                         } else if (var_ty->kind == TypeKind::Own && var_ty->elem &&
-                                   var_ty->elem->kind == TypeKind::Buf && var_ty->elem->elem) {
+                                   (var_ty->elem->kind == TypeKind::Buf || var_ty->elem->kind == TypeKind::StackBuf) &&
+                                   var_ty->elem->elem) {
                             elem_ty = var_ty->elem->elem.get();
                         } else if (var_ty->kind == TypeKind::MutRef && var_ty->elem &&
-                                   var_ty->elem->kind == TypeKind::Buf && var_ty->elem->elem) {
+                                   (var_ty->elem->kind == TypeKind::Buf || var_ty->elem->kind == TypeKind::StackBuf) &&
+                                   var_ty->elem->elem) {
                             elem_ty = var_ty->elem->elem.get();
                             requires_write_mem = true;
                         } else {
                             diags_.push_back(make_diag(
                                 ErrorCode::TypeMismatch, "TypeMismatch", path + ".var_name",
-                                "slice_store_le requires 'mut_slice<u8>' or owned 'buf<u8>' variable",
-                                "mut_slice<u8> | buf<u8>", type_to_string(*var_ty)));
+                                "slice_store_le requires 'mut_slice<u8>', 'buf<u8>', or 'stack_buf<u8,N>' variable",
+                                "mut_slice<u8> | buf<u8> | stack_buf<u8,N>", type_to_string(*var_ty)));
                         }
                         if (elem_ty != nullptr && elem_ty->kind != TypeKind::U8) {
                             diags_.push_back(make_diag(
@@ -3748,15 +3815,15 @@ private:
                     const TelosType* unwrapped = &(*sty);
                     if ((unwrapped->kind == TypeKind::Ref || unwrapped->kind == TypeKind::MutRef ||
                          unwrapped->kind == TypeKind::Own) && unwrapped->elem &&
-                        unwrapped->elem->kind == TypeKind::Buf) {
+                        (unwrapped->elem->kind == TypeKind::Buf || unwrapped->elem->kind == TypeKind::StackBuf)) {
                         unwrapped = unwrapped->elem.get();
                     }
                     if (unwrapped->kind != TypeKind::Slice && unwrapped->kind != TypeKind::MutSlice &&
-                        unwrapped->kind != TypeKind::Buf) {
+                        unwrapped->kind != TypeKind::Buf && unwrapped->kind != TypeKind::StackBuf) {
                         diags_.push_back(make_diag(
                             ErrorCode::TypeMismatch, "TypeMismatch", path + ".slice",
-                            "slice_len requires 'slice<T>', 'mut_slice<T>', or 'buf<T>' operand",
-                            "slice<T> | mut_slice<T> | buf<T>", type_to_string(*sty)));
+                            "slice_len requires 'slice<T>', 'mut_slice<T>', 'buf<T>', or 'stack_buf<T,N>' operand",
+                            "slice<T> | mut_slice<T> | buf<T> | stack_buf<T,N>", type_to_string(*sty)));
                         return std::nullopt;
                     }
                     return TelosType{TypeKind::I64};
@@ -3784,17 +3851,17 @@ private:
                         const TelosType* unwrapped = &(*sty);
                         if ((unwrapped->kind == TypeKind::Ref || unwrapped->kind == TypeKind::MutRef ||
                              unwrapped->kind == TypeKind::Own) && unwrapped->elem &&
-                            unwrapped->elem->kind == TypeKind::Buf) {
+                            (unwrapped->elem->kind == TypeKind::Buf || unwrapped->elem->kind == TypeKind::StackBuf)) {
                             unwrapped = unwrapped->elem.get();
                         }
                         if ((unwrapped->kind == TypeKind::Slice || unwrapped->kind == TypeKind::MutSlice ||
-                             unwrapped->kind == TypeKind::Buf) && unwrapped->elem) {
+                             unwrapped->kind == TypeKind::Buf || unwrapped->kind == TypeKind::StackBuf) && unwrapped->elem) {
                             elem_ty = unwrapped->elem.get();
                         } else {
                             diags_.push_back(make_diag(
                                 ErrorCode::TypeMismatch, "TypeMismatch", path + ".slice",
-                                "slice_index requires 'slice<T>', 'mut_slice<T>', or 'buf<T>' operand",
-                                "slice<T> | mut_slice<T> | buf<T>", type_to_string(*sty)));
+                                "slice_index requires 'slice<T>', 'mut_slice<T>', 'buf<T>', or 'stack_buf<T,N>' operand",
+                                "slice<T> | mut_slice<T> | buf<T> | stack_buf<T,N>", type_to_string(*sty)));
                             ok = false;
                         }
                     }
@@ -3843,24 +3910,24 @@ private:
                         const TelosType* unwrapped = &(*sty);
                         if ((unwrapped->kind == TypeKind::Ref || unwrapped->kind == TypeKind::MutRef ||
                              unwrapped->kind == TypeKind::Own) && unwrapped->elem &&
-                            unwrapped->elem->kind == TypeKind::Buf) {
+                            (unwrapped->elem->kind == TypeKind::Buf || unwrapped->elem->kind == TypeKind::StackBuf)) {
                             unwrapped = unwrapped->elem.get();
                         }
                         if ((unwrapped->kind == TypeKind::Slice || unwrapped->kind == TypeKind::MutSlice ||
-                             unwrapped->kind == TypeKind::Buf) && unwrapped->elem) {
+                             unwrapped->kind == TypeKind::Buf || unwrapped->kind == TypeKind::StackBuf) && unwrapped->elem) {
                             elem_ty = unwrapped->elem.get();
                             if (elem_ty->kind != TypeKind::U8) {
                                 diags_.push_back(make_diag(
                                     ErrorCode::TypeMismatch, "TypeMismatch", path + ".slice",
                                     "slice_load_le requires u8 element type",
-                                    "slice<u8> | mut_slice<u8> | buf<u8>", type_to_string(*sty)));
+                                    "slice<u8> | mut_slice<u8> | buf<u8> | stack_buf<u8,N>", type_to_string(*sty)));
                                 ok = false;
                             }
                         } else {
                             diags_.push_back(make_diag(
                                 ErrorCode::TypeMismatch, "TypeMismatch", path + ".slice",
-                                "slice_load_le requires 'slice<u8>', 'mut_slice<u8>', or 'buf<u8>' operand",
-                                "slice<u8> | mut_slice<u8> | buf<u8>", type_to_string(*sty)));
+                                "slice_load_le requires 'slice<u8>', 'mut_slice<u8>', 'buf<u8>', or 'stack_buf<u8,N>' operand",
+                                "slice<u8> | mut_slice<u8> | buf<u8> | stack_buf<u8,N>", type_to_string(*sty)));
                             ok = false;
                         }
                     }
@@ -4174,6 +4241,15 @@ private:
                             type_to_string(node.elem_type)));
                         elem_ok = false;
                     }
+                    if (node.align_bytes != 0 &&
+                        (node.align_bytes > 4096 || (node.align_bytes & (node.align_bytes - 1)) != 0)) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "InvalidAlignment", path + ".align",
+                            "buf_alloc alignment " + std::to_string(node.align_bytes) +
+                                " must be a power of two in [1, 4096]",
+                            "power of 2 in [1, 4096]", std::to_string(node.align_bytes)));
+                        elem_ok = false;
+                    }
                     if (!node.len) {
                         diags_.push_back(make_diag(
                             ErrorCode::DomainValidationFailed, "NullOperand", path + ".len",
@@ -4190,6 +4266,13 @@ private:
                     if (!elem_ok) return std::nullopt;
                     return TelosType::make_result(TelosType::make_buf(canon_elem),
                                                   TelosType{TypeKind::I32});
+                } else if constexpr (std::is_same_v<T, Expr::StackBufZero>) {
+                    TelosType sb_ty = TelosType::make_stack_buf(node.elem_type, node.len);
+                    if (!validate_type(sb_ty, path, /*allow_void=*/false, /*forbid_borrow=*/true,
+                                       /*depth=*/1, "BorrowInAggregate", true)) {
+                        return std::nullopt;
+                    }
+                    return canonicalize_local_type(sb_ty);
                 } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
                     if (!node.buf) {
                         diags_.push_back(make_diag(
@@ -4204,11 +4287,11 @@ private:
                          unwrapped->kind == TypeKind::Own) && unwrapped->elem) {
                         unwrapped = unwrapped->elem.get();
                     }
-                    if (unwrapped->kind != TypeKind::Buf) {
+                    if (unwrapped->kind != TypeKind::Buf && unwrapped->kind != TypeKind::StackBuf) {
                         diags_.push_back(make_diag(
                             ErrorCode::TypeMismatch, "TypeMismatch", path + ".buf",
-                            "buf_len requires 'buf<T>', 'ref<buf<T>>', or 'mut_ref<buf<T>>'",
-                            "buf<T> | ref<buf<T>> | mut_ref<buf<T>>", type_to_string(*bty)));
+                            "buf_len requires 'buf<T>', 'stack_buf<T,N>', 'ref<...>', or 'mut_ref<...>'",
+                            "buf<T> | stack_buf<T,N>", type_to_string(*bty)));
                         return std::nullopt;
                     }
                     return TelosType{TypeKind::I64};
@@ -4236,11 +4319,12 @@ private:
                          unwrapped->kind == TypeKind::Own) && unwrapped->elem) {
                         unwrapped = unwrapped->elem.get();
                     }
-                    if (unwrapped->kind != TypeKind::Buf || !unwrapped->elem) {
+                    if ((unwrapped->kind != TypeKind::Buf && unwrapped->kind != TypeKind::StackBuf) ||
+                        !unwrapped->elem) {
                         diags_.push_back(make_diag(
                             ErrorCode::TypeMismatch, "TypeMismatch", path + ".var_name",
-                            "buf_as_slice requires 'buf<T>', 'ref<buf<T>>', or 'mut_ref<buf<T>>'",
-                            "buf<T> | ref<buf<T>> | mut_ref<buf<T>>", type_to_string(*var_ty)));
+                            "buf_as_slice requires 'buf<T>', 'stack_buf<T,N>', 'ref<...>', or 'mut_ref<...>'",
+                            "buf<T> | stack_buf<T,N>", type_to_string(*var_ty)));
                         return std::nullopt;
                     }
                     return TelosType::make_slice(*unwrapped->elem);
@@ -4259,11 +4343,12 @@ private:
                         unwrapped->elem) {
                         unwrapped = unwrapped->elem.get();
                     }
-                    if (unwrapped->kind != TypeKind::Buf || !unwrapped->elem) {
+                    if ((unwrapped->kind != TypeKind::Buf && unwrapped->kind != TypeKind::StackBuf) ||
+                        !unwrapped->elem) {
                         diags_.push_back(make_diag(
                             ErrorCode::TypeMismatch, "TypeMismatch", path + ".var_name",
-                            "buf_as_mut_slice requires owned 'buf<T>' or 'mut_ref<buf<T>>'",
-                            "buf<T> | mut_ref<buf<T>>", type_to_string(*var_ty)));
+                            "buf_as_mut_slice requires owned 'buf<T>', 'stack_buf<T,N>', or 'mut_ref<...>'",
+                            "buf<T> | stack_buf<T,N> | mut_ref<...>", type_to_string(*var_ty)));
                         return std::nullopt;
                     }
                     return TelosType::make_mut_slice(*unwrapped->elem);

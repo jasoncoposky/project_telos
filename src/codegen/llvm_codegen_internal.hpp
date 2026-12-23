@@ -317,6 +317,8 @@ private:
     llvm::StructType* build_tagged_union_type(const std::string& llvm_name,
                                               const std::vector<llvm::Type*>& payload_tys);
     llvm::StructType* lower_struct_type(const std::string& name, uint32_t depth = 0);
+    unsigned struct_field_llvm_index(const std::string& struct_name, size_t ast_field_idx) const;
+    uint64_t effective_type_align(const TelosType& t, uint32_t depth = 0);
     llvm::StructType* lower_enum_type(const std::string& name, uint32_t depth = 0);
     llvm::StructType* lower_result_type(const TelosType& ok_t,
                                         const TelosType& err_t,
@@ -373,6 +375,7 @@ private:
     llvm::GlobalVariable* intern_string_literal(const std::string& val);
 
     llvm::Function* get_or_declare_malloc();
+    llvm::Function* get_or_declare_posix_memalign();
     llvm::Function* get_or_declare_free();
     llvm::Function* get_or_declare_pthread_mutex_op(const char* name);
     llvm::Function* get_or_declare_pthread_create();
@@ -455,6 +458,10 @@ private:
                          llvm::MDNode* fn_md,
                          ScopeStack& scopes,
                          uint32_t depth);
+    bool is_pure_assume_expr(const Expr& expr, const ScopeStack& scopes, uint32_t depth = 0) const noexcept;
+    void emit_requires_assumptions(const FuncDecl& fn_decl,
+                                   llvm::Function* fn,
+                                   const ScopeStack& scopes);
     bool lower_function_bodies();
     llvm::Value* lower_test_literal(const Expr& expr, TelosType expected_type);
     bool emit_test_thunks();
@@ -479,6 +486,8 @@ private:
     std::unordered_map<std::string, std::string> struct_alias_to_canon_;
     std::unordered_map<std::string, std::string> enum_alias_to_canon_;
     std::unordered_map<std::string, llvm::StructType*> struct_types_;
+    std::unordered_map<std::string, std::vector<unsigned>> struct_field_llvm_indices_;
+    std::unordered_map<std::string, uint64_t> struct_effective_align_;
     std::unordered_map<std::string, llvm::StructType*> enum_types_;
     std::unordered_map<std::string, llvm::StructType*> result_types_;
     std::unordered_map<std::string, llvm::StructType*> slice_types_;

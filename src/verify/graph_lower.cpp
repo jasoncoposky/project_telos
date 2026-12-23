@@ -92,6 +92,8 @@ std::optional<TelosType> infer_smt_expr_type(const Expr& expr,
             } else if constexpr (std::is_same_v<T, Expr::SliceLen> ||
                                  std::is_same_v<T, Expr::BufLen>) {
                 return TelosType{TypeKind::I64};
+            } else if constexpr (std::is_same_v<T, Expr::StackBufZero>) {
+                return TelosType::make_stack_buf(node.elem_type, node.len);
             } else if constexpr (std::is_same_v<T, Expr::Deref>) {
                 if (!node.operand) return std::nullopt;
                 auto inner = infer_smt_expr_type(*node.operand, type_resolver, structs, depth + 1);
@@ -1459,6 +1461,8 @@ private:
                     LoweredExpr sub =
                         lower_expr_anf(*node.len, pred_bb, fn_sym, stmt_path, scopes, depth + 1);
                     return LoweredExpr{sub.tail_bb, sub.value_node, std::move(sub.deps), false, false, false};
+                } else if constexpr (std::is_same_v<T, Expr::StackBufZero>) {
+                    return LoweredExpr{pred_bb, 0, {}, false, false, false};
                 } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
                     if (!node.buf) {
                         return LoweredExpr{pred_bb, 0, {}, false, false, false};

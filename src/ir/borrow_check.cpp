@@ -184,6 +184,7 @@ bool is_copy_type_impl(const TelosType& root,
             case TypeKind::MutSlice:
             case TypeKind::Box:
             case TypeKind::Buf:
+            case TypeKind::StackBuf:
             case TypeKind::Mutex:
             case TypeKind::Atomic:
             case TypeKind::ThreadHandle:
@@ -202,6 +203,9 @@ bool is_copy_type_impl(const TelosType& root,
                 const auto it = structs.find(t.name);
                 if (it == structs.end()) {
                     // Fail closed: unknown/unresolved struct is conservatively non-Copy.
+                    return false;
+                }
+                if (it->second.is_linear) {
                     return false;
                 }
                 if (!visited_structs.insert(t.name).second) {
@@ -231,6 +235,83 @@ bool is_copy_type_impl(const TelosType& root,
         }
     }
     return true;
+}
+
+bool is_linear_resource_type_impl(const TelosType& root,
+                                  const std::unordered_map<std::string, StructDecl>& structs,
+                                  const std::unordered_map<std::string, EnumDecl>& enums) {
+    struct WorkItem {
+        const TelosType* ty;
+        uint32_t type_depth;
+    };
+    std::vector<WorkItem> stack;
+    stack.push_back(WorkItem{&root, 0});
+    std::unordered_set<std::string> visited_structs;
+    std::unordered_set<std::string> visited_enums;
+
+    while (!stack.empty()) {
+        const WorkItem cur = stack.back();
+        stack.pop_back();
+        if (cur.ty == nullptr || cur.type_depth > kMaxTypeDepth) {
+            continue;
+        }
+        const TelosType& t = *cur.ty;
+        switch (t.kind) {
+            case TypeKind::Handle:
+                if (t.is_linear) {
+                    return true;
+                }
+                break;
+            case TypeKind::Own:
+            case TypeKind::Box:
+                if (t.elem) {
+                    stack.push_back(WorkItem{t.elem.get(), cur.type_depth + 1});
+                }
+                break;
+            case TypeKind::Result:
+                if (t.elem) {
+                    stack.push_back(WorkItem{t.elem.get(), cur.type_depth + 1});
+                }
+                if (t.err_type) {
+                    stack.push_back(WorkItem{t.err_type.get(), cur.type_depth + 1});
+                }
+                break;
+            case TypeKind::Struct: {
+                const auto it = structs.find(t.name);
+                if (it == structs.end()) {
+                    break;
+                }
+                if (it->second.is_linear) {
+                    return true;
+                }
+                if (!visited_structs.insert(t.name).second) {
+                    break;
+                }
+                for (const auto& f : it->second.fields) {
+                    stack.push_back(WorkItem{&f.type, 0});
+                }
+                break;
+            }
+            case TypeKind::Enum: {
+                const auto it = enums.find(t.name);
+                if (it == enums.end()) {
+                    break;
+                }
+                if (!visited_enums.insert(t.name).second) {
+                    break;
+                }
+                for (const auto& v : it->second.variants) {
+                    if (v.payload.has_value()) {
+                        stack.push_back(WorkItem{&(*v.payload), 0});
+                    }
+                }
+                break;
+            }
+            default:
+                break;
+        }
+    }
+    return false;
 }
 
 enum class MoveState : uint8_t {
@@ -266,6 +347,7 @@ struct VarSlot {
     MoveState state = MoveState::Owned;
     bool is_global = false;
     bool is_thread_handle = false;
+    bool is_linear_resource = false;
     std::set<VarKey> pinned_vars{};
 };
 
@@ -416,6 +498,7 @@ private:
                 case TypeKind::MutSlice:
                 case TypeKind::Box:
                 case TypeKind::Buf:
+                case TypeKind::StackBuf:
                 case TypeKind::Mutex:
                 case TypeKind::ThreadHandle:
                     if (t.elem) {
@@ -491,6 +574,7 @@ private:
             switch (t.kind) {
                 case TypeKind::Box:
                 case TypeKind::Buf:
+                case TypeKind::StackBuf:
                 case TypeKind::Mutex:
                 case TypeKind::MutRef:
                 case TypeKind::MutSlice:
@@ -609,11 +693,18 @@ private:
         return handles.front();
     }
 
+    bool is_linear_resource(const TelosType& t) const {
+        return is_linear_resource_type_impl(t, types_.canonical_structs, types_.canonical_enums);
+    }
+
     void check_unjoined_in_scope(const ScopeMap& scope, const std::string& path) {
         std::vector<std::string> unjoined;
+        std::vector<std::string> unconsumed_linear;
         for (const auto& [name, slot] : scope) {
             if (slot.is_thread_handle && slot.state != MoveState::Moved) {
                 unjoined.push_back(name);
+            } else if (slot.is_linear_resource && slot.state != MoveState::Moved) {
+                unconsumed_linear.push_back(name);
             }
         }
         std::sort(unjoined.begin(), unjoined.end());
@@ -626,14 +717,28 @@ private:
                 "join(" + name + ")",
                 name));
         }
+        std::sort(unconsumed_linear.begin(), unconsumed_linear.end());
+        for (const auto& name : unconsumed_linear) {
+            const auto& slot = scope.at(name);
+            diags_.push_back(make_diag(
+                "UnconsumedLinearValue",
+                path,
+                "Linear resource '" + name + "' (" + type_to_string(slot.type) +
+                    ") must be consumed (passed by value or returned) before leaving scope",
+                "consume or return " + name,
+                name));
+        }
     }
 
     void check_unjoined_all_scopes(const ScopeStack& scopes, const std::string& path) {
         std::vector<std::string> unjoined;
+        std::vector<std::pair<std::string, std::string>> unconsumed_linear;
         for (const auto& scope : scopes) {
             for (const auto& [name, slot] : scope) {
                 if (slot.is_thread_handle && slot.state != MoveState::Moved) {
                     unjoined.push_back(name);
+                } else if (slot.is_linear_resource && slot.state != MoveState::Moved) {
+                    unconsumed_linear.emplace_back(name, type_to_string(slot.type));
                 }
             }
         }
@@ -645,6 +750,16 @@ private:
                 "Thread handle '" + name +
                     "' must be joined via join(" + name + ") before returning",
                 "join(" + name + ")",
+                name));
+        }
+        std::sort(unconsumed_linear.begin(), unconsumed_linear.end());
+        for (const auto& [name, ty_str] : unconsumed_linear) {
+            diags_.push_back(make_diag(
+                "UnconsumedLinearValue",
+                path,
+                "Linear resource '" + name + "' (" + ty_str +
+                    ") must be consumed (passed by value or returned) before returning",
+                "consume or return " + name,
                 name));
         }
     }
@@ -1237,6 +1352,7 @@ private:
                 ps.is_copy = is_copy(ps.type);
                 ps.state = MoveState::Owned;
                 ps.is_thread_handle = (ps.type.kind == TypeKind::ThreadHandle);
+                ps.is_linear_resource = is_linear_resource(ps.type);
                 scopes.back().emplace(p.name, std::move(ps));
             }
         }
@@ -1302,9 +1418,12 @@ private:
                         slot.type = canon_ty;
                         slot.is_copy = is_copy(canon_ty);
                         slot.is_thread_handle = (canon_ty.kind == TypeKind::ThreadHandle);
-                        if (slot.is_thread_handle) {
+                        slot.is_linear_resource = is_linear_resource(canon_ty);
+                        if (slot.is_thread_handle || slot.is_linear_resource) {
                             slot.state = node.init.has_value() ? MoveState::Owned : MoveState::Moved;
-                            slot.pinned_vars = std::move(init_info.spawn_pins);
+                            if (slot.is_thread_handle) {
+                                slot.pinned_vars = std::move(init_info.spawn_pins);
+                            }
                         } else {
                             slot.state = MoveState::Owned;
                         }
@@ -1356,6 +1475,17 @@ private:
                                 }
                                 slot->state = MoveState::Owned;
                                 slot->pinned_vars = val_info.spawn_pins;
+                            } else if (slot->is_linear_resource) {
+                                if (slot->state != MoveState::Moved) {
+                                    diags_.push_back(make_diag(
+                                        "UnconsumedLinearValue",
+                                        path + ".name",
+                                        "Cannot overwrite unconsumed linear resource '" + node.name +
+                                            "' (" + type_to_string(slot->type) + "); consume it first",
+                                        "consume " + node.name + " before reassignment",
+                                        node.name));
+                                }
+                                slot->state = MoveState::Owned;
                             } else {
                                 slot->state = MoveState::Owned;
                             }
@@ -1552,11 +1682,29 @@ private:
                             "Discarded thread_handle from spawn expression without binding and calling join",
                             "let t = spawn(...); join(t)",
                             type_to_string(*info.type)));
+                    } else if (info.type.has_value() && is_linear_resource(*info.type)) {
+                        diags_.push_back(make_diag(
+                            "UnconsumedLinearValue",
+                            path + ".expr",
+                            "Discarded linear resource expression of type '" +
+                                type_to_string(*info.type) + "' without consuming it",
+                            "bind and consume linear resource",
+                            type_to_string(*info.type)));
                     }
                     return false;
                 } else if constexpr (std::is_same_v<T, Stmt::Return>) {
                     if (node.value.has_value()) {
-                        (void)check_expr(*node.value, path + ".value", scopes, /*allow_move=*/true, depth + 1);
+                        const ExprCheckInfo rinfo = check_expr(*node.value, path + ".value", scopes,
+                                                               /*allow_move=*/true, depth + 1);
+                        if (rinfo.rooted_in_borrow && rinfo.type.has_value() &&
+                            (rinfo.type->kind == TypeKind::Slice || rinfo.type->kind == TypeKind::MutSlice)) {
+                            diags_.push_back(make_diag(
+                                "EscapingStackBorrow",
+                                path + ".value",
+                                "Cannot return borrowed slice view referencing local stack/buffer storage",
+                                "owned value or parameter-backed slice",
+                                type_to_string(*rinfo.type)));
+                        }
                     }
                     check_unjoined_all_scopes(scopes, path);
                     return true;
@@ -1598,6 +1746,15 @@ private:
                             const auto& ts = then_scopes[s].at(name);
                             const auto& es = else_scopes[s].at(name);
                             slot.state = join_move_state(ts.state, es.state);
+                            if (slot.is_linear_resource && ts.state != es.state) {
+                                diags_.push_back(make_diag(
+                                    "LinearBranchMismatch",
+                                    path,
+                                    "Linear resource '" + name + "' (" + type_to_string(slot.type) +
+                                        ") is consumed on one branch of 'if' but left live on the other",
+                                    "consume '" + name + "' on both branches or neither",
+                                    name));
+                            }
                             if (slot.is_thread_handle) {
                                 if (slot.state == MoveState::Moved) {
                                     slot.pinned_vars.clear();
@@ -1647,6 +1804,7 @@ private:
                                 bs.is_copy = is_copy(*payload_ty);
                                 bs.state = MoveState::Owned;
                                 bs.is_thread_handle = (payload_ty->kind == TypeKind::ThreadHandle);
+                                bs.is_linear_resource = is_linear_resource(*payload_ty);
                                 arm_scopes.back().emplace(*arm.bind_name, std::move(bs));
                             }
                         }
@@ -1677,6 +1835,15 @@ private:
                                                        arm_slot.pinned_vars.end());
                                 }
                                 slot.state = joined;
+                                if (slot.is_linear_resource && joined == MoveState::MaybeMoved) {
+                                    diags_.push_back(make_diag(
+                                        "LinearBranchMismatch",
+                                        path,
+                                        "Linear resource '" + name + "' (" + type_to_string(slot.type) +
+                                            ") is consumed inconsistently across 'match' arms",
+                                        "consume '" + name + "' on all fallthrough arms or none",
+                                        name));
+                                }
                                 if (slot.is_thread_handle) {
                                     if (slot.state == MoveState::Moved) {
                                         slot.pinned_vars.clear();
@@ -1767,12 +1934,17 @@ private:
                     if (!body_always_returns) {
                         std::vector<std::string> loop_moved;
                         std::vector<std::string> loop_unjoined;
+                        std::vector<std::string> loop_unconsumed_linear;
                         for (size_t s = 0; s < base_scopes; ++s) {
                             for (const auto& [name, pre_slot] : pre_loop_scopes[s]) {
                                 const auto& post_slot = final_body_scopes[s].at(name);
                                 if (pre_slot.is_thread_handle && pre_slot.state == MoveState::Moved &&
                                     post_slot.state != MoveState::Moved) {
                                     loop_unjoined.push_back(name);
+                                }
+                                if (pre_slot.is_linear_resource && pre_slot.state == MoveState::Moved &&
+                                    post_slot.state != MoveState::Moved) {
+                                    loop_unconsumed_linear.push_back(name);
                                 }
                                 if (!pre_slot.is_copy && pre_slot.state == MoveState::Owned) {
                                     if (post_slot.state != MoveState::Owned) {
@@ -1789,6 +1961,16 @@ private:
                                 "Thread handle '" + name +
                                     "' is spawned inside loop without joining before loop back-edge",
                                 "join(" + name + ") inside loop body",
+                                name));
+                        }
+                        std::sort(loop_unconsumed_linear.begin(), loop_unconsumed_linear.end());
+                        for (const auto& name : loop_unconsumed_linear) {
+                            diags_.push_back(make_diag(
+                                "UnconsumedLinearValue",
+                                path,
+                                "Linear resource '" + name +
+                                    "' is re-acquired inside loop without consuming before loop back-edge",
+                                "consume '" + name + "' inside loop body",
                                 name));
                         }
                         std::sort(loop_moved.begin(), loop_moved.end());
@@ -2238,6 +2420,9 @@ private:
                     return {TelosType::make_result(TelosType::make_buf(canon_elem),
                                                    TelosType{TypeKind::I32}),
                             false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::StackBufZero>) {
+                    const TelosType canon_elem = canonicalize_local_type(node.elem_type);
+                    return {TelosType::make_stack_buf(canon_elem, node.len), false, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
                     if (node.buf) {
                         (void)check_expr(*node.buf, path + ".buf", scopes, /*allow_move=*/false, depth + 1);
@@ -2273,8 +2458,8 @@ private:
                          u->kind == TypeKind::Own) && u->elem) {
                         u = u->elem.get();
                     }
-                    if (u->kind == TypeKind::Buf && u->elem) {
-                        return {TelosType::make_slice(*u->elem), true, std::nullopt, {}};
+                    if ((u->kind == TypeKind::Buf || u->kind == TypeKind::StackBuf) && u->elem) {
+                        return {TelosType::make_slice(*u->elem), true, node.var_name, {}};
                     }
                     return {};
                 } else if constexpr (std::is_same_v<T, Expr::BufAsMutSlice>) {
@@ -2299,8 +2484,8 @@ private:
                     if ((u->kind == TypeKind::MutRef || u->kind == TypeKind::Own) && u->elem) {
                         u = u->elem.get();
                     }
-                    if (u->kind == TypeKind::Buf && u->elem) {
-                        return {TelosType::make_mut_slice(*u->elem), true, std::nullopt, {}};
+                    if ((u->kind == TypeKind::Buf || u->kind == TypeKind::StackBuf) && u->elem) {
+                        return {TelosType::make_mut_slice(*u->elem), true, node.var_name, {}};
                     }
                     return {};
                 } else if constexpr (std::is_same_v<T, Expr::MutexNew>) {
@@ -2465,6 +2650,16 @@ bool is_copy_type(const TelosType& t,
     const TelosType canon_t =
         canonicalize_type_with_maps(t, tables.direct_structs, tables.direct_enums);
     return is_copy_type_impl(canon_t, tables.canonical_structs, tables.canonical_enums);
+}
+
+bool is_linear_type(const TelosType& t,
+                    const TelosModule& mod,
+                    const ImportedSymbolTable* imports) {
+    const BorrowTypeTables tables = build_borrow_type_tables(mod, imports);
+    const TelosType canon_t =
+        canonicalize_type_with_maps(t, tables.direct_structs, tables.direct_enums);
+    return canon_t.kind == TypeKind::ThreadHandle ||
+           is_linear_resource_type_impl(canon_t, tables.canonical_structs, tables.canonical_enums);
 }
 
 BorrowCheckResult TelosBorrowChecker::check(const TelosModule& mod,

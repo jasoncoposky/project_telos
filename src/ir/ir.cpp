@@ -167,7 +167,10 @@ Expr::Variant clone_expr_variant(const Expr::Variant& v) {
                 if (node.len) {
                     copy.len = std::make_unique<Expr>(node.len->clone());
                 }
+                copy.align_bytes = node.align_bytes;
                 return copy;
+            } else if constexpr (std::is_same_v<T, Expr::StackBufZero>) {
+                return node;
             } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
                 Expr::BufLen copy;
                 if (node.buf) {
@@ -359,6 +362,7 @@ bool is_v3_type(const TelosType& t) noexcept {
         case TypeKind::ThreadHandle:
         case TypeKind::TypeParam:
         case TypeKind::TypeApp:
+        case TypeKind::StackBuf:
             return false;
     }
     return false;
@@ -403,6 +407,7 @@ bool is_v4_type(const TelosType& t, uint32_t depth = 0) noexcept {
         case TypeKind::Enum:
         case TypeKind::Handle:
         case TypeKind::TypeParam:
+        case TypeKind::StackBuf:
             return false;
     }
     return false;
@@ -768,6 +773,42 @@ std::optional<TelosType> parse_type_string_impl(std::string_view raw, uint32_t d
             }
             return TelosType::make_handle(std::string(inner));
         }
+        if (head == "linear_handle") {
+            if (!is_simple_ident(inner)) {
+                return std::nullopt;
+            }
+            return TelosType::make_linear_handle(std::string(inner));
+        }
+        if (head == "stack_buf") {
+            uint32_t angle_depth = 0;
+            size_t comma_pos = std::string_view::npos;
+            for (size_t i = 0; i < inner.size(); ++i) {
+                if (inner[i] == '<') {
+                    ++angle_depth;
+                } else if (inner[i] == '>') {
+                    if (angle_depth == 0) return std::nullopt;
+                    --angle_depth;
+                } else if (inner[i] == ',' && angle_depth == 0) {
+                    if (comma_pos != std::string_view::npos) return std::nullopt;
+                    comma_pos = i;
+                }
+            }
+            if (angle_depth != 0 || comma_pos == std::string_view::npos) {
+                return std::nullopt;
+            }
+            const auto elem_t = parse_type_string_impl(inner.substr(0, comma_pos), depth + 1);
+            const std::string_view len_sv = trim_ws(inner.substr(comma_pos + 1));
+            if (!elem_t.has_value() || len_sv.empty()) {
+                return std::nullopt;
+            }
+            uint64_t len_val = 0;
+            for (unsigned char c : len_sv) {
+                if (c < '0' || c > '9') return std::nullopt;
+                if (len_val > (UINT64_MAX - (c - '0')) / 10) return std::nullopt;
+                len_val = len_val * 10 + static_cast<uint64_t>(c - '0');
+            }
+            return TelosType::make_stack_buf(*elem_t, len_val);
+        }
         if (head == "result") {
             uint32_t angle_depth = 0;
             size_t comma_pos = std::string_view::npos;
@@ -926,6 +967,8 @@ bool expr_uses_v6(const Expr& expr, uint32_t depth = 0) noexcept {
             } else if constexpr (std::is_same_v<T, Expr::BufAlloc>) {
                 return has_v6_type(node.elem_type) ||
                        (node.len && expr_uses_v6(*node.len, depth + 1));
+            } else if constexpr (std::is_same_v<T, Expr::StackBufZero>) {
+                return has_v6_type(node.elem_type);
             } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
                 return node.buf && expr_uses_v6(*node.buf, depth + 1);
             } else if constexpr (std::is_same_v<T, Expr::MutexNew> ||
@@ -1149,6 +1192,165 @@ bool stmts_use_v5(const std::vector<Stmt>& stmts, uint32_t depth = 0) noexcept {
     return false;
 }
 
+bool has_v7_type(const TelosType& t, uint32_t depth = 0) noexcept {
+    if (depth > kMaxTypeDepth) {
+        return false;
+    }
+    if (t.kind == TypeKind::StackBuf || (t.kind == TypeKind::Handle && t.is_linear)) {
+        return true;
+    }
+    if (t.elem && has_v7_type(*t.elem, depth + 1)) {
+        return true;
+    }
+    if (t.err_type && has_v7_type(*t.err_type, depth + 1)) {
+        return true;
+    }
+    for (const auto& arg : t.type_args) {
+        if (has_v7_type(arg, depth + 1)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool expr_uses_v7(const Expr& expr, uint32_t depth = 0) noexcept {
+    if (depth > 128) {
+        return false;
+    }
+    return std::visit(
+        [depth](const auto& node) -> bool {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, Expr::StackBufZero>) {
+                return true;
+            } else if constexpr (std::is_same_v<T, Expr::BufAlloc>) {
+                return node.align_bytes > 0 || has_v7_type(node.elem_type) ||
+                       (node.len && expr_uses_v7(*node.len, depth + 1));
+            } else if constexpr (std::is_same_v<T, Expr::Call> || std::is_same_v<T, Expr::Spawn>) {
+                for (const auto& a : node.args) {
+                    if (expr_uses_v7(a, depth + 1)) return true;
+                }
+                if constexpr (std::is_same_v<T, Expr::Call>) {
+                    for (const auto& ta : node.type_args) {
+                        if (has_v7_type(ta)) return true;
+                    }
+                }
+                return false;
+            } else if constexpr (std::is_same_v<T, Expr::StructInit>) {
+                for (const auto& ta : node.type_args) {
+                    if (has_v7_type(ta)) return true;
+                }
+                for (const auto& fv : node.field_values) {
+                    if (expr_uses_v7(fv, depth + 1)) return true;
+                }
+                return false;
+            } else if constexpr (std::is_same_v<T, Expr::EnumInit>) {
+                return node.payload && expr_uses_v7(*node.payload, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::Unary> || std::is_same_v<T, Expr::Deref>) {
+                return node.operand && expr_uses_v7(*node.operand, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::Binary>) {
+                return (node.lhs && expr_uses_v7(*node.lhs, depth + 1)) ||
+                       (node.rhs && expr_uses_v7(*node.rhs, depth + 1));
+            } else if constexpr (std::is_same_v<T, Expr::FieldGet>) {
+                return node.base && expr_uses_v7(*node.base, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::OkExpr> || std::is_same_v<T, Expr::ErrExpr>) {
+                return has_v7_type(node.ok_type) || has_v7_type(node.err_type) ||
+                       (node.value && expr_uses_v7(*node.value, depth + 1));
+            } else if constexpr (std::is_same_v<T, Expr::SliceLen>) {
+                return node.slice && expr_uses_v7(*node.slice, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
+                return (node.slice && expr_uses_v7(*node.slice, depth + 1)) ||
+                       (node.index && expr_uses_v7(*node.index, depth + 1));
+            } else if constexpr (std::is_same_v<T, Expr::SliceLoadLe>) {
+                return has_v7_type(node.target_type) ||
+                       (node.slice && expr_uses_v7(*node.slice, depth + 1)) ||
+                       (node.offset && expr_uses_v7(*node.offset, depth + 1));
+            } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
+                return (node.slice && expr_uses_v7(*node.slice, depth + 1)) ||
+                       (node.start && expr_uses_v7(*node.start, depth + 1)) ||
+                       (node.len && expr_uses_v7(*node.len, depth + 1));
+            } else if constexpr (std::is_same_v<T, Expr::Cast> || std::is_same_v<T, Expr::BitCast>) {
+                return has_v7_type(node.target_type) ||
+                       (node.operand && expr_uses_v7(*node.operand, depth + 1));
+            } else if constexpr (std::is_same_v<T, Expr::BoxNew>) {
+                return has_v7_type(node.elem_type) ||
+                       (node.value && expr_uses_v7(*node.value, depth + 1));
+            } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
+                return node.buf && expr_uses_v7(*node.buf, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::MutexNew> || std::is_same_v<T, Expr::AtomicNew>) {
+                return has_v7_type(node.elem_type) ||
+                       (node.init && expr_uses_v7(*node.init, depth + 1));
+            } else if constexpr (std::is_same_v<T, Expr::AtomicLoad>) {
+                return node.target && expr_uses_v7(*node.target, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::AtomicFetchAdd>) {
+                return (node.target && expr_uses_v7(*node.target, depth + 1)) ||
+                       (node.delta && expr_uses_v7(*node.delta, depth + 1));
+            } else if constexpr (std::is_same_v<T, Expr::AtomicCas>) {
+                return (node.target && expr_uses_v7(*node.target, depth + 1)) ||
+                       (node.expected && expr_uses_v7(*node.expected, depth + 1)) ||
+                       (node.desired && expr_uses_v7(*node.desired, depth + 1));
+            } else {
+                return false;
+            }
+        },
+        expr.node);
+}
+
+bool stmts_use_v7(const std::vector<Stmt>& stmts, uint32_t depth = 0) noexcept {
+    if (depth > 128) return false;
+    for (const auto& s : stmts) {
+        const bool found = std::visit(
+            [depth](const auto& node) -> bool {
+                using T = std::decay_t<decltype(node)>;
+                if constexpr (std::is_same_v<T, Stmt::Let>) {
+                    return has_v7_type(node.type) ||
+                           (node.init.has_value() && expr_uses_v7(*node.init));
+                } else if constexpr (std::is_same_v<T, Stmt::Assign> ||
+                                     std::is_same_v<T, Stmt::FieldSet> ||
+                                     std::is_same_v<T, Stmt::DerefAssign>) {
+                    return expr_uses_v7(node.value);
+                } else if constexpr (std::is_same_v<T, Stmt::If>) {
+                    return expr_uses_v7(node.cond) || stmts_use_v7(node.then_body, depth + 1) ||
+                           stmts_use_v7(node.else_body, depth + 1);
+                } else if constexpr (std::is_same_v<T, Stmt::While>) {
+                    if (expr_uses_v7(node.cond)) return true;
+                    for (const auto& inv : node.invariants) {
+                        if (expr_uses_v7(inv)) return true;
+                    }
+                    if (node.decreases.has_value() && expr_uses_v7(*node.decreases)) return true;
+                    return stmts_use_v7(node.body, depth + 1);
+                } else if constexpr (std::is_same_v<T, Stmt::Return>) {
+                    return node.value.has_value() && expr_uses_v7(*node.value);
+                } else if constexpr (std::is_same_v<T, Stmt::ExprStmt>) {
+                    return expr_uses_v7(node.expr);
+                } else if constexpr (std::is_same_v<T, Stmt::Match>) {
+                    if (expr_uses_v7(node.scrutinee)) return true;
+                    for (const auto& arm : node.arms) {
+                        if (stmts_use_v7(arm.body, depth + 1)) return true;
+                    }
+                    return false;
+                } else if constexpr (std::is_same_v<T, Stmt::SliceSet>) {
+                    return expr_uses_v7(node.index) || expr_uses_v7(node.value);
+                } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
+                    return expr_uses_v7(node.dst) || expr_uses_v7(node.dst_ofs) ||
+                           expr_uses_v7(node.src) || expr_uses_v7(node.src_ofs) ||
+                           expr_uses_v7(node.len);
+                } else if constexpr (std::is_same_v<T, Stmt::SliceStoreLe>) {
+                    return has_v7_type(node.value_type) ||
+                           expr_uses_v7(node.offset) || expr_uses_v7(node.value);
+                } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
+                    return expr_uses_v7(node.target) || expr_uses_v7(node.value);
+                } else if constexpr (std::is_same_v<T, Stmt::WithLock>) {
+                    return expr_uses_v7(node.mutex_expr) || stmts_use_v7(node.body, depth + 1);
+                } else {
+                    return false;
+                }
+            },
+            s.node);
+        if (found) return true;
+    }
+    return false;
+}
+
 }  // namespace
 
 // ============================================================================
@@ -1160,7 +1362,9 @@ TelosType::TelosType(const TelosType& other)
       name(other.name),
       elem(other.elem ? std::make_unique<TelosType>(*other.elem) : nullptr),
       err_type(other.err_type ? std::make_unique<TelosType>(*other.err_type) : nullptr),
-      type_args(other.type_args) {}
+      type_args(other.type_args),
+      array_len(other.array_len),
+      is_linear(other.is_linear) {}
 
 TelosType& TelosType::operator=(const TelosType& other) {
     if (this != &other) {
@@ -1169,6 +1373,8 @@ TelosType& TelosType::operator=(const TelosType& other) {
         elem = other.elem ? std::make_unique<TelosType>(*other.elem) : nullptr;
         err_type = other.err_type ? std::make_unique<TelosType>(*other.err_type) : nullptr;
         type_args = other.type_args;
+        array_len = other.array_len;
+        is_linear = other.is_linear;
     }
     return *this;
 }
@@ -1177,7 +1383,9 @@ bool TelosType::operator==(const TelosType& other) const {
     return kind == other.kind && name == other.name &&
            type_ptr_equal(elem, other.elem) &&
            type_ptr_equal(err_type, other.err_type) &&
-           type_args == other.type_args;
+           type_args == other.type_args &&
+           array_len == other.array_len &&
+           is_linear == other.is_linear;
 }
 
 TelosType TelosType::make_struct(std::string n) {
@@ -1237,6 +1445,14 @@ TelosType TelosType::make_handle(std::string tag) {
     return t;
 }
 
+TelosType TelosType::make_linear_handle(std::string tag) {
+    TelosType t;
+    t.kind = TypeKind::Handle;
+    t.name = std::move(tag);
+    t.is_linear = true;
+    return t;
+}
+
 TelosType TelosType::make_mut_slice(TelosType elem_t) {
     TelosType t;
     t.kind = TypeKind::MutSlice;
@@ -1255,6 +1471,14 @@ TelosType TelosType::make_buf(TelosType elem_t) {
     TelosType t;
     t.kind = TypeKind::Buf;
     t.elem = std::make_unique<TelosType>(std::move(elem_t));
+    return t;
+}
+
+TelosType TelosType::make_stack_buf(TelosType elem_t, uint64_t len) {
+    TelosType t;
+    t.kind = TypeKind::StackBuf;
+    t.elem = std::make_unique<TelosType>(std::move(elem_t));
+    t.array_len = len;
     return t;
 }
 
@@ -1369,7 +1593,8 @@ bool Expr::BoxNew::operator==(const BoxNew& other) const {
 }
 
 bool Expr::BufAlloc::operator==(const BufAlloc& other) const {
-    return elem_type == other.elem_type && expr_ptr_equal(len, other.len);
+    return elem_type == other.elem_type && expr_ptr_equal(len, other.len) &&
+           align_bytes == other.align_bytes;
 }
 
 bool Expr::BufLen::operator==(const BufLen& other) const {
@@ -1432,6 +1657,7 @@ Expr::Expr(Cast v) : node(std::move(v)) {}
 Expr::Expr(BitCast v) : node(std::move(v)) {}
 Expr::Expr(BoxNew v) : node(std::move(v)) {}
 Expr::Expr(BufAlloc v) : node(std::move(v)) {}
+Expr::Expr(StackBufZero v) : node(std::move(v)) {}
 Expr::Expr(BufLen v) : node(std::move(v)) {}
 Expr::Expr(BufAsSlice v) : node(std::move(v)) {}
 Expr::Expr(BufAsMutSlice v) : node(std::move(v)) {}
@@ -1581,8 +1807,12 @@ Expr Expr::make_box_new(TelosType elem_type, Expr value) {
     return Expr(BoxNew{std::move(elem_type), std::make_unique<Expr>(std::move(value))});
 }
 
-Expr Expr::make_buf_alloc(TelosType elem_type, Expr len) {
-    return Expr(BufAlloc{std::move(elem_type), std::make_unique<Expr>(std::move(len))});
+Expr Expr::make_buf_alloc(TelosType elem_type, Expr len, uint32_t align_bytes) {
+    return Expr(BufAlloc{std::move(elem_type), std::make_unique<Expr>(std::move(len)), align_bytes});
+}
+
+Expr Expr::make_stack_buf_zero(TelosType elem_type, uint64_t len) {
+    return Expr(StackBufZero{std::move(elem_type), len});
 }
 
 Expr Expr::make_buf_len(Expr buf) {
@@ -1848,6 +2078,7 @@ std::string_view primitive_type_to_string(TypeKind k) noexcept {
         case TypeKind::ThreadHandle: return "thread_handle";
         case TypeKind::TypeParam:    return "type_param";
         case TypeKind::TypeApp:      return "type_app";
+        case TypeKind::StackBuf:     return "stack_buf";
     }
     return "void";
 }
@@ -1882,6 +2113,9 @@ std::string type_to_string(const TelosType& t) {
         case TypeKind::MutRef:
             return t.elem ? ("mut_ref<" + type_to_string(*t.elem) + ">") : "mut_ref";
         case TypeKind::Handle:
+            if (t.is_linear) {
+                return t.name.empty() ? "linear_handle" : ("linear_handle<" + t.name + ">");
+            }
             return t.name.empty() ? "handle" : ("handle<" + t.name + ">");
         case TypeKind::MutSlice:
             return t.elem ? ("mut_slice<" + type_to_string(*t.elem) + ">") : "mut_slice";
@@ -1889,6 +2123,10 @@ std::string type_to_string(const TelosType& t) {
             return t.elem ? ("box<" + type_to_string(*t.elem) + ">") : "box";
         case TypeKind::Buf:
             return t.elem ? ("buf<" + type_to_string(*t.elem) + ">") : "buf";
+        case TypeKind::StackBuf:
+            return t.elem ? ("stack_buf<" + type_to_string(*t.elem) + "," +
+                             std::to_string(t.array_len) + ">")
+                          : "stack_buf";
         case TypeKind::Mutex:
             return t.elem ? ("mutex<" + type_to_string(*t.elem) + ">") : "mutex";
         case TypeKind::Atomic:
@@ -2339,6 +2577,55 @@ bool uses_v6_features(const TelosModule& mod) noexcept {
             if (expr_uses_v6(a)) return true;
         }
         if (t.expected_ret.has_value() && expr_uses_v6(*t.expected_ret)) return true;
+    }
+    return false;
+}
+
+bool uses_v7_features(const TelosModule& mod) noexcept {
+    for (const auto& s : mod.structs) {
+        if (s.align_bytes > 0 || s.is_linear) return true;
+        for (const auto& f : s.fields) {
+            if (f.align_bytes > 0 || has_v7_type(f.type)) return true;
+        }
+    }
+    for (const auto& e : mod.enums) {
+        for (const auto& v : e.variants) {
+            if (v.payload.has_value() && has_v7_type(*v.payload)) return true;
+        }
+    }
+    for (const auto& g : mod.globals) {
+        if (has_v7_type(g.type) || expr_uses_v7(g.init)) return true;
+    }
+    for (const auto& ext : mod.externs) {
+        if (has_v7_type(ext.ret_type)) return true;
+        for (const auto& p : ext.params) {
+            if (has_v7_type(p.type)) return true;
+        }
+        for (const auto& e : ext.requires_exprs) {
+            if (expr_uses_v7(e)) return true;
+        }
+        for (const auto& e : ext.ensures_exprs) {
+            if (expr_uses_v7(e)) return true;
+        }
+    }
+    for (const auto& fn : mod.functions) {
+        if (has_v7_type(fn.ret_type)) return true;
+        for (const auto& p : fn.params) {
+            if (has_v7_type(p.type)) return true;
+        }
+        for (const auto& e : fn.requires_exprs) {
+            if (expr_uses_v7(e)) return true;
+        }
+        for (const auto& e : fn.ensures_exprs) {
+            if (expr_uses_v7(e)) return true;
+        }
+        if (stmts_use_v7(fn.body)) return true;
+    }
+    for (const auto& t : mod.tests) {
+        for (const auto& a : t.args) {
+            if (expr_uses_v7(a)) return true;
+        }
+        if (t.expected_ret.has_value() && expr_uses_v7(*t.expected_ret)) return true;
     }
     return false;
 }
