@@ -29,7 +29,7 @@ inline constexpr size_t kMaxMcpJsonNestingDepth =
     static_cast<size_t>(telos::kMaxIrDepth) * 4 + 64;
 inline constexpr size_t kMaxKeyFileBytes = 65536;
 inline constexpr size_t kMaxMutantsUpperBound = 128;
-inline constexpr const char* kTelosVersion = "0.5.1";
+inline constexpr const char* kTelosVersion = "0.5.2";
 
 bool check_mcp_json_nesting(std::string_view line, size_t max_depth) noexcept;
 int64_t current_time_ms();

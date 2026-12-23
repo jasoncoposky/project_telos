@@ -12,7 +12,7 @@
 
 namespace telos {
 
-inline constexpr std::string_view kTelosVersion = "0.5.1";
+inline constexpr std::string_view kTelosVersion = "0.5.2";
 inline constexpr uint32_t kMaxTypeDepth = 16;
 
 enum class TypeKind : uint8_t {
@@ -297,6 +297,14 @@ struct Expr {
         bool operator==(const SliceIndex& other) const;
     };
 
+    struct SubSlice {
+        std::unique_ptr<Expr> slice;
+        std::unique_ptr<Expr> start;
+        std::unique_ptr<Expr> len;
+
+        bool operator==(const SubSlice& other) const;
+    };
+
     struct Borrow {
         std::string var_name;
 
@@ -344,6 +352,13 @@ struct Expr {
         std::unique_ptr<Expr> operand;
 
         bool operator==(const Cast& other) const;
+    };
+
+    struct BitCast {
+        TelosType target_type{};
+        std::unique_ptr<Expr> operand;
+
+        bool operator==(const BitCast& other) const;
     };
 
     struct BoxNew {
@@ -446,6 +461,7 @@ struct Expr {
         ErrExpr,
         SliceLen,
         SliceIndex,
+        SubSlice,
         Borrow,
         BorrowMut,
         Deref,
@@ -454,6 +470,7 @@ struct Expr {
         LitF32,
         LitF64,
         Cast,
+        BitCast,
         BoxNew,
         BufAlloc,
         BufLen,
@@ -485,6 +502,7 @@ struct Expr {
     Expr(ErrExpr v);
     Expr(SliceLen v);
     Expr(SliceIndex v);
+    Expr(SubSlice v);
     Expr(Borrow v);
     Expr(BorrowMut v);
     Expr(Deref v);
@@ -493,6 +511,7 @@ struct Expr {
     Expr(LitF32 v);
     Expr(LitF64 v);
     Expr(Cast v);
+    Expr(BitCast v);
     Expr(BoxNew v);
     Expr(BufAlloc v);
     Expr(BufLen v);
@@ -533,6 +552,7 @@ struct Expr {
     static Expr make_err(TelosType ok_type, TelosType err_type, Expr value);
     static Expr make_slice_len(Expr slice);
     static Expr make_slice_index(Expr slice, Expr index);
+    static Expr make_subslice(Expr slice, Expr start, Expr len);
     static Expr make_borrow(std::string var_name);
     static Expr make_borrow_mut(std::string var_name);
     static Expr make_deref(Expr operand);
@@ -541,6 +561,7 @@ struct Expr {
     static Expr make_f32(float value);
     static Expr make_f64(double value);
     static Expr make_cast(TelosType target_type, Expr operand);
+    static Expr make_bitcast(TelosType target_type, Expr operand);
     static Expr make_box_new(TelosType elem_type, Expr value);
     static Expr make_buf_alloc(TelosType elem_type, Expr len);
     static Expr make_buf_len(Expr buf);
@@ -654,6 +675,16 @@ struct Stmt {
         bool operator==(const SliceSet& other) const;
     };
 
+    struct SliceCopy {
+        Expr dst;
+        Expr dst_ofs;
+        Expr src;
+        Expr src_ofs;
+        Expr len;
+
+        bool operator==(const SliceCopy& other) const;
+    };
+
     struct AtomicStore {
         Expr target;
         Expr value;
@@ -681,6 +712,7 @@ struct Stmt {
         DerefAssign,
         Match,
         SliceSet,
+        SliceCopy,
         AtomicStore,
         WithLock>;
 
@@ -697,6 +729,7 @@ struct Stmt {
     Stmt(DerefAssign v);
     Stmt(Match v);
     Stmt(SliceSet v);
+    Stmt(SliceCopy v);
     Stmt(AtomicStore v);
     Stmt(WithLock v);
     explicit Stmt(Variant v);
@@ -718,6 +751,7 @@ struct Stmt {
     static Stmt make_deref_assign(std::string var_name, Expr value);
     static Stmt make_match(Expr scrutinee, std::vector<MatchArm> arms = {});
     static Stmt make_slice_set(std::string var_name, Expr index, Expr value);
+    static Stmt make_slice_copy(Expr dst, Expr dst_ofs, Expr src, Expr src_ofs, Expr len);
     static Stmt make_atomic_store(Expr target, Expr value, MemoryOrder order = MemoryOrder::SeqCst);
     static Stmt make_with_lock(Expr mutex_expr,
                                std::string guard_name,

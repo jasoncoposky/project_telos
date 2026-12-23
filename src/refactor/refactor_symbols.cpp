@@ -566,9 +566,16 @@ bool rewrite_expr(Expr& expr,
                 if (node.slice) ch |= rewrite_expr(*node.slice, rules, shadows, depth + 1);
                 if (node.index) ch |= rewrite_expr(*node.index, rules, shadows, depth + 1);
                 return ch;
+            } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
+                bool ch = false;
+                if (node.slice) ch |= rewrite_expr(*node.slice, rules, shadows, depth + 1);
+                if (node.start) ch |= rewrite_expr(*node.start, rules, shadows, depth + 1);
+                if (node.len) ch |= rewrite_expr(*node.len, rules, shadows, depth + 1);
+                return ch;
             } else if constexpr (std::is_same_v<T, Expr::Deref>) {
                 return node.operand ? rewrite_expr(*node.operand, rules, shadows, depth + 1) : false;
-            } else if constexpr (std::is_same_v<T, Expr::Cast>) {
+            } else if constexpr (std::is_same_v<T, Expr::Cast> ||
+                                 std::is_same_v<T, Expr::BitCast>) {
                 bool ch = rewrite_type(node.target_type, rules);
                 if (node.operand) ch |= rewrite_expr(*node.operand, rules, shadows, depth + 1);
                 return ch;
@@ -689,6 +696,13 @@ bool rewrite_stmt_list(std::vector<Stmt>& stmts,
                     bool ch = rewrite_expr(node.index, rules, shadows, depth + 1);
                     ch |= rewrite_expr(node.value, rules, shadows, depth + 1);
                     ch |= maybe_rewrite_var(node.var_name);
+                    return ch;
+                } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
+                    bool ch = rewrite_expr(node.dst, rules, shadows, depth + 1);
+                    ch |= rewrite_expr(node.dst_ofs, rules, shadows, depth + 1);
+                    ch |= rewrite_expr(node.src, rules, shadows, depth + 1);
+                    ch |= rewrite_expr(node.src_ofs, rules, shadows, depth + 1);
+                    ch |= rewrite_expr(node.len, rules, shadows, depth + 1);
                     return ch;
                 } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
                     bool ch = rewrite_expr(node.target, rules, shadows, depth + 1);
@@ -830,7 +844,8 @@ struct CaptureChecker {
                     check_var(node.handle_var, shadows);
                 } else if constexpr (std::is_same_v<T, Expr::Unary> ||
                                      std::is_same_v<T, Expr::Deref> ||
-                                     std::is_same_v<T, Expr::Cast>) {
+                                     std::is_same_v<T, Expr::Cast> ||
+                                     std::is_same_v<T, Expr::BitCast>) {
                     if (node.operand) check_expr(*node.operand, shadows, depth + 1);
                 } else if constexpr (std::is_same_v<T, Expr::Binary>) {
                     if (node.lhs) check_expr(*node.lhs, shadows, depth + 1);
@@ -853,6 +868,10 @@ struct CaptureChecker {
                 } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
                     if (node.slice) check_expr(*node.slice, shadows, depth + 1);
                     if (node.index) check_expr(*node.index, shadows, depth + 1);
+                } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
+                    if (node.slice) check_expr(*node.slice, shadows, depth + 1);
+                    if (node.start) check_expr(*node.start, shadows, depth + 1);
+                    if (node.len) check_expr(*node.len, shadows, depth + 1);
                 } else if constexpr (std::is_same_v<T, Expr::BufAlloc>) {
                     if (node.len) check_expr(*node.len, shadows, depth + 1);
                 } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
@@ -917,6 +936,12 @@ struct CaptureChecker {
                         check_expr(node.index, shadows, depth + 1);
                         check_expr(node.value, shadows, depth + 1);
                         check_var(node.var_name, shadows);
+                    } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
+                        check_expr(node.dst, shadows, depth + 1);
+                        check_expr(node.dst_ofs, shadows, depth + 1);
+                        check_expr(node.src, shadows, depth + 1);
+                        check_expr(node.src_ofs, shadows, depth + 1);
+                        check_expr(node.len, shadows, depth + 1);
                     } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
                         check_expr(node.target, shadows, depth + 1);
                         check_expr(node.value, shadows, depth + 1);
@@ -1613,7 +1638,8 @@ void collect_refs_in_expr(const Expr& expr,
             } else if constexpr (std::is_same_v<T, Expr::Unary> ||
                                  std::is_same_v<T, Expr::Deref>) {
                 if (node.operand) collect_refs_in_expr(*node.operand, owner_mod, shadows, refs, depth + 1);
-            } else if constexpr (std::is_same_v<T, Expr::Cast>) {
+            } else if constexpr (std::is_same_v<T, Expr::Cast> ||
+                                 std::is_same_v<T, Expr::BitCast>) {
                 collect_refs_in_type(node.target_type, owner_mod, refs);
                 if (node.operand) collect_refs_in_expr(*node.operand, owner_mod, shadows, refs, depth + 1);
             } else if constexpr (std::is_same_v<T, Expr::Binary>) {
@@ -1670,6 +1696,10 @@ void collect_refs_in_expr(const Expr& expr,
             } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
                 if (node.slice) collect_refs_in_expr(*node.slice, owner_mod, shadows, refs, depth + 1);
                 if (node.index) collect_refs_in_expr(*node.index, owner_mod, shadows, refs, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
+                if (node.slice) collect_refs_in_expr(*node.slice, owner_mod, shadows, refs, depth + 1);
+                if (node.start) collect_refs_in_expr(*node.start, owner_mod, shadows, refs, depth + 1);
+                if (node.len) collect_refs_in_expr(*node.len, owner_mod, shadows, refs, depth + 1);
             } else if constexpr (std::is_same_v<T, Expr::BoxNew>) {
                 collect_refs_in_type(node.elem_type, owner_mod, refs);
                 if (node.value) collect_refs_in_expr(*node.value, owner_mod, shadows, refs, depth + 1);
@@ -1763,6 +1793,12 @@ void collect_refs_in_stmts(const std::vector<Stmt>& stmts,
                     collect_refs_in_expr(node.index, owner_mod, shadows, refs, depth + 1);
                     collect_refs_in_expr(node.value, owner_mod, shadows, refs, depth + 1);
                     record_var(node.var_name);
+                } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
+                    collect_refs_in_expr(node.dst, owner_mod, shadows, refs, depth + 1);
+                    collect_refs_in_expr(node.dst_ofs, owner_mod, shadows, refs, depth + 1);
+                    collect_refs_in_expr(node.src, owner_mod, shadows, refs, depth + 1);
+                    collect_refs_in_expr(node.src_ofs, owner_mod, shadows, refs, depth + 1);
+                    collect_refs_in_expr(node.len, owner_mod, shadows, refs, depth + 1);
                 } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
                     collect_refs_in_expr(node.target, owner_mod, shadows, refs, depth + 1);
                     collect_refs_in_expr(node.value, owner_mod, shadows, refs, depth + 1);

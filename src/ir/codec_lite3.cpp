@@ -70,20 +70,20 @@ inline constexpr std::array<std::string_view, 18> kBinaryOpVocab = {{
     "eq", "neq", "lt", "lte", "gt", "gte", "and", "or",
 }};
 
-inline constexpr std::array<std::string_view, 35> kExprKindVocab = {{
+inline constexpr std::array<std::string_view, 37> kExprKindVocab = {{
     "lit_bool", "lit_i32", "lit_i64", "lit_str_z", "var", "unary", "binary", "call",
     "struct_init", "field_get", "enum_init", "ok", "err",
-    "slice_len", "slice_index", "borrow", "borrow_mut", "deref",
-    "lit_u32", "lit_u64", "lit_f32", "lit_f64", "cast",
+    "slice_len", "slice_index", "subslice", "borrow", "borrow_mut", "deref",
+    "lit_u32", "lit_u64", "lit_f32", "lit_f64", "cast", "bitcast",
     "box_new", "buf_alloc", "buf_len", "buf_as_slice", "buf_as_mut_slice",
     "mutex_new", "atomic_new", "atomic_load", "atomic_fetch_add", "atomic_cas",
     "spawn", "join",
 }};
 
-inline constexpr std::array<std::string_view, 12> kStmtKindVocab = {{
+inline constexpr std::array<std::string_view, 13> kStmtKindVocab = {{
     "let", "assign", "if", "while", "return", "expr",
     "field_set", "deref_assign", "match",
-    "slice_set", "atomic_store", "with_lock",
+    "slice_set", "slice_copy", "atomic_store", "with_lock",
 }};
 
 bool is_primitive_kind(TypeKind k) noexcept {
@@ -407,6 +407,11 @@ OrderedJson encode_expr_json(const Expr& expr) {
                 obj["kind"] = "slice_index";
                 obj["slice"] = node.slice ? encode_expr_json(*node.slice) : OrderedJson(nullptr);
                 obj["index"] = node.index ? encode_expr_json(*node.index) : OrderedJson(nullptr);
+            } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
+                obj["kind"] = "subslice";
+                obj["slice"] = node.slice ? encode_expr_json(*node.slice) : OrderedJson(nullptr);
+                obj["start"] = node.start ? encode_expr_json(*node.start) : OrderedJson(nullptr);
+                obj["len"] = node.len ? encode_expr_json(*node.len) : OrderedJson(nullptr);
             } else if constexpr (std::is_same_v<T, Expr::Borrow>) {
                 obj["kind"] = "borrow";
                 obj["var_name"] = node.var_name;
@@ -438,6 +443,10 @@ OrderedJson encode_expr_json(const Expr& expr) {
                 }
             } else if constexpr (std::is_same_v<T, Expr::Cast>) {
                 obj["kind"] = "cast";
+                obj["target_type"] = encode_type_json(node.target_type);
+                obj["operand"] = node.operand ? encode_expr_json(*node.operand) : OrderedJson(nullptr);
+            } else if constexpr (std::is_same_v<T, Expr::BitCast>) {
+                obj["kind"] = "bitcast";
                 obj["target_type"] = encode_type_json(node.target_type);
                 obj["operand"] = node.operand ? encode_expr_json(*node.operand) : OrderedJson(nullptr);
             } else if constexpr (std::is_same_v<T, Expr::BoxNew>) {
@@ -583,6 +592,13 @@ OrderedJson encode_stmt_json(const Stmt& stmt) {
                 obj["var_name"] = node.var_name;
                 obj["index"] = encode_expr_json(node.index);
                 obj["value"] = encode_expr_json(node.value);
+            } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
+                obj["kind"] = "slice_copy";
+                obj["dst"] = encode_expr_json(node.dst);
+                obj["dst_ofs"] = encode_expr_json(node.dst_ofs);
+                obj["src"] = encode_expr_json(node.src);
+                obj["src_ofs"] = encode_expr_json(node.src_ofs);
+                obj["len"] = encode_expr_json(node.len);
             } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
                 obj["kind"] = "atomic_store";
                 obj["target"] = encode_expr_json(node.target);
@@ -1847,6 +1863,44 @@ bool decode_expr_json(const Json& j,
         return true;
     }
 
+    if (kind == "subslice") {
+        static constexpr std::array<std::string_view, 4> kKeys = {{"kind", "slice", "start", "len"}};
+        bool ok = reject_unknown_keys(j, kKeys, path, diags);
+        Expr s;
+        Expr st;
+        Expr ln;
+        auto sit = j.find("slice");
+        if (sit == j.end()) {
+            diags.push_back(make_diag(
+                ErrorCode::MissingRequiredAttr, "MissingField", path + ".slice",
+                "subslice expression requires 'slice'", "Expr"));
+            ok = false;
+        } else {
+            ok = decode_expr_json(*sit, path + ".slice", depth + 1, s, diags) && ok;
+        }
+        auto stit = j.find("start");
+        if (stit == j.end()) {
+            diags.push_back(make_diag(
+                ErrorCode::MissingRequiredAttr, "MissingField", path + ".start",
+                "subslice expression requires 'start'", "Expr"));
+            ok = false;
+        } else {
+            ok = decode_expr_json(*stit, path + ".start", depth + 1, st, diags) && ok;
+        }
+        auto lnit = j.find("len");
+        if (lnit == j.end()) {
+            diags.push_back(make_diag(
+                ErrorCode::MissingRequiredAttr, "MissingField", path + ".len",
+                "subslice expression requires 'len'", "Expr"));
+            ok = false;
+        } else {
+            ok = decode_expr_json(*lnit, path + ".len", depth + 1, ln, diags) && ok;
+        }
+        if (!ok) return false;
+        out = Expr::make_subslice(std::move(s), std::move(st), std::move(ln));
+        return true;
+    }
+
     if (kind == "borrow" || kind == "borrow_mut") {
         static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "var_name"}};
         bool keys_ok = reject_unknown_keys(j, kKeys, path, diags);
@@ -1966,6 +2020,34 @@ bool decode_expr_json(const Json& j,
         }
         if (!ok) return false;
         out = Expr::make_cast(std::move(target_t), std::move(op));
+        return true;
+    }
+
+    if (kind == "bitcast") {
+        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "target_type", "operand"}};
+        bool ok = reject_unknown_keys(j, kKeys, path, diags);
+        TelosType target_t;
+        Expr op;
+        auto tt_it = j.find("target_type");
+        if (tt_it == j.end()) {
+            diags.push_back(make_diag(
+                ErrorCode::MissingRequiredAttr, "MissingField", path + ".target_type",
+                "bitcast expression requires 'target_type'", "TelosType"));
+            ok = false;
+        } else {
+            ok = decode_type_value(*tt_it, path + ".target_type", target_t, diags) && ok;
+        }
+        auto op_it = j.find("operand");
+        if (op_it == j.end()) {
+            diags.push_back(make_diag(
+                ErrorCode::MissingRequiredAttr, "MissingField", path + ".operand",
+                "bitcast expression requires 'operand'", "Expr"));
+            ok = false;
+        } else {
+            ok = decode_expr_json(*op_it, path + ".operand", depth + 1, op, diags) && ok;
+        }
+        if (!ok) return false;
+        out = Expr::make_bitcast(std::move(target_t), std::move(op));
         return true;
     }
 
@@ -2660,6 +2742,33 @@ bool decode_stmt_json(const Json& j,
         return true;
     }
 
+    if (kind == "slice_copy") {
+        static constexpr std::array<std::string_view, 6> kKeys = {
+            {"kind", "dst", "dst_ofs", "src", "src_ofs", "len"}};
+        bool ok = reject_unknown_keys(j, kKeys, path, diags);
+        Expr dst, dst_ofs, src, src_ofs, len;
+        auto decode_req_expr = [&](const char* field, Expr& target) {
+            auto it = j.find(field);
+            if (it == j.end()) {
+                diags.push_back(make_diag(
+                    ErrorCode::MissingRequiredAttr, "MissingField", path + "." + field,
+                    std::string("slice_copy requires '") + field + "'", "Expr"));
+                ok = false;
+            } else {
+                ok = decode_expr_json(*it, path + "." + field, depth + 1, target, diags) && ok;
+            }
+        };
+        decode_req_expr("dst", dst);
+        decode_req_expr("dst_ofs", dst_ofs);
+        decode_req_expr("src", src);
+        decode_req_expr("src_ofs", src_ofs);
+        decode_req_expr("len", len);
+        if (!ok) return false;
+        out = Stmt::make_slice_copy(
+            std::move(dst), std::move(dst_ofs), std::move(src), std::move(src_ofs), std::move(len));
+        return true;
+    }
+
     if (kind == "atomic_store") {
         static constexpr std::array<std::string_view, 4> kKeys = {
             {"kind", "target", "value", "order"}};
@@ -3158,6 +3267,11 @@ inline constexpr lite3cpp::HashedKey kL3Desired("desired");
 inline constexpr lite3cpp::HashedKey kL3SuccessOrder("success_order");
 inline constexpr lite3cpp::HashedKey kL3FailureOrder("failure_order");
 inline constexpr lite3cpp::HashedKey kL3HandleVar("handle_var");
+inline constexpr lite3cpp::HashedKey kL3Start("start");
+inline constexpr lite3cpp::HashedKey kL3Dst("dst");
+inline constexpr lite3cpp::HashedKey kL3DstOfs("dst_ofs");
+inline constexpr lite3cpp::HashedKey kL3Src("src");
+inline constexpr lite3cpp::HashedKey kL3SrcOfs("src_ofs");
 inline constexpr lite3cpp::HashedKey kL3MutexExpr("mutex_expr");
 inline constexpr lite3cpp::HashedKey kL3GuardName("guard_name");
 inline constexpr lite3cpp::HashedKey kL3Imports("imports");
@@ -3539,6 +3653,24 @@ bool encode_expr_l3(lite3cpp::Buffer& buf,
                 }
                 const size_t i_ofs = buf.set_obj(obj_ofs, kL3Index);
                 return encode_expr_l3(buf, i_ofs, *node.index, path + ".index", depth + 1, diags);
+            } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
+                if (!node.slice || !node.start || !node.len) {
+                    diags.push_back(make_diag(
+                        ErrorCode::MissingRequiredAttr, "NullOperand", path,
+                        "SubSlice has null slice, start, or len"));
+                    return false;
+                }
+                buf.set_str(obj_ofs, kL3Kind, "subslice");
+                const size_t s_ofs = buf.set_obj(obj_ofs, kL3Slice);
+                if (!encode_expr_l3(buf, s_ofs, *node.slice, path + ".slice", depth + 1, diags)) {
+                    return false;
+                }
+                const size_t st_ofs = buf.set_obj(obj_ofs, kL3Start);
+                if (!encode_expr_l3(buf, st_ofs, *node.start, path + ".start", depth + 1, diags)) {
+                    return false;
+                }
+                const size_t ln_ofs = buf.set_obj(obj_ofs, kL3Len);
+                return encode_expr_l3(buf, ln_ofs, *node.len, path + ".len", depth + 1, diags);
             } else if constexpr (std::is_same_v<T, Expr::Borrow>) {
                 if (!check_encode_size_l3(buf, node.var_name.size(), path + ".var_name", diags)) {
                     return false;
@@ -3595,6 +3727,20 @@ bool encode_expr_l3(lite3cpp::Buffer& buf,
                     return false;
                 }
                 buf.set_str(obj_ofs, kL3Kind, "cast");
+                if (!encode_type_l3(buf, obj_ofs, kL3TargetType, node.target_type,
+                                    path + ".target_type", 0, diags)) {
+                    return false;
+                }
+                const size_t op_ofs = buf.set_obj(obj_ofs, kL3Operand);
+                return encode_expr_l3(buf, op_ofs, *node.operand, path + ".operand", depth + 1, diags);
+            } else if constexpr (std::is_same_v<T, Expr::BitCast>) {
+                if (!node.operand) {
+                    diags.push_back(make_diag(
+                        ErrorCode::MissingRequiredAttr, "NullOperand", path + ".operand",
+                        "BitCast has null operand"));
+                    return false;
+                }
+                buf.set_str(obj_ofs, kL3Kind, "bitcast");
                 if (!encode_type_l3(buf, obj_ofs, kL3TargetType, node.target_type,
                                     path + ".target_type", 0, diags)) {
                     return false;
@@ -3935,6 +4081,26 @@ bool encode_stmt_l3(lite3cpp::Buffer& buf,
                 }
                 const size_t val_ofs = buf.set_obj(obj_ofs, kL3Value);
                 return encode_expr_l3(buf, val_ofs, node.value, path + ".value", depth + 1, diags);
+            } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
+                buf.set_str(obj_ofs, kL3Kind, "slice_copy");
+                const size_t dst_o = buf.set_obj(obj_ofs, kL3Dst);
+                if (!encode_expr_l3(buf, dst_o, node.dst, path + ".dst", depth + 1, diags)) {
+                    return false;
+                }
+                const size_t dofs_o = buf.set_obj(obj_ofs, kL3DstOfs);
+                if (!encode_expr_l3(buf, dofs_o, node.dst_ofs, path + ".dst_ofs", depth + 1, diags)) {
+                    return false;
+                }
+                const size_t src_o = buf.set_obj(obj_ofs, kL3Src);
+                if (!encode_expr_l3(buf, src_o, node.src, path + ".src", depth + 1, diags)) {
+                    return false;
+                }
+                const size_t sofs_o = buf.set_obj(obj_ofs, kL3SrcOfs);
+                if (!encode_expr_l3(buf, sofs_o, node.src_ofs, path + ".src_ofs", depth + 1, diags)) {
+                    return false;
+                }
+                const size_t len_o = buf.set_obj(obj_ofs, kL3Len);
+                return encode_expr_l3(buf, len_o, node.len, path + ".len", depth + 1, diags);
             } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
                 buf.set_str(obj_ofs, kL3Kind, "atomic_store");
                 buf.set_str(obj_ofs, kL3Order, memory_order_to_string(node.order));
@@ -5229,6 +5395,42 @@ bool decode_expr_l3(Lite3DecodeCtx& ctx,
         return true;
     }
 
+    if (kind == "subslice") {
+        static constexpr std::array<std::string_view, 4> kKeys = {{"kind", "slice", "start", "len"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        const auto s_ofs = view.try_get_obj(obj_ofs, kL3Slice);
+        const auto st_ofs = view.try_get_obj(obj_ofs, kL3Start);
+        const auto ln_ofs = view.try_get_obj(obj_ofs, kL3Len);
+        Expr s, st, ln;
+        if (!s_ofs.has_value()) {
+            diags.push_back(make_diag(
+                ErrorCode::MissingRequiredAttr, "MissingField", path + ".slice",
+                "subslice expression requires object 'slice'", "Expr"));
+            ok = false;
+        } else {
+            ok = decode_expr_l3(ctx, *s_ofs, path + ".slice", depth + 1, s) && ok;
+        }
+        if (!st_ofs.has_value()) {
+            diags.push_back(make_diag(
+                ErrorCode::MissingRequiredAttr, "MissingField", path + ".start",
+                "subslice expression requires object 'start'", "Expr"));
+            ok = false;
+        } else {
+            ok = decode_expr_l3(ctx, *st_ofs, path + ".start", depth + 1, st) && ok;
+        }
+        if (!ln_ofs.has_value()) {
+            diags.push_back(make_diag(
+                ErrorCode::MissingRequiredAttr, "MissingField", path + ".len",
+                "subslice expression requires object 'len'", "Expr"));
+            ok = false;
+        } else {
+            ok = decode_expr_l3(ctx, *ln_ofs, path + ".len", depth + 1, ln) && ok;
+        }
+        if (!ok) return false;
+        out = Expr::make_subslice(std::move(s), std::move(st), std::move(ln));
+        return true;
+    }
+
     if (kind == "borrow" || kind == "borrow_mut") {
         static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "var_name"}};
         bool keys_ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
@@ -5384,6 +5586,26 @@ bool decode_expr_l3(Lite3DecodeCtx& ctx,
         }
         if (!ok) return false;
         out = Expr::make_cast(std::move(target_t), std::move(op));
+        return true;
+    }
+
+    if (kind == "bitcast") {
+        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "target_type", "operand"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        TelosType target_t;
+        ok = decode_type_field_l3(ctx, obj_ofs, kL3TargetType, path, target_t) && ok;
+        const auto op_ofs = view.try_get_obj(obj_ofs, kL3Operand);
+        Expr op;
+        if (!op_ofs.has_value()) {
+            diags.push_back(make_diag(
+                ErrorCode::MissingRequiredAttr, "MissingField", path + ".operand",
+                "bitcast requires object 'operand'", "Expr"));
+            ok = false;
+        } else {
+            ok = decode_expr_l3(ctx, *op_ofs, path + ".operand", depth + 1, op) && ok;
+        }
+        if (!ok) return false;
+        out = Expr::make_bitcast(std::move(target_t), std::move(op));
         return true;
     }
 
@@ -6155,6 +6377,33 @@ bool decode_stmt_l3(Lite3DecodeCtx& ctx,
         }
         if (!ok) return false;
         out = Stmt::make_slice_set(std::move(var_name), std::move(idx), std::move(val));
+        return true;
+    }
+
+    if (kind == "slice_copy") {
+        static constexpr std::array<std::string_view, 6> kKeys = {
+            {"kind", "dst", "dst_ofs", "src", "src_ofs", "len"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        Expr dst, dst_ofs, src, src_ofs, len;
+        auto decode_req_l3 = [&](lite3cpp::HashedKey hk, const char* field, Expr& target) {
+            const auto o = view.try_get_obj(obj_ofs, hk);
+            if (!o.has_value()) {
+                diags.push_back(make_diag(
+                    ErrorCode::MissingRequiredAttr, "MissingField", path + "." + field,
+                    std::string("slice_copy requires object '") + field + "'", "Expr"));
+                ok = false;
+            } else {
+                ok = decode_expr_l3(ctx, *o, path + "." + field, depth + 1, target) && ok;
+            }
+        };
+        decode_req_l3(kL3Dst, "dst", dst);
+        decode_req_l3(kL3DstOfs, "dst_ofs", dst_ofs);
+        decode_req_l3(kL3Src, "src", src);
+        decode_req_l3(kL3SrcOfs, "src_ofs", src_ofs);
+        decode_req_l3(kL3Len, "len", len);
+        if (!ok) return false;
+        out = Stmt::make_slice_copy(
+            std::move(dst), std::move(dst_ofs), std::move(src), std::move(src_ofs), std::move(len));
         return true;
     }
 

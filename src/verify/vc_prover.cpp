@@ -130,8 +130,13 @@ bool expr_contains_signed_arith(const Expr& expr) {
             } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
                 return (node.slice != nullptr && expr_contains_signed_arith(*node.slice)) ||
                        (node.index != nullptr && expr_contains_signed_arith(*node.index));
+            } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
+                return (node.slice != nullptr && expr_contains_signed_arith(*node.slice)) ||
+                       (node.start != nullptr && expr_contains_signed_arith(*node.start)) ||
+                       (node.len != nullptr && expr_contains_signed_arith(*node.len));
             } else if constexpr (std::is_same_v<T, Expr::Deref> ||
-                                 std::is_same_v<T, Expr::Cast>) {
+                                 std::is_same_v<T, Expr::Cast> ||
+                                 std::is_same_v<T, Expr::BitCast>) {
                 return node.operand != nullptr && expr_contains_signed_arith(*node.operand);
             } else if constexpr (std::is_same_v<T, Expr::BufAlloc>) {
                 return node.len != nullptr && expr_contains_signed_arith(*node.len);
@@ -202,6 +207,12 @@ bool block_contains_signed_arith(const std::vector<Stmt>& stmts) {
                 } else if constexpr (std::is_same_v<T, Stmt::SliceSet>) {
                     return expr_contains_signed_arith(node.index) ||
                            expr_contains_signed_arith(node.value);
+                } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
+                    return expr_contains_signed_arith(node.dst) ||
+                           expr_contains_signed_arith(node.dst_ofs) ||
+                           expr_contains_signed_arith(node.src) ||
+                           expr_contains_signed_arith(node.src_ofs) ||
+                           expr_contains_signed_arith(node.len);
                 } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
                     return expr_contains_signed_arith(node.target) ||
                            expr_contains_signed_arith(node.value);
@@ -300,8 +311,19 @@ void collect_calls_in_expr(const Expr& expr,
                 if (node.index != nullptr) {
                     collect_calls_in_expr(*node.index, path + ".index", fn_id_to_idx, out);
                 }
+            } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
+                if (node.slice != nullptr) {
+                    collect_calls_in_expr(*node.slice, path + ".slice", fn_id_to_idx, out);
+                }
+                if (node.start != nullptr) {
+                    collect_calls_in_expr(*node.start, path + ".start", fn_id_to_idx, out);
+                }
+                if (node.len != nullptr) {
+                    collect_calls_in_expr(*node.len, path + ".len", fn_id_to_idx, out);
+                }
             } else if constexpr (std::is_same_v<T, Expr::Deref> ||
-                                 std::is_same_v<T, Expr::Cast>) {
+                                 std::is_same_v<T, Expr::Cast> ||
+                                 std::is_same_v<T, Expr::BitCast>) {
                 if (node.operand != nullptr) {
                     collect_calls_in_expr(*node.operand, path + ".operand", fn_id_to_idx, out);
                 }
@@ -396,6 +418,12 @@ void collect_calls_in_block(const std::vector<Stmt>& stmts,
                 } else if constexpr (std::is_same_v<T, Stmt::SliceSet>) {
                     collect_calls_in_expr(node.index, p + ".index", fn_id_to_idx, out);
                     collect_calls_in_expr(node.value, p + ".value", fn_id_to_idx, out);
+                } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
+                    collect_calls_in_expr(node.dst, p + ".dst", fn_id_to_idx, out);
+                    collect_calls_in_expr(node.dst_ofs, p + ".dst_ofs", fn_id_to_idx, out);
+                    collect_calls_in_expr(node.src, p + ".src", fn_id_to_idx, out);
+                    collect_calls_in_expr(node.src_ofs, p + ".src_ofs", fn_id_to_idx, out);
+                    collect_calls_in_expr(node.len, p + ".len", fn_id_to_idx, out);
                 } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
                     collect_calls_in_expr(node.target, p + ".target", fn_id_to_idx, out);
                     collect_calls_in_expr(node.value, p + ".value", fn_id_to_idx, out);
@@ -579,9 +607,10 @@ struct SymVal {
     // Enum / Result: tag (bv32, 0..N-1; Ok=0, Err=1) + variant_idx -> payload SymVal
     std::optional<z3::expr> tag;
     std::map<int32_t, SymVal> payloads;
-    // Slice<T>: len (bv64 >= 0) + data (Array<bv64, elem_sort>)
+    // Slice<T>: len (bv64 >= 0) + data (Array<bv64, elem_sort>) + optional subslice base offset
     std::optional<z3::expr> slice_len;
     std::optional<z3::expr> slice_data;
+    std::optional<z3::expr> slice_data_offset;
 
     SymVal() = default;
     SymVal(TelosType t, std::optional<z3::expr> e)
@@ -1350,6 +1379,12 @@ private:
         out.tag = ite_opt_expr(cond, a.tag, b.tag);
         out.slice_len = ite_opt_expr(cond, a.slice_len, b.slice_len);
         out.slice_data = ite_opt_expr(cond, a.slice_data, b.slice_data);
+        if (a.slice_data_offset.has_value() || b.slice_data_offset.has_value()) {
+            const z3::expr zero = cond.ctx().bv_val(0, 64);
+            const z3::expr oa = a.slice_data_offset.value_or(zero);
+            const z3::expr ob = b.slice_data_offset.value_or(zero);
+            out.slice_data_offset = z3::ite(cond, oa, ob);
+        }
 
         for (const auto& [fname, fa] : a.fields) {
             if (auto it = b.fields.find(fname); it != b.fields.end()) {
@@ -1922,7 +1957,18 @@ private:
                             return;
                         }
                         for (const auto& arg : node.args) {
-                            if (const auto* bm = std::get_if<Expr::BorrowMut>(&arg.node)) {
+                            const Expr* unwrapped_arg = &arg;
+                            uint32_t sub_hops = 0;
+                            while (unwrapped_arg != nullptr && sub_hops < kMaxIrDepth) {
+                                if (const auto* ss = std::get_if<Expr::SubSlice>(&unwrapped_arg->node)) {
+                                    unwrapped_arg = ss->slice.get();
+                                    ++sub_hops;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if (unwrapped_arg == nullptr) continue;
+                            if (const auto* bm = std::get_if<Expr::BorrowMut>(&unwrapped_arg->node)) {
                                 if (const SymVal* cur = env.lookup(bm->var_name)) {
                                     z3::expr assump = ctx_.bool_val(true);
                                     SymVal fresh = make_fresh_sym(
@@ -1933,7 +1979,7 @@ private:
                                     }
                                     env.assign(bm->var_name, std::move(fresh));
                                 }
-                            } else if (const auto* bms = std::get_if<Expr::BufAsMutSlice>(&arg.node)) {
+                            } else if (const auto* bms = std::get_if<Expr::BufAsMutSlice>(&unwrapped_arg->node)) {
                                 if (SymVal* cur = env.lookup_mut(bms->var_name)) {
                                     if (cur->slice_data.has_value()) {
                                         const std::string arr_name =
@@ -1944,7 +1990,7 @@ private:
                                             arr_name.c_str(), cur->slice_data->get_sort());
                                     }
                                 }
-                            } else if (const auto* v = std::get_if<Expr::Var>(&arg.node)) {
+                            } else if (const auto* v = std::get_if<Expr::Var>(&unwrapped_arg->node)) {
                                 if (SymVal* cur = env.lookup_mut(v->name)) {
                                     if (cur->type.kind == TypeKind::MutRef) {
                                         z3::expr assump = ctx_.bool_val(true);
@@ -2322,9 +2368,13 @@ private:
                             }
                         }
                         if (sv.slice_data.has_value()) {
+                            const z3::expr eff_idx =
+                                sv.slice_data_offset.has_value()
+                                    ? (*sv.slice_data_offset + idx_64)
+                                    : idx_64;
                             SymVal elem_sv;
                             elem_sv.type = elem_type;
-                            elem_sv.expr = z3::select(*sv.slice_data, idx_64);
+                            elem_sv.expr = z3::select(*sv.slice_data, eff_idx);
                             return elem_sv;
                         }
                     }
@@ -2336,6 +2386,84 @@ private:
                         extra_pc = extra_pc && elem_assump;
                     }
                     return fresh_elem;
+                } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
+                    if (node.slice == nullptr || node.start == nullptr || node.len == nullptr) {
+                        if (check_safety) {
+                            fail_incomplete(
+                                "ProofIncomplete",
+                                path,
+                                "Malformed SubSlice expression missing slice, start, or len operand");
+                        }
+                        return SymVal{};
+                    }
+                    const SymVal sv = eval_expr(
+                        *node.slice, env, pc, extra_pc, path + ".slice", check_safety, havoc_mut_borrows);
+                    const SymVal startv = eval_expr(
+                        *node.start, env, pc, extra_pc, path + ".start", check_safety, havoc_mut_borrows);
+                    const SymVal lenv = eval_expr(
+                        *node.len, env, pc, extra_pc, path + ".len", check_safety, havoc_mut_borrows);
+
+                    if (check_safety &&
+                        (!sv.slice_len.has_value() || !startv.expr.has_value() || !lenv.expr.has_value())) {
+                        fail_incomplete(
+                            "ProofIncomplete",
+                            path,
+                            "Cannot prove SubSlice bounds because symbolic slice length, start, or len is unavailable");
+                    }
+
+                    if (check_safety && sv.slice_len.has_value() &&
+                        startv.expr.has_value() && lenv.expr.has_value()) {
+                        std::map<std::string, SymVal> tracked = env.snapshot_visible();
+                        if (!tracked.contains("start")) {
+                            SymVal st_sv;
+                            st_sv.type = TelosType{TypeKind::I64};
+                            st_sv.expr = *startv.expr;
+                            tracked.emplace("start", std::move(st_sv));
+                        }
+                        if (!tracked.contains("len")) {
+                            SymVal ln_sv;
+                            ln_sv.type = TelosType{TypeKind::I64};
+                            ln_sv.expr = *lenv.expr;
+                            tracked.emplace("len", std::move(ln_sv));
+                        }
+                        if (!std::holds_alternative<Expr::Var>(node.slice->node) &&
+                            !tracked.contains("slice_len")) {
+                            SymVal sl_sv;
+                            sl_sv.type = TelosType{TypeKind::I64};
+                            sl_sv.expr = *sv.slice_len;
+                            tracked.emplace("slice_len", std::move(sl_sv));
+                        }
+                        const z3::expr zero64 = ctx_.bv_val(0, 64);
+                        const z3::expr in_bounds =
+                            z3::sge(*startv.expr, zero64) &&
+                            z3::sge(*lenv.expr, zero64) &&
+                            z3::sle(*lenv.expr, *sv.slice_len) &&
+                            z3::sle(*startv.expr, *sv.slice_len - *lenv.expr);
+                        if (prove_obligation(
+                                pc,
+                                in_bounds,
+                                tracked,
+                                "SubSliceOutOfBounds",
+                                path,
+                                "SubSlice bounds may be out of range (requires 0 <= start && 0 <= len && len <= slice_len && start <= slice_len - len)",
+                                "0 <= start && 0 <= len && start <= slice_len - len",
+                                "subslice")) {
+                            ++summary_.slice_bounds_proved;
+                        }
+                    }
+
+                    SymVal out;
+                    out.type = sv.type;
+                    if (lenv.expr.has_value()) {
+                        out.slice_len = *lenv.expr;
+                    }
+                    if (sv.slice_data.has_value() && startv.expr.has_value()) {
+                        out.slice_data = *sv.slice_data;
+                        out.slice_data_offset = sv.slice_data_offset.has_value()
+                                                    ? (*sv.slice_data_offset + *startv.expr)
+                                                    : *startv.expr;
+                    }
+                    return out;
                 } else if constexpr (std::is_same_v<T, Expr::Borrow>) {
                     const SymVal* found = env.lookup(node.var_name);
                     if (found == nullptr) {
@@ -2504,6 +2632,42 @@ private:
                         return SymVal{
                             node.target_type,
                             z3::expr(ctx_, Z3_mk_fpa_to_fp_float(ctx_, rm, *op.expr, fp_sort))};
+                    }
+                    return SymVal{};
+                } else if constexpr (std::is_same_v<T, Expr::BitCast>) {
+                    if (node.operand == nullptr) {
+                        return SymVal{};
+                    }
+                    const SymVal op = eval_expr(
+                        *node.operand,
+                        env,
+                        pc,
+                        extra_pc,
+                        path + ".operand",
+                        check_safety,
+                        havoc_mut_borrows);
+                    if (!op.expr.has_value()) {
+                        return SymVal{};
+                    }
+                    const TypeKind src_k = op.type.kind;
+                    const TypeKind dst_k = node.target_type.kind;
+                    if ((src_k == TypeKind::F64 && dst_k == TypeKind::U64) ||
+                        (src_k == TypeKind::F32 && dst_k == TypeKind::U32)) {
+                        return SymVal{
+                            node.target_type,
+                            z3::expr(ctx_, Z3_mk_fpa_to_ieee_bv(ctx_, *op.expr))};
+                    }
+                    if (src_k == TypeKind::U64 && dst_k == TypeKind::F64) {
+                        const z3::sort fp64(ctx_, Z3_mk_fpa_sort_64(ctx_));
+                        return SymVal{
+                            node.target_type,
+                            z3::expr(ctx_, Z3_mk_fpa_to_fp_bv(ctx_, *op.expr, fp64))};
+                    }
+                    if (src_k == TypeKind::U32 && dst_k == TypeKind::F32) {
+                        const z3::sort fp32(ctx_, Z3_mk_fpa_sort_32(ctx_));
+                        return SymVal{
+                            node.target_type,
+                            z3::expr(ctx_, Z3_mk_fpa_to_fp_bv(ctx_, *op.expr, fp32))};
                     }
                     return SymVal{};
                 } else if constexpr (std::is_same_v<T, Expr::BoxNew>) {
@@ -3182,6 +3346,92 @@ private:
                         target->slice_data = z3::store(*target->slice_data, idx_64, *vv.expr);
                     }
                     return false;
+                } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
+                    const SymVal dstv = eval_expr(
+                        node.dst, env, pc, extra_pc, stmt_path + ".dst", /*check_safety=*/true);
+                    const SymVal dst_ofsv = eval_expr(
+                        node.dst_ofs, env, pc, extra_pc, stmt_path + ".dst_ofs", /*check_safety=*/true);
+                    const SymVal srcv = eval_expr(
+                        node.src, env, pc, extra_pc, stmt_path + ".src", /*check_safety=*/true);
+                    const SymVal src_ofsv = eval_expr(
+                        node.src_ofs, env, pc, extra_pc, stmt_path + ".src_ofs", /*check_safety=*/true);
+                    const SymVal lenv = eval_expr(
+                        node.len, env, pc, extra_pc, stmt_path + ".len", /*check_safety=*/true);
+                    if (!dstv.slice_len.has_value() || !dst_ofsv.expr.has_value() ||
+                        !srcv.slice_len.has_value() || !src_ofsv.expr.has_value() ||
+                        !lenv.expr.has_value()) {
+                        fail_incomplete(
+                            "ProofIncomplete",
+                            stmt_path,
+                            "Cannot prove SliceCopy bounds because symbolic slice length, offset, or len is unavailable");
+                        return false;
+                    }
+                    std::map<std::string, SymVal> tracked = env.snapshot_visible();
+                    auto add_tracked = [&](const char* k, const z3::expr& e) {
+                        if (!tracked.contains(k)) {
+                            SymVal sv;
+                            sv.type = TelosType{TypeKind::I64};
+                            sv.expr = e;
+                            tracked.emplace(k, std::move(sv));
+                        }
+                    };
+                    add_tracked("dst_ofs", *dst_ofsv.expr);
+                    add_tracked("src_ofs", *src_ofsv.expr);
+                    add_tracked("len", *lenv.expr);
+                    add_tracked("dst_len", *dstv.slice_len);
+                    add_tracked("src_len", *srcv.slice_len);
+
+                    const z3::expr zero64 = ctx_.bv_val(0, 64);
+                    const z3::expr in_bounds =
+                        z3::sge(*lenv.expr, zero64) &&
+                        z3::sge(*dst_ofsv.expr, zero64) &&
+                        z3::sle(*lenv.expr, *dstv.slice_len) &&
+                        z3::sle(*dst_ofsv.expr, *dstv.slice_len - *lenv.expr) &&
+                        z3::sge(*src_ofsv.expr, zero64) &&
+                        z3::sle(*lenv.expr, *srcv.slice_len) &&
+                        z3::sle(*src_ofsv.expr, *srcv.slice_len - *lenv.expr);
+                    if (prove_obligation(
+                            pc,
+                            in_bounds,
+                            tracked,
+                            "SliceCopyOutOfBounds",
+                            stmt_path,
+                            "Slice copy bounds may be out of range (requires 0 <= len, 0 <= dst_ofs <= dst.len - len, and 0 <= src_ofs <= src.len - len)",
+                            "0 <= len && 0 <= dst_ofs <= slice_len(dst) - len && 0 <= src_ofs <= slice_len(src) - len",
+                            "slice_copy")) {
+                        ++summary_.slice_bounds_proved;
+                    }
+
+                    // Havoc slice_data of the underlying mutated destination while preserving slice_len!
+                    const Expr* cur_dst = &node.dst;
+                    uint32_t hops = 0;
+                    std::string dst_var_name;
+                    while (cur_dst != nullptr && hops < kMaxIrDepth) {
+                        if (const auto* ss = std::get_if<Expr::SubSlice>(&cur_dst->node)) {
+                            cur_dst = ss->slice.get();
+                            ++hops;
+                            continue;
+                        }
+                        if (const auto* v = std::get_if<Expr::Var>(&cur_dst->node)) {
+                            dst_var_name = v->name;
+                        } else if (const auto* bms = std::get_if<Expr::BufAsMutSlice>(&cur_dst->node)) {
+                            dst_var_name = bms->var_name;
+                        }
+                        break;
+                    }
+                    if (!dst_var_name.empty()) {
+                        if (SymVal* target = env.lookup_mut(dst_var_name)) {
+                            if (target->slice_data.has_value()) {
+                                const std::string arr_name =
+                                    "slicecopy_" + sanitize_ident(dst_var_name) + "_f" +
+                                    std::to_string(fn_idx_) + "_" +
+                                    std::to_string(++fresh_counter_);
+                                target->slice_data = ctx_.constant(
+                                    arr_name.c_str(), target->slice_data->get_sort());
+                            }
+                        }
+                    }
+                    return false;
                 } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
                     (void)eval_expr(
                         node.target, env, pc, extra_pc, stmt_path + ".target", /*check_safety=*/true);
@@ -3321,21 +3571,34 @@ private:
                             }
                         } else if constexpr (std::is_same_v<E, Expr::Unary> ||
                                              std::is_same_v<E, Expr::Deref> ||
-                                             std::is_same_v<E, Expr::Cast>) {
+                                             std::is_same_v<E, Expr::Cast> ||
+                                             std::is_same_v<E, Expr::BitCast>) {
                             if (node.operand) self_e(self_e, *node.operand);
                         } else if constexpr (std::is_same_v<E, Expr::Binary>) {
                             if (node.lhs) self_e(self_e, *node.lhs);
                             if (node.rhs) self_e(self_e, *node.rhs);
                         } else if constexpr (std::is_same_v<E, Expr::Call>) {
                             for (const auto& a : node.args) {
-                                if (const auto* av = std::get_if<Expr::Var>(&a.node)) {
-                                    if (!is_sh(av->name) && outer_names.contains(av->name)) {
-                                        if (const SymVal* sv = env.lookup(av->name)) {
-                                            if (sv->type.kind == TypeKind::MutRef) {
-                                                modified_vars.insert(av->name);
-                                                length_may_change.insert(av->name);
-                                            } else if (sv->type.kind == TypeKind::MutSlice) {
-                                                modified_vars.insert(av->name);
+                                const Expr* ua = &a;
+                                uint32_t sub_hops = 0;
+                                while (ua != nullptr && sub_hops < kMaxIrDepth) {
+                                    if (const auto* ss = std::get_if<Expr::SubSlice>(&ua->node)) {
+                                        ua = ss->slice.get();
+                                        ++sub_hops;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                if (ua != nullptr) {
+                                    if (const auto* av = std::get_if<Expr::Var>(&ua->node)) {
+                                        if (!is_sh(av->name) && outer_names.contains(av->name)) {
+                                            if (const SymVal* sv = env.lookup(av->name)) {
+                                                if (sv->type.kind == TypeKind::MutRef) {
+                                                    modified_vars.insert(av->name);
+                                                    length_may_change.insert(av->name);
+                                                } else if (sv->type.kind == TypeKind::MutSlice) {
+                                                    modified_vars.insert(av->name);
+                                                }
                                             }
                                         }
                                     }
@@ -3359,6 +3622,10 @@ private:
                         } else if constexpr (std::is_same_v<E, Expr::SliceIndex>) {
                             if (node.slice) self_e(self_e, *node.slice);
                             if (node.index) self_e(self_e, *node.index);
+                        } else if constexpr (std::is_same_v<E, Expr::SubSlice>) {
+                            if (node.slice) self_e(self_e, *node.slice);
+                            if (node.start) self_e(self_e, *node.start);
+                            if (node.len) self_e(self_e, *node.len);
                         } else if constexpr (std::is_same_v<E, Expr::BufAlloc>) {
                             if (node.len) self_e(self_e, *node.len);
                         } else if constexpr (std::is_same_v<E, Expr::BufLen>) {
@@ -3402,6 +3669,12 @@ private:
                     } else if (const auto* ss = std::get_if<Stmt::SliceSet>(&s.node)) {
                         collect_borrow_mut_expr(collect_borrow_mut_expr, ss->index);
                         collect_borrow_mut_expr(collect_borrow_mut_expr, ss->value);
+                    } else if (const auto* sc = std::get_if<Stmt::SliceCopy>(&s.node)) {
+                        collect_borrow_mut_expr(collect_borrow_mut_expr, sc->dst);
+                        collect_borrow_mut_expr(collect_borrow_mut_expr, sc->dst_ofs);
+                        collect_borrow_mut_expr(collect_borrow_mut_expr, sc->src);
+                        collect_borrow_mut_expr(collect_borrow_mut_expr, sc->src_ofs);
+                        collect_borrow_mut_expr(collect_borrow_mut_expr, sc->len);
                     } else if (const auto* as = std::get_if<Stmt::AtomicStore>(&s.node)) {
                         collect_borrow_mut_expr(collect_borrow_mut_expr, as->target);
                         collect_borrow_mut_expr(collect_borrow_mut_expr, as->value);

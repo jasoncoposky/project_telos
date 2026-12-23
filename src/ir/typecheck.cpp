@@ -93,7 +93,8 @@ bool is_const_global_init_expr(const Expr& expr, uint32_t depth = 0) noexcept {
                 return node.lhs && node.rhs &&
                        is_const_global_init_expr(*node.lhs, depth + 1) &&
                        is_const_global_init_expr(*node.rhs, depth + 1);
-            } else if constexpr (std::is_same_v<T, Expr::Cast>) {
+            } else if constexpr (std::is_same_v<T, Expr::Cast> ||
+                                 std::is_same_v<T, Expr::BitCast>) {
                 return node.operand && is_const_global_init_expr(*node.operand, depth + 1);
             } else if constexpr (std::is_same_v<T, Expr::StructInit>) {
                 for (const auto& fv : node.field_values) {
@@ -975,12 +976,26 @@ private:
                         check_public_contract_visibility(
                             *node.index, path + ".index", owner_desc, shadowed_vars, depth + 1);
                     }
+                } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
+                    if (node.slice) {
+                        check_public_contract_visibility(
+                            *node.slice, path + ".slice", owner_desc, shadowed_vars, depth + 1);
+                    }
+                    if (node.start) {
+                        check_public_contract_visibility(
+                            *node.start, path + ".start", owner_desc, shadowed_vars, depth + 1);
+                    }
+                    if (node.len) {
+                        check_public_contract_visibility(
+                            *node.len, path + ".len", owner_desc, shadowed_vars, depth + 1);
+                    }
                 } else if constexpr (std::is_same_v<T, Expr::Deref>) {
                     if (node.operand) {
                         check_public_contract_visibility(
                             *node.operand, path + ".operand", owner_desc, shadowed_vars, depth + 1);
                     }
-                } else if constexpr (std::is_same_v<T, Expr::Cast>) {
+                } else if constexpr (std::is_same_v<T, Expr::Cast> ||
+                                     std::is_same_v<T, Expr::BitCast>) {
                     check_public_signature_visibility(
                         node.target_type, path + ".target_type", owner_desc);
                     if (node.operand) {
@@ -2777,6 +2792,63 @@ private:
                             "slice_set index must have type 'i32' or 'i64'",
                             "i32 | i64", type_to_string(*idx_ty)));
                     }
+                } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
+                    const uint32_t req_effects = EffectBits::ReadMem | EffectBits::WriteMem;
+                    const uint32_t missing_effects = req_effects & ~allowed_effects;
+                    if (missing_effects != 0) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "EffectViolation", path,
+                            "slice_copy requires effect(s) [" + format_effects(missing_effects) +
+                                "] not permitted by caller effects [" +
+                                format_effects(allowed_effects) + "]",
+                            "read_mem, write_mem", format_effects(allowed_effects)));
+                    }
+                    const auto dst_ty = check_expr(
+                        node.dst, path + ".dst", depth + 1, allowed_effects,
+                        /*allow_buf_as_slice=*/true);
+                    const auto dst_ofs_ty =
+                        check_expr(node.dst_ofs, path + ".dst_ofs", depth + 1, allowed_effects);
+                    const auto src_ty = check_expr(
+                        node.src, path + ".src", depth + 1, allowed_effects,
+                        /*allow_buf_as_slice=*/true);
+                    const auto src_ofs_ty =
+                        check_expr(node.src_ofs, path + ".src_ofs", depth + 1, allowed_effects);
+                    const auto len_ty =
+                        check_expr(node.len, path + ".len", depth + 1, allowed_effects);
+                    if (dst_ty.has_value() &&
+                        !(dst_ty->kind == TypeKind::MutSlice && dst_ty->elem &&
+                          dst_ty->elem->kind == TypeKind::U8)) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::TypeMismatch, "TypeMismatch", path + ".dst",
+                            "slice_copy dst must have type 'mut_slice<u8>'",
+                            "mut_slice<u8>", type_to_string(*dst_ty)));
+                    }
+                    if (src_ty.has_value() &&
+                        !((src_ty->kind == TypeKind::Slice || src_ty->kind == TypeKind::MutSlice) &&
+                          src_ty->elem && src_ty->elem->kind == TypeKind::U8)) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::TypeMismatch, "TypeMismatch", path + ".src",
+                            "slice_copy src must have type 'slice<u8>' or 'mut_slice<u8>'",
+                            "slice<u8> | mut_slice<u8>", type_to_string(*src_ty)));
+                    }
+                    if (dst_ofs_ty.has_value() && dst_ofs_ty->kind != TypeKind::I64) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::TypeMismatch, "TypeMismatch", path + ".dst_ofs",
+                            "slice_copy dst_ofs must have type 'i64'",
+                            "i64", type_to_string(*dst_ofs_ty)));
+                    }
+                    if (src_ofs_ty.has_value() && src_ofs_ty->kind != TypeKind::I64) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::TypeMismatch, "TypeMismatch", path + ".src_ofs",
+                            "slice_copy src_ofs must have type 'i64'",
+                            "i64", type_to_string(*src_ofs_ty)));
+                    }
+                    if (len_ty.has_value() && len_ty->kind != TypeKind::I64) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::TypeMismatch, "TypeMismatch", path + ".len",
+                            "slice_copy len must have type 'i64'",
+                            "i64", type_to_string(*len_ty)));
+                    }
                 } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
                     if ((allowed_effects & EffectBits::Lock) == 0) {
                         diags_.push_back(make_diag(
@@ -3618,6 +3690,60 @@ private:
                         return std::nullopt;
                     }
                     return *elem_ty;
+                } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
+                    std::optional<TelosType> sty;
+                    std::optional<TelosType> start_ty;
+                    std::optional<TelosType> len_ty;
+                    if (!node.slice) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "NullOperand", path + ".slice",
+                            "SubSlice expression has null slice", "non-null Expr", "null"));
+                    } else {
+                        sty = check_expr(*node.slice, path + ".slice", depth + 1, allowed_effects,
+                                         allow_buf_as_slice);
+                    }
+                    if (!node.start) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "NullOperand", path + ".start",
+                            "SubSlice expression has null start", "non-null Expr", "null"));
+                    } else {
+                        start_ty = check_expr(*node.start, path + ".start", depth + 1, allowed_effects);
+                    }
+                    if (!node.len) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "NullOperand", path + ".len",
+                            "SubSlice expression has null len", "non-null Expr", "null"));
+                    } else {
+                        len_ty = check_expr(*node.len, path + ".len", depth + 1, allowed_effects);
+                    }
+                    bool ok = true;
+                    if (sty.has_value() &&
+                        !((sty->kind == TypeKind::Slice || sty->kind == TypeKind::MutSlice) &&
+                          sty->elem && sty->elem->kind == TypeKind::U8)) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::TypeMismatch, "TypeMismatch", path + ".slice",
+                            "subslice requires 'slice<u8>' or 'mut_slice<u8>' operand",
+                            "slice<u8> | mut_slice<u8>", type_to_string(*sty)));
+                        ok = false;
+                    }
+                    if (start_ty.has_value() && start_ty->kind != TypeKind::I64) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::TypeMismatch, "TypeMismatch", path + ".start",
+                            "subslice start must have type 'i64'",
+                            "i64", type_to_string(*start_ty)));
+                        ok = false;
+                    }
+                    if (len_ty.has_value() && len_ty->kind != TypeKind::I64) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::TypeMismatch, "TypeMismatch", path + ".len",
+                            "subslice len must have type 'i64'",
+                            "i64", type_to_string(*len_ty)));
+                        ok = false;
+                    }
+                    if (!ok || !sty.has_value() || !start_ty.has_value() || !len_ty.has_value()) {
+                        return std::nullopt;
+                    }
+                    return *sty;
                 } else if constexpr (std::is_same_v<T, Expr::Borrow>) {
                     const auto var_ty = lookup_var(node.var_name);
                     if (!var_ty.has_value()) {
@@ -3767,6 +3893,46 @@ private:
                     }
                     return (tgt_ok && op_ty.has_value()) ? std::optional<TelosType>(node.target_type)
                                                          : std::nullopt;
+                } else if constexpr (std::is_same_v<T, Expr::BitCast>) {
+                    std::optional<TelosType> op_ty;
+                    if (!node.operand) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "NullOperand", path + ".operand",
+                            "BitCast expression has null operand", "non-null Expr", "null"));
+                    } else {
+                        op_ty = check_expr(*node.operand, path + ".operand", depth + 1, allowed_effects);
+                    }
+                    const bool tgt_is_pair_member =
+                        node.target_type.kind == TypeKind::F64 ||
+                        node.target_type.kind == TypeKind::U64 ||
+                        node.target_type.kind == TypeKind::F32 ||
+                        node.target_type.kind == TypeKind::U32;
+                    if (!tgt_is_pair_member) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::TypeMismatch, "InvalidBitCast", path + ".target_type",
+                            "bitcast target type must be one of f64, u64, f32, u32",
+                            "f64 | u64 | f32 | u32", type_to_string(node.target_type)));
+                        return std::nullopt;
+                    }
+                    if (!op_ty.has_value()) {
+                        return std::nullopt;
+                    }
+                    const bool valid_pair =
+                        (op_ty->kind == TypeKind::F64 && node.target_type.kind == TypeKind::U64) ||
+                        (op_ty->kind == TypeKind::U64 && node.target_type.kind == TypeKind::F64) ||
+                        (op_ty->kind == TypeKind::F32 && node.target_type.kind == TypeKind::U32) ||
+                        (op_ty->kind == TypeKind::U32 && node.target_type.kind == TypeKind::F32);
+                    if (!valid_pair) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::TypeMismatch, "InvalidBitCast", path,
+                            "bitcast only permits exact IEEE-754 pairs f64<->u64 and f32<->u32; cannot bitcast '" +
+                                type_to_string(*op_ty) + "' to '" +
+                                type_to_string(node.target_type) + "'",
+                            "f64<->u64 | f32<->u32",
+                            type_to_string(*op_ty) + " -> " + type_to_string(node.target_type)));
+                        return std::nullopt;
+                    }
+                    return node.target_type;
                 } else if constexpr (std::is_same_v<T, Expr::BoxNew>) {
                     if ((allowed_effects & EffectBits::Alloc) == 0) {
                         diags_.push_back(make_diag(

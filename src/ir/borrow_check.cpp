@@ -696,8 +696,13 @@ private:
                 } else if constexpr (std::is_same_v<T, Expr::Binary>) {
                     if (node.lhs) collect_spawn_borrowed_vars(*node.lhs, scopes, out_pins, depth + 1);
                     if (node.rhs) collect_spawn_borrowed_vars(*node.rhs, scopes, out_pins, depth + 1);
-                } else if constexpr (std::is_same_v<T, Expr::Cast>) {
+                } else if constexpr (std::is_same_v<T, Expr::Cast> ||
+                                     std::is_same_v<T, Expr::BitCast>) {
                     if (node.operand) collect_spawn_borrowed_vars(*node.operand, scopes, out_pins, depth + 1);
+                } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
+                    if (node.slice) collect_spawn_borrowed_vars(*node.slice, scopes, out_pins, depth + 1);
+                    if (node.start) collect_spawn_borrowed_vars(*node.start, scopes, out_pins, depth + 1);
+                    if (node.len) collect_spawn_borrowed_vars(*node.len, scopes, out_pins, depth + 1);
                 } else if constexpr (std::is_same_v<T, Expr::FieldGet>) {
                     if (node.base) collect_spawn_borrowed_vars(*node.base, scopes, out_pins, depth + 1);
                 } else if constexpr (std::is_same_v<T, Expr::EnumInit>) {
@@ -751,6 +756,19 @@ private:
                 } else if constexpr (std::is_same_v<T, Expr::Deref>) {
                     if (node.operand) {
                         return resolve_root_var_key(*node.operand, scopes, depth + 1);
+                    }
+                    return std::nullopt;
+                } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
+                    if (node.slice) {
+                        return resolve_root_var_key(*node.slice, scopes, depth + 1);
+                    }
+                    return std::nullopt;
+                } else if constexpr (std::is_same_v<T, Expr::BufAsSlice> ||
+                                     std::is_same_v<T, Expr::BufAsMutSlice>) {
+                    for (size_t s = scopes.size(); s-- > 0;) {
+                        if (scopes[s].contains(node.var_name)) {
+                            return canonical_lock_key(s, node.var_name);
+                        }
                     }
                     return std::nullopt;
                 } else {
@@ -874,6 +892,14 @@ private:
                         }
                     }
                     return {std::nullopt, true, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
+                    if (!node.slice) return {};
+                    const ExprCheckInfo st = infer_expr_readonly(*node.slice, scopes, depth + 1);
+                    if (st.type.has_value() &&
+                        (st.type->kind == TypeKind::Slice || st.type->kind == TypeKind::MutSlice)) {
+                        return {st.type, true, st.root_var, {}};
+                    }
+                    return {std::nullopt, true, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::Borrow>) {
                     const VarSlot* slot = lookup_var_const(scopes, node.var_name);
                     if (!slot) return {};
@@ -903,7 +929,8 @@ private:
                     return {TelosType{TypeKind::F32}, false, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::LitF64>) {
                     return {TelosType{TypeKind::F64}, false, std::nullopt, {}};
-                } else if constexpr (std::is_same_v<T, Expr::Cast>) {
+                } else if constexpr (std::is_same_v<T, Expr::Cast> ||
+                                     std::is_same_v<T, Expr::BitCast>) {
                     return {canonicalize_local_type(node.target_type), false, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::BoxNew>) {
                     return {TelosType::make_result(
@@ -1052,6 +1079,16 @@ private:
                     if (node.index) {
                         collect_call_arg_uses(*node.index, scopes, /*allow_move=*/true, counts, depth + 1);
                     }
+                } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
+                    if (node.slice) {
+                        collect_call_arg_uses(*node.slice, scopes, allow_move, counts, depth + 1);
+                    }
+                    if (node.start) {
+                        collect_call_arg_uses(*node.start, scopes, /*allow_move=*/true, counts, depth + 1);
+                    }
+                    if (node.len) {
+                        collect_call_arg_uses(*node.len, scopes, /*allow_move=*/true, counts, depth + 1);
+                    }
                 } else if constexpr (std::is_same_v<T, Expr::Deref>) {
                     if (!node.operand) return;
                     collect_call_arg_uses(*node.operand, scopes, /*allow_move=*/false, counts, depth + 1);
@@ -1062,7 +1099,8 @@ private:
                             counts[*info.root_var].moving_uses++;
                         }
                     }
-                } else if constexpr (std::is_same_v<T, Expr::Cast>) {
+                } else if constexpr (std::is_same_v<T, Expr::Cast> ||
+                                     std::is_same_v<T, Expr::BitCast>) {
                     if (node.operand) {
                         collect_call_arg_uses(*node.operand, scopes, allow_move, counts, depth + 1);
                     }
@@ -1371,6 +1409,45 @@ private:
                             check_not_pinned(scopes, sidx, node.var_name, *slot,
                                              /*allow_sync_interior_mut=*/false, path + ".var_name",
                                              "mutate element of");
+                        }
+                    }
+                    return false;
+                } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
+                    // Check dst and src with allow_move=false so both remain usable afterwards and
+                    // intra-buffer mut_slice->mut_slice self-copy (lowered to llvm.memmove) is allowed.
+                    // If src is an immutable slice<u8> (lowered to llvm.memcpy), reject aliasing with
+                    // dst's backing buffer (e.g. buf_as_mut_slice(b) + buf_as_slice(b)).
+                    const ExprCheckInfo src_ro = infer_expr_readonly(node.src, scopes, depth + 1);
+                    if (src_ro.type.has_value() && src_ro.type->kind == TypeKind::Slice) {
+                        std::map<std::string, CallArgUseCounts> use_counts;
+                        collect_call_arg_uses(node.dst, scopes, /*allow_move=*/false, use_counts, depth + 1);
+                        collect_call_arg_uses(node.src, scopes, /*allow_move=*/false, use_counts, depth + 1);
+                        for (const auto& [vname, c] : use_counts) {
+                            if (c.mut_borrows >= 1 && (c.shared_borrows >= 1 || c.direct_uses >= 1)) {
+                                diags_.push_back(make_diag(
+                                    "BorrowConflict",
+                                    path,
+                                    "Aliasing conflict on variable '" + vname +
+                                        "' in slice_copy with immutable slice<u8> src (use mut_slice<u8> src for intra-buffer memmove)",
+                                    "non-aliasing slice<u8> src or mut_slice<u8> src",
+                                    vname));
+                            }
+                        }
+                    }
+                    (void)check_expr(node.dst, path + ".dst", scopes, /*allow_move=*/false, depth + 1,
+                                     /*allow_buf_as_slice=*/true);
+                    (void)check_expr(node.dst_ofs, path + ".dst_ofs", scopes, /*allow_move=*/true, depth + 1);
+                    (void)check_expr(node.src, path + ".src", scopes, /*allow_move=*/false, depth + 1,
+                                     /*allow_buf_as_slice=*/true);
+                    (void)check_expr(node.src_ofs, path + ".src_ofs", scopes, /*allow_move=*/true, depth + 1);
+                    (void)check_expr(node.len, path + ".len", scopes, /*allow_move=*/true, depth + 1);
+                    if (const auto root_key = resolve_root_var_key(node.dst, scopes)) {
+                        if (auto found = lookup_var_scoped(scopes, root_key->second)) {
+                            check_not_locked(found->first, root_key->second, path + ".dst",
+                                             "copy into");
+                            check_not_pinned(scopes, found->first, root_key->second, *found->second,
+                                             /*allow_sync_interior_mut=*/false, path + ".dst",
+                                             "copy into");
                         }
                     }
                     return false;
@@ -1939,6 +2016,25 @@ private:
                         }
                     }
                     return {std::nullopt, true, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
+                    ExprCheckInfo sty;
+                    if (node.slice) {
+                        sty = check_expr(*node.slice, path + ".slice", scopes, allow_move,
+                                         depth + 1, allow_buf_as_slice);
+                    }
+                    if (node.start) {
+                        (void)check_expr(*node.start, path + ".start", scopes, /*allow_move=*/true,
+                                         depth + 1);
+                    }
+                    if (node.len) {
+                        (void)check_expr(*node.len, path + ".len", scopes, /*allow_move=*/true,
+                                         depth + 1);
+                    }
+                    if (sty.type.has_value() &&
+                        (sty.type->kind == TypeKind::Slice || sty.type->kind == TypeKind::MutSlice)) {
+                        return {sty.type, true, sty.root_var, {}};
+                    }
+                    return {std::nullopt, true, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::Borrow>) {
                     auto found = lookup_var_scoped(scopes, node.var_name);
                     if (!found.has_value()) {
@@ -2052,7 +2148,8 @@ private:
                     return {TelosType{TypeKind::F32}, false, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::LitF64>) {
                     return {TelosType{TypeKind::F64}, false, std::nullopt, {}};
-                } else if constexpr (std::is_same_v<T, Expr::Cast>) {
+                } else if constexpr (std::is_same_v<T, Expr::Cast> ||
+                                     std::is_same_v<T, Expr::BitCast>) {
                     if (node.operand) {
                         (void)check_expr(*node.operand, path + ".operand", scopes, allow_move, depth + 1);
                     }

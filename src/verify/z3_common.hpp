@@ -1,5 +1,6 @@
 #pragma once
 
+#include "telos/codec.hpp"
 #include "telos/ir.hpp"
 #include "telos/module_index.hpp"
 
@@ -241,12 +242,26 @@ inline void collect_mut_borrowed_outer_vars_expr(
                     collect_mut_borrowed_outer_vars_expr(
                         *node.index, outer_names, local_scopes, modified);
                 }
+            } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
+                if (node.slice) {
+                    collect_mut_borrowed_outer_vars_expr(
+                        *node.slice, outer_names, local_scopes, modified);
+                }
+                if (node.start) {
+                    collect_mut_borrowed_outer_vars_expr(
+                        *node.start, outer_names, local_scopes, modified);
+                }
+                if (node.len) {
+                    collect_mut_borrowed_outer_vars_expr(
+                        *node.len, outer_names, local_scopes, modified);
+                }
             } else if constexpr (std::is_same_v<T, Expr::Deref>) {
                 if (node.operand) {
                     collect_mut_borrowed_outer_vars_expr(
                         *node.operand, outer_names, local_scopes, modified);
                 }
-            } else if constexpr (std::is_same_v<T, Expr::Cast>) {
+            } else if constexpr (std::is_same_v<T, Expr::Cast> ||
+                                 std::is_same_v<T, Expr::BitCast>) {
                 if (node.operand) {
                     collect_mut_borrowed_outer_vars_expr(
                         *node.operand, outer_names, local_scopes, modified);
@@ -385,6 +400,37 @@ inline void collect_modified_outer_vars_block(
                         node.value, outer_names, local_scopes, modified);
                     if (!is_shadowed(node.var_name) && outer_names.contains(node.var_name)) {
                         modified.insert(node.var_name);
+                    }
+                } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
+                    collect_mut_borrowed_outer_vars_expr(
+                        node.dst, outer_names, local_scopes, modified);
+                    collect_mut_borrowed_outer_vars_expr(
+                        node.dst_ofs, outer_names, local_scopes, modified);
+                    collect_mut_borrowed_outer_vars_expr(
+                        node.src, outer_names, local_scopes, modified);
+                    collect_mut_borrowed_outer_vars_expr(
+                        node.src_ofs, outer_names, local_scopes, modified);
+                    collect_mut_borrowed_outer_vars_expr(
+                        node.len, outer_names, local_scopes, modified);
+                    // Unwrap nested SubSlice to find the underlying mutated outer variable
+                    const Expr* cur = &node.dst;
+                    uint32_t hops = 0;
+                    while (cur != nullptr && hops < kMaxIrDepth) {
+                        if (const auto* ss = std::get_if<Expr::SubSlice>(&cur->node)) {
+                            cur = ss->slice.get();
+                            ++hops;
+                            continue;
+                        }
+                        if (const auto* v = std::get_if<Expr::Var>(&cur->node)) {
+                            if (!is_shadowed(v->name) && outer_names.contains(v->name)) {
+                                modified.insert(v->name);
+                            }
+                        } else if (const auto* bms = std::get_if<Expr::BufAsMutSlice>(&cur->node)) {
+                            if (!is_shadowed(bms->var_name) && outer_names.contains(bms->var_name)) {
+                                modified.insert(bms->var_name);
+                            }
+                        }
+                        break;
                     }
                 } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
                     collect_mut_borrowed_outer_vars_expr(

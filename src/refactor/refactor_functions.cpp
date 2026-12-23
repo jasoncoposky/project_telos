@@ -98,7 +98,8 @@ void collect_expr_vars(const Expr& expr,
                 record(node.handle_var);
             } else if constexpr (std::is_same_v<T, Expr::Unary> ||
                                  std::is_same_v<T, Expr::Deref> ||
-                                 std::is_same_v<T, Expr::Cast>) {
+                                 std::is_same_v<T, Expr::Cast> ||
+                                 std::is_same_v<T, Expr::BitCast>) {
                 if (node.operand) collect_expr_vars(*node.operand, inner_shadows, out_vars, depth + 1);
             } else if constexpr (std::is_same_v<T, Expr::Binary>) {
                 if (node.lhs) collect_expr_vars(*node.lhs, inner_shadows, out_vars, depth + 1);
@@ -125,6 +126,10 @@ void collect_expr_vars(const Expr& expr,
             } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
                 if (node.slice) collect_expr_vars(*node.slice, inner_shadows, out_vars, depth + 1);
                 if (node.index) collect_expr_vars(*node.index, inner_shadows, out_vars, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
+                if (node.slice) collect_expr_vars(*node.slice, inner_shadows, out_vars, depth + 1);
+                if (node.start) collect_expr_vars(*node.start, inner_shadows, out_vars, depth + 1);
+                if (node.len) collect_expr_vars(*node.len, inner_shadows, out_vars, depth + 1);
             } else if constexpr (std::is_same_v<T, Expr::BufAlloc>) {
                 if (node.len) collect_expr_vars(*node.len, inner_shadows, out_vars, depth + 1);
             } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
@@ -202,6 +207,12 @@ void collect_used_vars_in_stmts(const std::vector<Stmt>& stmts,
                     collect_expr_vars(node.index, inner_shadows, out_vars, depth + 1);
                     collect_expr_vars(node.value, inner_shadows, out_vars, depth + 1);
                     record(node.var_name);
+                } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
+                    collect_expr_vars(node.dst, inner_shadows, out_vars, depth + 1);
+                    collect_expr_vars(node.dst_ofs, inner_shadows, out_vars, depth + 1);
+                    collect_expr_vars(node.src, inner_shadows, out_vars, depth + 1);
+                    collect_expr_vars(node.src_ofs, inner_shadows, out_vars, depth + 1);
+                    collect_expr_vars(node.len, inner_shadows, out_vars, depth + 1);
                 } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
                     collect_expr_vars(node.target, inner_shadows, out_vars, depth + 1);
                     collect_expr_vars(node.value, inner_shadows, out_vars, depth + 1);
@@ -296,7 +307,8 @@ void analyze_slice_expr(const Expr& expr,
                 note_read(node.handle_var);
             } else if constexpr (std::is_same_v<T, Expr::Unary> ||
                                  std::is_same_v<T, Expr::Deref> ||
-                                 std::is_same_v<T, Expr::Cast>) {
+                                 std::is_same_v<T, Expr::Cast> ||
+                                 std::is_same_v<T, Expr::BitCast>) {
                 if (node.operand) {
                     analyze_slice_expr(*node.operand, pre_env, global_names, slice_shadows,
                                        eff_lookup, out, depth + 1);
@@ -367,6 +379,19 @@ void analyze_slice_expr(const Expr& expr,
                 }
                 if (node.index) {
                     analyze_slice_expr(*node.index, pre_env, global_names, slice_shadows,
+                                       eff_lookup, out, depth + 1);
+                }
+            } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
+                if (node.slice) {
+                    analyze_slice_expr(*node.slice, pre_env, global_names, slice_shadows,
+                                       eff_lookup, out, depth + 1);
+                }
+                if (node.start) {
+                    analyze_slice_expr(*node.start, pre_env, global_names, slice_shadows,
+                                       eff_lookup, out, depth + 1);
+                }
+                if (node.len) {
+                    analyze_slice_expr(*node.len, pre_env, global_names, slice_shadows,
                                        eff_lookup, out, depth + 1);
                 }
             } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
@@ -579,6 +604,18 @@ void analyze_slice_stmts(const std::vector<Stmt>& stmts,
                             out.unknown_vars.insert(node.var_name);
                         }
                     }
+                } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
+                    out.effects |= EffectBits::ReadMem | EffectBits::WriteMem;
+                    analyze_slice_expr(node.dst, pre_env, global_names, slice_shadows, eff_lookup,
+                                       out, depth + 1);
+                    analyze_slice_expr(node.dst_ofs, pre_env, global_names, slice_shadows, eff_lookup,
+                                       out, depth + 1);
+                    analyze_slice_expr(node.src, pre_env, global_names, slice_shadows, eff_lookup,
+                                       out, depth + 1);
+                    analyze_slice_expr(node.src_ofs, pre_env, global_names, slice_shadows, eff_lookup,
+                                       out, depth + 1);
+                    analyze_slice_expr(node.len, pre_env, global_names, slice_shadows, eff_lookup,
+                                       out, depth + 1);
                 } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
                     out.effects |= EffectBits::Lock;
                     analyze_slice_expr(node.target, pre_env, global_names, slice_shadows,
@@ -625,7 +662,8 @@ void collect_callees_in_expr(const Expr& expr,
                 for (const auto& a : node.args) collect_callees_in_expr(a, out, depth + 1);
             } else if constexpr (std::is_same_v<T, Expr::Unary> ||
                                  std::is_same_v<T, Expr::Deref> ||
-                                 std::is_same_v<T, Expr::Cast>) {
+                                 std::is_same_v<T, Expr::Cast> ||
+                                 std::is_same_v<T, Expr::BitCast>) {
                 if (node.operand) collect_callees_in_expr(*node.operand, out, depth + 1);
             } else if constexpr (std::is_same_v<T, Expr::Binary>) {
                 if (node.lhs) collect_callees_in_expr(*node.lhs, out, depth + 1);
@@ -645,6 +683,10 @@ void collect_callees_in_expr(const Expr& expr,
             } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
                 if (node.slice) collect_callees_in_expr(*node.slice, out, depth + 1);
                 if (node.index) collect_callees_in_expr(*node.index, out, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
+                if (node.slice) collect_callees_in_expr(*node.slice, out, depth + 1);
+                if (node.start) collect_callees_in_expr(*node.start, out, depth + 1);
+                if (node.len) collect_callees_in_expr(*node.len, out, depth + 1);
             } else if constexpr (std::is_same_v<T, Expr::BufAlloc>) {
                 if (node.len) collect_callees_in_expr(*node.len, out, depth + 1);
             } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
@@ -699,6 +741,12 @@ void collect_callees_in_stmts(const std::vector<Stmt>& stmts,
                 } else if constexpr (std::is_same_v<T, Stmt::SliceSet>) {
                     collect_callees_in_expr(node.index, out, depth + 1);
                     collect_callees_in_expr(node.value, out, depth + 1);
+                } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
+                    collect_callees_in_expr(node.dst, out, depth + 1);
+                    collect_callees_in_expr(node.dst_ofs, out, depth + 1);
+                    collect_callees_in_expr(node.src, out, depth + 1);
+                    collect_callees_in_expr(node.src_ofs, out, depth + 1);
+                    collect_callees_in_expr(node.len, out, depth + 1);
                 } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
                     collect_callees_in_expr(node.target, out, depth + 1);
                     collect_callees_in_expr(node.value, out, depth + 1);
@@ -770,7 +818,8 @@ void alpha_rename_expr(Expr& expr, const RenameMapStack& stack, uint32_t depth =
                 remap(node.handle_var);
             } else if constexpr (std::is_same_v<T, Expr::Unary> ||
                                  std::is_same_v<T, Expr::Deref> ||
-                                 std::is_same_v<T, Expr::Cast>) {
+                                 std::is_same_v<T, Expr::Cast> ||
+                                 std::is_same_v<T, Expr::BitCast>) {
                 if (node.operand) alpha_rename_expr(*node.operand, stack, depth + 1);
             } else if constexpr (std::is_same_v<T, Expr::Binary>) {
                 if (node.lhs) alpha_rename_expr(*node.lhs, stack, depth + 1);
@@ -793,6 +842,10 @@ void alpha_rename_expr(Expr& expr, const RenameMapStack& stack, uint32_t depth =
             } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
                 if (node.slice) alpha_rename_expr(*node.slice, stack, depth + 1);
                 if (node.index) alpha_rename_expr(*node.index, stack, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
+                if (node.slice) alpha_rename_expr(*node.slice, stack, depth + 1);
+                if (node.start) alpha_rename_expr(*node.start, stack, depth + 1);
+                if (node.len) alpha_rename_expr(*node.len, stack, depth + 1);
             } else if constexpr (std::is_same_v<T, Expr::BufAlloc>) {
                 if (node.len) alpha_rename_expr(*node.len, stack, depth + 1);
             } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
@@ -870,6 +923,12 @@ void alpha_rename_stmts(std::vector<Stmt>& stmts,
                     alpha_rename_expr(node.index, stack, depth + 1);
                     alpha_rename_expr(node.value, stack, depth + 1);
                     remap(node.var_name);
+                } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
+                    alpha_rename_expr(node.dst, stack, depth + 1);
+                    alpha_rename_expr(node.dst_ofs, stack, depth + 1);
+                    alpha_rename_expr(node.src, stack, depth + 1);
+                    alpha_rename_expr(node.src_ofs, stack, depth + 1);
+                    alpha_rename_expr(node.len, stack, depth + 1);
                 } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
                     alpha_rename_expr(node.target, stack, depth + 1);
                     alpha_rename_expr(node.value, stack, depth + 1);
@@ -1151,7 +1210,8 @@ bool expr_is_pure_and_trap_free(const Expr& expr, uint32_t depth = 0) {
                 return true;
             } else if constexpr (std::is_same_v<T, Expr::Unary>) {
                 return node.operand && expr_is_pure_and_trap_free(*node.operand, depth + 1);
-            } else if constexpr (std::is_same_v<T, Expr::Cast>) {
+            } else if constexpr (std::is_same_v<T, Expr::Cast> ||
+                                 std::is_same_v<T, Expr::BitCast>) {
                 return node.operand && expr_is_pure_and_trap_free(*node.operand, depth + 1);
             } else if constexpr (std::is_same_v<T, Expr::Binary>) {
                 if (node.op == BinaryOp::Div || node.op == BinaryOp::Rem ||
@@ -1202,7 +1262,8 @@ size_t count_calls_in_expr(const Expr& expr,
                 return n;
             } else if constexpr (std::is_same_v<T, Expr::Unary> ||
                                  std::is_same_v<T, Expr::Deref> ||
-                                 std::is_same_v<T, Expr::Cast>) {
+                                 std::is_same_v<T, Expr::Cast> ||
+                                 std::is_same_v<T, Expr::BitCast>) {
                 return node.operand ? count_calls_in_expr(*node.operand, target_callee_id, depth + 1) : 0;
             } else if constexpr (std::is_same_v<T, Expr::Binary>) {
                 size_t n = 0;
@@ -1229,6 +1290,12 @@ size_t count_calls_in_expr(const Expr& expr,
                 size_t n = 0;
                 if (node.slice) n += count_calls_in_expr(*node.slice, target_callee_id, depth + 1);
                 if (node.index) n += count_calls_in_expr(*node.index, target_callee_id, depth + 1);
+                return n;
+            } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
+                size_t n = 0;
+                if (node.slice) n += count_calls_in_expr(*node.slice, target_callee_id, depth + 1);
+                if (node.start) n += count_calls_in_expr(*node.start, target_callee_id, depth + 1);
+                if (node.len) n += count_calls_in_expr(*node.len, target_callee_id, depth + 1);
                 return n;
             } else if constexpr (std::is_same_v<T, Expr::BufAlloc>) {
                 return node.len ? count_calls_in_expr(*node.len, target_callee_id, depth + 1) : 0;
@@ -1432,7 +1499,8 @@ struct InlinerContext {
                 using T = std::decay_t<decltype(node)>;
                 if constexpr (std::is_same_v<T, Expr::Unary> ||
                               std::is_same_v<T, Expr::Deref> ||
-                              std::is_same_v<T, Expr::Cast>) {
+                              std::is_same_v<T, Expr::Cast> ||
+                              std::is_same_v<T, Expr::BitCast>) {
                     if (node.operand) {
                         inline_nested_in_expr(*node.operand, hoisted_before, in_short_circuit_rhs,
                                               blocked_by_earlier_effect, depth + 1);
@@ -1502,6 +1570,24 @@ struct InlinerContext {
                     if (node.index) {
                         inline_nested_in_expr(*node.index, hoisted_before, in_short_circuit_rhs,
                                               sl_nt, depth + 1);
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
+                    bool sub_nt = blocked_by_earlier_effect;
+                    if (node.slice) {
+                        const bool was_nt = !expr_is_pure_and_trap_free(*node.slice);
+                        inline_nested_in_expr(*node.slice, hoisted_before, in_short_circuit_rhs,
+                                              sub_nt, depth + 1);
+                        if (was_nt || !expr_is_pure_and_trap_free(*node.slice)) sub_nt = true;
+                    }
+                    if (node.start) {
+                        const bool was_nt = !expr_is_pure_and_trap_free(*node.start);
+                        inline_nested_in_expr(*node.start, hoisted_before, in_short_circuit_rhs,
+                                              sub_nt, depth + 1);
+                        if (was_nt || !expr_is_pure_and_trap_free(*node.start)) sub_nt = true;
+                    }
+                    if (node.len) {
+                        inline_nested_in_expr(*node.len, hoisted_before, in_short_circuit_rhs,
+                                              sub_nt, depth + 1);
                     }
                 } else if constexpr (std::is_same_v<T, Expr::BufAlloc>) {
                     if (node.len) {
@@ -1738,6 +1824,18 @@ struct InlinerContext {
                 inline_nested_in_expr(ss->index, out, false, false, depth + 1);
                 inline_nested_in_expr(ss->value, out, false,
                                       idx_nt || !expr_is_pure_and_trap_free(ss->index), depth + 1);
+            } else if (auto* sc = std::get_if<Stmt::SliceCopy>(&s.node)) {
+                bool nt = false;
+                auto step = [&](Expr& e) {
+                    const bool was_nt = !expr_is_pure_and_trap_free(e);
+                    inline_nested_in_expr(e, out, false, nt, depth + 1);
+                    if (was_nt || !expr_is_pure_and_trap_free(e)) nt = true;
+                };
+                step(sc->dst);
+                step(sc->dst_ofs);
+                step(sc->src);
+                step(sc->src_ofs);
+                step(sc->len);
             } else if (auto* ast = std::get_if<Stmt::AtomicStore>(&s.node)) {
                 const bool tgt_nt = !expr_is_pure_and_trap_free(ast->target);
                 inline_nested_in_expr(ast->target, out, false, false, depth + 1);

@@ -388,6 +388,16 @@ std::string build_telos_json_schema() {
             },
             {"var_name", "index", "value"}));
         stmt_variants.push_back(make_expr_variant_schema(
+            "slice_copy",
+            OrderedJson{
+                {"dst", make_ref("Expr")},
+                {"dst_ofs", make_ref("Expr")},
+                {"src", make_ref("Expr")},
+                {"src_ofs", make_ref("Expr")},
+                {"len", make_ref("Expr")},
+            },
+            {"dst", "dst_ofs", "src", "src_ofs", "len"}));
+        stmt_variants.push_back(make_expr_variant_schema(
             "atomic_store",
             OrderedJson{
                 {"target", make_ref("Expr")},
@@ -511,6 +521,10 @@ std::string build_telos_json_schema() {
             OrderedJson{{"slice", make_ref("Expr")}, {"index", make_ref("Expr")}},
             {"slice", "index"}));
         expr_variants.push_back(make_expr_variant_schema(
+            "subslice",
+            OrderedJson{{"slice", make_ref("Expr")}, {"start", make_ref("Expr")}, {"len", make_ref("Expr")}},
+            {"slice", "start", "len"}));
+        expr_variants.push_back(make_expr_variant_schema(
             "borrow",
             OrderedJson{{"var_name", OrderedJson{{"type", "string"}, {"minLength", 1}}}},
             {"var_name"}));
@@ -546,6 +560,10 @@ std::string build_telos_json_schema() {
             {"value"}));
         expr_variants.push_back(make_expr_variant_schema(
             "cast",
+            OrderedJson{{"target_type", make_ref("TelosType")}, {"operand", make_ref("Expr")}},
+            {"target_type", "operand"}));
+        expr_variants.push_back(make_expr_variant_schema(
+            "bitcast",
             OrderedJson{{"target_type", make_ref("TelosType")}, {"operand", make_ref("Expr")}},
             {"target_type", "operand"}));
         expr_variants.push_back(make_expr_variant_schema(

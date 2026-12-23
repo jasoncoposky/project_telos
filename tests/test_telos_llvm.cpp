@@ -7017,6 +7017,369 @@ void test_v5_symbol_isolation_and_collision_fail_closed() {
     }
 }
 
+void test_v5_byte_primitives_bitcast_subslice_slice_copy_jit_and_aot() {
+    using namespace telos;
+
+    TelosModule mod;
+    mod.ir_version = 5;
+    mod.module_name = "v5_byte_ops";
+
+    // 1. f64 -> u64 bitcast
+    {
+        FuncDecl fn;
+        fn.id = "fn:f64_to_bits";
+        fn.name = "f64_to_bits";
+        fn.export_c = true;
+        fn.visibility = Visibility::Public;
+        fn.params = {ParamDecl{"x", TelosType{TypeKind::F64}}};
+        fn.ret_type = TelosType{TypeKind::U64};
+        fn.body.push_back(Stmt::Return{
+            Expr::make_bitcast(TelosType{TypeKind::U64}, Expr::make_var("x"))});
+        mod.functions.push_back(std::move(fn));
+    }
+    // 2. u64 -> f64 bitcast
+    {
+        FuncDecl fn;
+        fn.id = "fn:bits_to_f64";
+        fn.name = "bits_to_f64";
+        fn.export_c = true;
+        fn.visibility = Visibility::Public;
+        fn.params = {ParamDecl{"b", TelosType{TypeKind::U64}}};
+        fn.ret_type = TelosType{TypeKind::F64};
+        fn.body.push_back(Stmt::Return{
+            Expr::make_bitcast(TelosType{TypeKind::F64}, Expr::make_var("b"))});
+        mod.functions.push_back(std::move(fn));
+    }
+    // 3. f32 -> u32 bitcast
+    {
+        FuncDecl fn;
+        fn.id = "fn:f32_to_bits";
+        fn.name = "f32_to_bits";
+        fn.export_c = true;
+        fn.visibility = Visibility::Public;
+        fn.params = {ParamDecl{"x", TelosType{TypeKind::F32}}};
+        fn.ret_type = TelosType{TypeKind::U32};
+        fn.body.push_back(Stmt::Return{
+            Expr::make_bitcast(TelosType{TypeKind::U32}, Expr::make_var("x"))});
+        mod.functions.push_back(std::move(fn));
+    }
+    // 4. u32 -> f32 bitcast
+    {
+        FuncDecl fn;
+        fn.id = "fn:bits_to_f32";
+        fn.name = "bits_to_f32";
+        fn.export_c = true;
+        fn.visibility = Visibility::Public;
+        fn.params = {ParamDecl{"b", TelosType{TypeKind::U32}}};
+        fn.ret_type = TelosType{TypeKind::F32};
+        fn.body.push_back(Stmt::Return{
+            Expr::make_bitcast(TelosType{TypeKind::F32}, Expr::make_var("b"))});
+        mod.functions.push_back(std::move(fn));
+    }
+    // 5. Helper sum_bytes(s: slice<u8>) -> i64 (called with subslice!)
+    {
+        FuncDecl fn;
+        fn.id = "fn:sum_bytes";
+        fn.name = "sum_bytes";
+        fn.visibility = Visibility::Public;
+        fn.params = {ParamDecl{"s", TelosType::make_slice(TelosType{TypeKind::U8})}};
+        fn.ret_type = TelosType{TypeKind::I64};
+        fn.requires_exprs.push_back(Expr::make_binary(
+            BinaryOp::Lte, Expr::make_slice_len(Expr::make_var("s")), Expr::make_i64(1024)));
+        fn.body.push_back(Stmt::Let{"i", TelosType{TypeKind::I64}, Expr::make_i64(0)});
+        fn.body.push_back(Stmt::Let{"acc", TelosType{TypeKind::I64}, Expr::make_i64(0)});
+        fn.body.push_back(Stmt::Let{"n", TelosType{TypeKind::I64},
+                                    Expr::make_slice_len(Expr::make_var("s"))});
+        fn.body.push_back(Stmt::make_while(
+            Expr::make_binary(BinaryOp::Lt, Expr::make_var("i"), Expr::make_var("n")),
+            {
+                Expr::make_binary(BinaryOp::Gte, Expr::make_var("i"), Expr::make_i64(0)),
+                Expr::make_binary(BinaryOp::Lte, Expr::make_var("i"), Expr::make_var("n")),
+                Expr::make_binary(BinaryOp::Gte, Expr::make_var("acc"), Expr::make_i64(0)),
+                Expr::make_binary(
+                    BinaryOp::Lte, Expr::make_var("acc"),
+                    Expr::make_binary(BinaryOp::Mul, Expr::make_var("i"), Expr::make_i64(255))),
+            },
+            Expr::make_binary(BinaryOp::Sub, Expr::make_var("n"), Expr::make_var("i")),
+            {
+                Stmt::Assign{
+                    "acc",
+                    Expr::make_binary(
+                        BinaryOp::Add, Expr::make_var("acc"),
+                        Expr::make_cast(
+                            TelosType{TypeKind::I64},
+                            Expr::make_slice_index(Expr::make_var("s"), Expr::make_var("i"))))},
+                Stmt::Assign{
+                    "i", Expr::make_binary(BinaryOp::Add, Expr::make_var("i"), Expr::make_i64(1))},
+            }));
+        fn.body.push_back(Stmt::Return{Expr::make_var("acc")});
+        mod.functions.push_back(std::move(fn));
+    }
+    // 6. subslice_sum(s: slice<u8>, start: i64, len: i64) -> i64
+    {
+        FuncDecl fn;
+        fn.id = "fn:subslice_sum";
+        fn.name = "subslice_sum";
+        fn.export_c = true;
+        fn.visibility = Visibility::Public;
+        fn.params = {
+            ParamDecl{"s", TelosType::make_slice(TelosType{TypeKind::U8})},
+            ParamDecl{"start", TelosType{TypeKind::I64}},
+            ParamDecl{"len", TelosType{TypeKind::I64}},
+        };
+        fn.ret_type = TelosType{TypeKind::I64};
+        fn.requires_exprs.push_back(
+            Expr::make_binary(BinaryOp::Gte, Expr::make_var("start"), Expr::make_i64(0)));
+        fn.requires_exprs.push_back(
+            Expr::make_binary(BinaryOp::Gte, Expr::make_var("len"), Expr::make_i64(0)));
+        fn.requires_exprs.push_back(
+            Expr::make_binary(BinaryOp::Lte, Expr::make_var("len"), Expr::make_i64(1024)));
+        fn.requires_exprs.push_back(Expr::make_binary(
+            BinaryOp::Lte, Expr::make_var("len"), Expr::make_slice_len(Expr::make_var("s"))));
+        fn.requires_exprs.push_back(Expr::make_binary(
+            BinaryOp::Lte, Expr::make_var("start"),
+            Expr::make_binary(BinaryOp::Sub, Expr::make_slice_len(Expr::make_var("s")),
+                              Expr::make_var("len"))));
+        fn.body.push_back(Stmt::Return{Expr::make_call(
+            "fn:sum_bytes",
+            {Expr::make_subslice(Expr::make_var("s"), Expr::make_var("start"),
+                                 Expr::make_var("len"))})});
+        mod.functions.push_back(std::move(fn));
+    }
+    // 7. copy_from_slice(dst: mut_slice<u8>, dst_ofs: i64, src: slice<u8>, src_ofs: i64, len: i64) -> void (memcpy)
+    {
+        FuncDecl fn;
+        fn.id = "fn:copy_from_slice";
+        fn.name = "copy_from_slice";
+        fn.export_c = true;
+        fn.visibility = Visibility::Public;
+        fn.effects = EffectBits::ReadMem | EffectBits::WriteMem;
+        fn.params = {
+            ParamDecl{"dst", TelosType::make_mut_slice(TelosType{TypeKind::U8})},
+            ParamDecl{"dst_ofs", TelosType{TypeKind::I64}},
+            ParamDecl{"src", TelosType::make_slice(TelosType{TypeKind::U8})},
+            ParamDecl{"src_ofs", TelosType{TypeKind::I64}},
+            ParamDecl{"len", TelosType{TypeKind::I64}},
+        };
+        fn.ret_type = TelosType{TypeKind::Void};
+        fn.requires_exprs.push_back(
+            Expr::make_binary(BinaryOp::Gte, Expr::make_var("len"), Expr::make_i64(0)));
+        fn.requires_exprs.push_back(
+            Expr::make_binary(BinaryOp::Gte, Expr::make_var("dst_ofs"), Expr::make_i64(0)));
+        fn.requires_exprs.push_back(Expr::make_binary(
+            BinaryOp::Lte, Expr::make_var("len"), Expr::make_slice_len(Expr::make_var("dst"))));
+        fn.requires_exprs.push_back(Expr::make_binary(
+            BinaryOp::Lte, Expr::make_var("dst_ofs"),
+            Expr::make_binary(BinaryOp::Sub, Expr::make_slice_len(Expr::make_var("dst")),
+                              Expr::make_var("len"))));
+        fn.requires_exprs.push_back(
+            Expr::make_binary(BinaryOp::Gte, Expr::make_var("src_ofs"), Expr::make_i64(0)));
+        fn.requires_exprs.push_back(Expr::make_binary(
+            BinaryOp::Lte, Expr::make_var("len"), Expr::make_slice_len(Expr::make_var("src"))));
+        fn.requires_exprs.push_back(Expr::make_binary(
+            BinaryOp::Lte, Expr::make_var("src_ofs"),
+            Expr::make_binary(BinaryOp::Sub, Expr::make_slice_len(Expr::make_var("src")),
+                              Expr::make_var("len"))));
+        fn.body.push_back(Stmt::make_slice_copy(
+            Expr::make_var("dst"), Expr::make_var("dst_ofs"),
+            Expr::make_var("src"), Expr::make_var("src_ofs"), Expr::make_var("len")));
+        fn.body.push_back(Stmt::Return{std::nullopt});
+        mod.functions.push_back(std::move(fn));
+    }
+    // 8. shift_in_place(buf: mut_slice<u8>, dst_ofs: i64, src_ofs: i64, len: i64) -> void (memmove!)
+    {
+        FuncDecl fn;
+        fn.id = "fn:shift_in_place";
+        fn.name = "shift_in_place";
+        fn.export_c = true;
+        fn.visibility = Visibility::Public;
+        fn.effects = EffectBits::ReadMem | EffectBits::WriteMem;
+        fn.params = {
+            ParamDecl{"buf", TelosType::make_mut_slice(TelosType{TypeKind::U8})},
+            ParamDecl{"dst_ofs", TelosType{TypeKind::I64}},
+            ParamDecl{"src_ofs", TelosType{TypeKind::I64}},
+            ParamDecl{"len", TelosType{TypeKind::I64}},
+        };
+        fn.ret_type = TelosType{TypeKind::Void};
+        fn.requires_exprs.push_back(
+            Expr::make_binary(BinaryOp::Gte, Expr::make_var("len"), Expr::make_i64(0)));
+        fn.requires_exprs.push_back(
+            Expr::make_binary(BinaryOp::Gte, Expr::make_var("dst_ofs"), Expr::make_i64(0)));
+        fn.requires_exprs.push_back(Expr::make_binary(
+            BinaryOp::Lte, Expr::make_var("len"), Expr::make_slice_len(Expr::make_var("buf"))));
+        fn.requires_exprs.push_back(Expr::make_binary(
+            BinaryOp::Lte, Expr::make_var("dst_ofs"),
+            Expr::make_binary(BinaryOp::Sub, Expr::make_slice_len(Expr::make_var("buf")),
+                              Expr::make_var("len"))));
+        fn.requires_exprs.push_back(
+            Expr::make_binary(BinaryOp::Gte, Expr::make_var("src_ofs"), Expr::make_i64(0)));
+        fn.requires_exprs.push_back(Expr::make_binary(
+            BinaryOp::Lte, Expr::make_var("src_ofs"),
+            Expr::make_binary(BinaryOp::Sub, Expr::make_slice_len(Expr::make_var("buf")),
+                              Expr::make_var("len"))));
+        fn.body.push_back(Stmt::make_slice_copy(
+            Expr::make_var("buf"), Expr::make_var("dst_ofs"),
+            Expr::make_var("buf"), Expr::make_var("src_ofs"), Expr::make_var("len")));
+        fn.body.push_back(Stmt::Return{std::nullopt});
+        mod.functions.push_back(std::move(fn));
+    }
+    // 9. JIT test driver function checking bitcast edge cases (including -0.0 and custom NaN!)
+    {
+        FuncDecl fn;
+        fn.id = "fn:jit_bitcast_check";
+        fn.name = "jit_bitcast_check";
+        fn.export_c = true;
+        fn.visibility = Visibility::Public;
+        fn.ret_type = TelosType{TypeKind::I32};
+        // -0.0 f64 -> u64 == 0x8000000000000000u64 -> f64 -> u64
+        fn.body.push_back(Stmt::Let{
+            "nz64", TelosType{TypeKind::U64},
+            Expr::make_call("fn:f64_to_bits",
+                            {Expr::make_call("fn:bits_to_f64",
+                                             {Expr::make_u64(0x8000000000000000ULL)})})});
+        // Custom-payload qNaN f64 -> u64 == 0x7ff8000000001234u64
+        fn.body.push_back(Stmt::Let{
+            "nan64", TelosType{TypeKind::U64},
+            Expr::make_call("fn:f64_to_bits",
+                            {Expr::make_call("fn:bits_to_f64",
+                                             {Expr::make_u64(0x7ff8000000001234ULL)})})});
+        // Custom-payload qNaN f32 -> u32 == 0x7fc01234u32
+        fn.body.push_back(Stmt::Let{
+            "nan32", TelosType{TypeKind::U32},
+            Expr::make_call("fn:f32_to_bits",
+                            {Expr::make_call("fn:bits_to_f32",
+                                             {Expr::make_u32(0x7fc01234U)})})});
+        fn.body.push_back(Stmt::If{
+            Expr::make_binary(
+                BinaryOp::And,
+                Expr::make_binary(BinaryOp::Eq, Expr::make_var("nz64"),
+                                  Expr::make_u64(0x8000000000000000ULL)),
+                Expr::make_binary(
+                    BinaryOp::And,
+                    Expr::make_binary(BinaryOp::Eq, Expr::make_var("nan64"),
+                                      Expr::make_u64(0x7ff8000000001234ULL)),
+                    Expr::make_binary(BinaryOp::Eq, Expr::make_var("nan32"),
+                                      Expr::make_u32(0x7fc01234U)))),
+            {Stmt::Return{Expr::make_i32(0)}},
+            {Stmt::Return{Expr::make_i32(1)}},
+        });
+        mod.functions.push_back(std::move(fn));
+    }
+
+    const auto ver = TelosVerifier::verify(mod);
+    CHECK(ver.ok && ver.verified.has_value());
+    if (!ver.verified.has_value()) {
+        return;
+    }
+
+    // Check emitted LLVM IR contains bitcast, llvm.memcpy, and llvm.memmove
+    const CodegenResult ir_o0 = TelosLlvmBackend::emit_ir(
+        *ver.verified, CodegenOptions{.opt_level = OptLevel::O0});
+    CHECK(ir_o0.ok);
+    CHECK(ir_o0.llvm_ir.find("bitcast double") != std::string::npos);
+    CHECK(ir_o0.llvm_ir.find("bitcast i64") != std::string::npos);
+    CHECK(ir_o0.llvm_ir.find("bitcast float") != std::string::npos);
+    CHECK(ir_o0.llvm_ir.find("bitcast i32") != std::string::npos);
+    CHECK(ir_o0.llvm_ir.find("llvm.memcpy.p0.p0.i64") != std::string::npos);
+    CHECK(ir_o0.llvm_ir.find("llvm.memmove.p0.p0.i64") != std::string::npos);
+
+    // ORC JIT execution check
+    const JitRunResult jres = TelosLlvmBackend::run_jit(
+        *ver.verified, "jit_bitcast_check", CodegenOptions{.opt_level = OptLevel::O2});
+    CHECK(jres.ok);
+    CHECK(jres.exit_value == 0);
+
+    // AOT C-ABI ELF + C harness execution testing bitcast, subslice, memcpy, memmove (fwd & bwd) & nullptr len=0!
+    TempDirGuard tmp("telos_v5_byte_ops_aot");
+    const auto hdr_path = tmp.dir / "v5_byte_ops.h";
+    const auto obj_path = tmp.dir / "v5_byte_ops.o";
+    const auto harness_c = tmp.dir / "harness.c";
+    const auto harness_o = tmp.dir / "harness.o";
+    const auto exe_path = tmp.dir / "v5_byte_ops_exe";
+
+    const std::string hdr = TelosLlvmBackend::emit_c_header(*ver.verified);
+    CHECK(write_text_file(hdr_path, hdr));
+    CHECK(TelosLlvmBackend::emit_object(
+              *ver.verified, obj_path.string(), CodegenOptions{.opt_level = OptLevel::O2})
+              .ok);
+
+    const char* c_src =
+        "#include \"v5_byte_ops.h\"\n"
+        "#include <inttypes.h>\n"
+        "#include <stdint.h>\n"
+        "#include <stdio.h>\n"
+        "#include <string.h>\n"
+        "static uint64_t f64_raw(double d) { uint64_t u; memcpy(&u, &d, 8); return u; }\n"
+        "static double u64_raw(uint64_t u) { double d; memcpy(&d, &u, 8); return d; }\n"
+        "static uint32_t f32_raw(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }\n"
+        "static float u32_raw(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }\n"
+        "int main(void) {\n"
+        "    // 1. IEEE-754 bitcast f64 <-> u64 (-0.0, +0.0, pi, +Inf, -Inf, custom NaN)\n"
+        "    const uint64_t u64s[6] = {\n"
+        "        0x8000000000000000ULL, 0x0000000000000000ULL, 0x400921fb54442d18ULL,\n"
+        "        0x7ff0000000000000ULL, 0xfff0000000000000ULL, 0x7ff8000000001234ULL\n"
+        "    };\n"
+        "    for (int i = 0; i < 6; ++i) {\n"
+        "        double d = bits_to_f64(u64s[i]);\n"
+        "        if (f64_raw(d) != u64s[i]) return 10 + i;\n"
+        "        if (f64_to_bits(u64_raw(u64s[i])) != u64s[i]) return 20 + i;\n"
+        "    }\n"
+        "    // 2. IEEE-754 bitcast f32 <-> u32 (-0.0f, +0.0f, pi, +Inf, -Inf, custom NaN)\n"
+        "    const uint32_t u32s[6] = {\n"
+        "        0x80000000U, 0x00000000U, 0x40490fdbU,\n"
+        "        0x7f800000U, 0xff800000U, 0x7fc01234U\n"
+        "    };\n"
+        "    for (int i = 0; i < 6; ++i) {\n"
+        "        float f = bits_to_f32(u32s[i]);\n"
+        "        if (f32_raw(f) != u32s[i]) return 30 + i;\n"
+        "        if (f32_to_bits(u32_raw(u32s[i])) != u32s[i]) return 40 + i;\n"
+        "    }\n"
+        "    // 3. subslice exact bytes + empty nullptr safety\n"
+        "    const uint8_t data[8] = {10, 20, 30, 40, 50, 60, 70, 80};\n"
+        "    telos_slice_u8 sdata = {data, 8};\n"
+        "    if (subslice_sum(sdata, 2, 4) != 30 + 40 + 50 + 60) return 50;\n"
+        "    telos_slice_u8 snull = {NULL, 0};\n"
+        "    if (subslice_sum(snull, 0, 0) != 0) return 51;\n"
+        "    // 4. slice_copy non-overlapping memcpy\n"
+        "    uint8_t dst[12] = {0};\n"
+        "    telos_mut_slice_u8 mdst = {dst, 12};\n"
+        "    copy_from_slice(mdst, 2, sdata, 1, 5);\n"
+        "    const uint8_t exp_mc[12] = {0, 0, 20, 30, 40, 50, 60, 0, 0, 0, 0, 0};\n"
+        "    if (memcmp(dst, exp_mc, 12) != 0) return 60;\n"
+        "    // 5. slice_copy overlapping memmove: forward shift (dst_ofs > src_ofs)\n"
+        "    uint8_t ov[10] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};\n"
+        "    telos_mut_slice_u8 mov = {ov, 10};\n"
+        "    shift_in_place(mov, 3, 1, 6); // copy {2,3,4,5,6,7} -> ofs 3..8\n"
+        "    const uint8_t exp_fwd[10] = {1, 2, 3, 2, 3, 4, 5, 6, 7, 10};\n"
+        "    if (memcmp(ov, exp_fwd, 10) != 0) return 70;\n"
+        "    // 6. slice_copy overlapping memmove: backward shift (dst_ofs < src_ofs)\n"
+        "    uint8_t ov2[10] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};\n"
+        "    telos_mut_slice_u8 mov2 = {ov2, 10};\n"
+        "    shift_in_place(mov2, 1, 4, 5); // copy {5,6,7,8,9} -> ofs 1..5\n"
+        "    const uint8_t exp_bwd[10] = {1, 5, 6, 7, 8, 9, 7, 8, 9, 10};\n"
+        "    if (memcmp(ov2, exp_bwd, 10) != 0) return 71;\n"
+        "    // 7. slice_copy len == 0 with nullptr safety\n"
+        "    telos_mut_slice_u8 mnull = {NULL, 0};\n"
+        "    copy_from_slice(mnull, 0, snull, 0, 0);\n"
+        "    shift_in_place(mnull, 0, 0, 0);\n"
+        "    puts(\"BYTE_OPS_AOT_OK\");\n"
+        "    return 0;\n"
+        "}\n";
+    CHECK(write_text_file(harness_c, c_src));
+
+    const ProcResult cc = spawn_process(
+        {"cc", "-std=c11", "-Wall", "-Wextra", "-O2", "-c", harness_c.string(),
+         "-I", tmp.dir.string(), "-o", harness_o.string()},
+        true);
+    CHECK(cc.spawned && cc.exit_code == 0);
+    const ProcResult ld = spawn_process(
+        {"cc", obj_path.string(), harness_o.string(), "-o", exe_path.string()}, true);
+    CHECK(ld.spawned && ld.exit_code == 0);
+    const ProcResult run = spawn_process({exe_path.string()}, false);
+    CHECK(run.spawned && run.exit_code == 0);
+    CHECK(run.stdout_data == "BYTE_OPS_AOT_OK\n");
+}
+
 }  // namespace
 
 int main() {
@@ -7040,6 +7403,7 @@ int main() {
     test_v5_workspace_c_header_edge_cases_and_hygiene();
     test_v5_cross_module_atomic_and_raii_box_buf_balance();
     test_v5_symbol_isolation_and_collision_fail_closed();
+    test_v5_byte_primitives_bitcast_subslice_slice_copy_jit_and_aot();
 
     std::cout << "test_telos_llvm: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

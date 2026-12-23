@@ -4996,6 +4996,249 @@ void test_v5_stage2_quality_regressions() {
     }
 }
 
+void test_v5_byte_primitives_bijection_and_typecheck() {
+    using namespace telos;
+
+    // 1. Tri-format (JSON <-> Lite3 <-> S-expr) round-trip + canonical hash + grammar
+    {
+        TelosModule mod;
+        mod.ir_version = 5;
+        mod.module_name = "byte_ops_v5";
+
+        // fn:bitcast_all(x: f64, y: f32) -> u64
+        FuncDecl f_bc;
+        f_bc.id = "fn:bitcast_all";
+        f_bc.name = "bitcast_all";
+        f_bc.visibility = Visibility::Public;
+        f_bc.params = {
+            ParamDecl{"x", TelosType{TypeKind::F64}},
+            ParamDecl{"y", TelosType{TypeKind::F32}},
+        };
+        f_bc.ret_type = TelosType{TypeKind::U64};
+        f_bc.ensures_exprs.push_back(Expr::make_binary(
+            BinaryOp::Eq,
+            Expr::make_var("result"),
+            Expr::make_bitcast(
+                TelosType{TypeKind::U64},
+                Expr::make_bitcast(
+                    TelosType{TypeKind::F64},
+                    Expr::make_bitcast(TelosType{TypeKind::U64}, Expr::make_var("x"))))));
+        f_bc.body.push_back(Stmt::Let{
+            "u32_bits",
+            TelosType{TypeKind::U32},
+            Expr::make_bitcast(TelosType{TypeKind::U32}, Expr::make_var("y")),
+        });
+        f_bc.body.push_back(Stmt::Let{
+            "f32_rt",
+            TelosType{TypeKind::F32},
+            Expr::make_bitcast(TelosType{TypeKind::F32}, Expr::make_var("u32_bits")),
+        });
+        f_bc.body.push_back(Stmt::Let{
+            "u64_bits",
+            TelosType{TypeKind::U64},
+            Expr::make_bitcast(TelosType{TypeKind::U64}, Expr::make_var("x")),
+        });
+        f_bc.body.push_back(Stmt::Let{
+            "f64_rt",
+            TelosType{TypeKind::F64},
+            Expr::make_bitcast(TelosType{TypeKind::F64}, Expr::make_var("u64_bits")),
+        });
+        f_bc.body.push_back(Stmt::Return{
+            Expr::make_bitcast(TelosType{TypeKind::U64}, Expr::make_var("f64_rt"))});
+        mod.functions.push_back(std::move(f_bc));
+
+        // fn:sub_and_copy(dst: mut_slice<u8>, src: slice<u8>, ofs: i64, n: i64) -> i64
+        FuncDecl f_sc;
+        f_sc.id = "fn:sub_and_copy";
+        f_sc.name = "sub_and_copy";
+        f_sc.visibility = Visibility::Public;
+        f_sc.effects = EffectBits::ReadMem | EffectBits::WriteMem;
+        f_sc.params = {
+            ParamDecl{"dst", TelosType::make_mut_slice(TelosType{TypeKind::U8})},
+            ParamDecl{"src", TelosType::make_slice(TelosType{TypeKind::U8})},
+            ParamDecl{"ofs", TelosType{TypeKind::I64}},
+            ParamDecl{"n", TelosType{TypeKind::I64}},
+        };
+        f_sc.ret_type = TelosType{TypeKind::I64};
+        f_sc.body.push_back(Stmt::make_slice_copy(
+            Expr::make_var("dst"),
+            Expr::make_var("ofs"),
+            Expr::make_subslice(Expr::make_var("src"), Expr::make_var("ofs"), Expr::make_var("n")),
+            Expr::make_i64(0),
+            Expr::make_var("n")));
+        // Intra-buffer self-copy (mut_slice -> mut_slice)
+        f_sc.body.push_back(Stmt::make_slice_copy(
+            Expr::make_var("dst"),
+            Expr::make_i64(0),
+            Expr::make_var("dst"),
+            Expr::make_var("ofs"),
+            Expr::make_var("n")));
+        f_sc.body.push_back(Stmt::Return{Expr::make_slice_len(
+            Expr::make_subslice(Expr::make_var("dst"), Expr::make_var("ofs"), Expr::make_var("n")))});
+        mod.functions.push_back(std::move(f_sc));
+
+        CHECK(uses_v5_features(mod));
+        CHECK(TelosTypeChecker{}.check(mod).ok);
+        CHECK(TelosBorrowChecker{}.check(mod).ok);
+
+        // JSON round-trip
+        const std::string json_str = encode_json(mod);
+        CHECK(json_str.find("\"bitcast\"") != std::string::npos);
+        CHECK(json_str.find("\"subslice\"") != std::string::npos);
+        CHECK(json_str.find("\"slice_copy\"") != std::string::npos);
+        const auto from_json = decode_json(json_str);
+        CHECK(from_json.ok);
+        CHECK(from_json.value == mod);
+
+        // Lite3 binary round-trip
+        const auto l3 = encode_lite3(mod);
+        CHECK(l3.ok);
+        const auto from_l3 = decode_lite3(l3.value);
+        CHECK(from_l3.ok);
+        CHECK(from_l3.value == mod);
+
+        // S-expr round-trip + ir_version inference
+        const std::string sx = encode_sexpr(mod);
+        CHECK(sx.find("(bitcast ") != std::string::npos);
+        CHECK(sx.find("(subslice ") != std::string::npos);
+        CHECK(sx.find("(slice_copy ") != std::string::npos);
+        const auto from_sx = decode_sexpr(sx);
+        CHECK(from_sx.ok);
+        CHECK(from_sx.value == mod);
+
+        // Deterministic canonical hash across all 3 decoded forms
+        const std::string h0 = compute_module_sha256(mod);
+        CHECK(h0.size() == 64);
+        CHECK(compute_module_sha256(from_json.value) == h0);
+        CHECK(compute_module_sha256(from_l3.value) == h0);
+        CHECK(compute_module_sha256(from_sx.value) == h0);
+
+        // Grammar documents all 3 primitives
+        const std::string g = sexpr_grammar_spec();
+        CHECK(g.find("bitcast") != std::string::npos);
+        CHECK(g.find("subslice") != std::string::npos);
+        CHECK(g.find("slice_copy") != std::string::npos);
+    }
+
+    // 2. InvalidBitCast rejection on every disallowed pair
+    auto check_invalid_bitcast = [&](TelosType src_ty, TelosType dst_ty) {
+        TelosModule m;
+        m.ir_version = 5;
+        m.module_name = "bad_bc";
+        FuncDecl fn;
+        fn.id = "fn:f";
+        fn.name = "f";
+        fn.params = {ParamDecl{"x", src_ty}};
+        fn.ret_type = dst_ty.kind == TypeKind::Slice ? TelosType{TypeKind::U64} : dst_ty;
+        fn.body.push_back(Stmt::ExprStmt{Expr::make_bitcast(dst_ty, Expr::make_var("x"))});
+        fn.body.push_back(Stmt::Return{Expr::make_u64(0)});
+        m.functions.push_back(std::move(fn));
+        const auto tc = TelosTypeChecker{}.check(m);
+        CHECK(!tc.ok);
+        CHECK(has_diag_code(tc.diagnostics, "InvalidBitCast"));
+    };
+    check_invalid_bitcast(TelosType{TypeKind::I64}, TelosType{TypeKind::F64});
+    check_invalid_bitcast(TelosType{TypeKind::F64}, TelosType{TypeKind::U32});
+    check_invalid_bitcast(TelosType{TypeKind::U64}, TelosType{TypeKind::U64});
+    check_invalid_bitcast(TelosType{TypeKind::F32}, TelosType{TypeKind::U64});
+    check_invalid_bitcast(TelosType::make_slice(TelosType{TypeKind::U8}), TelosType{TypeKind::U64});
+    check_invalid_bitcast(TelosType{TypeKind::U64}, TelosType::make_slice(TelosType{TypeKind::U8}));
+
+    // 3. Wrong-type subslice rejection (non-u8 slice, i32 start/len)
+    {
+        TelosModule m;
+        m.ir_version = 5;
+        m.module_name = "bad_subslice";
+        FuncDecl fn;
+        fn.id = "fn:f";
+        fn.name = "f";
+        fn.params = {ParamDecl{"s", TelosType::make_slice(TelosType{TypeKind::I32})}};
+        fn.ret_type = TelosType{TypeKind::I64};
+        fn.body.push_back(Stmt::Return{Expr::make_slice_len(
+            Expr::make_subslice(Expr::make_var("s"), Expr::make_i32(0), Expr::make_i32(1)))});
+        m.functions.push_back(std::move(fn));
+        const auto tc = TelosTypeChecker{}.check(m);
+        CHECK(!tc.ok);
+        CHECK(has_diag_code(tc.diagnostics, "TypeMismatch"));
+    }
+
+    // 4. Wrong-type slice_copy & missing ReadMem/WriteMem -> EffectViolation
+    {
+        // 4a. Immutable slice<u8> as dst + non-i64 len
+        TelosModule m;
+        m.ir_version = 5;
+        m.module_name = "bad_slice_copy_ty";
+        FuncDecl fn;
+        fn.id = "fn:f";
+        fn.name = "f";
+        fn.effects = EffectBits::ReadMem | EffectBits::WriteMem;
+        fn.params = {
+            ParamDecl{"dst", TelosType::make_slice(TelosType{TypeKind::U8})},
+            ParamDecl{"src", TelosType::make_slice(TelosType{TypeKind::I32})},
+        };
+        fn.ret_type = TelosType{TypeKind::Void};
+        fn.body.push_back(Stmt::make_slice_copy(
+            Expr::make_var("dst"), Expr::make_i32(0), Expr::make_var("src"),
+            Expr::make_i64(0), Expr::make_i32(4)));
+        fn.body.push_back(Stmt::Return{std::nullopt});
+        m.functions.push_back(std::move(fn));
+        const auto tc = TelosTypeChecker{}.check(m);
+        CHECK(!tc.ok);
+        CHECK(has_diag_code(tc.diagnostics, "TypeMismatch"));
+    }
+    for (uint32_t eff : {EffectBits::Pure, EffectBits::ReadMem, EffectBits::WriteMem}) {
+        TelosModule m;
+        m.ir_version = 5;
+        m.module_name = "bad_slice_copy_eff";
+        FuncDecl fn;
+        fn.id = "fn:f";
+        fn.name = "f";
+        fn.effects = eff;
+        fn.params = {
+            ParamDecl{"dst", TelosType::make_mut_slice(TelosType{TypeKind::U8})},
+            ParamDecl{"src", TelosType::make_slice(TelosType{TypeKind::U8})},
+        };
+        fn.ret_type = TelosType{TypeKind::Void};
+        fn.body.push_back(Stmt::make_slice_copy(
+            Expr::make_var("dst"), Expr::make_i64(0), Expr::make_var("src"),
+            Expr::make_i64(0), Expr::make_i64(0)));
+        fn.body.push_back(Stmt::Return{std::nullopt});
+        m.functions.push_back(std::move(fn));
+        const auto tc = TelosTypeChecker{}.check(m);
+        CHECK(!tc.ok);
+        CHECK(has_diag_code(tc.diagnostics, "EffectViolation"));
+    }
+
+    // 5. BorrowChecker: reject aliasing buf_as_mut_slice(b) + buf_as_slice(b) in slice_copy,
+    //    but allow buf_as_mut_slice(b) + buf_as_mut_slice(b) (lowers to memmove!)
+    {
+        TelosModule m_bad;
+        m_bad.ir_version = 5;
+        m_bad.module_name = "alias_copy_bad";
+        FuncDecl fn;
+        fn.id = "fn:f";
+        fn.name = "f";
+        fn.effects = EffectBits::ReadMem | EffectBits::WriteMem;
+        fn.params = {ParamDecl{"b", TelosType::make_buf(TelosType{TypeKind::U8})}};
+        fn.ret_type = TelosType{TypeKind::Void};
+        fn.body.push_back(Stmt::make_slice_copy(
+            Expr::make_buf_as_mut_slice("b"), Expr::make_i64(0),
+            Expr::make_buf_as_slice("b"), Expr::make_i64(0), Expr::make_i64(0)));
+        fn.body.push_back(Stmt::Return{std::nullopt});
+        m_bad.functions.push_back(std::move(fn));
+        CHECK(TelosTypeChecker{}.check(m_bad).ok);
+        const auto bc_bad = TelosBorrowChecker{}.check(m_bad);
+        CHECK(!bc_bad.ok);
+        CHECK(has_diag_code(bc_bad.diagnostics, "BorrowConflict"));
+
+        TelosModule m_ok = m_bad;
+        std::get<Stmt::SliceCopy>(m_ok.functions[0].body[0].node).src =
+            Expr::make_buf_as_mut_slice("b");
+        CHECK(TelosTypeChecker{}.check(m_ok).ok);
+        CHECK(TelosBorrowChecker{}.check(m_ok).ok);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -5032,6 +5275,7 @@ int main() {
     test_v5_module_index_hashing_and_toposort();
     test_v5_cross_module_typecheck();
     test_v5_stage2_quality_regressions();
+    test_v5_byte_primitives_bijection_and_typecheck();
 
     std::cout << "test_telos_ir: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

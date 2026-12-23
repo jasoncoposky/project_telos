@@ -110,6 +110,18 @@ Expr::Variant clone_expr_variant(const Expr::Variant& v) {
                     copy.index = std::make_unique<Expr>(node.index->clone());
                 }
                 return copy;
+            } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
+                Expr::SubSlice copy;
+                if (node.slice) {
+                    copy.slice = std::make_unique<Expr>(node.slice->clone());
+                }
+                if (node.start) {
+                    copy.start = std::make_unique<Expr>(node.start->clone());
+                }
+                if (node.len) {
+                    copy.len = std::make_unique<Expr>(node.len->clone());
+                }
+                return copy;
             } else if constexpr (std::is_same_v<T, Expr::Deref>) {
                 Expr::Deref copy;
                 if (node.operand) {
@@ -118,6 +130,13 @@ Expr::Variant clone_expr_variant(const Expr::Variant& v) {
                 return copy;
             } else if constexpr (std::is_same_v<T, Expr::Cast>) {
                 Expr::Cast copy;
+                copy.target_type = node.target_type;
+                if (node.operand) {
+                    copy.operand = std::make_unique<Expr>(node.operand->clone());
+                }
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::BitCast>) {
+                Expr::BitCast copy;
                 copy.target_type = node.target_type;
                 if (node.operand) {
                     copy.operand = std::make_unique<Expr>(node.operand->clone());
@@ -266,6 +285,14 @@ Stmt::Variant clone_stmt_variant(const Stmt::Variant& v) {
                 return copy;
             } else if constexpr (std::is_same_v<T, Stmt::SliceSet>) {
                 return Stmt::SliceSet{node.var_name, node.index.clone(), node.value.clone()};
+            } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
+                return Stmt::SliceCopy{
+                    node.dst.clone(),
+                    node.dst_ofs.clone(),
+                    node.src.clone(),
+                    node.src_ofs.clone(),
+                    node.len.clone(),
+                };
             } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
                 return Stmt::AtomicStore{node.target.clone(), node.value.clone(), node.order};
             } else {
@@ -363,6 +390,8 @@ bool expr_uses_v4(const Expr& expr) noexcept {
                           std::is_same_v<T, Expr::LitF32> ||
                           std::is_same_v<T, Expr::LitF64> ||
                           std::is_same_v<T, Expr::Cast> ||
+                          std::is_same_v<T, Expr::BitCast> ||
+                          std::is_same_v<T, Expr::SubSlice> ||
                           std::is_same_v<T, Expr::BoxNew> ||
                           std::is_same_v<T, Expr::BufAlloc> ||
                           std::is_same_v<T, Expr::BufLen> ||
@@ -425,6 +454,7 @@ bool stmts_use_v4(const std::vector<Stmt>& stmts) noexcept {
             [](const auto& node) -> bool {
                 using T = std::decay_t<decltype(node)>;
                 if constexpr (std::is_same_v<T, Stmt::SliceSet> ||
+                              std::is_same_v<T, Stmt::SliceCopy> ||
                               std::is_same_v<T, Stmt::AtomicStore> ||
                               std::is_same_v<T, Stmt::WithLock>) {
                     return true;
@@ -775,6 +805,9 @@ bool expr_uses_v5(const Expr& expr, uint32_t depth = 0) noexcept {
             } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
                 return (node.slice && expr_uses_v5(*node.slice, depth + 1)) ||
                        (node.index && expr_uses_v5(*node.index, depth + 1));
+            } else if constexpr (std::is_same_v<T, Expr::SubSlice> ||
+                                 std::is_same_v<T, Expr::BitCast>) {
+                return true;
             } else if constexpr (std::is_same_v<T, Expr::Deref>) {
                 return node.operand && expr_uses_v5(*node.operand, depth + 1);
             } else if constexpr (std::is_same_v<T, Expr::Cast>) {
@@ -847,6 +880,8 @@ bool stmts_use_v5(const std::vector<Stmt>& stmts, uint32_t depth = 0) noexcept {
                 } else if constexpr (std::is_same_v<T, Stmt::SliceSet>) {
                     return node.var_name.find("::") != std::string::npos ||
                            expr_uses_v5(node.index) || expr_uses_v5(node.value);
+                } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
+                    return true;
                 } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
                     return expr_uses_v5(node.target) || expr_uses_v5(node.value);
                 } else if constexpr (std::is_same_v<T, Stmt::WithLock>) {
@@ -1037,11 +1072,20 @@ bool Expr::SliceIndex::operator==(const SliceIndex& other) const {
     return expr_ptr_equal(slice, other.slice) && expr_ptr_equal(index, other.index);
 }
 
+bool Expr::SubSlice::operator==(const SubSlice& other) const {
+    return expr_ptr_equal(slice, other.slice) && expr_ptr_equal(start, other.start) &&
+           expr_ptr_equal(len, other.len);
+}
+
 bool Expr::Deref::operator==(const Deref& other) const {
     return expr_ptr_equal(operand, other.operand);
 }
 
 bool Expr::Cast::operator==(const Cast& other) const {
+    return target_type == other.target_type && expr_ptr_equal(operand, other.operand);
+}
+
+bool Expr::BitCast::operator==(const BitCast& other) const {
     return target_type == other.target_type && expr_ptr_equal(operand, other.operand);
 }
 
@@ -1100,6 +1144,7 @@ Expr::Expr(OkExpr v) : node(std::move(v)) {}
 Expr::Expr(ErrExpr v) : node(std::move(v)) {}
 Expr::Expr(SliceLen v) : node(std::move(v)) {}
 Expr::Expr(SliceIndex v) : node(std::move(v)) {}
+Expr::Expr(SubSlice v) : node(std::move(v)) {}
 Expr::Expr(Borrow v) : node(std::move(v)) {}
 Expr::Expr(BorrowMut v) : node(std::move(v)) {}
 Expr::Expr(Deref v) : node(std::move(v)) {}
@@ -1108,6 +1153,7 @@ Expr::Expr(LitU64 v) : node(std::move(v)) {}
 Expr::Expr(LitF32 v) : node(std::move(v)) {}
 Expr::Expr(LitF64 v) : node(std::move(v)) {}
 Expr::Expr(Cast v) : node(std::move(v)) {}
+Expr::Expr(BitCast v) : node(std::move(v)) {}
 Expr::Expr(BoxNew v) : node(std::move(v)) {}
 Expr::Expr(BufAlloc v) : node(std::move(v)) {}
 Expr::Expr(BufLen v) : node(std::move(v)) {}
@@ -1210,6 +1256,14 @@ Expr Expr::make_slice_index(Expr slice, Expr index) {
     });
 }
 
+Expr Expr::make_subslice(Expr slice, Expr start, Expr len) {
+    return Expr(SubSlice{
+        std::make_unique<Expr>(std::move(slice)),
+        std::make_unique<Expr>(std::move(start)),
+        std::make_unique<Expr>(std::move(len)),
+    });
+}
+
 Expr Expr::make_borrow(std::string var_name) {
     return Expr(Borrow{std::move(var_name)});
 }
@@ -1229,6 +1283,10 @@ Expr Expr::make_f64(double value) { return Expr(LitF64{value}); }
 
 Expr Expr::make_cast(TelosType target_type, Expr operand) {
     return Expr(Cast{std::move(target_type), std::make_unique<Expr>(std::move(operand))});
+}
+
+Expr Expr::make_bitcast(TelosType target_type, Expr operand) {
+    return Expr(BitCast{std::move(target_type), std::make_unique<Expr>(std::move(operand))});
 }
 
 Expr Expr::make_box_new(TelosType elem_type, Expr value) {
@@ -1356,6 +1414,11 @@ bool Stmt::SliceSet::operator==(const SliceSet& other) const {
     return var_name == other.var_name && index == other.index && value == other.value;
 }
 
+bool Stmt::SliceCopy::operator==(const SliceCopy& other) const {
+    return dst == other.dst && dst_ofs == other.dst_ofs && src == other.src &&
+           src_ofs == other.src_ofs && len == other.len;
+}
+
 bool Stmt::AtomicStore::operator==(const AtomicStore& other) const {
     return target == other.target && value == other.value && order == other.order;
 }
@@ -1375,6 +1438,7 @@ Stmt::Stmt(FieldSet v) : node(std::move(v)) {}
 Stmt::Stmt(DerefAssign v) : node(std::move(v)) {}
 Stmt::Stmt(Match v) : node(std::move(v)) {}
 Stmt::Stmt(SliceSet v) : node(std::move(v)) {}
+Stmt::Stmt(SliceCopy v) : node(std::move(v)) {}
 Stmt::Stmt(AtomicStore v) : node(std::move(v)) {}
 Stmt::Stmt(WithLock v) : node(std::move(v)) {}
 Stmt::Stmt(Variant v) : node(std::move(v)) {}
@@ -1426,6 +1490,16 @@ Stmt Stmt::make_match(Expr scrutinee, std::vector<MatchArm> arms) {
 
 Stmt Stmt::make_slice_set(std::string var_name, Expr index, Expr value) {
     return Stmt(SliceSet{std::move(var_name), std::move(index), std::move(value)});
+}
+
+Stmt Stmt::make_slice_copy(Expr dst, Expr dst_ofs, Expr src, Expr src_ofs, Expr len) {
+    return Stmt(SliceCopy{
+        std::move(dst),
+        std::move(dst_ofs),
+        std::move(src),
+        std::move(src_ofs),
+        std::move(len),
+    });
 }
 
 Stmt Stmt::make_atomic_store(Expr target, Expr value, MemoryOrder order) {

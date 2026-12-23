@@ -91,8 +91,13 @@ void collect_callees_in_expr(const Expr& expr, std::unordered_set<std::string>& 
             } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
                 if (node.slice) collect_callees_in_expr(*node.slice, out);
                 if (node.index) collect_callees_in_expr(*node.index, out);
+            } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
+                if (node.slice) collect_callees_in_expr(*node.slice, out);
+                if (node.start) collect_callees_in_expr(*node.start, out);
+                if (node.len) collect_callees_in_expr(*node.len, out);
             } else if constexpr (std::is_same_v<T, Expr::Deref> ||
-                                 std::is_same_v<T, Expr::Cast>) {
+                                 std::is_same_v<T, Expr::Cast> ||
+                                 std::is_same_v<T, Expr::BitCast>) {
                 if (node.operand) collect_callees_in_expr(*node.operand, out);
             } else if constexpr (std::is_same_v<T, Expr::BufAlloc>) {
                 if (node.len) collect_callees_in_expr(*node.len, out);
@@ -142,6 +147,12 @@ void collect_callees_in_stmts(const std::vector<Stmt>& stmts,
                 } else if constexpr (std::is_same_v<T, Stmt::SliceSet>) {
                     collect_callees_in_expr(node.index, out);
                     collect_callees_in_expr(node.value, out);
+                } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
+                    collect_callees_in_expr(node.dst, out);
+                    collect_callees_in_expr(node.dst_ofs, out);
+                    collect_callees_in_expr(node.src, out);
+                    collect_callees_in_expr(node.src_ofs, out);
+                    collect_callees_in_expr(node.len, out);
                 } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
                     collect_callees_in_expr(node.target, out);
                     collect_callees_in_expr(node.value, out);
@@ -233,7 +244,8 @@ bool expr_touches_mutex(const Expr& expr,
                 return true;
             } else if constexpr (std::is_same_v<T, Expr::Unary> ||
                                  std::is_same_v<T, Expr::Deref> ||
-                                 std::is_same_v<T, Expr::Cast>) {
+                                 std::is_same_v<T, Expr::Cast> ||
+                                 std::is_same_v<T, Expr::BitCast>) {
                 return node.operand && expr_touches_mutex(*node.operand, structs, enums);
             } else if constexpr (std::is_same_v<T, Expr::Binary>) {
                 return (node.lhs && expr_touches_mutex(*node.lhs, structs, enums)) ||
@@ -271,6 +283,10 @@ bool expr_touches_mutex(const Expr& expr,
             } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
                 return (node.slice && expr_touches_mutex(*node.slice, structs, enums)) ||
                        (node.index && expr_touches_mutex(*node.index, structs, enums));
+            } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
+                return (node.slice && expr_touches_mutex(*node.slice, structs, enums)) ||
+                       (node.start && expr_touches_mutex(*node.start, structs, enums)) ||
+                       (node.len && expr_touches_mutex(*node.len, structs, enums));
             } else if constexpr (std::is_same_v<T, Expr::AtomicNew>) {
                 return node.init && expr_touches_mutex(*node.init, structs, enums);
             } else if constexpr (std::is_same_v<T, Expr::AtomicLoad>) {
@@ -307,6 +323,12 @@ bool stmts_touch_mutex(const std::vector<Stmt>& stmts,
                 } else if constexpr (std::is_same_v<T, Stmt::SliceSet>) {
                     return expr_touches_mutex(node.index, structs, enums) ||
                            expr_touches_mutex(node.value, structs, enums);
+                } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
+                    return expr_touches_mutex(node.dst, structs, enums) ||
+                           expr_touches_mutex(node.dst_ofs, structs, enums) ||
+                           expr_touches_mutex(node.src, structs, enums) ||
+                           expr_touches_mutex(node.src_ofs, structs, enums) ||
+                           expr_touches_mutex(node.len, structs, enums);
                 } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
                     return expr_touches_mutex(node.target, structs, enums) ||
                            expr_touches_mutex(node.value, structs, enums);
@@ -2337,6 +2359,22 @@ ModuleLowerer::TypedValue ModuleLowerer::lower_expr(const Expr& expr,
                     }
                 }
                 return {res_val, node.target_type};
+            } else if constexpr (std::is_same_v<T, Expr::BitCast>) {
+                if (!node.operand) {
+                    set_error("Null operand in BitCast during LLVM lowering");
+                    return {};
+                }
+                TypedValue ov =
+                    lower_expr(*node.operand, cur_fn, scopes, depth + 1, allow_move);
+                if (ov.val == nullptr) {
+                    return {};
+                }
+                llvm::Type* dst_ty = lower_ssa_type(node.target_type);
+                if (dst_ty == nullptr) {
+                    return {};
+                }
+                llvm::Value* res_val = tag(builder_.CreateBitCast(ov.val, dst_ty, "bitcast"));
+                return {res_val, node.target_type};
             } else if constexpr (std::is_same_v<T, Expr::Call>) {
                 auto it = callee_map_.find(node.callee_id);
                 auto abi_it = callee_abi_.find(node.callee_id);
@@ -2756,6 +2794,50 @@ ModuleLowerer::TypedValue ModuleLowerer::lower_expr(const Expr& expr,
                 tv.place_ptr = elem_ptr;
                 tv.is_projected = true;
                 tv.rooted_in_borrow = true;  // Element is borrowed from slice/buf!
+                return tv;
+            } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
+                if (!node.slice || !node.start || !node.len) {
+                    set_error("Null operand in SubSlice");
+                    return {};
+                }
+                TypedValue sv =
+                    lower_expr(*node.slice, cur_fn, scopes, depth + 1, /*allow_move=*/false);
+                if (sv.val == nullptr) {
+                    return {};
+                }
+                TypedValue startv =
+                    lower_expr(*node.start, cur_fn, scopes, depth + 1, /*allow_move=*/true);
+                if (startv.val == nullptr) {
+                    return {};
+                }
+                TypedValue lenv =
+                    lower_expr(*node.len, cur_fn, scopes, depth + 1, /*allow_move=*/true);
+                if (lenv.val == nullptr) {
+                    return {};
+                }
+                const TelosType* elem_ty = nullptr;
+                llvm::Value* sb_val = load_slice_or_buf_value(sv, elem_ty, "SubSlice");
+                if (sb_val == nullptr || elem_ty == nullptr) {
+                    return {};
+                }
+                llvm::Type* i8_ty = llvm::Type::getInt8Ty(ctx_);
+                llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(ctx_);
+                llvm::Value* base_ptr =
+                    tag(builder_.CreateExtractValue(sb_val, {0}, "subslice.base"));
+                llvm::Value* null_ptr = llvm::ConstantPointerNull::get(ptr_ty);
+                llvm::Value* is_null =
+                    tag(builder_.CreateICmpEQ(base_ptr, null_ptr, "subslice.is_null"));
+                llvm::Value* shifted_ptr =
+                    tag(builder_.CreateInBoundsGEP(i8_ty, base_ptr, startv.val, "subslice.gep"));
+                llvm::Value* new_ptr =
+                    tag(builder_.CreateSelect(is_null, null_ptr, shifted_ptr, "subslice.ptr"));
+                llvm::Value* res = llvm::UndefValue::get(sb_val->getType());
+                res = tag(builder_.CreateInsertValue(res, new_ptr, {0}, "subslice.set_ptr"));
+                res = tag(builder_.CreateInsertValue(res, lenv.val, {1}, "subslice.set_len"));
+                TypedValue tv;
+                tv.val = res;
+                tv.type = unwrap_own(sv.type);
+                tv.rooted_in_borrow = true;
                 return tv;
             } else if constexpr (std::is_same_v<T, Expr::BufAsSlice> ||
                                  std::is_same_v<T, Expr::BufAsMutSlice>) {
@@ -3703,6 +3785,80 @@ bool ModuleLowerer::lower_stmt_list(const std::vector<Stmt>& stmts,
                         emit_drop_value(elem_ptr, elem_ty, cur_fn, 0);
                     }
                     tag(builder_.CreateStore(to_mem_value(vv.val, elem_ty), elem_ptr));
+                    flush_temp_drops(temp_mark, cur_fn);
+                    return true;
+                } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
+                    const size_t temp_mark = temp_drops_.size();
+                    TypedValue dstv =
+                        lower_expr(node.dst, cur_fn, scopes, depth + 1, /*allow_move=*/false);
+                    if (dstv.val == nullptr) {
+                        temp_drops_.resize(temp_mark);
+                        return false;
+                    }
+                    TypedValue dst_ofsv =
+                        lower_expr(node.dst_ofs, cur_fn, scopes, depth + 1, /*allow_move=*/true);
+                    if (dst_ofsv.val == nullptr) {
+                        temp_drops_.resize(temp_mark);
+                        return false;
+                    }
+                    TypedValue srcv =
+                        lower_expr(node.src, cur_fn, scopes, depth + 1, /*allow_move=*/false);
+                    if (srcv.val == nullptr) {
+                        temp_drops_.resize(temp_mark);
+                        return false;
+                    }
+                    TypedValue src_ofsv =
+                        lower_expr(node.src_ofs, cur_fn, scopes, depth + 1, /*allow_move=*/true);
+                    if (src_ofsv.val == nullptr) {
+                        temp_drops_.resize(temp_mark);
+                        return false;
+                    }
+                    TypedValue lenv =
+                        lower_expr(node.len, cur_fn, scopes, depth + 1, /*allow_move=*/true);
+                    if (lenv.val == nullptr) {
+                        temp_drops_.resize(temp_mark);
+                        return false;
+                    }
+                    const TelosType* dst_elem = nullptr;
+                    llvm::Value* dst_sb = load_slice_or_buf_value(dstv, dst_elem, "SliceCopy.dst");
+                    const TelosType* src_elem = nullptr;
+                    llvm::Value* src_sb = load_slice_or_buf_value(srcv, src_elem, "SliceCopy.src");
+                    if (dst_sb == nullptr || src_sb == nullptr) {
+                        temp_drops_.resize(temp_mark);
+                        return false;
+                    }
+                    llvm::Value* dst_base =
+                        tag(builder_.CreateExtractValue(dst_sb, {0}, "slice_copy.dst.base"));
+                    llvm::Value* src_base =
+                        tag(builder_.CreateExtractValue(src_sb, {0}, "slice_copy.src.base"));
+                    llvm::Value* zero64 =
+                        llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx_), 0);
+                    llvm::Value* has_bytes =
+                        tag(builder_.CreateICmpSGT(lenv.val, zero64, "slice_copy.nonempty"));
+
+                    llvm::BasicBlock* copy_bb =
+                        llvm::BasicBlock::Create(ctx_, "slice_copy.do", cur_fn);
+                    llvm::BasicBlock* done_bb =
+                        llvm::BasicBlock::Create(ctx_, "slice_copy.done", cur_fn);
+                    tag(builder_.CreateCondBr(has_bytes, copy_bb, done_bb));
+
+                    builder_.SetInsertPoint(copy_bb);
+                    llvm::Type* i8_ty = llvm::Type::getInt8Ty(ctx_);
+                    llvm::Value* dst_ptr = tag(builder_.CreateInBoundsGEP(
+                        i8_ty, dst_base, dst_ofsv.val, "slice_copy.dst.ptr"));
+                    llvm::Value* src_ptr = tag(builder_.CreateInBoundsGEP(
+                        i8_ty, src_base, src_ofsv.val, "slice_copy.src.ptr"));
+                    const bool src_is_mut = (unwrap_own(srcv.type).kind == TypeKind::MutSlice);
+                    if (src_is_mut) {
+                        tag(builder_.CreateMemMove(
+                            dst_ptr, llvm::Align(1), src_ptr, llvm::Align(1), lenv.val));
+                    } else {
+                        tag(builder_.CreateMemCpy(
+                            dst_ptr, llvm::Align(1), src_ptr, llvm::Align(1), lenv.val));
+                    }
+                    tag(builder_.CreateBr(done_bb));
+
+                    builder_.SetInsertPoint(done_bb);
                     flush_temp_drops(temp_mark, cur_fn);
                     return true;
                 } else if constexpr (std::is_same_v<T, Stmt::If>) {

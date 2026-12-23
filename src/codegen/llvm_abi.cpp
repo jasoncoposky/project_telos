@@ -1558,6 +1558,42 @@ ModuleLowerer::ConstTypedVal ModuleLowerer::lower_const_init_ssa(const Expr& exp
                 }
                 set_error("Unsupported Cast in global constant initializer");
                 return {};
+            } else if constexpr (std::is_same_v<T, Expr::BitCast>) {
+                if (!node.operand) {
+                    set_error("Null operand in constant BitCast");
+                    return {};
+                }
+                ConstTypedVal ov = lower_const_init_ssa(*node.operand, depth + 1);
+                if (ov.val == nullptr) {
+                    return {};
+                }
+                const TypeKind src_k = unwrap_own(ov.type).kind;
+                const TypeKind dst_k = unwrap_own(node.target_type).kind;
+                if (src_k == TypeKind::F64 && dst_k == TypeKind::U64) {
+                    if (auto* cf = llvm::dyn_cast<llvm::ConstantFP>(ov.val)) {
+                        return {llvm::ConstantInt::get(ctx_, cf->getValueAPF().bitcastToAPInt()),
+                                node.target_type};
+                    }
+                } else if (src_k == TypeKind::U64 && dst_k == TypeKind::F64) {
+                    if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(ov.val)) {
+                        return {llvm::ConstantFP::get(
+                                    ctx_, llvm::APFloat(llvm::APFloat::IEEEdouble(), ci->getValue())),
+                                node.target_type};
+                    }
+                } else if (src_k == TypeKind::F32 && dst_k == TypeKind::U32) {
+                    if (auto* cf = llvm::dyn_cast<llvm::ConstantFP>(ov.val)) {
+                        return {llvm::ConstantInt::get(ctx_, cf->getValueAPF().bitcastToAPInt()),
+                                node.target_type};
+                    }
+                } else if (src_k == TypeKind::U32 && dst_k == TypeKind::F32) {
+                    if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(ov.val)) {
+                        return {llvm::ConstantFP::get(
+                                    ctx_, llvm::APFloat(llvm::APFloat::IEEEsingle(), ci->getValue())),
+                                node.target_type};
+                    }
+                }
+                set_error("Unsupported BitCast in global constant initializer");
+                return {};
             } else if constexpr (std::is_same_v<T, Expr::StructInit>) {
                 auto dit = struct_decls_.find(node.type_name);
                 llvm::StructType* sty = lower_struct_type(node.type_name);

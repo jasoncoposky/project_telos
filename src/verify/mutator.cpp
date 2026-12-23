@@ -851,7 +851,19 @@ private:
                     if (node.index) {
                         walk_expr(*node.index, path + ".index", pass, depth + 1);
                     }
-                } else if constexpr (std::is_same_v<T, Expr::Deref>) {
+                } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
+                    if (node.slice) {
+                        walk_expr(*node.slice, path + ".slice", pass, depth + 1);
+                    }
+                    if (node.start) {
+                        walk_expr(*node.start, path + ".start", pass, depth + 1);
+                    }
+                    if (node.len) {
+                        walk_expr(*node.len, path + ".len", pass, depth + 1);
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::Deref> ||
+                                     std::is_same_v<T, Expr::Cast> ||
+                                     std::is_same_v<T, Expr::BitCast>) {
                     if (node.operand) {
                         walk_expr(*node.operand, path + ".operand", pass, depth + 1);
                     }
@@ -929,6 +941,14 @@ private:
                                 p + ".arms[" + std::to_string(a) + "].body",
                                 pass,
                                 depth + 1);
+                        }
+                    } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
+                        if (pass != MutPass::RetZero) {
+                            walk_expr(node.dst, p + ".dst", pass, depth + 1);
+                            walk_expr(node.dst_ofs, p + ".dst_ofs", pass, depth + 1);
+                            walk_expr(node.src, p + ".src", pass, depth + 1);
+                            walk_expr(node.src_ofs, p + ".src_ofs", pass, depth + 1);
+                            walk_expr(node.len, p + ".len", pass, depth + 1);
                         }
                     }
                 },

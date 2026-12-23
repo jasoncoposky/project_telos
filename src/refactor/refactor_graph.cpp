@@ -173,7 +173,8 @@ struct WorkspaceDceContext {
                 } else if constexpr (std::is_same_v<T, Expr::Unary> ||
                                      std::is_same_v<T, Expr::Deref>) {
                     if (node.operand) visit_expr(cur_mod, *node.operand, shadows, depth + 1);
-                } else if constexpr (std::is_same_v<T, Expr::Cast>) {
+                } else if constexpr (std::is_same_v<T, Expr::Cast> ||
+                                     std::is_same_v<T, Expr::BitCast>) {
                     mark_type_ref(cur_mod, node.target_type);
                     if (node.operand) visit_expr(cur_mod, *node.operand, shadows, depth + 1);
                 } else if constexpr (std::is_same_v<T, Expr::Binary>) {
@@ -209,6 +210,10 @@ struct WorkspaceDceContext {
                 } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
                     if (node.slice) visit_expr(cur_mod, *node.slice, shadows, depth + 1);
                     if (node.index) visit_expr(cur_mod, *node.index, shadows, depth + 1);
+                } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
+                    if (node.slice) visit_expr(cur_mod, *node.slice, shadows, depth + 1);
+                    if (node.start) visit_expr(cur_mod, *node.start, shadows, depth + 1);
+                    if (node.len) visit_expr(cur_mod, *node.len, shadows, depth + 1);
                 } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
                     if (node.buf) visit_expr(cur_mod, *node.buf, shadows, depth + 1);
                 } else if constexpr (std::is_same_v<T, Expr::MutexNew> ||
@@ -284,6 +289,12 @@ struct WorkspaceDceContext {
                         visit_expr(cur_mod, node.index, shadows, depth + 1);
                         visit_expr(cur_mod, node.value, shadows, depth + 1);
                         check_var(node.var_name);
+                    } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
+                        visit_expr(cur_mod, node.dst, shadows, depth + 1);
+                        visit_expr(cur_mod, node.dst_ofs, shadows, depth + 1);
+                        visit_expr(cur_mod, node.src, shadows, depth + 1);
+                        visit_expr(cur_mod, node.src_ofs, shadows, depth + 1);
+                        visit_expr(cur_mod, node.len, shadows, depth + 1);
                     } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
                         visit_expr(cur_mod, node.target, shadows, depth + 1);
                         visit_expr(cur_mod, node.value, shadows, depth + 1);

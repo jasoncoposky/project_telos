@@ -83,8 +83,12 @@ std::optional<TelosType> infer_smt_expr_type(const Expr& expr,
                     return infer_smt_expr_type(*node.lhs, type_resolver, structs, depth + 1);
                 }
                 return std::nullopt;
-            } else if constexpr (std::is_same_v<T, Expr::Cast>) {
+            } else if constexpr (std::is_same_v<T, Expr::Cast> ||
+                                 std::is_same_v<T, Expr::BitCast>) {
                 return node.target_type;
+            } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
+                if (!node.slice) return std::nullopt;
+                return infer_smt_expr_type(*node.slice, type_resolver, structs, depth + 1);
             } else if constexpr (std::is_same_v<T, Expr::SliceLen> ||
                                  std::is_same_v<T, Expr::BufLen>) {
                 return TelosType{TypeKind::I64};
@@ -738,8 +742,22 @@ private:
                         collect_mut_borrowed_outer_vars_expr(
                             *node.index, outer_scopes, inner_scopes, modified_vars, depth + 1);
                     }
+                } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
+                    if (node.slice) {
+                        collect_mut_borrowed_outer_vars_expr(
+                            *node.slice, outer_scopes, inner_scopes, modified_vars, depth + 1);
+                    }
+                    if (node.start) {
+                        collect_mut_borrowed_outer_vars_expr(
+                            *node.start, outer_scopes, inner_scopes, modified_vars, depth + 1);
+                    }
+                    if (node.len) {
+                        collect_mut_borrowed_outer_vars_expr(
+                            *node.len, outer_scopes, inner_scopes, modified_vars, depth + 1);
+                    }
                 } else if constexpr (std::is_same_v<T, Expr::Deref> ||
-                                     std::is_same_v<T, Expr::Cast>) {
+                                     std::is_same_v<T, Expr::Cast> ||
+                                     std::is_same_v<T, Expr::BitCast>) {
                     if (node.operand) {
                         collect_mut_borrowed_outer_vars_expr(
                             *node.operand, outer_scopes, inner_scopes, modified_vars, depth + 1);
@@ -885,6 +903,43 @@ private:
                             if (const auto vid = lookup_var(outer_scopes, node.var_name); vid.has_value()) {
                                 modified_vars.insert(*vid);
                             }
+                        }
+                    } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
+                        collect_mut_borrowed_outer_vars_expr(
+                            node.dst, outer_scopes, inner_scopes, modified_vars, depth + 1);
+                        collect_mut_borrowed_outer_vars_expr(
+                            node.dst_ofs, outer_scopes, inner_scopes, modified_vars, depth + 1);
+                        collect_mut_borrowed_outer_vars_expr(
+                            node.src, outer_scopes, inner_scopes, modified_vars, depth + 1);
+                        collect_mut_borrowed_outer_vars_expr(
+                            node.src_ofs, outer_scopes, inner_scopes, modified_vars, depth + 1);
+                        collect_mut_borrowed_outer_vars_expr(
+                            node.len, outer_scopes, inner_scopes, modified_vars, depth + 1);
+                        const Expr* cur_dst = &node.dst;
+                        uint32_t hops = 0;
+                        while (cur_dst != nullptr && hops < kMaxIrDepth) {
+                            if (const auto* ss = std::get_if<Expr::SubSlice>(&cur_dst->node)) {
+                                cur_dst = ss->slice.get();
+                                ++hops;
+                                continue;
+                            }
+                            if (const auto* v = std::get_if<Expr::Var>(&cur_dst->node)) {
+                                if (!is_shadowed(inner_scopes, v->name)) {
+                                    if (const auto vid = lookup_var(outer_scopes, v->name);
+                                        vid.has_value()) {
+                                        modified_vars.insert(*vid);
+                                    }
+                                }
+                            } else if (const auto* bms =
+                                           std::get_if<Expr::BufAsMutSlice>(&cur_dst->node)) {
+                                if (!is_shadowed(inner_scopes, bms->var_name)) {
+                                    if (const auto vid = lookup_var(outer_scopes, bms->var_name);
+                                        vid.has_value()) {
+                                        modified_vars.insert(*vid);
+                                    }
+                                }
+                            }
+                            break;
                         }
                     } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
                         collect_mut_borrowed_outer_vars_expr(
@@ -1291,7 +1346,8 @@ private:
                     }
                     return LoweredExpr{pred_bb, 0, {}, false, false, false};
                 } else if constexpr (std::is_same_v<T, Expr::Unary> ||
-                                     std::is_same_v<T, Expr::Cast>) {
+                                     std::is_same_v<T, Expr::Cast> ||
+                                     std::is_same_v<T, Expr::BitCast>) {
                     if (!node.operand) {
                         return LoweredExpr{pred_bb, 0, {}, false, false, false};
                     }
@@ -1578,6 +1634,42 @@ private:
                         if (ix.value_node != 0) {
                             deps.push_back(ix.value_node);
                         }
+                    }
+                    std::sort(deps.begin(), deps.end());
+                    deps.erase(std::unique(deps.begin(), deps.end()), deps.end());
+                    if (deps.empty()) {
+                        return LoweredExpr{cur_bb, 0, {}, false, false, false};
+                    }
+                    if (deps.size() == 1) {
+                        return LoweredExpr{cur_bb, deps[0], deps, false, false, false};
+                    }
+                    const insight::NodeId tmp_id = create_temp_var(fn_sym, stmt_path);
+                    ws_out_.graph.add_edge(cur_bb, tmp_id, insight::EdgeKind::DECLARES);
+                    ws_out_.graph.add_edge(cur_bb, tmp_id, insight::EdgeKind::DEFINES);
+                    for (insight::NodeId d : deps) {
+                        ws_out_.graph.add_edge(d, tmp_id, insight::EdgeKind::DFG);
+                    }
+                    return LoweredExpr{cur_bb, tmp_id, {tmp_id}, false, false, false};
+                } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
+                    insight::NodeId cur_bb = pred_bb;
+                    std::vector<insight::NodeId> deps;
+                    if (node.slice) {
+                        LoweredExpr sl =
+                            lower_expr_anf(*node.slice, cur_bb, fn_sym, stmt_path, scopes, depth + 1);
+                        cur_bb = sl.tail_bb;
+                        if (sl.value_node != 0) deps.push_back(sl.value_node);
+                    }
+                    if (node.start) {
+                        LoweredExpr st =
+                            lower_expr_anf(*node.start, cur_bb, fn_sym, stmt_path, scopes, depth + 1);
+                        cur_bb = st.tail_bb;
+                        if (st.value_node != 0) deps.push_back(st.value_node);
+                    }
+                    if (node.len) {
+                        LoweredExpr ln =
+                            lower_expr_anf(*node.len, cur_bb, fn_sym, stmt_path, scopes, depth + 1);
+                        cur_bb = ln.tail_bb;
+                        if (ln.value_node != 0) deps.push_back(ln.value_node);
                     }
                     std::sort(deps.begin(), deps.end());
                     deps.erase(std::unique(deps.begin(), deps.end()), deps.end());
@@ -2619,6 +2711,61 @@ private:
                             bump_ssa_version(*target_var_id);
                         }
                         curr_tail = set_bb;
+                    } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
+                        const insight::NodeId eval_bb = add_bb(
+                            fn_sym,
+                            "slice_copy_eval_" + std::to_string(block_counter_++),
+                            stmt_path);
+                        ws_out_.graph.add_edge(*curr_tail, eval_bb, insight::EdgeKind::FLOWS_TO);
+                        const LoweredExpr dst_res = lower_expr_anf(
+                            node.dst, eval_bb, fn_sym, stmt_path, scopes, depth + 1);
+                        const LoweredExpr dst_ofs_res = lower_expr_anf(
+                            node.dst_ofs, dst_res.tail_bb, fn_sym, stmt_path, scopes, depth + 1);
+                        const LoweredExpr src_res = lower_expr_anf(
+                            node.src, dst_ofs_res.tail_bb, fn_sym, stmt_path, scopes, depth + 1);
+                        const LoweredExpr src_ofs_res = lower_expr_anf(
+                            node.src_ofs, src_res.tail_bb, fn_sym, stmt_path, scopes, depth + 1);
+                        const LoweredExpr len_res = lower_expr_anf(
+                            node.len, src_ofs_res.tail_bb, fn_sym, stmt_path, scopes, depth + 1);
+                        const insight::NodeId copy_bb = add_bb(
+                            fn_sym,
+                            "slice_copy_" + std::to_string(block_counter_++),
+                            stmt_path);
+                        ws_out_.graph.add_edge(len_res.tail_bb, copy_bb, insight::EdgeKind::FLOWS_TO);
+                        // Resolve underlying dst variable for DFG taint propagation (src -> dst)
+                        std::optional<insight::NodeId> target_var_id;
+                        const Expr* cur_dst = &node.dst;
+                        uint32_t hops = 0;
+                        while (cur_dst != nullptr && hops < kMaxIrDepth) {
+                            if (const auto* ss = std::get_if<Expr::SubSlice>(&cur_dst->node)) {
+                                cur_dst = ss->slice.get();
+                                ++hops;
+                                continue;
+                            }
+                            if (const auto* v = std::get_if<Expr::Var>(&cur_dst->node)) {
+                                target_var_id = lookup_var(scopes, v->name);
+                            } else if (const auto* bms =
+                                           std::get_if<Expr::BufAsMutSlice>(&cur_dst->node)) {
+                                target_var_id = lookup_var(scopes, bms->var_name);
+                            }
+                            break;
+                        }
+                        const insight::NodeId dst_nid =
+                            target_var_id.value_or(dst_res.value_node);
+                        if (dst_nid != 0) {
+                            add_bb_use(copy_bb, dst_nid);
+                            if (!src_res.is_sanitizer_call) {
+                                for (insight::NodeId u : src_res.deps) {
+                                    if (u != 0 && u != dst_nid) {
+                                        ws_out_.graph.add_edge(u, dst_nid, insight::EdgeKind::DFG);
+                                    }
+                                }
+                            }
+                            if (target_var_id.has_value()) {
+                                bump_ssa_version(*target_var_id);
+                            }
+                        }
+                        curr_tail = copy_bb;
                     } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
                         const insight::NodeId eval_bb = add_bb(
                             fn_sym,

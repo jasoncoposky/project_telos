@@ -150,9 +150,14 @@ void collect_expr_aliases(const Expr& expr,
             } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
                 if (node.slice) collect_expr_aliases(*node.slice, aliases, depth + 1);
                 if (node.index) collect_expr_aliases(*node.index, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
+                if (node.slice) collect_expr_aliases(*node.slice, aliases, depth + 1);
+                if (node.start) collect_expr_aliases(*node.start, aliases, depth + 1);
+                if (node.len) collect_expr_aliases(*node.len, aliases, depth + 1);
             } else if constexpr (std::is_same_v<T, Expr::Deref>) {
                 if (node.operand) collect_expr_aliases(*node.operand, aliases, depth + 1);
-            } else if constexpr (std::is_same_v<T, Expr::Cast>) {
+            } else if constexpr (std::is_same_v<T, Expr::Cast> ||
+                                 std::is_same_v<T, Expr::BitCast>) {
                 collect_type_aliases(node.target_type, aliases);
                 if (node.operand) collect_expr_aliases(*node.operand, aliases, depth + 1);
             } else if constexpr (std::is_same_v<T, Expr::BoxNew>) {

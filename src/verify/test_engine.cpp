@@ -183,6 +183,47 @@ public:
                     return SymVal{TelosType{TypeKind::U32}, ctx_.bv_val(node.value, 32)};
                 } else if constexpr (std::is_same_v<T, Expr::LitU64>) {
                     return SymVal{TelosType{TypeKind::U64}, ctx_.bv_val(node.value, 64)};
+                } else if constexpr (std::is_same_v<T, Expr::LitF32>) {
+                    const uint32_t bits = std::bit_cast<uint32_t>(node.value);
+                    const z3::sort fp32(ctx_, Z3_mk_fpa_sort_32(ctx_));
+                    return SymVal{
+                        TelosType{TypeKind::F32},
+                        z3::expr(ctx_, Z3_mk_fpa_to_fp_bv(ctx_, ctx_.bv_val(bits, 32), fp32))};
+                } else if constexpr (std::is_same_v<T, Expr::LitF64>) {
+                    const uint64_t bits = std::bit_cast<uint64_t>(node.value);
+                    const z3::sort fp64(ctx_, Z3_mk_fpa_sort_64(ctx_));
+                    return SymVal{
+                        TelosType{TypeKind::F64},
+                        z3::expr(ctx_, Z3_mk_fpa_to_fp_bv(ctx_, ctx_.bv_val(bits, 64), fp64))};
+                } else if constexpr (std::is_same_v<T, Expr::BitCast>) {
+                    if (node.operand == nullptr) {
+                        return SymVal{TelosType{TypeKind::Void}, std::nullopt};
+                    }
+                    const SymVal op = eval_expr(*node.operand, env, extra_pc);
+                    if (!op.expr.has_value()) {
+                        return SymVal{TelosType{TypeKind::Void}, std::nullopt};
+                    }
+                    const TypeKind src_k = op.type.kind;
+                    const TypeKind dst_k = node.target_type.kind;
+                    if ((src_k == TypeKind::F64 && dst_k == TypeKind::U64) ||
+                        (src_k == TypeKind::F32 && dst_k == TypeKind::U32)) {
+                        return SymVal{
+                            node.target_type,
+                            z3::expr(ctx_, Z3_mk_fpa_to_ieee_bv(ctx_, *op.expr))};
+                    }
+                    if (src_k == TypeKind::U64 && dst_k == TypeKind::F64) {
+                        const z3::sort fp64(ctx_, Z3_mk_fpa_sort_64(ctx_));
+                        return SymVal{
+                            node.target_type,
+                            z3::expr(ctx_, Z3_mk_fpa_to_fp_bv(ctx_, *op.expr, fp64))};
+                    }
+                    if (src_k == TypeKind::U32 && dst_k == TypeKind::F32) {
+                        const z3::sort fp32(ctx_, Z3_mk_fpa_sort_32(ctx_));
+                        return SymVal{
+                            node.target_type,
+                            z3::expr(ctx_, Z3_mk_fpa_to_fp_bv(ctx_, *op.expr, fp32))};
+                    }
+                    return SymVal{TelosType{TypeKind::Void}, std::nullopt};
                 } else if constexpr (std::is_same_v<T, Expr::LitStrZ>) {
                     return SymVal{TelosType{TypeKind::StrZ}, intern_str_lit(node.value)};
                 } else if constexpr (std::is_same_v<T, Expr::Var>) {

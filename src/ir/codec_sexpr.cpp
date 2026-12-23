@@ -48,22 +48,22 @@ inline constexpr std::array<std::string_view, 8> kEffectVocab = {{
     "alloc", "ffi", "io", "lock", "pure", "read_mem", "thread", "write_mem",
 }};
 
-inline constexpr std::array<std::string_view, 54> kExprHeadVocab = {{
+inline constexpr std::array<std::string_view, 56> kExprHeadVocab = {{
     "bool", "i32", "i64", "u32", "u64", "f32", "f64", "str_z", "var",
     "neg", "not", "~",
     "add", "sub", "mul", "div", "%", "&", "|", "^", "<<", ">>",
     "eq", "neq", "lt", "lte", "gt", "gte", "and", "or",
     "call", "struct_init", "field", "enum_init", "ok", "err",
-    "slice_len", "slice_index", "borrow", "borrow_mut", "deref",
-    "cast", "box_new", "buf_alloc", "buf_len", "buf_as_slice", "buf_as_mut_slice",
+    "slice_len", "slice_index", "subslice", "borrow", "borrow_mut", "deref",
+    "cast", "bitcast", "box_new", "buf_alloc", "buf_len", "buf_as_slice", "buf_as_mut_slice",
     "mutex_new", "atomic_new", "atomic_load", "atomic_fetch_add", "atomic_cas",
     "spawn", "join",
 }};
 
-inline constexpr std::array<std::string_view, 12> kStmtHeadVocab = {{
+inline constexpr std::array<std::string_view, 13> kStmtHeadVocab = {{
     "let", "set", "if", "while", "ret", "expr",
     "field_set", "deref_set", "match",
-    "slice_set", "atomic_store", "with_lock",
+    "slice_set", "slice_copy", "atomic_store", "with_lock",
 }};
 
 inline constexpr std::array<std::string_view, 8> kExternClauseVocab = {{
@@ -462,6 +462,26 @@ void encode_expr_sexpr_into(const Expr& expr, std::string& out, uint32_t depth =
                     out.append("(i32 0)");
                 }
                 out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
+                out.append("(subslice ");
+                if (node.slice) {
+                    recurse(*node.slice);
+                } else {
+                    out.append("(i32 0)");
+                }
+                out.push_back(' ');
+                if (node.start) {
+                    recurse(*node.start);
+                } else {
+                    out.append("(i64 0)");
+                }
+                out.push_back(' ');
+                if (node.len) {
+                    recurse(*node.len);
+                } else {
+                    out.append("(i64 0)");
+                }
+                out.push_back(')');
             } else if constexpr (std::is_same_v<T, Expr::Borrow>) {
                 out.append("(borrow ");
                 out.append(node.var_name);
@@ -496,6 +516,16 @@ void encode_expr_sexpr_into(const Expr& expr, std::string& out, uint32_t depth =
                 out.push_back(')');
             } else if constexpr (std::is_same_v<T, Expr::Cast>) {
                 out.append("(cast ");
+                encode_type_sexpr(node.target_type, out);
+                out.push_back(' ');
+                if (node.operand) {
+                    recurse(*node.operand);
+                } else {
+                    out.append("(i32 0)");
+                }
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::BitCast>) {
+                out.append("(bitcast ");
                 encode_type_sexpr(node.target_type, out);
                 out.push_back(' ');
                 if (node.operand) {
@@ -753,6 +783,18 @@ void encode_stmt_sexpr(const Stmt& stmt, size_t indent, std::string& out) {
                 encode_expr_sexpr(node.index, out);
                 out.push_back(' ');
                 encode_expr_sexpr(node.value, out);
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
+                out.append("(slice_copy ");
+                encode_expr_sexpr(node.dst, out);
+                out.push_back(' ');
+                encode_expr_sexpr(node.dst_ofs, out);
+                out.push_back(' ');
+                encode_expr_sexpr(node.src, out);
+                out.push_back(' ');
+                encode_expr_sexpr(node.src_ofs, out);
+                out.push_back(' ');
+                encode_expr_sexpr(node.len, out);
                 out.push_back(')');
             } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
                 out.append("(atomic_store ");
@@ -1873,6 +1915,25 @@ bool decode_expr_sexpr(const SExpr& node,
         return true;
     }
 
+    if (head == "subslice") {
+        if (node.items.size() != 4) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(subslice <slice> <start> <len>) expects exactly 3 arguments", "3",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        Expr s;
+        Expr st;
+        Expr ln;
+        bool ok = decode_expr_sexpr(node.items[1], path + ".slice", depth + 1, s, diags);
+        ok = decode_expr_sexpr(node.items[2], path + ".start", depth + 1, st, diags) && ok;
+        ok = decode_expr_sexpr(node.items[3], path + ".len", depth + 1, ln, diags) && ok;
+        if (!ok) return false;
+        out = Expr::make_subslice(std::move(s), std::move(st), std::move(ln));
+        return true;
+    }
+
     if (head == "borrow" || head == "borrow_mut") {
         if (node.items.size() != 2) {
             diags.push_back(make_diag(
@@ -1975,6 +2036,23 @@ bool decode_expr_sexpr(const SExpr& node,
         ok = decode_expr_sexpr(node.items[2], path + ".operand", depth + 1, op, diags) && ok;
         if (!ok) return false;
         out = Expr::make_cast(std::move(target_t), std::move(op));
+        return true;
+    }
+
+    if (head == "bitcast") {
+        if (node.items.size() != 3) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(bitcast <type> <expr>) expects 2 arguments", "2",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        TelosType target_t;
+        Expr op;
+        bool ok = decode_type_sexpr(node.items[1], path + ".target_type", target_t, diags);
+        ok = decode_expr_sexpr(node.items[2], path + ".operand", depth + 1, op, diags) && ok;
+        if (!ok) return false;
+        out = Expr::make_bitcast(std::move(target_t), std::move(op));
         return true;
     }
 
@@ -2194,7 +2272,7 @@ bool decode_stmt_sexpr(const SExpr& node,
             path,
             "Statement must be a non-empty list starting with a statement keyword at line " +
                 std::to_string(node.line),
-            "(let|set|if|while|ret|expr|field_set|deref_set|match|slice_set|atomic_store|with_lock ...)"));
+            "(let|set|if|while|ret|expr|field_set|deref_set|match|slice_set|slice_copy|atomic_store|with_lock ...)"));
         return false;
     }
 
@@ -2569,6 +2647,26 @@ bool decode_stmt_sexpr(const SExpr& node,
         return true;
     }
 
+    if (head == "slice_copy") {
+        if (node.items.size() != 6) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(slice_copy <dst> <dst_ofs> <src> <src_ofs> <len>) expects 5 arguments", "5",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        Expr dst, dst_ofs, src, src_ofs, len;
+        bool ok = decode_expr_sexpr(node.items[1], path + ".dst", depth + 1, dst, diags);
+        ok = decode_expr_sexpr(node.items[2], path + ".dst_ofs", depth + 1, dst_ofs, diags) && ok;
+        ok = decode_expr_sexpr(node.items[3], path + ".src", depth + 1, src, diags) && ok;
+        ok = decode_expr_sexpr(node.items[4], path + ".src_ofs", depth + 1, src_ofs, diags) && ok;
+        ok = decode_expr_sexpr(node.items[5], path + ".len", depth + 1, len, diags) && ok;
+        if (!ok) return false;
+        out = Stmt::make_slice_copy(
+            std::move(dst), std::move(dst_ofs), std::move(src), std::move(src_ofs), std::move(len));
+        return true;
+    }
+
     if (head == "atomic_store") {
         if (node.items.size() != 4) {
             diags.push_back(make_diag(
@@ -2622,7 +2720,7 @@ bool decode_stmt_sexpr(const SExpr& node,
         "UnknownStmtOp",
         path,
         "Unknown S-expr statement head '" + head + "' at line " + std::to_string(node.line),
-        "let | set | if | while | ret | expr | field_set | deref_set | match | slice_set | atomic_store | with_lock",
+        "let | set | if | while | ret | expr | field_set | deref_set | match | slice_set | slice_copy | atomic_store | with_lock",
         head,
         kStmtHeadVocab));
     return false;
@@ -3835,6 +3933,7 @@ stmt     := "(let" IDENT type expr? ")"
           | "(field_set" IDENT IDENT expr ")"
           | "(deref_set" IDENT expr ")"
           | "(slice_set" IDENT expr expr ")"
+          | "(slice_copy" expr expr expr expr expr ")"
           | "(atomic_store" mem_order expr expr ")"
           | "(with_lock" expr IDENT stmt* ")"
           | "(if" expr "(then" stmt* ")" ("(else" stmt* ")")? ")"
@@ -3855,6 +3954,7 @@ expr     := "(bool" ("true" | "false") ")"
           | "(" ("neg" | "not" | "~") expr ")"
           | "(" binop expr expr ")"
           | "(cast" type expr ")"
+          | "(bitcast" type expr ")"
           | "(call" STRING expr* ")"
           | "(struct_init" STRING expr* ")"
           | "(field" expr IDENT ")"
@@ -3863,6 +3963,7 @@ expr     := "(bool" ("true" | "false") ")"
           | "(err" type type expr ")"
           | "(slice_len" expr ")"
           | "(slice_index" expr expr ")"
+          | "(subslice" expr expr expr ")"
           | "(borrow" IDENT ")"
           | "(borrow_mut" IDENT ")"
           | "(deref" expr ")"
