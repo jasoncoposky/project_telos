@@ -2960,6 +2960,59 @@ void test_atomic_cas_global_taint_propagation() {
         CHECK(res.ok);
         CHECK(res.report.taint_violations == 0);
     }
+
+    // 13d. Local atomic_new (non-shadow target_node branch):
+    //      Source -> AtomicCas(local_atm, 0, raw) -> AtomicLoad(local_atm) -> Sink => TaintViolation!
+    {
+        TelosModule mod;
+        mod.ir_version = 5;
+        mod.module_name = "cas_taint_local";
+
+        ExternFuncDecl ext_src;
+        ext_src.id = "ext:read_net";
+        ext_src.c_name = "read_net";
+        ext_src.ret_type = TelosType{TypeKind::I64};
+        ext_src.effects = EffectBits::Ffi | EffectBits::Io;
+        ext_src.taint_role = TaintRole::Source;
+        mod.externs.push_back(std::move(ext_src));
+
+        ExternFuncDecl ext_sink;
+        ext_sink.id = "ext:exec_cmd";
+        ext_sink.c_name = "exec_cmd";
+        ext_sink.params = {ParamDecl{"v", TelosType{TypeKind::I64}}};
+        ext_sink.ret_type = TelosType{TypeKind::Void};
+        ext_sink.effects = EffectBits::Ffi | EffectBits::Io;
+        ext_sink.taint_role = TaintRole::Sink;
+        mod.externs.push_back(std::move(ext_sink));
+
+        FuncDecl main_fn;
+        main_fn.id = "fn:main";
+        main_fn.name = "main";
+        main_fn.export_c = true;
+        main_fn.visibility = Visibility::Public;
+        main_fn.effects = EffectBits::Ffi | EffectBits::Io | EffectBits::Lock;
+        main_fn.ret_type = TelosType{TypeKind::I32};
+        main_fn.body.push_back(Stmt::Let{
+            "local_atm", TelosType::make_atomic(TelosType{TypeKind::I64}),
+            Expr::make_atomic_new(TelosType{TypeKind::I64}, Expr::make_i64(0))});
+        main_fn.body.push_back(
+            Stmt::Let{"raw", TelosType{TypeKind::I64}, Expr::make_call("ext:read_net", {})});
+        main_fn.body.push_back(Stmt::ExprStmt{Expr::make_atomic_cas(
+            Expr::make_var("local_atm"), Expr::make_i64(0), Expr::make_var("raw"),
+            MemoryOrder::SeqCst)});
+        main_fn.body.push_back(Stmt::Let{
+            "loaded", TelosType{TypeKind::I64},
+            Expr::make_atomic_load(Expr::make_var("local_atm"), MemoryOrder::SeqCst)});
+        main_fn.body.push_back(
+            Stmt::ExprStmt{Expr::make_call("ext:exec_cmd", {Expr::make_var("loaded")})});
+        main_fn.body.push_back(Stmt::Return{Expr::make_i32(0)});
+        mod.functions.push_back(std::move(main_fn));
+
+        const TelosVerifyOutcome res = TelosVerifier::verify(mod);
+        CHECK(!res.ok);
+        CHECK(res.report.taint_violations >= 1);
+        CHECK(has_diag_code(res.diagnostics, "TaintViolation"));
+    }
 }
 
 }  // namespace

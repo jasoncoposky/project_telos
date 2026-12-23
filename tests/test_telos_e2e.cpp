@@ -908,7 +908,7 @@ void test_mcp_stdio_agent_self_repair_loop() {
         }
     }
 
-    // 4d. tools/list — assert all 15 tools present (including baseline 10)
+    // 4d. tools/list — assert all 16 tools present (including baseline 10)
     {
         const auto resp = mcp.rpc_call({
             {"jsonrpc", "2.0"},
@@ -2323,7 +2323,7 @@ void test_mcp_ten_tools_and_mutate_audit_loop() {
     McpSession mcp;
     CHECK(mcp.start({"--allow-unkeyed"}, /*use_mcp_subcommand=*/true));
 
-    // 10a. initialize -> version 0.5.0
+    // 10a. initialize -> version 0.5.1
     {
         const auto resp = mcp.rpc_call({
             {"jsonrpc", "2.0"},
@@ -2337,7 +2337,7 @@ void test_mcp_ten_tools_and_mutate_audit_loop() {
         }
     }
 
-    // 10b. tools/list -> 15 tools including telos_mutate_audit
+    // 10b. tools/list -> 16 tools including telos_mutate_audit
     {
         const auto resp = mcp.rpc_call({
             {"jsonrpc", "2.0"},
@@ -3079,7 +3079,7 @@ void test_cli_m4_concurrency_and_multithreaded_build() {
 }
 
 // ============================================================================
-// Test 13: Milestone 4 MCP — v0.5.0, strict_concurrency, Deadlock Reject &
+// Test 13: Milestone 4 MCP — v0.5.1, strict_concurrency, Deadlock Reject &
 //          2-Thread Fork-Join Parallel Slice Sum via ORC JIT
 // ============================================================================
 
@@ -3087,7 +3087,7 @@ void test_mcp_m4_concurrency_verify_and_jit() {
     McpSession mcp;
     CHECK(mcp.start({"--allow-unkeyed"}, /*use_mcp_subcommand=*/true));
 
-    // 13a. initialize -> serverInfo.version == "0.5.0"
+    // 13a. initialize -> serverInfo.version == "0.5.1"
     {
         const auto resp = mcp.rpc_call({
             {"jsonrpc", "2.0"},
@@ -3101,7 +3101,7 @@ void test_mcp_m4_concurrency_verify_and_jit() {
         }
     }
 
-    // 13b. tools/list -> 15 tools & strict_concurrency on telos_verify, telos_patch_and_verify,
+    // 13b. tools/list -> 16 tools & strict_concurrency on telos_verify, telos_patch_and_verify,
     //      telos_mutate_audit; resources/list -> v1/v2/v3/v4/v5 schema display name
     {
         const auto resp = mcp.rpc_call({
@@ -3807,7 +3807,7 @@ void test_mcp_m5a_fifteen_tools_warm_workspace_loop() {
     McpSession mcp;
     CHECK(mcp.start({"--allow-unkeyed"}, /*use_mcp_subcommand=*/true));
 
-    // 15a. initialize -> version 0.5.0
+    // 15a. initialize -> version 0.5.1
     {
         const auto resp = mcp.rpc_call({
             {"jsonrpc", "2.0"},
@@ -3821,7 +3821,7 @@ void test_mcp_m5a_fifteen_tools_warm_workspace_loop() {
         }
     }
 
-    // 15b. tools/list -> exactly 15 tools (10 existing + 5 telos_ws_*)
+    // 15b. tools/list -> exactly 16 tools (10 existing + 6 telos_ws_*)
     {
         const auto resp = mcp.rpc_call({
             {"jsonrpc", "2.0"},
@@ -4685,6 +4685,32 @@ void test_m5b_ws_run_depfile_mcp16_and_cmake_macros() {
         CHECK(sp_dep_txt.find("my\\ ws\\ dir/telos.workspace.json") != std::string::npos);
         CHECK(sp_dep_txt.find("out\\ dir\\ with\\ spaces/lib\\ sp.a") != std::string::npos);
         CHECK(sp_dep_txt.find("my\\ ws\\ dir/modules/sp_mod.telos") != std::string::npos);
+
+        // Tab (\t) in depfile or target path MUST fail closed BEFORE emitting partial artifacts!
+        const auto tab_hdr = tmp.dir / "should_not_exist.h";
+        const auto tab_dep = tmp.dir / "bad\tname.d";
+        const ProcResult tab_br = run_telos({
+            "ws", "build", "--dir", ws_dir.string(), "-O2",
+            "--emit-header", tab_hdr.string(),
+            "--depfile", tab_dep.string(),
+        });
+        CHECK(tab_br.spawned && tab_br.exit_code == 1);
+        CHECK(!std::filesystem::exists(tab_hdr));
+        CHECK(!std::filesystem::exists(tab_dep));
+
+        // Trailing backslash in target path MUST be doubled before ':' in depfile!
+        const auto bs_hdr = tmp.dir / "hdr_trail\\";
+        const auto bs_dep = tmp.dir / "bs_trail.d";
+        const ProcResult bs_br = run_telos({
+            "ws", "build", "--dir", ws_dir.string(), "-O2",
+            "--emit-header", bs_hdr.string(),
+            "--depfile", bs_dep.string(),
+        });
+        CHECK(bs_br.spawned && bs_br.exit_code == 0);
+        std::ifstream bsdfs(bs_dep);
+        const std::string bs_dep_txt((std::istreambuf_iterator<char>(bsdfs)),
+                                     std::istreambuf_iterator<char>());
+        CHECK(bs_dep_txt.find("hdr_trail\\\\:") != std::string::npos);
     }
 
     // 17c. MCP Tool #16 `telos_ws_run` (stdout isolation + strict -32602 arg validation) & `depfile`
@@ -4752,13 +4778,19 @@ void test_m5b_ws_run_depfile_mcp16_and_cmake_macros() {
             CHECK(!inner.is_discarded() && inner["ok"] == true && inner["exit_value"] == 42);
         }
 
-        // Wrong-typed args & invalid opt_level MUST return JSON-RPC -32602!
+        // Wrong-typed args, invalid opt_level, unknown key, empty strings, & non-object arguments
+        // MUST all return JSON-RPC -32602!
         for (const nlohmann::json& bad_args : std::vector<nlohmann::json>{
                  {{"workspace_dir", 12345}},
+                 {{"workspace_dir", ""}},
                  {{"workspace_dir", ws_dir.string()}, {"entry_fn", 99}},
+                 {{"workspace_dir", ws_dir.string()}, {"entry_fn", ""}},
                  {{"workspace_dir", ws_dir.string()}, {"entry_module", true}},
+                 {{"workspace_dir", ws_dir.string()}, {"entry_module", ""}},
                  {{"workspace_dir", ws_dir.string()}, {"opt_level", "O9"}},
                  {{"workspace_dir", ws_dir.string()}, {"strict_taint", "false"}},
+                 {{"workspace_dir", ws_dir.string()}, {"unknown_extra_key", 1}},
+                 nlohmann::json::array({1, 2}),
              }) {
             const auto err_resp = mcp.rpc_call({
                 {"jsonrpc", "2.0"},
@@ -4874,11 +4906,8 @@ void test_m5b_ws_run_depfile_mcp16_and_cmake_macros() {
         CHECK(run_cpp.spawned && run_cpp.exit_code == 0);
         CHECK(run_cpp.stdout_data == "CPP_CONSUMER=42\n");
 
-        // Also build & run the Telos executable target!
-        const ProcResult bld_exe = run_exec({
-            "/usr/bin/cmake", "--build", proj_bld.string(), "--target", "smoke_telos_exe_telos_build",
-        });
-        CHECK(bld_exe.spawned && bld_exe.exit_code == 0);
+        // Plain `cmake --build` above MUST ALSO have built `smoke_telos_exe` via ALL + serialized
+        // l3kvg workspace build (no manual `--target` needed)!
         const ProcResult run_texe = run_exec(
             {(proj_bld / "telos_out" / "smoke_telos_exe" / "smoke_telos_exe.bin").string()});
         CHECK(run_texe.spawned && run_texe.exit_code == 0);

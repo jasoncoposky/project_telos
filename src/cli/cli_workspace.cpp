@@ -133,7 +133,7 @@ void print_ws_usage(std::ostream& os = std::cerr) {
 
 bool has_depfile_forbidden_chars(std::string_view p) noexcept {
     for (const char c : p) {
-        if (c == '\n' || c == '\r' || c == '\0') {
+        if (c == '\n' || c == '\r' || c == '\t' || c == '\0') {
             return true;
         }
     }
@@ -152,7 +152,7 @@ std::string escape_depfile_path(std::string_view p) {
             }
             const size_t count = j - i;
             const bool needs_double =
-                (j < p.size() && (p[j] == ' ' || p[j] == '#' || p[j] == ':'));
+                (j == p.size() || p[j] == ' ' || p[j] == '#' || p[j] == ':');
             out.append(needs_double ? count * 2 : count, '\\');
             i = j - 1;
         } else if (c == ' ' || c == '#' || c == ':') {
@@ -684,6 +684,12 @@ WorkspaceBuildResult build_workspace_with_cache(telos::TelosWorkspace& ws,
             out.error = "'depfile' path must not be empty";
             return out;
         }
+        if (has_depfile_forbidden_chars(*req.depfile)) {
+            out.ok = false;
+            out.exit_code = 1;
+            out.error = "'depfile' path contains forbidden control characters";
+            return out;
+        }
         if (!req.emit_exe.has_value() && !req.emit_lib.has_value() &&
             !req.emit_header.has_value()) {
             out.ok = false;
@@ -691,6 +697,37 @@ WorkspaceBuildResult build_workspace_with_cache(telos::TelosWorkspace& ws,
             out.error = "'depfile' requires at least one output artifact "
                         "(--emit-exe, --emit-lib, or --emit-header)";
             return out;
+        }
+        // Validate all target & prerequisite paths for depfile forbidden characters up front
+        // before compiling or emitting any partial artifacts.
+        if ((req.emit_exe.has_value() && has_depfile_forbidden_chars(*req.emit_exe)) ||
+            (req.emit_lib.has_value() && has_depfile_forbidden_chars(*req.emit_lib)) ||
+            (req.emit_header.has_value() && has_depfile_forbidden_chars(*req.emit_header))) {
+            out.ok = false;
+            out.exit_code = 1;
+            out.error = "Depfile target path contains forbidden control characters";
+            return out;
+        }
+        const std::string manifest_path =
+            (ws.root_dir() / telos::kWorkspaceManifestFilename).lexically_normal().string();
+        if (has_depfile_forbidden_chars(manifest_path)) {
+            out.ok = false;
+            out.exit_code = 1;
+            out.error = "Depfile prerequisite path contains forbidden control characters";
+            return out;
+        }
+        for (const auto& entry : ws.manifest().modules) {
+            std::filesystem::path resolved;
+            std::string mp =
+                telos::is_safe_workspace_relative_path(ws.root_dir(), entry.path, &resolved)
+                    ? resolved.lexically_normal().string()
+                    : (ws.root_dir() / entry.path).lexically_normal().string();
+            if (has_depfile_forbidden_chars(mp)) {
+                out.ok = false;
+                out.exit_code = 1;
+                out.error = "Depfile prerequisite path contains forbidden control characters";
+                return out;
+            }
         }
     }
     if (req.entry_module.has_value() && req.entry_module->empty()) {
@@ -738,7 +775,7 @@ WorkspaceBuildResult build_workspace_with_cache(telos::TelosWorkspace& ws,
     }
 
     const telos::VerifiedWorkspace& verified_ws = *vo.verified;
-    if (req.entry_module.has_value() || req.entry_fn.has_value()) {
+    if (req.entry_module.has_value() || req.entry_fn.has_value() || req.emit_exe.has_value()) {
         const std::optional<std::string_view> em =
             req.entry_module.has_value()
                 ? std::optional<std::string_view>(*req.entry_module)
@@ -751,6 +788,26 @@ WorkspaceBuildResult build_workspace_with_cache(telos::TelosWorkspace& ws,
             out.exit_code = 1;
             out.error = er.error;
             return out;
+        }
+        if (req.emit_exe.has_value()) {
+            const telos::VerifiedTelosModule* entry_vm = verified_ws.find_module(er.entry_module);
+            bool has_export_c_entry = false;
+            if (entry_vm != nullptr) {
+                for (const auto& fn : entry_vm->module().functions) {
+                    if ((fn.name == efn || fn.id == efn) && fn.export_c) {
+                        has_export_c_entry = true;
+                        break;
+                    }
+                }
+            }
+            if (!has_export_c_entry) {
+                out.ok = false;
+                out.exit_code = 1;
+                out.error = "Native ELF executable entry function '" + std::string(efn) +
+                            "' in module '" + er.entry_module +
+                            "' must be marked (export_c true)";
+                return out;
+            }
         }
     }
     const auto hints = telos::TelosLlvmBackend::build_workspace_proof_hints(verified_ws);

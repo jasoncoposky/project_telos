@@ -27,7 +27,7 @@ Use this skill whenever migrating legacy C or C++ subsystems into a verified mul
    - **`ffi_boundary`**: third-party C library boundaries (`yyjson_*`, allocators, OS syscalls) — isolate behind explicit `extern` declarations.
 
 ## Phase 3: Hybrid Lifting & `LegacyOrigin` Provenance
-1. **Mechanically lift wave targets**: call `insight_lift_to_telos_ir` for the wave's symbols to obtain canonical `TelosIR` v0.5 skeletons with folded `constexpr` constants, candidate `requires` guards, structured `lift_notes[]` for unsupported C++ idioms, and exact **`LegacyOrigin { file, symbol, line, legacy_sha256 }`** provenance metadata.
+1. **Mechanically lift wave targets**: call `insight_lift_to_telos_ir` for the wave's symbols to obtain canonical `TelosIR` v0.5 skeletons with folded `constexpr` constants, candidate `requires` guards, structured `lift_notes[]` for unsupported C++ idioms, and exact **`LegacyOrigin { repo, usr, legacy_symbol }`** provenance metadata (following the Option A convention emitted by `insight_lift_to_telos_ir`: `repo = "<file>:<line>"`, `usr = "sha256:<64-hex>"`, `legacy_symbol = "<qualified_cpp_symbol>"`).
 2. **Refine contracts & bodies transactionally**:
    - Address every `lift_notes[]` item (e.g., translating `std::vector` + `throw` to caller-provided `mut_slice<u8>` + `result<T, i32>`, preserving C++ signed-`char` sign-extension on hashes, and replacing unaligned `reinterpret_cast` reads with Z3-bounds-proved little-endian byte loads).
    - **Preserve `LegacyOrigin`** on every migrated `FuncDecl` so full traceability back to the legacy C++ source span and SHA-256 is maintained.
