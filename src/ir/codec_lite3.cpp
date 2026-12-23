@@ -30,15 +30,17 @@ using dendron::ErrorCode;
 using dendron::synth::RepairDiagnostic;
 using dendron::synth::SynthStage;
 
-inline constexpr std::array<std::string_view, 24> kTypeVocab = {{
+inline constexpr std::array<std::string_view, 26> kTypeVocab = {{
     "void", "bool", "i32", "i64", "u8", "str_z", "u32", "u64", "f32", "f64",
     "struct", "enum", "result", "slice", "own", "ref", "mut_ref", "handle",
     "mut_slice", "box", "buf", "mutex", "atomic", "thread_handle",
+    "type_param", "type_app",
 }};
 
-inline constexpr std::array<std::string_view, 14> kCompoundTypeVocab = {{
+inline constexpr std::array<std::string_view, 16> kCompoundTypeVocab = {{
     "struct", "enum", "result", "slice", "own", "ref", "mut_ref", "handle",
     "mut_slice", "box", "buf", "mutex", "atomic", "thread_handle",
+    "type_param", "type_app",
 }};
 
 inline constexpr std::array<std::string_view, 4> kTaintRoleVocab = {{
@@ -258,8 +260,18 @@ OrderedJson encode_type_json(const TelosType& t) {
         case TypeKind::Struct:
         case TypeKind::Enum:
         case TypeKind::Handle:
+        case TypeKind::TypeParam:
             obj["name"] = t.name;
             break;
+        case TypeKind::TypeApp: {
+            obj["name"] = t.name;
+            OrderedJson targs = OrderedJson::array();
+            for (const auto& ta : t.type_args) {
+                targs.push_back(encode_type_json(ta));
+            }
+            obj["type_args"] = std::move(targs);
+            break;
+        }
         case TypeKind::Result:
             obj["ok"] = t.elem ? encode_type_json(*t.elem) : OrderedJson("void");
             obj["err"] = t.err_type ? encode_type_json(*t.err_type) : OrderedJson("void");
@@ -303,6 +315,13 @@ OrderedJson encode_struct_json(const StructDecl& s, bool emit_vis = false) {
     obj["name"] = s.name;
     if (emit_vis || s.visibility != Visibility::Private) {
         obj["visibility"] = std::string(visibility_to_string(s.visibility));
+    }
+    if (!s.type_params.empty()) {
+        OrderedJson tparams = OrderedJson::array();
+        for (const auto& tp : s.type_params) {
+            tparams.push_back(tp);
+        }
+        obj["type_params"] = std::move(tparams);
     }
     OrderedJson fields = OrderedJson::array();
     for (const auto& f : s.fields) {
@@ -366,6 +385,13 @@ OrderedJson encode_expr_json(const Expr& expr) {
             } else if constexpr (std::is_same_v<T, Expr::Call>) {
                 obj["kind"] = "call";
                 obj["callee_id"] = node.callee_id;
+                if (!node.type_args.empty()) {
+                    OrderedJson targs = OrderedJson::array();
+                    for (const auto& ta : node.type_args) {
+                        targs.push_back(encode_type_json(ta));
+                    }
+                    obj["type_args"] = std::move(targs);
+                }
                 OrderedJson args = OrderedJson::array();
                 for (const auto& arg : node.args) {
                     args.push_back(encode_expr_json(arg));
@@ -374,6 +400,13 @@ OrderedJson encode_expr_json(const Expr& expr) {
             } else if constexpr (std::is_same_v<T, Expr::StructInit>) {
                 obj["kind"] = "struct_init";
                 obj["type_name"] = node.type_name;
+                if (!node.type_args.empty()) {
+                    OrderedJson targs = OrderedJson::array();
+                    for (const auto& ta : node.type_args) {
+                        targs.push_back(encode_type_json(ta));
+                    }
+                    obj["type_args"] = std::move(targs);
+                }
                 OrderedJson vals = OrderedJson::array();
                 for (const auto& fv : node.field_values) {
                     vals.push_back(encode_expr_json(fv));
@@ -705,6 +738,13 @@ OrderedJson encode_func_json(const FuncDecl& fn, bool emit_vis = false) {
         (fn.export_c && fn.visibility_explicit)) {
         obj["visibility"] = std::string(visibility_to_string(fn.visibility));
     }
+    if (!fn.type_params.empty()) {
+        OrderedJson tparams = OrderedJson::array();
+        for (const auto& tp : fn.type_params) {
+            tparams.push_back(tp);
+        }
+        obj["type_params"] = std::move(tparams);
+    }
     OrderedJson params = OrderedJson::array();
     for (const auto& p : fn.params) {
         params.push_back(encode_param_json(p));
@@ -848,7 +888,7 @@ bool decode_type_value(const Json& val,
     if (!decode_required_string(val, "kind", path, kind, diags)) {
         return false;
     }
-    if (kind == "struct" || kind == "enum" || kind == "handle") {
+    if (kind == "struct" || kind == "enum" || kind == "handle" || kind == "type_param") {
         static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "name"}};
         bool ok = reject_unknown_keys(val, kKeys, path, diags);
         std::string name;
@@ -861,9 +901,58 @@ bool decode_type_value(const Json& val,
             out = TelosType::make_struct(std::move(name));
         } else if (kind == "enum") {
             out = TelosType::make_enum(std::move(name));
-        } else {
+        } else if (kind == "handle") {
             out = TelosType::make_handle(std::move(name));
+        } else {
+            out = TelosType::make_type_param(std::move(name));
         }
+        return true;
+    }
+    if (kind == "type_app") {
+        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "name", "type_args"}};
+        bool ok = reject_unknown_keys(val, kKeys, path, diags);
+        std::string name;
+        ok = decode_required_string(val, "name", path, name, diags) && ok;
+        if (ok) {
+            ok = check_qualified_name_format(name, path + ".name", diags) && ok;
+        }
+        auto ta_it = val.find("type_args");
+        std::vector<TelosType> targs;
+        if (ta_it == val.end() || !ta_it->is_array()) {
+            diags.push_back(make_diag(
+                ta_it == val.end() ? ErrorCode::MissingRequiredAttr : ErrorCode::AttrTypeMismatch,
+                ta_it == val.end() ? "MissingField" : "TypeMismatch",
+                path + ".type_args",
+                "type_app requires non-empty array 'type_args'",
+                "array<TelosType>",
+                ta_it == val.end() ? "missing" : ta_it->type_name()));
+            ok = false;
+        } else if (ta_it->empty()) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch,
+                "EmptyTypeArgs",
+                path + ".type_args",
+                "type_app 'type_args' must contain at least one type argument",
+                ">= 1",
+                "0"));
+            ok = false;
+        } else {
+            targs.reserve(ta_it->size());
+            for (size_t i = 0; i < ta_it->size(); ++i) {
+                TelosType ta;
+                if (decode_type_value((*ta_it)[i],
+                                      path + ".type_args[" + std::to_string(i) + "]",
+                                      ta,
+                                      diags,
+                                      type_depth + 1)) {
+                    targs.push_back(std::move(ta));
+                } else {
+                    ok = false;
+                }
+            }
+        }
+        if (!ok) return false;
+        out = TelosType::make_type_app(std::move(name), std::move(targs));
         return true;
     }
     if (kind == "slice" || kind == "own" || kind == "ref" || kind == "mut_ref" ||
@@ -938,10 +1027,69 @@ bool decode_type_value(const Json& val,
         "UnknownType",
         path + ".kind",
         "Unknown compound TelosType kind '" + kind + "'",
-        "struct | enum | result | slice | own | ref | mut_ref | handle | mut_slice | box | buf | mutex | atomic | thread_handle",
+        "struct | enum | result | slice | own | ref | mut_ref | handle | mut_slice | box | buf | mutex | atomic | thread_handle | type_param | type_app",
         kind,
         kCompoundTypeVocab));
     return false;
+}
+
+bool decode_type_params_json(const Json& obj,
+                             const std::string& path,
+                             std::vector<std::string>& out,
+                             std::vector<RepairDiagnostic>& diags) {
+    auto it = obj.find("type_params");
+    if (it == obj.end() || it->is_null()) {
+        return true;
+    }
+    const std::string tp_path = path + ".type_params";
+    if (!it->is_array()) {
+        diags.push_back(make_diag(
+            ErrorCode::AttrTypeMismatch, "TypeMismatch", tp_path,
+            "Field 'type_params' must be an array of strings", "array<string>", it->type_name()));
+        return false;
+    }
+    bool ok = true;
+    out.reserve(it->size());
+    for (size_t i = 0; i < it->size(); ++i) {
+        if (!(*it)[i].is_string()) {
+            diags.push_back(make_diag(
+                ErrorCode::AttrTypeMismatch, "TypeMismatch",
+                tp_path + "[" + std::to_string(i) + "]",
+                "Type parameter name must be a string", "string", (*it)[i].type_name()));
+            ok = false;
+        } else {
+            out.push_back((*it)[i].get<std::string>());
+        }
+    }
+    return ok;
+}
+
+bool decode_type_args_json(const Json& obj,
+                           const std::string& path,
+                           std::vector<TelosType>& out,
+                           std::vector<RepairDiagnostic>& diags) {
+    auto it = obj.find("type_args");
+    if (it == obj.end() || it->is_null()) {
+        return true;
+    }
+    const std::string ta_path = path + ".type_args";
+    if (!it->is_array()) {
+        diags.push_back(make_diag(
+            ErrorCode::AttrTypeMismatch, "TypeMismatch", ta_path,
+            "Field 'type_args' must be an array of TelosType", "array<TelosType>", it->type_name()));
+        return false;
+    }
+    bool ok = true;
+    out.reserve(it->size());
+    for (size_t i = 0; i < it->size(); ++i) {
+        TelosType ta;
+        if (decode_type_value((*it)[i], ta_path + "[" + std::to_string(i) + "]", ta, diags, 0)) {
+            out.push_back(std::move(ta));
+        } else {
+            ok = false;
+        }
+    }
+    return ok;
 }
 
 bool decode_memory_order_field(const Json& obj,
@@ -1117,10 +1265,11 @@ bool decode_struct_json(const Json& j,
             "StructDecl must be a JSON object", "object", j.type_name()));
         return false;
     }
-    static constexpr std::array<std::string_view, 3> kKeys = {{"name", "fields", "visibility"}};
+    static constexpr std::array<std::string_view, 4> kKeys = {{"name", "fields", "visibility", "type_params"}};
     bool ok = reject_unknown_keys(j, kKeys, path, diags);
     ok = decode_required_string(j, "name", path, out.name, diags) && ok;
     ok = decode_visibility_field(j, path, out.visibility, nullptr, diags) && ok;
+    ok = decode_type_params_json(j, path, out.type_params, diags) && ok;
     auto fit = j.find("fields");
     if (fit == j.end() || !fit->is_array()) {
         diags.push_back(make_diag(
@@ -1665,13 +1814,15 @@ bool decode_expr_json(const Json& j,
     }
 
     if (kind == "call") {
-        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "callee_id", "args"}};
+        static constexpr std::array<std::string_view, 4> kKeys = {{"kind", "callee_id", "args", "type_args"}};
         bool ok = reject_unknown_keys(j, kKeys, path, diags);
         std::string callee_id;
         if (!decode_required_string(j, "callee_id", path, callee_id, diags)) {
             return false;
         }
         ok = check_qualified_name_format(callee_id, path + ".callee_id", diags) && ok;
+        std::vector<TelosType> type_args;
+        ok = decode_type_args_json(j, path, type_args, diags) && ok;
         std::vector<Expr> args;
         auto it = j.find("args");
         if (it != j.end()) {
@@ -1699,16 +1850,18 @@ bool decode_expr_json(const Json& j,
         if (!ok) {
             return false;
         }
-        out = Expr::make_call(std::move(callee_id), std::move(args));
+        out = Expr::make_call(std::move(callee_id), std::move(args), std::move(type_args));
         return true;
     }
 
     if (kind == "struct_init") {
-        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "type_name", "field_values"}};
+        static constexpr std::array<std::string_view, 4> kKeys = {{"kind", "type_name", "field_values", "type_args"}};
         bool ok = reject_unknown_keys(j, kKeys, path, diags);
         std::string type_name;
         ok = decode_required_string(j, "type_name", path, type_name, diags) && ok;
         ok = check_qualified_name_format(type_name, path + ".type_name", diags) && ok;
+        std::vector<TelosType> type_args;
+        ok = decode_type_args_json(j, path, type_args, diags) && ok;
         std::vector<Expr> vals;
         auto it = j.find("field_values");
         if (it != j.end()) {
@@ -1730,7 +1883,7 @@ bool decode_expr_json(const Json& j,
             }
         }
         if (!ok) return false;
-        out = Expr::make_struct_init(std::move(type_name), std::move(vals));
+        out = Expr::make_struct_init(std::move(type_name), std::move(vals), std::move(type_args));
         return true;
     }
 
@@ -3087,8 +3240,8 @@ bool decode_func_json(const Json& j,
             j.type_name()));
         return false;
     }
-    static constexpr std::array<std::string_view, 13> kKeys = {{
-        "id", "name", "export_c", "visibility", "params", "ret_type",
+    static constexpr std::array<std::string_view, 14> kKeys = {{
+        "id", "name", "export_c", "visibility", "type_params", "params", "ret_type",
         "effects", "origin", "requires", "ensures", "body",
         "taint_role", "typestate_op",
     }};
@@ -3096,6 +3249,7 @@ bool decode_func_json(const Json& j,
     ok = decode_required_string(j, "id", path, out.id, diags) && ok;
     ok = decode_required_string(j, "name", path, out.name, diags) && ok;
     ok = decode_visibility_field(j, path, out.visibility, &out.visibility_explicit, diags) && ok;
+    ok = decode_type_params_json(j, path, out.type_params, diags) && ok;
 
     auto exp_it = j.find("export_c");
     if (exp_it != j.end()) {
@@ -3278,6 +3432,8 @@ inline constexpr lite3cpp::HashedKey kL3Imports("imports");
 inline constexpr lite3cpp::HashedKey kL3Alias("alias");
 inline constexpr lite3cpp::HashedKey kL3Symbols("symbols");
 inline constexpr lite3cpp::HashedKey kL3Visibility("visibility");
+inline constexpr lite3cpp::HashedKey kL3TypeParams("type_params");
+inline constexpr lite3cpp::HashedKey kL3TypeArgs("type_args");
 
 std::string_view l3_type_name(lite3cpp::Type t) noexcept {
     switch (t) {
@@ -3316,35 +3472,52 @@ bool encode_type_l3(lite3cpp::Buffer& buf,
                     const TelosType& t,
                     const std::string& path,
                     uint32_t type_depth,
-                    std::vector<RepairDiagnostic>& diags) {
-    if (type_depth > kMaxTypeDepth) {
-        diags.push_back(make_diag(
-            ErrorCode::DepthLimitExceeded,
-            "DepthLimitExceeded",
-            path,
-            "Type nesting depth exceeds kMaxTypeDepth (" + std::to_string(kMaxTypeDepth) + ")",
-            "<= " + std::to_string(kMaxTypeDepth),
-            std::to_string(type_depth)));
-        return false;
-    }
-    if (!check_encode_size_l3(buf, 0, path, diags)) {
-        return false;
-    }
-    if (is_primitive_kind(t.kind)) {
-        buf.set_str(obj_ofs, key, primitive_type_to_string(t.kind));
-        return true;
-    }
-    const size_t t_ofs = buf.set_obj(obj_ofs, key);
+                    std::vector<RepairDiagnostic>& diags);
+
+bool encode_compound_type_l3(lite3cpp::Buffer& buf,
+                             size_t t_ofs,
+                             const TelosType& t,
+                             const std::string& path,
+                             uint32_t type_depth,
+                             std::vector<RepairDiagnostic>& diags) {
     buf.set_str(t_ofs, kL3Kind, primitive_type_to_string(t.kind));
     switch (t.kind) {
         case TypeKind::Struct:
         case TypeKind::Enum:
         case TypeKind::Handle:
+        case TypeKind::TypeParam:
             if (!check_encode_size_l3(buf, t.name.size(), path + ".name", diags)) {
                 return false;
             }
             buf.set_str(t_ofs, kL3Name, t.name);
             return check_encode_size_l3(buf, 0, path, diags);
+        case TypeKind::TypeApp: {
+            if (!check_encode_size_l3(buf, t.name.size(), path + ".name", diags)) {
+                return false;
+            }
+            buf.set_str(t_ofs, kL3Name, t.name);
+            const size_t arr_ofs = buf.set_arr(t_ofs, kL3TypeArgs);
+            for (size_t i = 0; i < t.type_args.size(); ++i) {
+                const std::string apath = path + ".type_args[" + std::to_string(i) + "]";
+                if (type_depth + 1 > kMaxTypeDepth) {
+                    diags.push_back(make_diag(
+                        ErrorCode::DepthLimitExceeded, "DepthLimitExceeded", apath,
+                        "Type nesting depth exceeds kMaxTypeDepth (" + std::to_string(kMaxTypeDepth) + ")",
+                        "<= " + std::to_string(kMaxTypeDepth),
+                        std::to_string(type_depth + 1)));
+                    return false;
+                }
+                if (is_primitive_kind(t.type_args[i].kind)) {
+                    buf.arr_append_str(arr_ofs, primitive_type_to_string(t.type_args[i].kind));
+                } else {
+                    const size_t elem_ofs = buf.arr_append_obj(arr_ofs);
+                    if (!encode_compound_type_l3(buf, elem_ofs, t.type_args[i], apath, type_depth + 1, diags)) {
+                        return false;
+                    }
+                }
+            }
+            return check_encode_size_l3(buf, 0, path, diags);
+        }
         case TypeKind::Result: {
             const TelosType default_void{TypeKind::Void};
             if (!encode_type_l3(buf, t_ofs, kL3Ok, t.elem ? *t.elem : default_void,
@@ -3371,6 +3544,75 @@ bool encode_type_l3(lite3cpp::Buffer& buf,
         default:
             return true;
     }
+}
+
+bool encode_type_args_l3(lite3cpp::Buffer& buf,
+                         size_t obj_ofs,
+                         const std::vector<TelosType>& type_args,
+                         const std::string& path,
+                         std::vector<RepairDiagnostic>& diags) {
+    if (type_args.empty()) {
+        return true;
+    }
+    const size_t arr_ofs = buf.set_arr(obj_ofs, kL3TypeArgs);
+    for (size_t i = 0; i < type_args.size(); ++i) {
+        const std::string apath = path + ".type_args[" + std::to_string(i) + "]";
+        if (is_primitive_kind(type_args[i].kind)) {
+            buf.arr_append_str(arr_ofs, primitive_type_to_string(type_args[i].kind));
+        } else {
+            const size_t elem_ofs = buf.arr_append_obj(arr_ofs);
+            if (!encode_compound_type_l3(buf, elem_ofs, type_args[i], apath, 0, diags)) {
+                return false;
+            }
+        }
+    }
+    return check_encode_size_l3(buf, 0, path + ".type_args", diags);
+}
+
+bool encode_type_params_l3(lite3cpp::Buffer& buf,
+                           size_t obj_ofs,
+                           const std::vector<std::string>& type_params,
+                           const std::string& path,
+                           std::vector<RepairDiagnostic>& diags) {
+    if (type_params.empty()) {
+        return true;
+    }
+    const size_t arr_ofs = buf.set_arr(obj_ofs, kL3TypeParams);
+    for (const auto& tp : type_params) {
+        if (!check_encode_size_l3(buf, tp.size(), path + ".type_params", diags)) {
+            return false;
+        }
+        buf.arr_append_str(arr_ofs, tp);
+    }
+    return check_encode_size_l3(buf, 0, path + ".type_params", diags);
+}
+
+bool encode_type_l3(lite3cpp::Buffer& buf,
+                    size_t obj_ofs,
+                    const lite3cpp::HashedKey& key,
+                    const TelosType& t,
+                    const std::string& path,
+                    uint32_t type_depth,
+                    std::vector<RepairDiagnostic>& diags) {
+    if (type_depth > kMaxTypeDepth) {
+        diags.push_back(make_diag(
+            ErrorCode::DepthLimitExceeded,
+            "DepthLimitExceeded",
+            path,
+            "Type nesting depth exceeds kMaxTypeDepth (" + std::to_string(kMaxTypeDepth) + ")",
+            "<= " + std::to_string(kMaxTypeDepth),
+            std::to_string(type_depth)));
+        return false;
+    }
+    if (!check_encode_size_l3(buf, 0, path, diags)) {
+        return false;
+    }
+    if (is_primitive_kind(t.kind)) {
+        buf.set_str(obj_ofs, key, primitive_type_to_string(t.kind));
+        return true;
+    }
+    const size_t t_ofs = buf.set_obj(obj_ofs, key);
+    return encode_compound_type_l3(buf, t_ofs, t, path, type_depth, diags);
 }
 
 bool encode_import_l3(lite3cpp::Buffer& buf,
@@ -3409,6 +3651,9 @@ bool encode_struct_l3(lite3cpp::Buffer& buf,
     buf.set_str(obj_ofs, kL3Name, s.name);
     if (emit_vis || s.visibility != Visibility::Private) {
         buf.set_str(obj_ofs, kL3Visibility, visibility_to_string(s.visibility));
+    }
+    if (!encode_type_params_l3(buf, obj_ofs, s.type_params, path, diags)) {
+        return false;
     }
     const size_t arr_ofs = buf.set_arr(obj_ofs, kL3Fields);
     for (size_t i = 0; i < s.fields.size(); ++i) {
@@ -3540,6 +3785,9 @@ bool encode_expr_l3(lite3cpp::Buffer& buf,
                 }
                 buf.set_str(obj_ofs, kL3Kind, "call");
                 buf.set_str(obj_ofs, kL3CalleeId, node.callee_id);
+                if (!encode_type_args_l3(buf, obj_ofs, node.type_args, path, diags)) {
+                    return false;
+                }
                 const size_t args_ofs = buf.set_arr(obj_ofs, kL3Args);
                 for (size_t i = 0; i < node.args.size(); ++i) {
                     const size_t elem_ofs = buf.arr_append_obj(args_ofs);
@@ -3559,6 +3807,9 @@ bool encode_expr_l3(lite3cpp::Buffer& buf,
                 }
                 buf.set_str(obj_ofs, kL3Kind, "struct_init");
                 buf.set_str(obj_ofs, kL3TypeName, node.type_name);
+                if (!encode_type_args_l3(buf, obj_ofs, node.type_args, path, diags)) {
+                    return false;
+                }
                 const size_t vals_ofs = buf.set_arr(obj_ofs, kL3FieldValues);
                 for (size_t i = 0; i < node.field_values.size(); ++i) {
                     const size_t elem_ofs = buf.arr_append_obj(vals_ofs);
@@ -4279,6 +4530,9 @@ bool encode_func_l3(lite3cpp::Buffer& buf,
         (fn.export_c && fn.visibility_explicit)) {
         buf.set_str(obj_ofs, kL3Visibility, visibility_to_string(fn.visibility));
     }
+    if (!encode_type_params_l3(buf, obj_ofs, fn.type_params, path, diags)) {
+        return false;
+    }
     if (!encode_params_l3(buf, obj_ofs, fn.params, path, diags)) {
         return false;
     }
@@ -4444,7 +4698,170 @@ bool decode_type_field_l3(Lite3DecodeCtx& ctx,
                           const lite3cpp::HashedKey& key,
                           const std::string& path,
                           TelosType& out,
-                          uint32_t type_depth = 0) {
+                          uint32_t type_depth = 0);
+
+bool decode_compound_type_l3(Lite3DecodeCtx& ctx,
+                             size_t t_ofs,
+                             const std::string& field_path,
+                             TelosType& out,
+                             uint32_t type_depth) {
+    const auto& view = ctx.view;
+    auto& diags = ctx.diags;
+    std::string kind;
+    if (!decode_required_string_l3(view, t_ofs, kL3Kind, field_path, kind, diags)) {
+        return false;
+    }
+    if (kind == "struct" || kind == "enum" || kind == "handle" || kind == "type_param") {
+        static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "name"}};
+        bool ok = reject_unknown_keys_l3(view, t_ofs, kKeys, field_path, diags);
+        std::string name;
+        ok = decode_required_string_l3(view, t_ofs, kL3Name, field_path, name, diags) && ok;
+        if (ok && (kind == "struct" || kind == "enum")) {
+            ok = check_qualified_name_format(name, field_path + ".name", diags) && ok;
+        }
+        if (!ok) return false;
+        if (kind == "struct") {
+            out = TelosType::make_struct(std::move(name));
+        } else if (kind == "enum") {
+            out = TelosType::make_enum(std::move(name));
+        } else if (kind == "handle") {
+            out = TelosType::make_handle(std::move(name));
+        } else {
+            out = TelosType::make_type_param(std::move(name));
+        }
+        return true;
+    }
+    if (kind == "type_app") {
+        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "name", "type_args"}};
+        bool ok = reject_unknown_keys_l3(view, t_ofs, kKeys, field_path, diags);
+        std::string name;
+        ok = decode_required_string_l3(view, t_ofs, kL3Name, field_path, name, diags) && ok;
+        if (ok) {
+            ok = check_qualified_name_format(name, field_path + ".name", diags) && ok;
+        }
+        const auto ta_ofs = view.try_get_arr(t_ofs, kL3TypeArgs);
+        std::vector<TelosType> targs;
+        if (!ta_ofs.has_value()) {
+            diags.push_back(make_diag(
+                ErrorCode::MissingRequiredAttr, "MissingField", field_path + ".type_args",
+                "type_app requires non-empty array 'type_args'", "array<TelosType>"));
+            ok = false;
+        } else {
+            const uint32_t count = view.arr_size(*ta_ofs);
+            if (count == 0) {
+                diags.push_back(make_diag(
+                    ErrorCode::ArityMismatch, "EmptyTypeArgs", field_path + ".type_args",
+                    "type_app 'type_args' must contain at least one type argument", ">= 1", "0"));
+                ok = false;
+            } else if (count > ctx.max_obj_array_elems) {
+                diags.push_back(make_diag(
+                    ErrorCode::WireDecodeError, "MalformedLite3", field_path + ".type_args",
+                    "Corrupted Lite3 'type_args' array length"));
+                ok = false;
+            } else {
+                targs.reserve(std::min<size_t>(count, 16));
+                for (uint32_t i = 0; i < count; ++i) {
+                    if (ctx.diag_limit_reached()) return false;
+                    const std::string apath = field_path + ".type_args[" + std::to_string(i) + "]";
+                    if (type_depth + 1 > kMaxTypeDepth) {
+                        diags.push_back(make_diag(
+                            ErrorCode::DepthLimitExceeded, "DepthLimitExceeded", apath,
+                            "Type nesting depth exceeds kMaxTypeDepth (" + std::to_string(kMaxTypeDepth) + ")",
+                            "<= " + std::to_string(kMaxTypeDepth),
+                            std::to_string(type_depth + 1)));
+                        return false;
+                    }
+                    TelosType ta;
+                    if (const auto sv = view.arr_try_get_str(*ta_ofs, i); sv.has_value()) {
+                        const auto parsed = string_to_type(*sv);
+                        if (!parsed.has_value() || !is_primitive_kind(parsed->kind)) {
+                            diags.push_back(make_diag(
+                                ErrorCode::EnumConstraintViolation, "UnknownType", apath,
+                                "Unknown or non-primitive TelosType '" + std::string(*sv) + "'",
+                                "valid TelosType", std::string(*sv), kTypeVocab));
+                            ok = false;
+                        } else {
+                            targs.push_back(*parsed);
+                        }
+                    } else if (const auto elem_ofs = view.arr_try_get_obj(*ta_ofs, i); elem_ofs.has_value()) {
+                        if (!ctx.consume_node(apath)) return false;
+                        if (decode_compound_type_l3(ctx, *elem_ofs, apath, ta, type_depth + 1)) {
+                            targs.push_back(std::move(ta));
+                        } else {
+                            ok = false;
+                        }
+                    } else {
+                        diags.push_back(make_diag(
+                            ErrorCode::AttrTypeMismatch, "TypeMismatch", apath,
+                            "TelosType must be a string or compound type object", "string | object"));
+                        ok = false;
+                    }
+                }
+            }
+        }
+        if (!ok) return false;
+        out = TelosType::make_type_app(std::move(name), std::move(targs));
+        return true;
+    }
+    if (kind == "slice" || kind == "own" || kind == "ref" || kind == "mut_ref" ||
+        kind == "mut_slice" || kind == "box" || kind == "buf" || kind == "mutex" ||
+        kind == "atomic" || kind == "thread_handle") {
+        static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "elem"}};
+        bool ok = reject_unknown_keys_l3(view, t_ofs, kKeys, field_path, diags);
+        TelosType elem;
+        ok = decode_type_field_l3(ctx, t_ofs, kL3Elem, field_path, elem, type_depth + 1) && ok;
+        if (!ok) return false;
+        if (kind == "slice") {
+            out = TelosType::make_slice(std::move(elem));
+        } else if (kind == "own") {
+            out = TelosType::make_own(std::move(elem));
+        } else if (kind == "ref") {
+            out = TelosType::make_ref(std::move(elem));
+        } else if (kind == "mut_ref") {
+            out = TelosType::make_mut_ref(std::move(elem));
+        } else if (kind == "mut_slice") {
+            out = TelosType::make_mut_slice(std::move(elem));
+        } else if (kind == "box") {
+            out = TelosType::make_box(std::move(elem));
+        } else if (kind == "buf") {
+            out = TelosType::make_buf(std::move(elem));
+        } else if (kind == "mutex") {
+            out = TelosType::make_mutex(std::move(elem));
+        } else if (kind == "atomic") {
+            out = TelosType::make_atomic(std::move(elem));
+        } else {
+            out = TelosType::make_thread_handle(std::move(elem));
+        }
+        return true;
+    }
+    if (kind == "result") {
+        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "ok", "err"}};
+        bool ok = reject_unknown_keys_l3(view, t_ofs, kKeys, field_path, diags);
+        TelosType ok_t;
+        TelosType err_t;
+        ok = decode_type_field_l3(ctx, t_ofs, kL3Ok, field_path, ok_t, type_depth + 1) && ok;
+        ok = decode_type_field_l3(ctx, t_ofs, kL3Err, field_path, err_t, type_depth + 1) && ok;
+        if (!ok) return false;
+        out = TelosType::make_result(std::move(ok_t), std::move(err_t));
+        return true;
+    }
+    diags.push_back(make_diag(
+        ErrorCode::EnumConstraintViolation,
+        "UnknownType",
+        field_path + ".kind",
+        "Unknown compound TelosType kind '" + kind + "'",
+        "struct | enum | result | slice | own | ref | mut_ref | handle | mut_slice | box | buf | mutex | atomic | thread_handle | type_param | type_app",
+        kind,
+        kCompoundTypeVocab));
+    return false;
+}
+
+bool decode_type_field_l3(Lite3DecodeCtx& ctx,
+                          size_t obj_ofs,
+                          const lite3cpp::HashedKey& key,
+                          const std::string& path,
+                          TelosType& out,
+                          uint32_t type_depth) {
     const auto& view = ctx.view;
     auto& diags = ctx.diags;
     const std::string field_path = path + "." + std::string(key.key);
@@ -4508,79 +4925,111 @@ bool decode_type_field_l3(Lite3DecodeCtx& ctx,
             "Corrupted Lite3 compound TelosType object"));
         return false;
     }
-    std::string kind;
-    if (!decode_required_string_l3(view, *t_ofs, kL3Kind, field_path, kind, diags)) {
+    return decode_compound_type_l3(ctx, *t_ofs, field_path, out, type_depth);
+}
+
+bool decode_type_params_l3(Lite3DecodeCtx& ctx,
+                           size_t obj_ofs,
+                           const std::string& path,
+                           std::vector<std::string>& out) {
+    const auto& view = ctx.view;
+    auto& diags = ctx.diags;
+    const lite3cpp::Type tp_t = view.get_type_noexcept(obj_ofs, kL3TypeParams);
+    if (tp_t == lite3cpp::Type::Invalid || tp_t == lite3cpp::Type::Null) {
+        return true;
+    }
+    const std::string tp_path = path + ".type_params";
+    const auto arr_ofs = view.try_get_arr(obj_ofs, kL3TypeParams);
+    if (!arr_ofs.has_value()) {
+        diags.push_back(make_diag(
+            ErrorCode::AttrTypeMismatch, "TypeMismatch", tp_path,
+            "Field 'type_params' must be an array of strings", "array<string>",
+            std::string(l3_type_name(tp_t))));
         return false;
     }
-    if (kind == "struct" || kind == "enum" || kind == "handle") {
-        static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "name"}};
-        bool ok = reject_unknown_keys_l3(view, *t_ofs, kKeys, field_path, diags);
-        std::string name;
-        ok = decode_required_string_l3(view, *t_ofs, kL3Name, field_path, name, diags) && ok;
-        if (ok && (kind == "struct" || kind == "enum")) {
-            ok = check_qualified_name_format(name, field_path + ".name", diags) && ok;
-        }
-        if (!ok) return false;
-        if (kind == "struct") {
-            out = TelosType::make_struct(std::move(name));
-        } else if (kind == "enum") {
-            out = TelosType::make_enum(std::move(name));
+    const uint32_t count = view.arr_size(*arr_ofs);
+    if (count > view.size() / 4) {
+        diags.push_back(make_diag(
+            ErrorCode::WireDecodeError, "MalformedLite3", tp_path,
+            "Corrupted Lite3 'type_params' array length"));
+        return false;
+    }
+    bool ok = true;
+    out.reserve(std::min<size_t>(count, 16));
+    for (uint32_t i = 0; i < count; ++i) {
+        if (ctx.diag_limit_reached()) return false;
+        const auto sv = view.arr_try_get_str(*arr_ofs, i);
+        if (!sv.has_value()) {
+            diags.push_back(make_diag(
+                ErrorCode::AttrTypeMismatch, "TypeMismatch",
+                tp_path + "[" + std::to_string(i) + "]",
+                "Type parameter name must be a string", "string"));
+            ok = false;
         } else {
-            out = TelosType::make_handle(std::move(name));
+            out.emplace_back(*sv);
         }
+    }
+    return ok;
+}
+
+bool decode_type_args_l3(Lite3DecodeCtx& ctx,
+                         size_t obj_ofs,
+                         const std::string& path,
+                         std::vector<TelosType>& out) {
+    const auto& view = ctx.view;
+    auto& diags = ctx.diags;
+    const lite3cpp::Type ta_t = view.get_type_noexcept(obj_ofs, kL3TypeArgs);
+    if (ta_t == lite3cpp::Type::Invalid || ta_t == lite3cpp::Type::Null) {
         return true;
     }
-    if (kind == "slice" || kind == "own" || kind == "ref" || kind == "mut_ref" ||
-        kind == "mut_slice" || kind == "box" || kind == "buf" || kind == "mutex" ||
-        kind == "atomic" || kind == "thread_handle") {
-        static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "elem"}};
-        bool ok = reject_unknown_keys_l3(view, *t_ofs, kKeys, field_path, diags);
-        TelosType elem;
-        ok = decode_type_field_l3(ctx, *t_ofs, kL3Elem, field_path, elem, type_depth + 1) && ok;
-        if (!ok) return false;
-        if (kind == "slice") {
-            out = TelosType::make_slice(std::move(elem));
-        } else if (kind == "own") {
-            out = TelosType::make_own(std::move(elem));
-        } else if (kind == "ref") {
-            out = TelosType::make_ref(std::move(elem));
-        } else if (kind == "mut_ref") {
-            out = TelosType::make_mut_ref(std::move(elem));
-        } else if (kind == "mut_slice") {
-            out = TelosType::make_mut_slice(std::move(elem));
-        } else if (kind == "box") {
-            out = TelosType::make_box(std::move(elem));
-        } else if (kind == "buf") {
-            out = TelosType::make_buf(std::move(elem));
-        } else if (kind == "mutex") {
-            out = TelosType::make_mutex(std::move(elem));
-        } else if (kind == "atomic") {
-            out = TelosType::make_atomic(std::move(elem));
+    const std::string ta_path = path + ".type_args";
+    const auto arr_ofs = view.try_get_arr(obj_ofs, kL3TypeArgs);
+    if (!arr_ofs.has_value()) {
+        diags.push_back(make_diag(
+            ErrorCode::AttrTypeMismatch, "TypeMismatch", ta_path,
+            "Field 'type_args' must be an array of TelosType", "array<TelosType>",
+            std::string(l3_type_name(ta_t))));
+        return false;
+    }
+    const uint32_t count = view.arr_size(*arr_ofs);
+    if (count > ctx.max_obj_array_elems) {
+        diags.push_back(make_diag(
+            ErrorCode::WireDecodeError, "MalformedLite3", ta_path,
+            "Corrupted Lite3 'type_args' array length"));
+        return false;
+    }
+    bool ok = true;
+    out.reserve(std::min<size_t>(count, 16));
+    for (uint32_t i = 0; i < count; ++i) {
+        if (ctx.diag_limit_reached()) return false;
+        const std::string apath = ta_path + "[" + std::to_string(i) + "]";
+        if (const auto sv = view.arr_try_get_str(*arr_ofs, i); sv.has_value()) {
+            const auto parsed = string_to_type(*sv);
+            if (!parsed.has_value() || !is_primitive_kind(parsed->kind)) {
+                diags.push_back(make_diag(
+                    ErrorCode::EnumConstraintViolation, "UnknownType", apath,
+                    "Unknown or non-primitive TelosType '" + std::string(*sv) + "'",
+                    "valid TelosType", std::string(*sv), kTypeVocab));
+                ok = false;
+            } else {
+                out.push_back(*parsed);
+            }
+        } else if (const auto elem_ofs = view.arr_try_get_obj(*arr_ofs, i); elem_ofs.has_value()) {
+            if (!ctx.consume_node(apath)) return false;
+            TelosType ta;
+            if (decode_compound_type_l3(ctx, *elem_ofs, apath, ta, 0)) {
+                out.push_back(std::move(ta));
+            } else {
+                ok = false;
+            }
         } else {
-            out = TelosType::make_thread_handle(std::move(elem));
+            diags.push_back(make_diag(
+                ErrorCode::AttrTypeMismatch, "TypeMismatch", apath,
+                "TelosType must be a string or compound type object", "string | object"));
+            ok = false;
         }
-        return true;
     }
-    if (kind == "result") {
-        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "ok", "err"}};
-        bool ok = reject_unknown_keys_l3(view, *t_ofs, kKeys, field_path, diags);
-        TelosType ok_t;
-        TelosType err_t;
-        ok = decode_type_field_l3(ctx, *t_ofs, kL3Ok, field_path, ok_t, type_depth + 1) && ok;
-        ok = decode_type_field_l3(ctx, *t_ofs, kL3Err, field_path, err_t, type_depth + 1) && ok;
-        if (!ok) return false;
-        out = TelosType::make_result(std::move(ok_t), std::move(err_t));
-        return true;
-    }
-    diags.push_back(make_diag(
-        ErrorCode::EnumConstraintViolation,
-        "UnknownType",
-        field_path + ".kind",
-        "Unknown compound TelosType kind '" + kind + "'",
-        "struct | enum | result | slice | own | ref | mut_ref | handle | mut_slice | box | buf | mutex | atomic | thread_handle",
-        kind,
-        kCompoundTypeVocab));
-    return false;
+    return ok;
 }
 
 bool decode_memory_order_l3(const lite3cpp::BufferView& view,
@@ -4746,10 +5195,11 @@ bool decode_struct_l3(Lite3DecodeCtx& ctx,
     const auto& view = ctx.view;
     auto& diags = ctx.diags;
     if (!ctx.consume_node(path)) return false;
-    static constexpr std::array<std::string_view, 3> kKeys = {{"name", "fields", "visibility"}};
+    static constexpr std::array<std::string_view, 4> kKeys = {{"name", "fields", "visibility", "type_params"}};
     bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
     ok = decode_required_string_l3(view, obj_ofs, kL3Name, path, out.name, diags) && ok;
     ok = decode_visibility_l3(ctx, obj_ofs, path, out.visibility) && ok;
+    ok = decode_type_params_l3(ctx, obj_ofs, path, out.type_params) && ok;
     const auto arr_ofs = view.try_get_arr(obj_ofs, kL3Fields);
     if (!arr_ofs.has_value()) {
         diags.push_back(make_diag(
@@ -5164,13 +5614,15 @@ bool decode_expr_l3(Lite3DecodeCtx& ctx,
     }
 
     if (kind == "call") {
-        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "callee_id", "args"}};
+        static constexpr std::array<std::string_view, 4> kKeys = {{"kind", "callee_id", "args", "type_args"}};
         bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
         std::string callee_id;
         if (!decode_required_string_l3(view, obj_ofs, kL3CalleeId, path, callee_id, diags)) {
             return false;
         }
         ok = check_qualified_name_format(callee_id, path + ".callee_id", diags) && ok;
+        std::vector<TelosType> type_args;
+        ok = decode_type_args_l3(ctx, obj_ofs, path, type_args) && ok;
         std::vector<Expr> args;
         const lite3cpp::Type args_t = view.get_type_noexcept(obj_ofs, kL3Args);
         if (args_t != lite3cpp::Type::Invalid) {
@@ -5220,16 +5672,18 @@ bool decode_expr_l3(Lite3DecodeCtx& ctx,
         if (!ok) {
             return false;
         }
-        out = Expr::make_call(std::move(callee_id), std::move(args));
+        out = Expr::make_call(std::move(callee_id), std::move(args), std::move(type_args));
         return true;
     }
 
     if (kind == "struct_init") {
-        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "type_name", "field_values"}};
+        static constexpr std::array<std::string_view, 4> kKeys = {{"kind", "type_name", "field_values", "type_args"}};
         bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
         std::string type_name;
         ok = decode_required_string_l3(view, obj_ofs, kL3TypeName, path, type_name, diags) && ok;
         ok = check_qualified_name_format(type_name, path + ".type_name", diags) && ok;
+        std::vector<TelosType> type_args;
+        ok = decode_type_args_l3(ctx, obj_ofs, path, type_args) && ok;
         std::vector<Expr> vals;
         const lite3cpp::Type fv_t = view.get_type_noexcept(obj_ofs, kL3FieldValues);
         if (fv_t != lite3cpp::Type::Invalid) {
@@ -5269,7 +5723,7 @@ bool decode_expr_l3(Lite3DecodeCtx& ctx,
             }
         }
         if (!ok) return false;
-        out = Expr::make_struct_init(std::move(type_name), std::move(vals));
+        out = Expr::make_struct_init(std::move(type_name), std::move(vals), std::move(type_args));
         return true;
     }
 
@@ -6664,8 +7118,8 @@ bool decode_func_l3(Lite3DecodeCtx& ctx,
     if (!ctx.consume_node(path)) {
         return false;
     }
-    static constexpr std::array<std::string_view, 13> kKeys = {{
-        "id", "name", "export_c", "visibility", "params", "ret_type",
+    static constexpr std::array<std::string_view, 14> kKeys = {{
+        "id", "name", "export_c", "visibility", "type_params", "params", "ret_type",
         "effects", "origin", "requires", "ensures", "body",
         "taint_role", "typestate_op",
     }};
@@ -6673,6 +7127,7 @@ bool decode_func_l3(Lite3DecodeCtx& ctx,
     ok = decode_required_string_l3(view, obj_ofs, kL3Id, path, out.id, diags) && ok;
     ok = decode_required_string_l3(view, obj_ofs, kL3Name, path, out.name, diags) && ok;
     ok = decode_visibility_l3(ctx, obj_ofs, path, out.visibility, &out.visibility_explicit) && ok;
+    ok = decode_type_params_l3(ctx, obj_ofs, path, out.type_params) && ok;
 
     const lite3cpp::Type exp_t = view.get_type_noexcept(obj_ofs, kL3ExportC);
     if (exp_t != lite3cpp::Type::Invalid) {
@@ -6817,13 +7272,13 @@ CodecResult<TelosModule> decode_lite3_view(const lite3cpp::BufferView& view) {
     if (ver_t == lite3cpp::Type::Invalid) {
         res.diagnostics.push_back(make_diag(
             ErrorCode::MissingRequiredAttr, "MissingField", "$.ir_version",
-            "Missing required field 'ir_version'", "1 | 2 | 3 | 4 | 5"));
+            "Missing required field 'ir_version'", "1 | 2 | 3 | 4 | 5 | 6"));
     } else {
         const auto ver = view.try_get_i64(0, kL3IrVersion);
-        if (!ver.has_value() || (*ver != 1 && *ver != 2 && *ver != 3 && *ver != 4 && *ver != 5)) {
+        if (!ver.has_value() || (*ver < 1 || *ver > 6)) {
             res.diagnostics.push_back(make_diag(
                 ErrorCode::EnumConstraintViolation, "UnsupportedIrVersion", "$.ir_version",
-                "Unsupported TelosIR version; expected 1, 2, 3, 4, or 5", "1 | 2 | 3 | 4 | 5",
+                "Unsupported TelosIR version; expected 1, 2, 3, 4, 5, or 6", "1 | 2 | 3 | 4 | 5 | 6",
                 ver.has_value() ? std::to_string(*ver) : std::string(l3_type_name(ver_t))));
         } else {
             res.value.ir_version = static_cast<uint32_t>(*ver);
@@ -7216,14 +7671,14 @@ CodecResult<TelosModule> decode_json(std::string_view json) {
             "MissingField",
             "$.ir_version",
             "Missing required field 'ir_version'",
-            "1 | 2 | 3 | 4 | 5"));
+            "1 | 2 | 3 | 4 | 5 | 6"));
     } else if (!ver_it->is_number_integer()) {
         res.diagnostics.push_back(make_diag(
             ErrorCode::EnumConstraintViolation,
             "UnsupportedIrVersion",
             "$.ir_version",
-            "Unsupported TelosIR version; expected 1, 2, 3, 4, or 5",
-            "1 | 2 | 3 | 4 | 5",
+            "Unsupported TelosIR version; expected 1, 2, 3, 4, 5, or 6",
+            "1 | 2 | 3 | 4 | 5 | 6",
             ver_it->dump()));
     } else {
         const auto check_ver = [&](int64_t expected) {
@@ -7241,13 +7696,15 @@ CodecResult<TelosModule> decode_json(std::string_view json) {
             res.value.ir_version = 4U;
         } else if (check_ver(5)) {
             res.value.ir_version = 5U;
+        } else if (check_ver(6)) {
+            res.value.ir_version = 6U;
         } else {
             res.diagnostics.push_back(make_diag(
                 ErrorCode::EnumConstraintViolation,
                 "UnsupportedIrVersion",
                 "$.ir_version",
-                "Unsupported TelosIR version; expected 1, 2, 3, 4, or 5",
-                "1 | 2 | 3 | 4 | 5",
+                "Unsupported TelosIR version; expected 1, 2, 3, 4, 5, or 6",
+                "1 | 2 | 3 | 4 | 5 | 6",
                 ver_it->dump()));
         }
     }

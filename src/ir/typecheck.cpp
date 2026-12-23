@@ -352,6 +352,9 @@ private:
                 return t.elem && is_atomic_elem(t.elem->kind);
             case TypeKind::ThreadHandle:
                 return t.elem && is_type_well_formed(*t.elem, /*allow_void=*/true, depth + 1);
+            case TypeKind::TypeParam:
+            case TypeKind::TypeApp:
+                return false;
         }
         return false;
     }
@@ -399,6 +402,9 @@ private:
             case TypeKind::ThreadHandle:
                 return t.elem &&
                        is_canonical_type_well_formed(*t.elem, /*allow_void=*/true, depth + 1);
+            case TypeKind::TypeParam:
+            case TypeKind::TypeApp:
+                return false;
         }
         return false;
     }
@@ -498,6 +504,9 @@ private:
                     }
                     break;
                 }
+                case TypeKind::TypeParam:
+                case TypeKind::TypeApp:
+                    return true;  // Fail closed on unspecialized generic
             }
         }
         return false;
@@ -740,6 +749,17 @@ private:
                 }
                 return validate_type(*t.elem, path + ".elem", /*allow_void=*/true, /*forbid_borrow=*/true,
                                      depth + 1, "BorrowInAggregate", /*forbid_thread_handle=*/true);
+            case TypeKind::TypeParam:
+            case TypeKind::TypeApp:
+                diags_.push_back(make_diag(
+                    ErrorCode::DomainValidationFailed,
+                    "UnspecializedGeneric",
+                    path,
+                    "Unspecialized generic type '" + type_to_string(t) +
+                        "' reached TypeChecker (must run TelosMonomorphizer first)",
+                    "concrete TelosType",
+                    type_to_string(t)));
+                return false;
         }
         return false;
     }
@@ -788,6 +808,8 @@ private:
             case TypeKind::F32:
             case TypeKind::F64:
             case TypeKind::StrZ:
+            case TypeKind::TypeParam:
+            case TypeKind::TypeApp:
                 // Pointer-indirected / fixed-size types do not form value-size cycles.
                 break;
         }
@@ -1465,16 +1487,34 @@ private:
     }
 
     void validate_module_and_build_symbols() {
-        if (mod_.ir_version != 1 && mod_.ir_version != 2 &&
-            mod_.ir_version != 3 && mod_.ir_version != 4 &&
-            mod_.ir_version != 5) {
+        if (mod_.ir_version < 1 || mod_.ir_version > kMaxIrVersion) {
             diags_.push_back(make_diag(
                 ErrorCode::EnumConstraintViolation,
                 "InvalidIrVersion",
                 "$.ir_version",
                 "Unsupported Telos IR version " + std::to_string(mod_.ir_version),
-                "1 | 2 | 3 | 4 | 5",
+                "1 | 2 | 3 | 4 | 5 | 6",
                 std::to_string(mod_.ir_version)));
+        }
+        if (uses_v6_features(mod_)) {
+            if (mod_.ir_version < 6) {
+                diags_.push_back(make_diag(
+                    ErrorCode::EnumConstraintViolation,
+                    "InvalidIrVersion",
+                    "$.ir_version",
+                    "Generic IR features require ir_version >= 6 (found ir_version " +
+                        std::to_string(mod_.ir_version) + ")",
+                    "6",
+                    std::to_string(mod_.ir_version)));
+            }
+            diags_.push_back(make_diag(
+                ErrorCode::DomainValidationFailed,
+                "UnspecializedGeneric",
+                "$",
+                "Module contains unspecialized generic declarations or type arguments (must run TelosMonomorphizer before TypeChecker)",
+                "monomorphized concrete TelosModule",
+                mod_.module_name));
+            return;
         }
         if (mod_.module_name.empty()) {
             diags_.push_back(make_diag(

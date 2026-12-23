@@ -1273,6 +1273,9 @@ private:
                 sv.type = type;
                 return sv;
             }
+            case TypeKind::TypeParam:
+            case TypeKind::TypeApp:
+                return SymVal{};
             case TypeKind::Struct: {
                 SymVal sv;
                 sv.type = type;

@@ -52,6 +52,22 @@ struct ImportedFuncView {
     bool operator==(const ImportedFuncView&) const = default;
 };
 
+struct ImportedGenericStruct {
+    std::string owner_module;
+    StructDecl decl;
+    std::unordered_map<std::string, std::string> import_aliases;  // owner_module's alias -> module_name
+
+    bool operator==(const ImportedGenericStruct&) const = default;
+};
+
+struct ImportedGenericFunc {
+    std::string owner_module;
+    FuncDecl decl;
+    std::unordered_map<std::string, std::string> import_aliases;  // owner_module's alias -> module_name
+
+    bool operator==(const ImportedGenericFunc&) const = default;
+};
+
 struct ImportedModuleView {
     std::string module_name;
     std::string alias;
@@ -61,6 +77,8 @@ struct ImportedModuleView {
     std::vector<EnumDecl> enums;
     std::vector<ImportedGlobalView> globals;
     std::vector<ImportedFuncView> functions;
+    std::vector<ImportedGenericStruct> generic_structs;
+    std::vector<ImportedGenericFunc> generic_funcs;
 
     std::unordered_map<std::string, size_t> struct_index_by_name;
     std::unordered_map<std::string, size_t> enum_index_by_name;
@@ -68,11 +86,16 @@ struct ImportedModuleView {
     std::unordered_map<std::string, size_t> global_index_by_id;
     std::unordered_map<std::string, size_t> func_index_by_id;
     std::unordered_map<std::string, size_t> func_index_by_name;
+    std::unordered_map<std::string, size_t> generic_struct_index_by_name;
+    std::unordered_map<std::string, size_t> generic_func_index_by_id;
+    std::unordered_map<std::string, size_t> generic_func_index_by_name;
 
     [[nodiscard]] const StructDecl* find_struct(std::string_view name) const noexcept;
     [[nodiscard]] const EnumDecl* find_enum(std::string_view name) const noexcept;
     [[nodiscard]] const ImportedGlobalView* find_global(std::string_view name_or_id) const noexcept;
     [[nodiscard]] const ImportedFuncView* find_func(std::string_view id_or_name) const noexcept;
+    [[nodiscard]] const ImportedGenericStruct* find_generic_struct(std::string_view name) const noexcept;
+    [[nodiscard]] const ImportedGenericFunc* find_generic_func(std::string_view id_or_name) const noexcept;
 };
 
 struct ImportedSymbolTable {
@@ -83,6 +106,8 @@ struct ImportedSymbolTable {
     // selective-import helper types (without exposing un-imported symbols in modules_by_alias).
     std::unordered_map<std::string, StructDecl> canonical_structs;
     std::unordered_map<std::string, EnumDecl> canonical_enums;
+    std::unordered_map<std::string, ImportedGenericStruct> canonical_generic_structs;
+    std::unordered_map<std::string, ImportedGenericFunc> canonical_generic_funcs;
 
     [[nodiscard]] bool has_alias(std::string_view alias) const noexcept;
     [[nodiscard]] const ImportedModuleView* find_module_by_alias(std::string_view alias) const noexcept;
@@ -90,6 +115,8 @@ struct ImportedSymbolTable {
     [[nodiscard]] const EnumDecl* find_enum(std::string_view qualified_name) const noexcept;
     [[nodiscard]] const ImportedGlobalView* find_global(std::string_view qualified_name) const noexcept;
     [[nodiscard]] const ImportedFuncView* find_func(std::string_view qualified_name) const noexcept;
+    [[nodiscard]] const ImportedGenericStruct* find_generic_struct(std::string_view qualified_name) const noexcept;
+    [[nodiscard]] const ImportedGenericFunc* find_generic_func(std::string_view qualified_name) const noexcept;
     [[nodiscard]] std::optional<TelosType> resolve_qualified_type(std::string_view qualified_name) const;
 
     // Resolve alias-qualified or canonical struct/enum name to canonical key/declaration.
@@ -150,6 +177,7 @@ struct ImportBuildResult {
 // CircularModuleImport (self-import), and VisibilityViolation (importing Private symbol).
 [[nodiscard]] ImportBuildResult build_imported_symbol_table(
     const TelosModule& mod,
-    const std::unordered_map<std::string, const TelosModule*>& available_modules);
+    const std::unordered_map<std::string, const TelosModule*>& available_modules,
+    const std::unordered_map<std::string, const TelosModule*>* template_modules = nullptr);
 
 }  // namespace telos

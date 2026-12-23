@@ -84,7 +84,7 @@ void collect_type_aliases(const TelosType& t,
     if (depth > kMaxTypeDepth) {
         return;
     }
-    if (t.kind == TypeKind::Struct || t.kind == TypeKind::Enum) {
+    if (t.kind == TypeKind::Struct || t.kind == TypeKind::Enum || t.kind == TypeKind::TypeApp) {
         if (const auto q = split_qualified_name(t.name); q.has_value()) {
             aliases.emplace(q->alias);
         }
@@ -94,6 +94,9 @@ void collect_type_aliases(const TelosType& t,
     }
     if (t.err_type) {
         collect_type_aliases(*t.err_type, aliases, depth + 1);
+    }
+    for (const auto& ta : t.type_args) {
+        collect_type_aliases(ta, aliases, depth + 1);
     }
 }
 
@@ -113,13 +116,24 @@ void collect_expr_aliases(const Expr& expr,
             using T = std::decay_t<decltype(node)>;
             if constexpr (std::is_same_v<T, Expr::Var>) {
                 maybe_record(node.name);
-            } else if constexpr (std::is_same_v<T, Expr::Call> || std::is_same_v<T, Expr::Spawn>) {
+            } else if constexpr (std::is_same_v<T, Expr::Call>) {
+                maybe_record(node.callee_id);
+                for (const auto& ta : node.type_args) {
+                    collect_type_aliases(ta, aliases);
+                }
+                for (const auto& a : node.args) {
+                    collect_expr_aliases(a, aliases, depth + 1);
+                }
+            } else if constexpr (std::is_same_v<T, Expr::Spawn>) {
                 maybe_record(node.callee_id);
                 for (const auto& a : node.args) {
                     collect_expr_aliases(a, aliases, depth + 1);
                 }
             } else if constexpr (std::is_same_v<T, Expr::StructInit>) {
                 maybe_record(node.type_name);
+                for (const auto& ta : node.type_args) {
+                    collect_type_aliases(ta, aliases);
+                }
                 for (const auto& fv : node.field_values) {
                     collect_expr_aliases(fv, aliases, depth + 1);
                 }
@@ -184,6 +198,80 @@ void collect_expr_aliases(const Expr& expr,
             }
         },
         expr.node);
+}
+
+void collect_stmts_aliases(const std::vector<Stmt>& stmts,
+                           std::set<std::string>& aliases,
+                           uint32_t depth = 0) {
+    if (depth > kMaxIrDepth) {
+        return;
+    }
+    auto maybe_record = [&](std::string_view s) {
+        if (const auto q = split_qualified_name(s); q.has_value()) {
+            aliases.emplace(q->alias);
+        }
+    };
+    for (const auto& s : stmts) {
+        std::visit(
+            [&](const auto& node) {
+                using T = std::decay_t<decltype(node)>;
+                if constexpr (std::is_same_v<T, Stmt::Let>) {
+                    collect_type_aliases(node.type, aliases);
+                    if (node.init.has_value()) collect_expr_aliases(*node.init, aliases);
+                } else if constexpr (std::is_same_v<T, Stmt::Assign>) {
+                    maybe_record(node.name);
+                    collect_expr_aliases(node.value, aliases);
+                } else if constexpr (std::is_same_v<T, Stmt::If>) {
+                    collect_expr_aliases(node.cond, aliases);
+                    collect_stmts_aliases(node.then_body, aliases, depth + 1);
+                    collect_stmts_aliases(node.else_body, aliases, depth + 1);
+                } else if constexpr (std::is_same_v<T, Stmt::While>) {
+                    collect_expr_aliases(node.cond, aliases);
+                    for (const auto& inv : node.invariants) collect_expr_aliases(inv, aliases);
+                    if (node.decreases.has_value()) collect_expr_aliases(*node.decreases, aliases);
+                    collect_stmts_aliases(node.body, aliases, depth + 1);
+                } else if constexpr (std::is_same_v<T, Stmt::Return>) {
+                    if (node.value.has_value()) collect_expr_aliases(*node.value, aliases);
+                } else if constexpr (std::is_same_v<T, Stmt::ExprStmt>) {
+                    collect_expr_aliases(node.expr, aliases);
+                } else if constexpr (std::is_same_v<T, Stmt::FieldSet> ||
+                                     std::is_same_v<T, Stmt::DerefAssign>) {
+                    maybe_record(node.var_name);
+                    collect_expr_aliases(node.value, aliases);
+                } else if constexpr (std::is_same_v<T, Stmt::Match>) {
+                    collect_expr_aliases(node.scrutinee, aliases);
+                    for (const auto& arm : node.arms) {
+                        collect_stmts_aliases(arm.body, aliases, depth + 1);
+                    }
+                } else if constexpr (std::is_same_v<T, Stmt::SliceSet>) {
+                    maybe_record(node.var_name);
+                    collect_expr_aliases(node.index, aliases);
+                    collect_expr_aliases(node.value, aliases);
+                } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
+                    collect_expr_aliases(node.dst, aliases);
+                    collect_expr_aliases(node.dst_ofs, aliases);
+                    collect_expr_aliases(node.src, aliases);
+                    collect_expr_aliases(node.src_ofs, aliases);
+                    collect_expr_aliases(node.len, aliases);
+                } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
+                    collect_expr_aliases(node.target, aliases);
+                    collect_expr_aliases(node.value, aliases);
+                } else if constexpr (std::is_same_v<T, Stmt::WithLock>) {
+                    collect_expr_aliases(node.mutex_expr, aliases);
+                    collect_stmts_aliases(node.body, aliases, depth + 1);
+                }
+            },
+            s.node);
+    }
+}
+
+std::unordered_map<std::string, std::string> build_import_alias_map(const TelosModule& mod) {
+    std::unordered_map<std::string, std::string> out;
+    out.reserve(mod.imports.size());
+    for (const auto& imp : mod.imports) {
+        out.emplace(std::string(imp.effective_alias()), imp.module_name);
+    }
+    return out;
 }
 
 // Iteratively resolve a TelosType in the namespace of `owner_mod` to canonical
@@ -335,10 +423,53 @@ struct CanonicalClosureBuilder {
     }
 };
 
+void add_generic_struct_to_view(ImportedModuleView& view,
+                                const TelosModule& target,
+                                const StructDecl& src,
+                                ImportedSymbolTable& table) {
+    if (view.generic_struct_index_by_name.contains(src.name)) {
+        return;
+    }
+    ImportedGenericStruct gs;
+    gs.owner_module = target.module_name;
+    gs.decl = src;
+    gs.import_aliases = build_import_alias_map(target);
+    const std::string canon_key = target.module_name + "::" + src.name;
+    table.canonical_generic_structs.insert_or_assign(canon_key, gs);
+    const size_t idx = view.generic_structs.size();
+    view.generic_struct_index_by_name.emplace(src.name, idx);
+    view.generic_structs.push_back(std::move(gs));
+}
+
+void add_generic_func_to_view(ImportedModuleView& view,
+                              const TelosModule& target,
+                              const FuncDecl& src,
+                              ImportedSymbolTable& table) {
+    if (view.generic_func_index_by_id.contains(src.id)) {
+        return;
+    }
+    ImportedGenericFunc gf;
+    gf.owner_module = target.module_name;
+    gf.decl = src;
+    gf.import_aliases = build_import_alias_map(target);
+    const std::string canon_key = target.module_name + "::" + src.id;
+    table.canonical_generic_funcs.insert_or_assign(canon_key, gf);
+    const size_t idx = view.generic_funcs.size();
+    view.generic_func_index_by_id.emplace(src.id, idx);
+    if (!src.name.empty()) {
+        view.generic_func_index_by_name.emplace(src.name, idx);
+    }
+    view.generic_funcs.push_back(std::move(gf));
+}
+
 void add_struct_to_view(ImportedModuleView& view,
                         const TelosModule& target,
                         const StructDecl& src,
                         CanonicalClosureBuilder& closure) {
+    if (!src.type_params.empty()) {
+        add_generic_struct_to_view(view, target, src, closure.table);
+        return;
+    }
     if (view.struct_index_by_name.contains(src.name)) {
         return;
     }
@@ -397,6 +528,10 @@ void add_func_to_view(ImportedModuleView& view,
                       const TelosModule& target,
                       const FuncDecl& src,
                       CanonicalClosureBuilder& closure) {
+    if (!src.type_params.empty()) {
+        add_generic_func_to_view(view, target, src, closure.table);
+        return;
+    }
     if (view.func_index_by_id.contains(src.id)) {
         return;
     }
@@ -476,6 +611,27 @@ const ImportedFuncView* ImportedModuleView::find_func(std::string_view id_or_nam
     return nullptr;
 }
 
+const ImportedGenericStruct* ImportedModuleView::find_generic_struct(std::string_view name) const noexcept {
+    const auto it = generic_struct_index_by_name.find(std::string(name));
+    if (it == generic_struct_index_by_name.end() || it->second >= generic_structs.size()) {
+        return nullptr;
+    }
+    return &generic_structs[it->second];
+}
+
+const ImportedGenericFunc* ImportedModuleView::find_generic_func(std::string_view id_or_name) const noexcept {
+    const std::string key(id_or_name);
+    if (const auto it = generic_func_index_by_id.find(key);
+        it != generic_func_index_by_id.end() && it->second < generic_funcs.size()) {
+        return &generic_funcs[it->second];
+    }
+    if (const auto it = generic_func_index_by_name.find(key);
+        it != generic_func_index_by_name.end() && it->second < generic_funcs.size()) {
+        return &generic_funcs[it->second];
+    }
+    return nullptr;
+}
+
 bool ImportedSymbolTable::has_alias(std::string_view alias) const noexcept {
     return modules_by_alias.contains(std::string(alias));
 }
@@ -522,6 +678,26 @@ const ImportedFuncView* ImportedSymbolTable::find_func(
     }
     const auto* view = find_module_by_alias(q->alias);
     return view != nullptr ? view->find_func(q->local) : nullptr;
+}
+
+const ImportedGenericStruct* ImportedSymbolTable::find_generic_struct(
+    std::string_view qualified_name) const noexcept {
+    const auto q = split_qualified_name(qualified_name);
+    if (!q.has_value()) {
+        return nullptr;
+    }
+    const auto* view = find_module_by_alias(q->alias);
+    return view != nullptr ? view->find_generic_struct(q->local) : nullptr;
+}
+
+const ImportedGenericFunc* ImportedSymbolTable::find_generic_func(
+    std::string_view qualified_name) const noexcept {
+    const auto q = split_qualified_name(qualified_name);
+    if (!q.has_value()) {
+        return nullptr;
+    }
+    const auto* view = find_module_by_alias(q->alias);
+    return view != nullptr ? view->find_generic_func(q->local) : nullptr;
 }
 
 std::optional<TelosType> ImportedSymbolTable::resolve_qualified_type(
@@ -722,6 +898,7 @@ std::string compute_interface_sha256(const TelosModule& mod) {
             f_iface.id = fn.id;
             f_iface.name = fn.name;
             f_iface.export_c = fn.export_c;
+            f_iface.type_params = fn.type_params;
             f_iface.params = fn.params;
             f_iface.ret_type = fn.ret_type;
             f_iface.effects = fn.effects;
@@ -731,7 +908,13 @@ std::string compute_interface_sha256(const TelosModule& mod) {
             f_iface.typestate_op = fn.typestate_op;
             f_iface.visibility = fn.visibility;
             f_iface.visibility_explicit = true;
-            // Intentionally leave f_iface.body empty and f_iface.origin empty!
+            // Public generic functions are monomorphized by downstream modules, so their
+            // template body MUST participate in the interface hash for cache invalidation!
+            if (!fn.type_params.empty()) {
+                f_iface.body = fn.body;
+                collect_stmts_aliases(fn.body, referenced_aliases);
+            }
+            // Non-generic bodies and origin metadata remain excluded from interface hash.
             iface.functions.push_back(std::move(f_iface));
         }
     }
@@ -751,6 +934,9 @@ std::string compute_interface_sha256(const TelosModule& mod) {
                   return a.module_name < b.module_name;
               });
 
+    if (uses_v6_features(iface)) {
+        iface.ir_version = 6;
+    }
     return compute_module_sha256(iface);
 }
 
@@ -899,8 +1085,33 @@ TopoSortResult resolve_topological_order(const std::vector<TelosModule>& modules
 
 ImportBuildResult build_imported_symbol_table(
     const TelosModule& mod,
-    const std::unordered_map<std::string, const TelosModule*>& available_modules) {
+    const std::unordered_map<std::string, const TelosModule*>& available_modules,
+    const std::unordered_map<std::string, const TelosModule*>* template_modules) {
     ImportBuildResult res;
+
+    // Index all public generic templates across available (or template) modules so
+    // transitive generic references inside imported generic templates resolve cleanly.
+    const auto& tmpl_source = (template_modules != nullptr) ? *template_modules : available_modules;
+    for (const auto& [_, mptr] : tmpl_source) {
+        if (mptr == nullptr || mptr->module_name == mod.module_name) {
+            continue;
+        }
+        const auto alias_map = build_import_alias_map(*mptr);
+        for (const auto& s : mptr->structs) {
+            if (s.visibility == Visibility::Public && !s.type_params.empty()) {
+                res.table.canonical_generic_structs.insert_or_assign(
+                    mptr->module_name + "::" + s.name,
+                    ImportedGenericStruct{mptr->module_name, s, alias_map});
+            }
+        }
+        for (const auto& fn : mptr->functions) {
+            if (fn.visibility == Visibility::Public && !fn.type_params.empty()) {
+                res.table.canonical_generic_funcs.insert_or_assign(
+                    mptr->module_name + "::" + fn.id,
+                    ImportedGenericFunc{mptr->module_name, fn, alias_map});
+            }
+        }
+    }
 
     std::vector<std::string> avail_names;
     avail_names.reserve(available_modules.size());
@@ -983,11 +1194,18 @@ ImportBuildResult build_imported_symbol_table(
         seen_aliases.emplace(alias, i);
 
         const TelosModule& target = *target_it->second;
+        const TelosModule* tmpl_target = &target;
+        if (template_modules != nullptr) {
+            if (const auto tit = template_modules->find(imp.module_name);
+                tit != template_modules->end() && tit->second != nullptr) {
+                tmpl_target = tit->second;
+            }
+        }
 
         ImportedModuleView view;
         view.module_name = target.module_name;
         view.alias = alias;
-        view.interface_sha256 = compute_interface_sha256(target);
+        view.interface_sha256 = compute_interface_sha256(*tmpl_target);
 
         if (imp.symbols.empty()) {
             for (const auto& s : target.structs) {
@@ -1010,11 +1228,30 @@ ImportBuildResult build_imported_symbol_table(
                     add_func_to_view(view, target, fn, closure);
                 }
             }
+            if (tmpl_target != &target) {
+                for (const auto& s : tmpl_target->structs) {
+                    if (s.visibility == Visibility::Public && !s.type_params.empty()) {
+                        add_generic_struct_to_view(view, *tmpl_target, s, res.table);
+                    }
+                }
+                for (const auto& fn : tmpl_target->functions) {
+                    if (fn.visibility == Visibility::Public && !fn.type_params.empty()) {
+                        add_generic_func_to_view(view, *tmpl_target, fn, res.table);
+                    }
+                }
+            }
         } else {
             std::vector<std::string> public_sym_names;
             for (const auto& s : target.structs) {
                 if (s.visibility == Visibility::Public) {
                     public_sym_names.push_back("struct:" + s.name);
+                }
+            }
+            if (tmpl_target != &target) {
+                for (const auto& s : tmpl_target->structs) {
+                    if (s.visibility == Visibility::Public && !s.type_params.empty()) {
+                        public_sym_names.push_back("struct:" + s.name);
+                    }
                 }
             }
             for (const auto& e : target.enums) {
@@ -1032,7 +1269,16 @@ ImportBuildResult build_imported_symbol_table(
                     public_sym_names.push_back(fn.id);
                 }
             }
+            if (tmpl_target != &target) {
+                for (const auto& fn : tmpl_target->functions) {
+                    if (fn.visibility == Visibility::Public && !fn.type_params.empty()) {
+                        public_sym_names.push_back(fn.id);
+                    }
+                }
+            }
             std::sort(public_sym_names.begin(), public_sym_names.end());
+            public_sym_names.erase(std::unique(public_sym_names.begin(), public_sym_names.end()),
+                                   public_sym_names.end());
             std::vector<std::string_view> public_vocab;
             public_vocab.reserve(public_sym_names.size());
             for (const auto& n : public_sym_names) {
@@ -1044,9 +1290,11 @@ ImportBuildResult build_imported_symbol_table(
                 const std::string spath = ipath + ".symbols[" + std::to_string(j) + "]";
 
                 const StructDecl* matched_struct = nullptr;
+                const StructDecl* matched_gen_struct = nullptr;
                 const EnumDecl* matched_enum = nullptr;
                 const GlobalDecl* matched_global = nullptr;
                 const FuncDecl* matched_func = nullptr;
+                const FuncDecl* matched_gen_func = nullptr;
                 int match_count = 0;
 
                 if (sym.starts_with("struct:")) {
@@ -1055,6 +1303,14 @@ ImportBuildResult build_imported_symbol_table(
                         if (s.name == local) {
                             matched_struct = &s;
                             ++match_count;
+                        }
+                    }
+                    if (tmpl_target != &target) {
+                        for (const auto& s : tmpl_target->structs) {
+                            if (!s.type_params.empty() && s.name == local) {
+                                matched_gen_struct = &s;
+                                ++match_count;
+                            }
                         }
                     }
                 } else if (sym.starts_with("enum:")) {
@@ -1090,12 +1346,28 @@ ImportBuildResult build_imported_symbol_table(
                             ++match_count;
                         }
                     }
+                    if (tmpl_target != &target) {
+                        for (const auto& fn : tmpl_target->functions) {
+                            if (!fn.type_params.empty() && fn.id == sym) {
+                                matched_gen_func = &fn;
+                                ++match_count;
+                            }
+                        }
+                    }
                     if (match_count == 0) {
                         const std::string_view local = std::string_view(sym).substr(3);
                         for (const auto& fn : target.functions) {
                             if (fn.name == local) {
                                 matched_func = &fn;
                                 ++match_count;
+                            }
+                        }
+                        if (tmpl_target != &target) {
+                            for (const auto& fn : tmpl_target->functions) {
+                                if (!fn.type_params.empty() && fn.name == local) {
+                                    matched_gen_func = &fn;
+                                    ++match_count;
+                                }
                             }
                         }
                     }
@@ -1124,6 +1396,14 @@ ImportBuildResult build_imported_symbol_table(
                             ++match_count;
                         }
                     }
+                    if (tmpl_target != &target) {
+                        for (const auto& fn : tmpl_target->functions) {
+                            if (!fn.type_params.empty() && fn.id == sym) {
+                                matched_gen_func = &fn;
+                                ++match_count;
+                            }
+                        }
+                    }
                     for (const auto& g : target.globals) {
                         if (g.id == sym) {
                             matched_global = &g;
@@ -1137,6 +1417,14 @@ ImportBuildResult build_imported_symbol_table(
                                 ++match_count;
                             }
                         }
+                        if (tmpl_target != &target) {
+                            for (const auto& fn : tmpl_target->functions) {
+                                if (!fn.type_params.empty() && fn.name == sym) {
+                                    matched_gen_func = &fn;
+                                    ++match_count;
+                                }
+                            }
+                        }
                         for (const auto& g : target.globals) {
                             if (g.name == sym) {
                                 matched_global = &g;
@@ -1147,6 +1435,14 @@ ImportBuildResult build_imported_symbol_table(
                             if (s.name == sym) {
                                 matched_struct = &s;
                                 ++match_count;
+                            }
+                        }
+                        if (tmpl_target != &target) {
+                            for (const auto& s : tmpl_target->structs) {
+                                if (!s.type_params.empty() && s.name == sym) {
+                                    matched_gen_struct = &s;
+                                    ++match_count;
+                                }
                             }
                         }
                         for (const auto& e : target.enums) {
@@ -1182,7 +1478,33 @@ ImportBuildResult build_imported_symbol_table(
                     continue;
                 }
 
-                if (matched_struct != nullptr) {
+                if (matched_gen_struct != nullptr) {
+                    if (matched_gen_struct->visibility != Visibility::Public) {
+                        res.diagnostics.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed,
+                            "VisibilityViolation",
+                            spath,
+                            "Cannot import private struct '" + matched_gen_struct->name +
+                                "' from module '" + target.module_name + "'",
+                            "public struct",
+                            sym));
+                    } else {
+                        add_generic_struct_to_view(view, *tmpl_target, *matched_gen_struct, res.table);
+                    }
+                } else if (matched_gen_func != nullptr) {
+                    if (matched_gen_func->visibility != Visibility::Public) {
+                        res.diagnostics.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed,
+                            "VisibilityViolation",
+                            spath,
+                            "Cannot import private function '" + matched_gen_func->id +
+                                "' from module '" + target.module_name + "'",
+                            "public function",
+                            sym));
+                    } else {
+                        add_generic_func_to_view(view, *tmpl_target, *matched_gen_func, res.table);
+                    }
+                } else if (matched_struct != nullptr) {
                     if (matched_struct->visibility != Visibility::Public) {
                         res.diagnostics.push_back(make_diag(
                             ErrorCode::DomainValidationFailed,

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(project_telos VERSION 0.5.3 LANGUAGES C CXX)
+project(project_telos VERSION 0.6.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -36,6 +36,7 @@ add_library(telos_ir STATIC
     src/ir/codec_lite3.cpp
     src/ir/codec_sexpr.cpp
     src/ir/module_index.cpp
+    src/ir/monomorphize.cpp
     src/ir/typecheck.cpp
     src/ir/borrow_check.cpp
 )

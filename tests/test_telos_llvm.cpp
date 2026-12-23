@@ -7380,6 +7380,233 @@ void test_v5_byte_primitives_bitcast_subslice_slice_copy_jit_and_aot() {
     CHECK(run.stdout_data == "BYTE_OPS_AOT_OK\n");
 }
 
+void test_v6_monomorphized_generics_z3_jit_and_aot() {
+    using namespace telos;
+    // 1. Single-module Z3 verification + ORC JIT + AOT C-ABI of:
+    //    - clamp_t<i32> & clamp_t<i64> with Z3-proved requires/ensures
+    //    - Pair<i64, u32> & swap_pair<i64, u32>
+    //    - safe_div_t<T>(a: T, b: T) -> Result<T, i32> (generic Result-returning function!)
+    const std::string src = R"sexpr(
+(module "generics_llvm"
+  (struct "Pair" (vis public) (type_params T U)
+    (field first (type_param T))
+    (field second (type_param U)))
+
+  (fn "fn:clamp_t" (name "clamp_t") (export_c false) (vis public) (type_params T)
+    (params (x (type_param T)) (lo (type_param T)) (hi (type_param T)))
+    (ret (type_param T)) (effects pure)
+    (requires (lte (var lo) (var hi)))
+    (ensures (gte (var result) (var lo)) (lte (var result) (var hi)))
+    (body
+      (if (lt (var x) (var lo))
+        (then (ret (var lo)))
+        (else
+          (if (gt (var x) (var hi))
+            (then (ret (var hi)))
+            (else (ret (var x))))))))
+
+  (fn "fn:swap_pair" (name "swap_pair") (export_c false) (vis public) (type_params T U)
+    (params (p (type_app Pair (type_param T) (type_param U))))
+    (ret (type_app Pair (type_param U) (type_param T))) (effects pure)
+    (ensures
+      (eq (field (var result) first) (field (var p) second))
+      (eq (field (var result) second) (field (var p) first)))
+    (body
+      (ret (struct_init "Pair" (type_args (type_param U) (type_param T))
+             (field (var p) second) (field (var p) first)))))
+
+  (fn "fn:safe_div_t" (name "safe_div_t") (export_c false) (vis public) (type_params T)
+    (params (a (type_param T)) (b (type_param T)))
+    (ret (result (type_param T) i32)) (effects pure)
+    (body
+      (if (or (eq (var b) (cast (type_param T) (i32 0)))
+              (eq (var b) (cast (type_param T) (i32 -1))))
+        (then (ret (err (type_param T) i32 (i32 -1))))
+        (else (ret (ok (type_param T) i32 (div (var a) (var b))))))))
+
+  (fn "fn:clamp_i32" (name "clamp_i32") (export_c true) (vis public)
+    (params (x i32) (lo i32) (hi i32)) (ret i32) (effects pure)
+    (requires (lte (var lo) (var hi)))
+    (ensures (gte (var result) (var lo)) (lte (var result) (var hi)))
+    (body
+      (ret (call "fn:clamp_t" (type_args i32) (var x) (var lo) (var hi)))))
+
+  (fn "fn:clamp_i64" (name "clamp_i64") (export_c true) (vis public)
+    (params (x i64) (lo i64) (hi i64)) (ret i64) (effects pure)
+    (requires (lte (var lo) (var hi)))
+    (ensures (gte (var result) (var lo)) (lte (var result) (var hi)))
+    (body
+      (ret (call "fn:clamp_t" (type_args i64) (var x) (var lo) (var hi)))))
+
+  (fn "fn:pair_sum_swapped" (name "pair_sum_swapped") (export_c true) (vis public)
+    (params (a i64) (b u32)) (ret i64) (effects pure)
+    (requires (gte (var a) (i64 -1000000)) (lte (var a) (i64 1000000)))
+    (ensures (eq (var result) (add (var a) (cast i64 (var b)))))
+    (body
+      (let p (type_app Pair i64 u32) (struct_init "Pair" (type_args i64 u32) (var a) (var b)))
+      (let sp (type_app Pair u32 i64) (call "fn:swap_pair" (type_args i64 u32) (var p)))
+      (ret (add (field (var sp) second) (cast i64 (field (var sp) first))))))
+
+  (fn "fn:div_or_zero_i64" (name "div_or_zero_i64") (export_c true) (vis public)
+    (params (a i64) (b i64)) (ret i64) (effects pure)
+    (requires (gte (var a) (i64 -1000000)) (lte (var a) (i64 1000000)))
+    (body
+      (let r (result i64 i32) (call "fn:safe_div_t" (type_args i64) (var a) (var b)))
+      (match (var r)
+        (arm "Ok" v (ret (var v)))
+        (arm "Err" e (ret (cast i64 (var e)))))))
+
+  (fn "fn:run_all" (name "run_all") (export_c true) (vis public) (params) (ret i64) (effects pure)
+    (body
+      (let a i32 (call "fn:clamp_i32" (i32 50) (i32 0) (i32 30)))
+      (let b i64 (call "fn:clamp_i64" (i64 -10) (i64 5) (i64 100)))
+      (let c i64 (call "fn:pair_sum_swapped" (i64 20) (u32 7)))
+      (let d i64 (call "fn:div_or_zero_i64" (i64 100) (i64 5)))
+      (let e i64 (call "fn:div_or_zero_i64" (i64 100) (i64 0)))
+      (ret (add (add (cast i64 (var a)) (var b)) (add (var c) (add (var d) (var e))))))))
+)sexpr";
+
+    const auto dec = decode_sexpr(src);
+    CHECK(dec.ok);
+    if (!dec.ok) return;
+
+    TelosVerifyOptions vopts;
+    vopts.verify_contracts = true;
+    vopts.strict_overflow_checks = true;
+    vopts.strict_dead_code = true;
+    const auto ver = TelosVerifier::verify(dec.value, vopts);
+    if (!ver.ok) {
+        for (const auto& d : ver.diagnostics) {
+            std::cerr << "v6_generics verify diag: " << d.code << " @ " << d.json_path
+                      << ": " << d.message << "\n";
+        }
+    }
+    CHECK(ver.ok && ver.verified.has_value());
+    CHECK(ver.report.vc_checks_passed >= 6);
+    CHECK(ver.report.vc_checks_failed == 0);
+    if (!ver.verified.has_value()) return;
+
+    // ORC JIT execution: 30 + 5 + 27 + 20 + (-1) = 81
+    const auto jit = TelosLlvmBackend::run_jit(*ver.verified, "run_all");
+    CHECK(jit.ok);
+    CHECK(jit.exit_value == 81);
+
+    // Negative Z3 test: contract violation in ONE instantiation (`clamp_t<i64>` called with lo > hi!)
+    {
+        TelosModule bad = dec.value;
+        // Replace clamp_i64 body with an invalid call where lo (50) > hi (10)
+        for (auto& fn : bad.functions) {
+            if (fn.id == "fn:clamp_i64") {
+                fn.requires_exprs.clear();
+                fn.ensures_exprs.clear();
+                fn.body = {
+                    Stmt::Return{Expr::make_call(
+                        "fn:clamp_t",
+                        {Expr::make_var("x"), Expr::make_i64(50), Expr::make_i64(10)},
+                        {TelosType{TypeKind::I64}})},
+                };
+            }
+        }
+        const auto bad_ver = TelosVerifier::verify(bad, vopts);
+        CHECK(!bad_ver.ok);
+        CHECK(bad_ver.report.vc_checks_failed > 0);
+    }
+
+    // AOT C-ABI compilation & C11 harness execution
+    TempDirGuard tmp("telos_v6_generics_aot");
+    const auto obj_path = tmp.dir / "generics.o";
+    const auto hdr_path = tmp.dir / "generics.h";
+    const auto c_path = tmp.dir / "harness.c";
+    const auto c_obj = tmp.dir / "harness.o";
+    const auto exe_path = tmp.dir / "harness";
+
+    CodegenOptions cg_opts;
+    cg_opts.opt_level = OptLevel::O2;
+    const auto obj_res = TelosLlvmBackend::emit_object(*ver.verified, obj_path.string(), cg_opts);
+    CHECK(obj_res.ok);
+    const std::string hdr = TelosLlvmBackend::emit_c_header(*ver.verified);
+    CHECK(hdr.find("int32_t clamp_i32(int32_t x, int32_t lo, int32_t hi);") != std::string::npos);
+    CHECK(hdr.find("int64_t clamp_i64(int64_t x, int64_t lo, int64_t hi);") != std::string::npos);
+    CHECK(hdr.find("int64_t pair_sum_swapped(int64_t a, uint32_t b);") != std::string::npos);
+    CHECK(hdr.find("int64_t div_or_zero_i64(int64_t a, int64_t b);") != std::string::npos);
+    CHECK(write_text_file(hdr_path, hdr));
+
+    const char* c_src =
+        "#include \"generics.h\"\n"
+        "#include <stdio.h>\n"
+        "int main(void) {\n"
+        "    if (clamp_i32(-5, 0, 10) != 0) return 1;\n"
+        "    if (clamp_i32(42, 0, 10) != 10) return 2;\n"
+        "    if (clamp_i32(7, 0, 10) != 7) return 3;\n"
+        "    if (clamp_i64(5000000000LL, 100LL, 1000000000LL) != 1000000000LL) return 4;\n"
+        "    if (pair_sum_swapped(100, 23) != 123) return 5;\n"
+        "    if (div_or_zero_i64(84, 2) != 42) return 6;\n"
+        "    if (div_or_zero_i64(84, 0) != -1) return 7;\n"
+        "    puts(\"GENERICS_AOT_OK\");\n"
+        "    return 0;\n"
+        "}\n";
+    CHECK(write_text_file(c_path, c_src));
+    const ProcResult cc = spawn_process(
+        {"cc", "-std=c11", "-Wall", "-Wextra", "-O2", "-c", c_path.string(),
+         "-I", tmp.dir.string(), "-o", c_obj.string()},
+        true);
+    CHECK(cc.spawned && cc.exit_code == 0);
+    const ProcResult ld = spawn_process(
+        {"cc", obj_path.string(), c_obj.string(), "-o", exe_path.string()}, true);
+    CHECK(ld.spawned && ld.exit_code == 0);
+    const ProcResult run = spawn_process({exe_path.string()}, false);
+    CHECK(run.spawned && run.exit_code == 0);
+    CHECK(run.stdout_data == "GENERICS_AOT_OK\n");
+
+    // 2. Cross-module workspace generics: `lib` exports generic Pair<T, U> & clamp_t<T>,
+    //    `app` imports `lib` and instantiates lib::Pair<i64, u32> & lib::fn:clamp_t<i64> -> Z3 + ORC JIT!
+    {
+        const auto lib_dec = decode_sexpr(R"sexpr(
+(module "lib"
+  (struct "Pair" (vis public) (type_params T U)
+    (field first (type_param T))
+    (field second (type_param U)))
+  (fn "fn:clamp_t" (name "clamp_t") (export_c false) (vis public) (type_params T)
+    (params (x (type_param T)) (lo (type_param T)) (hi (type_param T)))
+    (ret (type_param T)) (effects pure)
+    (requires (lte (var lo) (var hi)))
+    (ensures (gte (var result) (var lo)) (lte (var result) (var hi)))
+    (body
+      (if (lt (var x) (var lo))
+        (then (ret (var lo)))
+        (else
+          (if (gt (var x) (var hi))
+            (then (ret (var hi)))
+            (else (ret (var x)))))))))
+)sexpr");
+        const auto app_dec = decode_sexpr(R"sexpr(
+(module "app"
+  (import "lib")
+  (fn "fn:run_all" (name "run_all") (export_c true) (vis public) (params) (ret i64) (effects pure)
+    (body
+      (let p (type_app lib::Pair i64 u32)
+        (struct_init "lib::Pair" (type_args i64 u32) (i64 250) (u32 12)))
+      (let c i64 (call "lib::fn:clamp_t" (type_args i64) (field (var p) first) (i64 0) (i64 100)))
+      (ret (add (var c) (cast i64 (field (var p) second)))))))
+)sexpr");
+        CHECK(lib_dec.ok && app_dec.ok);
+        const auto ws_ver = TelosVerifier::verify_workspace({lib_dec.value, app_dec.value}, vopts);
+        if (!ws_ver.ok) {
+            for (const auto& d : ws_ver.diagnostics) {
+                std::cerr << "v6_ws_generics diag: " << d.code << " @ " << d.json_path
+                          << ": " << d.message << "\n";
+            }
+        }
+        CHECK(ws_ver.ok && ws_ver.verified.has_value());
+        if (ws_ver.verified.has_value()) {
+            const auto ws_jit =
+                TelosLlvmBackend::run_workspace_jit(*ws_ver.verified, "app", "run_all");
+            CHECK(ws_jit.ok);
+            CHECK(ws_jit.exit_value == 112);  // clamp(250, 0, 100) + 12 = 112
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -7404,6 +7631,7 @@ int main() {
     test_v5_cross_module_atomic_and_raii_box_buf_balance();
     test_v5_symbol_isolation_and_collision_fail_closed();
     test_v5_byte_primitives_bitcast_subslice_slice_copy_jit_and_aot();
+    test_v6_monomorphized_generics_z3_jit_and_aot();
 
     std::cout << "test_telos_llvm: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

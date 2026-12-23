@@ -187,6 +187,8 @@ bool is_copy_type_impl(const TelosType& root,
             case TypeKind::Mutex:
             case TypeKind::Atomic:
             case TypeKind::ThreadHandle:
+            case TypeKind::TypeParam:
+            case TypeKind::TypeApp:
                 return false;
             case TypeKind::Result:
                 if (t.elem) {
@@ -458,6 +460,9 @@ private:
                     }
                     break;
                 }
+                case TypeKind::TypeParam:
+                case TypeKind::TypeApp:
+                    return true;
             }
         }
         return false;

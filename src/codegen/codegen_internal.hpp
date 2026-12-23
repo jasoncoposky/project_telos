@@ -86,6 +86,10 @@ inline std::string mangle_type_injective(const TelosType& t, uint32_t depth = 0)
             return "K_" + (t.elem ? mangle_type_injective(*t.elem, depth + 1) : std::string("void"));
         case TypeKind::MutRef:
             return "M_" + (t.elem ? mangle_type_injective(*t.elem, depth + 1) : std::string("void"));
+        case TypeKind::TypeParam:
+            return "TP" + std::to_string(t.name.size()) + "_" + t.name;
+        case TypeKind::TypeApp:
+            return "TA" + std::to_string(t.name.size()) + "_" + t.name;
     }
     return "void";
 }

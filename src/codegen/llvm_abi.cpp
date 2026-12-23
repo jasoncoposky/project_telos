@@ -52,6 +52,8 @@ bool type_contains_pointer(const TelosType& t,
         case TypeKind::Ref:
         case TypeKind::MutRef:
         case TypeKind::Handle:
+        case TypeKind::TypeParam:
+        case TypeKind::TypeApp:
             return true;
         case TypeKind::Own:
             return t.elem != nullptr && type_contains_pointer(*t.elem, structs, enums, depth + 1);
@@ -110,6 +112,8 @@ bool type_needs_drop_impl(const TelosType& t,
         case TypeKind::MutRef:
         case TypeKind::Atomic:
         case TypeKind::ThreadHandle:
+        case TypeKind::TypeParam:
+        case TypeKind::TypeApp:
             return false;
         case TypeKind::Box:
         case TypeKind::Buf:
@@ -599,6 +603,10 @@ llvm::Type* ModuleLowerer::lower_mem_type(const TelosType& t, uint32_t depth) {
                 return nullptr;
             }
             return lower_thread_handle_type(*t.elem);
+        case TypeKind::TypeParam:
+        case TypeKind::TypeApp:
+            set_error("Unspecialized generic type reached LLVM lowering: " + type_to_string(t));
+            return nullptr;
     }
     set_error("Unsupported TelosType in LLVM lowering: " + type_to_string(t));
     return nullptr;
@@ -812,6 +820,8 @@ bool ModuleLowerer::classify_eightbytes(const TelosType& t,
         }
         case TypeKind::Own:
         case TypeKind::Mutex:
+        case TypeKind::TypeParam:
+        case TypeKind::TypeApp:
             set_error("Unsupported type in SysV aggregate classification: " + type_to_string(u));
             return false;
     }

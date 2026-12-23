@@ -894,7 +894,7 @@ void test_dendron_synth_profile_sealed_bundle() {
         CHECK(parsed.contains("properties"));
         CHECK(parsed["properties"].contains("ir_version"));
         CHECK(parsed["properties"]["ir_version"].contains("enum"));
-        CHECK(parsed["properties"]["ir_version"]["enum"] == nlohmann::json::array({1, 2, 3, 4, 5}));
+        CHECK(parsed["properties"]["ir_version"]["enum"] == nlohmann::json::array({1, 2, 3, 4, 5, 6}));
         CHECK(parsed["properties"].contains("module_name"));
         CHECK(parsed["properties"].contains("imports"));
         CHECK(parsed["properties"].contains("structs"));

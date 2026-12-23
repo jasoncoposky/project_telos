@@ -256,6 +256,9 @@ private:
             case TypeKind::Atomic:
             case TypeKind::ThreadHandle:
                 return "void*";
+            case TypeKind::TypeParam:
+            case TypeKind::TypeApp:
+                return "void";
         }
         return "void";
     }
@@ -286,6 +289,8 @@ private:
             case TypeKind::StrZ:
             case TypeKind::Handle:
             case TypeKind::ThreadHandle:
+            case TypeKind::TypeParam:
+            case TypeKind::TypeApp:
                 return false;
             case TypeKind::Own:
             case TypeKind::Ref:
@@ -410,6 +415,8 @@ private:
             case TypeKind::Mutex:
             case TypeKind::Atomic:
             case TypeKind::ThreadHandle:
+            case TypeKind::TypeParam:
+            case TypeKind::TypeApp:
                 break;
             case TypeKind::Handle: {
                 const std::string hname = c_handle_name(t.name);

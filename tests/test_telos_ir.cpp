@@ -2,6 +2,7 @@
 #include "telos/codec.hpp"
 #include "telos/ir.hpp"
 #include "telos/module_index.hpp"
+#include "telos/monomorphize.hpp"
 #include "telos/typecheck.hpp"
 
 #include "buffer.hpp"
@@ -2037,20 +2038,20 @@ void test_v2_while_extern_contracts_and_tests_bijection() {
         check_bijection(deep_while);
     }
 
-    // 5. Invalid ir_version (0, 6) & duplicate (ir_version ...) rejected
+    // 5. Invalid ir_version (0, 7) & duplicate (ir_version ...) rejected
     {
-        const auto rj = decode_json(R"({"ir_version":6,"module_name":"bad","externs":[],"functions":[]})");
+        const auto rj = decode_json(R"({"ir_version":7,"module_name":"bad","externs":[],"functions":[]})");
         CHECK(!rj.ok);
         CHECK(!rj.diagnostics.empty());
         if (!rj.diagnostics.empty()) {
             CHECK(rj.diagnostics[0].code == "UnsupportedIrVersion");
         }
 
-        const auto rs6 = decode_sexpr(R"lisp((module "bad" (ir_version 6)))lisp");
-        CHECK(!rs6.ok);
-        CHECK(!rs6.diagnostics.empty());
-        if (!rs6.diagnostics.empty()) {
-            CHECK(rs6.diagnostics[0].code == "UnsupportedIrVersion");
+        const auto rs7 = decode_sexpr(R"lisp((module "bad" (ir_version 7)))lisp");
+        CHECK(!rs7.ok);
+        CHECK(!rs7.diagnostics.empty());
+        if (!rs7.diagnostics.empty()) {
+            CHECK(rs7.diagnostics[0].code == "UnsupportedIrVersion");
         }
 
         const auto rs_dup = decode_sexpr(R"lisp((module "bad" (ir_version 2) (ir_version 2)))lisp");
@@ -5239,6 +5240,463 @@ void test_v5_byte_primitives_bijection_and_typecheck() {
     }
 }
 
+void test_v6_generics_bijection_and_monomorphization() {
+    using namespace telos;
+    // 1. Build a rich ir_version 6 generic module:
+    //    - struct Pair<T, U> { first: T, second: U }
+    //    - fn clamp_t<T>(x: T, lo: T, hi: T) -> T
+    //    - fn swap_pair<T, U>(p: Pair<T, U>) -> Pair<U, T>
+    //    - fn main() -> i64 using nested Pair<Pair<i32, i64>, bool>, clamp_t<i32>, clamp_t<i64>, swap_pair<i64, u32>
+    TelosModule mod;
+    mod.ir_version = 6;
+    mod.module_name = "generics_ir";
+
+    {
+        StructDecl pair;
+        pair.name = "Pair";
+        pair.visibility = Visibility::Public;
+        pair.type_params = {"T", "U"};
+        pair.fields = {
+            FieldDecl{"first", TelosType::make_type_param("T")},
+            FieldDecl{"second", TelosType::make_type_param("U")},
+        };
+        mod.structs.push_back(std::move(pair));
+    }
+
+    {
+        FuncDecl clamp_fn;
+        clamp_fn.id = "fn:clamp_t";
+        clamp_fn.name = "clamp_t";
+        clamp_fn.export_c = false;
+        clamp_fn.visibility = Visibility::Public;
+        clamp_fn.visibility_explicit = true;
+        clamp_fn.type_params = {"T"};
+        clamp_fn.params = {
+            ParamDecl{"x", TelosType::make_type_param("T")},
+            ParamDecl{"lo", TelosType::make_type_param("T")},
+            ParamDecl{"hi", TelosType::make_type_param("T")},
+        };
+        clamp_fn.ret_type = TelosType::make_type_param("T");
+        clamp_fn.effects = EffectBits::Pure;
+        clamp_fn.requires_exprs.push_back(
+            Expr::make_binary(BinaryOp::Lte, Expr::make_var("lo"), Expr::make_var("hi")));
+        clamp_fn.ensures_exprs.push_back(
+            Expr::make_binary(BinaryOp::Gte, Expr::make_var("result"), Expr::make_var("lo")));
+        clamp_fn.ensures_exprs.push_back(
+            Expr::make_binary(BinaryOp::Lte, Expr::make_var("result"), Expr::make_var("hi")));
+        clamp_fn.body.push_back(Stmt::If{
+            Expr::make_binary(BinaryOp::Lt, Expr::make_var("x"), Expr::make_var("lo")),
+            {Stmt::Return{Expr::make_var("lo")}},
+            {Stmt::If{
+                Expr::make_binary(BinaryOp::Gt, Expr::make_var("x"), Expr::make_var("hi")),
+                {Stmt::Return{Expr::make_var("hi")}},
+                {Stmt::Return{Expr::make_var("x")}},
+            }},
+        });
+        mod.functions.push_back(std::move(clamp_fn));
+    }
+
+    {
+        FuncDecl swap_fn;
+        swap_fn.id = "fn:swap_pair";
+        swap_fn.name = "swap_pair";
+        swap_fn.export_c = false;
+        swap_fn.visibility = Visibility::Public;
+        swap_fn.visibility_explicit = true;
+        swap_fn.type_params = {"T", "U"};
+        swap_fn.params = {
+            ParamDecl{"p", TelosType::make_type_app("Pair", {
+                               TelosType::make_type_param("T"),
+                               TelosType::make_type_param("U"),
+                           })},
+        };
+        swap_fn.ret_type = TelosType::make_type_app("Pair", {
+            TelosType::make_type_param("U"),
+            TelosType::make_type_param("T"),
+        });
+        swap_fn.effects = EffectBits::Pure;
+        swap_fn.body.push_back(Stmt::Return{
+            Expr::make_struct_init(
+                "Pair",
+                {Expr::make_field_get(Expr::make_var("p"), "second"),
+                 Expr::make_field_get(Expr::make_var("p"), "first")},
+                {TelosType::make_type_param("U"), TelosType::make_type_param("T")}),
+        });
+        mod.functions.push_back(std::move(swap_fn));
+    }
+
+    {
+        FuncDecl main_fn;
+        main_fn.id = "fn:main";
+        main_fn.name = "main";
+        main_fn.export_c = true;
+        main_fn.visibility = Visibility::Public;
+        main_fn.visibility_explicit = true;
+        main_fn.ret_type = TelosType{TypeKind::I64};
+        main_fn.effects = EffectBits::Pure;
+
+        // Nested TypeApp: Pair<Pair<i32, i64>, bool>
+        const TelosType inner_ty =
+            TelosType::make_type_app("Pair", {TelosType{TypeKind::I32}, TelosType{TypeKind::I64}});
+        const TelosType nested_ty =
+            TelosType::make_type_app("Pair", {inner_ty, TelosType{TypeKind::Bool}});
+        main_fn.body.push_back(Stmt::Let{
+            "inner",
+            inner_ty,
+            Expr::make_struct_init(
+                "Pair",
+                {Expr::make_i32(10), Expr::make_i64(20)},
+                {TelosType{TypeKind::I32}, TelosType{TypeKind::I64}}),
+        });
+        main_fn.body.push_back(Stmt::Let{
+            "nested",
+            nested_ty,
+            Expr::make_struct_init(
+                "Pair",
+                {Expr::make_var("inner"), Expr::make_bool(true)},
+                {inner_ty, TelosType{TypeKind::Bool}}),
+        });
+        main_fn.body.push_back(Stmt::Let{
+            "c32",
+            TelosType{TypeKind::I32},
+            Expr::make_call("fn:clamp_t",
+                            {Expr::make_i32(50), Expr::make_i32(0), Expr::make_i32(30)},
+                            {TelosType{TypeKind::I32}}),
+        });
+        main_fn.body.push_back(Stmt::Let{
+            "c64",
+            TelosType{TypeKind::I64},
+            Expr::make_call("fn:clamp_t",
+                            {Expr::make_i64(-5), Expr::make_i64(10), Expr::make_i64(100)},
+                            {TelosType{TypeKind::I64}}),
+        });
+        main_fn.body.push_back(Stmt::Let{
+            "p",
+            TelosType::make_type_app("Pair", {TelosType{TypeKind::I64}, TelosType{TypeKind::U32}}),
+            Expr::make_struct_init(
+                "Pair",
+                {Expr::make_var("c64"), Expr::make_u32(7)},
+                {TelosType{TypeKind::I64}, TelosType{TypeKind::U32}}),
+        });
+        main_fn.body.push_back(Stmt::Let{
+            "sp",
+            TelosType::make_type_app("Pair", {TelosType{TypeKind::U32}, TelosType{TypeKind::I64}}),
+            Expr::make_call("fn:swap_pair",
+                            {Expr::make_var("p")},
+                            {TelosType{TypeKind::I64}, TelosType{TypeKind::U32}}),
+        });
+        main_fn.body.push_back(Stmt::Return{
+            Expr::make_binary(
+                BinaryOp::Add,
+                Expr::make_cast(TelosType{TypeKind::I64}, Expr::make_var("c32")),
+                Expr::make_binary(
+                    BinaryOp::Add,
+                    Expr::make_field_get(Expr::make_var("sp"), "second"),
+                    Expr::make_field_get(
+                        Expr::make_field_get(Expr::make_var("nested"), "first"), "second"))),
+        });
+        mod.functions.push_back(std::move(main_fn));
+    }
+
+    CHECK(uses_v6_features(mod));
+
+    // Tri-format JSON / Lite3 / S-expr round-trip & identical canonical SHA-256
+    const std::string sha_orig = compute_module_sha256(mod);
+    CHECK(sha_orig.size() == 64);
+
+    const std::string json_str = encode_json(mod);
+    const auto from_json = decode_json(json_str);
+    CHECK(from_json.ok);
+    CHECK(from_json.value == mod);
+    CHECK(compute_module_sha256(from_json.value) == sha_orig);
+
+    const auto l3_enc = encode_lite3(mod);
+    CHECK(l3_enc.ok);
+    const auto from_l3 = decode_lite3(l3_enc.value);
+    CHECK(from_l3.ok);
+    CHECK(from_l3.value == mod);
+    CHECK(compute_module_sha256(from_l3.value) == sha_orig);
+
+    const std::string sexpr_str = encode_sexpr(mod);
+    CHECK(sexpr_str.find("(type_params T U)") != std::string::npos);
+    CHECK(sexpr_str.find("(type_param T)") != std::string::npos);
+    CHECK(sexpr_str.find("(type_app Pair (type_app Pair i32 i64) bool)") != std::string::npos);
+    CHECK(sexpr_str.find("(type_args i32)") != std::string::npos);
+    const auto from_sexpr = decode_sexpr(sexpr_str);
+    CHECK(from_sexpr.ok);
+    CHECK(from_sexpr.value.ir_version == 6);
+    CHECK(from_sexpr.value == mod);
+    CHECK(compute_module_sha256(from_sexpr.value) == sha_orig);
+
+    // Qualified (type_app alias::Pair i64 u32) round-trip
+    {
+        TelosModule qm;
+        qm.ir_version = 6;
+        qm.module_name = "qual_gen";
+        qm.imports.push_back(ImportDecl{"dep", "d", {}});
+        FuncDecl fn;
+        fn.id = "fn:f";
+        fn.name = "f";
+        fn.visibility = Visibility::Public;
+        fn.visibility_explicit = true;
+        fn.params = {ParamDecl{"p", TelosType::make_type_app("d::Pair", {TelosType{TypeKind::I64}, TelosType{TypeKind::U32}})}};
+        fn.ret_type = TelosType{TypeKind::I64};
+        fn.body.push_back(Stmt::Return{Expr::make_field_get(Expr::make_var("p"), "first")});
+        qm.functions.push_back(std::move(fn));
+        const std::string qsexpr = encode_sexpr(qm);
+        CHECK(qsexpr.find("(type_app d::Pair i64 u32)") != std::string::npos);
+        const auto qdec = decode_sexpr(qsexpr);
+        CHECK(qdec.ok && qdec.value == qm);
+        const auto qjson = decode_json(encode_json(qm));
+        CHECK(qjson.ok && qjson.value == qm);
+        const auto ql3_enc = encode_lite3(qm);
+        CHECK(ql3_enc.ok);
+        const auto ql3 = decode_lite3(ql3_enc.value);
+        CHECK(ql3.ok && ql3.value == qm);
+    }
+
+    // Raw generic module reaching TypeChecker directly MUST fail closed with UnspecializedGeneric!
+    {
+        const auto raw_tc = TelosTypeChecker{}.check(mod);
+        CHECK(!raw_tc.ok);
+        CHECK(has_diag_code(raw_tc.diagnostics, "UnspecializedGeneric"));
+    }
+
+    // Positive Monomorphization -> concrete IR passes TypeChecker & BorrowChecker!
+    {
+        const auto mono = TelosMonomorphizer::monomorphize(mod);
+        CHECK(mono.ok);
+        CHECK(!uses_v6_features(mono.module));
+        // Concrete structs: Pair__i32__i64, Pair__S14_Pair__i32__i64__bool, Pair__i64__u32, Pair__u32__i64
+        CHECK(mono.module.structs.size() == 4);
+        // Concrete functions: fn:main, fn:clamp_t__i32, fn:clamp_t__i64, fn:swap_pair__i64__u32
+        CHECK(mono.module.functions.size() == 4);
+        const auto tc = TelosTypeChecker{}.check(mono.module);
+        CHECK(tc.ok);
+        const auto bc = TelosBorrowChecker{}.check(mono.module);
+        CHECK(bc.ok);
+    }
+
+    // Monomorphic recursive generic function terminates cleanly!
+    {
+        TelosModule rec_mod;
+        rec_mod.ir_version = 6;
+        rec_mod.module_name = "mono_rec";
+        FuncDecl countdown;
+        countdown.id = "fn:countdown";
+        countdown.name = "countdown";
+        countdown.type_params = {"T"};
+        countdown.params = {ParamDecl{"n", TelosType::make_type_param("T")}};
+        countdown.ret_type = TelosType::make_type_param("T");
+        countdown.body.push_back(Stmt::If{
+            Expr::make_binary(BinaryOp::Lte, Expr::make_var("n"),
+                              Expr::make_cast(TelosType::make_type_param("T"), Expr::make_i32(0))),
+            {Stmt::Return{Expr::make_var("n")}},
+            {Stmt::Return{Expr::make_call(
+                "fn:countdown",
+                {Expr::make_binary(BinaryOp::Sub, Expr::make_var("n"),
+                                   Expr::make_cast(TelosType::make_type_param("T"), Expr::make_i32(1)))},
+                {TelosType::make_type_param("T")})}},
+        });
+        rec_mod.functions.push_back(std::move(countdown));
+        FuncDecl entry;
+        entry.id = "fn:main";
+        entry.name = "main";
+        entry.export_c = true;
+        entry.visibility = Visibility::Public;
+        entry.ret_type = TelosType{TypeKind::I64};
+        entry.body.push_back(Stmt::Return{
+            Expr::make_call("fn:countdown", {Expr::make_i64(5)}, {TelosType{TypeKind::I64}})});
+        rec_mod.functions.push_back(std::move(entry));
+
+        const auto mono = TelosMonomorphizer::monomorphize(rec_mod);
+        CHECK(mono.ok);
+        CHECK(TelosTypeChecker{}.check(mono.module).ok);
+    }
+
+    // Negative 1: ir_version < 6 rejected
+    {
+        TelosModule bad = mod;
+        bad.ir_version = 5;
+        const auto mono = TelosMonomorphizer::monomorphize(bad);
+        CHECK(!mono.ok);
+        CHECK(has_diag_code(mono.diagnostics, "InvalidIrVersion"));
+    }
+
+    // Negative 2: export_c == true on generic function -> GenericExportCNotAllowed
+    {
+        TelosModule bad = mod;
+        bad.functions[0].export_c = true;
+        const auto mono = TelosMonomorphizer::monomorphize(bad);
+        CHECK(!mono.ok);
+        CHECK(has_diag_code(mono.diagnostics, "GenericExportCNotAllowed"));
+    }
+
+    // Negative 3: TypeArgCountMismatch (wrong arity on call, struct_init, type_app, non-generic call)
+    {
+        TelosModule bad = mod;
+        // Pass 2 type_args to 1-param clamp_t
+        auto& main_let = std::get<Stmt::Let>(bad.functions[2].body[2].node);
+        std::get<Expr::Call>(main_let.init->node).type_args.push_back(TelosType{TypeKind::I64});
+        const auto mono = TelosMonomorphizer::monomorphize(bad);
+        CHECK(!mono.ok);
+        CHECK(has_diag_code(mono.diagnostics, "TypeArgCountMismatch"));
+    }
+    {
+        TelosModule bad = mod;
+        // Omit type_args on generic call
+        auto& main_let = std::get<Stmt::Let>(bad.functions[2].body[2].node);
+        std::get<Expr::Call>(main_let.init->node).type_args.clear();
+        const auto mono = TelosMonomorphizer::monomorphize(bad);
+        CHECK(!mono.ok);
+        CHECK(has_diag_code(mono.diagnostics, "TypeArgCountMismatch"));
+    }
+    {
+        TelosModule bad = mod;
+        // Wrong arity on Pair TypeApp
+        bad.functions[2].body[0] = Stmt::Let{
+            "bad_p",
+            TelosType::make_type_app("Pair", {TelosType{TypeKind::I32}}),
+            std::nullopt,
+        };
+        const auto mono = TelosMonomorphizer::monomorphize(bad);
+        CHECK(!mono.ok);
+        CHECK(has_diag_code(mono.diagnostics, "TypeArgCountMismatch"));
+    }
+
+    // Negative 4: UnknownTypeParam
+    {
+        TelosModule bad;
+        bad.ir_version = 6;
+        bad.module_name = "bad_tp";
+        FuncDecl fn;
+        fn.id = "fn:f";
+        fn.name = "f";
+        fn.params = {ParamDecl{"x", TelosType::make_type_param("UndeclaredT")}};
+        fn.ret_type = TelosType{TypeKind::I32};
+        fn.body.push_back(Stmt::Return{Expr::make_i32(0)});
+        bad.functions.push_back(std::move(fn));
+        const auto mono = TelosMonomorphizer::monomorphize(bad);
+        CHECK(!mono.ok);
+        CHECK(has_diag_code(mono.diagnostics, "UnknownTypeParam"));
+    }
+
+    // Negative 5: InvalidTypeParam (duplicate, primitive name, invalid ident)
+    {
+        TelosModule bad;
+        bad.ir_version = 6;
+        bad.module_name = "bad_tparam";
+        StructDecl s;
+        s.name = "Dup";
+        s.type_params = {"T", "T"};
+        s.fields = {FieldDecl{"a", TelosType::make_type_param("T")}};
+        bad.structs.push_back(std::move(s));
+        const auto mono = TelosMonomorphizer::monomorphize(bad);
+        CHECK(!mono.ok);
+        CHECK(has_diag_code(mono.diagnostics, "InvalidTypeParam"));
+    }
+    {
+        TelosModule bad;
+        bad.ir_version = 6;
+        bad.module_name = "bad_tparam_prim";
+        StructDecl s;
+        s.name = "PrimName";
+        s.type_params = {"i64"};
+        s.fields = {FieldDecl{"a", TelosType::make_type_param("i64")}};
+        bad.structs.push_back(std::move(s));
+        const auto mono = TelosMonomorphizer::monomorphize(bad);
+        CHECK(!mono.ok);
+        CHECK(has_diag_code(mono.diagnostics, "InvalidTypeParam"));
+    }
+
+    // Negative 6: Polymorphic recursion -> MonomorphizationCycle
+    {
+        TelosModule cyc;
+        cyc.ir_version = 6;
+        cyc.module_name = "poly_rec_cycle";
+        StructDecl pair;
+        pair.name = "Pair";
+        pair.type_params = {"T", "U"};
+        pair.fields = {
+            FieldDecl{"a", TelosType::make_type_param("T")},
+            FieldDecl{"b", TelosType::make_type_param("U")},
+        };
+        cyc.structs.push_back(std::move(pair));
+
+        FuncDecl prec;
+        prec.id = "fn:blowup";
+        prec.name = "blowup";
+        prec.type_params = {"T"};
+        prec.params = {ParamDecl{"x", TelosType::make_type_param("T")}};
+        prec.ret_type = TelosType{TypeKind::I32};
+        const TelosType ptt = TelosType::make_type_app(
+            "Pair", {TelosType::make_type_param("T"), TelosType::make_type_param("T")});
+        prec.body.push_back(Stmt::Let{
+            "p",
+            ptt,
+            Expr::make_struct_init(
+                "Pair",
+                {Expr::make_var("x"), Expr::make_var("x")},
+                {TelosType::make_type_param("T"), TelosType::make_type_param("T")}),
+        });
+        prec.body.push_back(Stmt::Return{
+            Expr::make_call("fn:blowup", {Expr::make_var("p")}, {ptt}),
+        });
+        cyc.functions.push_back(std::move(prec));
+
+        FuncDecl entry;
+        entry.id = "fn:main";
+        entry.name = "main";
+        entry.export_c = true;
+        entry.visibility = Visibility::Public;
+        entry.ret_type = TelosType{TypeKind::I32};
+        entry.body.push_back(Stmt::Return{
+            Expr::make_call("fn:blowup", {Expr::make_i32(1)}, {TelosType{TypeKind::I32}})});
+        cyc.functions.push_back(std::move(entry));
+
+        const auto mono = TelosMonomorphizer::monomorphize(cyc);
+        CHECK(!mono.ok);
+        CHECK(has_diag_code(mono.diagnostics, "MonomorphizationCycle"));
+    }
+
+    // Negative 7: MonomorphizationNameCollision
+    {
+        TelosModule col;
+        col.ir_version = 6;
+        col.module_name = "mono_col";
+        StructDecl gen_pair;
+        gen_pair.name = "Pair";
+        gen_pair.type_params = {"T", "U"};
+        gen_pair.fields = {
+            FieldDecl{"a", TelosType::make_type_param("T")},
+            FieldDecl{"b", TelosType::make_type_param("U")},
+        };
+        col.structs.push_back(std::move(gen_pair));
+        StructDecl colliding;
+        colliding.name = "Pair__i32__i64";
+        colliding.fields = {FieldDecl{"z", TelosType{TypeKind::I32}}};
+        col.structs.push_back(std::move(colliding));
+        FuncDecl entry;
+        entry.id = "fn:main";
+        entry.name = "main";
+        entry.export_c = true;
+        entry.visibility = Visibility::Public;
+        entry.ret_type = TelosType{TypeKind::I32};
+        entry.body.push_back(Stmt::Let{
+            "p",
+            TelosType::make_type_app("Pair", {TelosType{TypeKind::I32}, TelosType{TypeKind::I64}}),
+            Expr::make_struct_init(
+                "Pair", {Expr::make_i32(1), Expr::make_i64(2)},
+                {TelosType{TypeKind::I32}, TelosType{TypeKind::I64}}),
+        });
+        entry.body.push_back(Stmt::Return{Expr::make_field_get(Expr::make_var("p"), "a")});
+        col.functions.push_back(std::move(entry));
+        const auto mono = TelosMonomorphizer::monomorphize(col);
+        CHECK(!mono.ok);
+        CHECK(has_diag_code(mono.diagnostics, "MonomorphizationNameCollision"));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -5276,6 +5734,7 @@ int main() {
     test_v5_cross_module_typecheck();
     test_v5_stage2_quality_regressions();
     test_v5_byte_primitives_bijection_and_typecheck();
+    test_v6_generics_bijection_and_monomorphization();
 
     std::cout << "test_telos_ir: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

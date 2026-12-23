@@ -1180,7 +1180,9 @@ std::vector<TelosModule> apply_workspace_patch_in_memory(const std::vector<Telos
                 }
             }
 
-            if (uses_v5_features(staged) && staged.ir_version < 5) {
+            if (uses_v6_features(staged) && staged.ir_version < 6) {
+                staged.ir_version = 6;
+            } else if (uses_v5_features(staged) && staged.ir_version < 5) {
                 staged.ir_version = 5;
             } else if (uses_v4_features(staged) && staged.ir_version < 4) {
                 staged.ir_version = 4;

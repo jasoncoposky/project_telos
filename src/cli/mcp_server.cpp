@@ -624,7 +624,7 @@ OrderedJson build_resources_list() {
         OrderedJson{
             {"uri", "telos://schema"},
             {"name", "Telos IR v1/v2/v3/v4/v5 JSON Schema (telos.ir.v1)"},
-            {"description", "Draft-2020-12 JSON Schema for canonical TelosModule (telos.ir.v1, up to ir_version 5)"},
+            {"description", "Draft-2020-12 JSON Schema for canonical TelosModule (telos.ir.v1, up to ir_version 6)"},
             {"mimeType", "application/schema+json"},
         },
         OrderedJson{

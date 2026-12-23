@@ -2,6 +2,7 @@
 
 #include "telos/borrow_check.hpp"
 #include "telos/graph_lower.hpp"
+#include "telos/monomorphize.hpp"
 #include "telos/test_engine.hpp"
 #include "telos/typecheck.hpp"
 #include "telos/vc_prover.hpp"
@@ -1019,8 +1020,29 @@ TelosVerifyOutcome TelosVerifier::verify_with_imports(const TelosModule& mod,
 
     TelosVerifyOutcome outcome;
 
+    // Stage 0: IR version & Zero-Overhead Monomorphization Pass (ir_version 6 generics -> concrete IR)
+    if (mod.ir_version < 1 || mod.ir_version > kMaxIrVersion) {
+        outcome.ok = false;
+        outcome.diagnostics.push_back(make_diag(
+            SynthStage::Validate,
+            ErrorCode::EnumConstraintViolation,
+            "InvalidIrVersion",
+            "$.ir_version",
+            "Unsupported Telos IR version " + std::to_string(mod.ir_version),
+            "1 | 2 | 3 | 4 | 5 | 6",
+            std::to_string(mod.ir_version)));
+        return outcome;
+    }
+    MonomorphizeOutcome mono = TelosMonomorphizer::monomorphize(mod, imports);
+    if (!mono.ok) {
+        outcome.ok = false;
+        outcome.diagnostics = std::move(mono.diagnostics);
+        return outcome;
+    }
+    const TelosModule& concrete_mod = mono.module;
+
     // Stage 1: Static Type, Symbol, Effect & Control-Flow Check
-    const TypeCheckResult tc = TelosTypeChecker{}.check(mod, imports);
+    const TypeCheckResult tc = TelosTypeChecker{}.check(concrete_mod, imports);
     if (!tc.ok) {
         outcome.ok = false;
         outcome.diagnostics = tc.diagnostics;
@@ -1028,7 +1050,7 @@ TelosVerifyOutcome TelosVerifier::verify_with_imports(const TelosModule& mod,
     }
 
     // Stage 1b: Lexical Affine Ownership & Scoped Borrow Check
-    const BorrowCheckResult bc = TelosBorrowChecker{}.check(mod, imports);
+    const BorrowCheckResult bc = TelosBorrowChecker{}.check(concrete_mod, imports);
     if (!bc.ok) {
         outcome.ok = false;
         outcome.diagnostics = bc.diagnostics;
@@ -1036,7 +1058,7 @@ TelosVerifyOutcome TelosVerifier::verify_with_imports(const TelosModule& mod,
     }
 
     // Stage 2: Lower verified-typed IR to InsightGraph
-    LoweredGraph lowered = lower_to_insight_graph(mod, 0, imports);
+    LoweredGraph lowered = lower_to_insight_graph(concrete_mod, 0, imports);
     outcome.report.graph_nodes = lowered.graph.node_count();
     outcome.report.graph_edges = lowered.graph.edge_count();
 
@@ -1051,7 +1073,7 @@ TelosVerifyOutcome TelosVerifier::verify_with_imports(const TelosModule& mod,
         const insight::TaintAnalysisConfig default_taint = insight::default_taint_config();
         insight::TaintAnalysisConfig taint_cfg{};
         populate_taint_config_for_module(
-            mod, imports, /*qualify_fn_names=*/false, default_taint, taint_cfg);
+            concrete_mod, imports, /*qualify_fn_names=*/false, default_taint, taint_cfg);
         run_ifds_taint_pass(
             lowered.graph, icfg, lowered.node_id_to_json_path, std::move(taint_cfg), opts,
             outcome.report, outcome.diagnostics);
@@ -1059,7 +1081,7 @@ TelosVerifyOutcome TelosVerifier::verify_with_imports(const TelosModule& mod,
         const insight::TypestateConfig default_ts{};
         insight::TypestateConfig ts_cfg{{}, {}, {}};
         populate_typestate_config_for_module(
-            mod, imports, /*qualify_fn_names=*/false, default_ts, ts_cfg);
+            concrete_mod, imports, /*qualify_fn_names=*/false, default_ts, ts_cfg);
         run_ide_typestate_pass(
             lowered.graph, icfg, lowered.node_id_to_json_path, std::move(ts_cfg), opts,
             outcome.report, outcome.diagnostics);
@@ -1084,7 +1106,7 @@ TelosVerifyOutcome TelosVerifier::verify_with_imports(const TelosModule& mod,
         vc_opts.timeout_ms = opts.smt_timeout_ms;
 
         VcProofSummary vc_res = TelosVcProver::verify_module(
-            mod, vc_opts, imports, proof_cache, cache_hits_out, cache_misses_out);
+            concrete_mod, vc_opts, imports, proof_cache, cache_hits_out, cache_misses_out);
         outcome.report.vc_checks_passed = vc_res.checks_passed;
         outcome.report.vc_checks_failed = vc_res.checks_failed;
         outcome.report.loops_proved = vc_res.loops_proved;
@@ -1117,10 +1139,10 @@ TelosVerifyOutcome TelosVerifier::verify_with_imports(const TelosModule& mod,
     }
 
     // Stage 4c: Test-to-Contract Soundness (T |= S) & Path-Completeness Gate
-    if (opts.verify_contracts && (!mod.tests.empty() || opts.require_path_complete_tests)) {
+    if (opts.verify_contracts && (!concrete_mod.tests.empty() || opts.require_path_complete_tests)) {
         const auto t0 = std::chrono::steady_clock::now();
         TestAuditResult test_audit = TelosTestEngine::audit_and_measure_coverage(
-            mod, opts.require_path_complete_tests, opts.smt_timeout_ms, imports);
+            concrete_mod, opts.require_path_complete_tests, opts.smt_timeout_ms, imports);
         const uint64_t elapsed = elapsed_ms_since(t0);
         outcome.report.tests_audited = test_audit.tests_audited;
         outcome.report.feasible_paths = test_audit.coverage.total_feasible_paths;
@@ -1174,12 +1196,12 @@ TelosVerifyOutcome TelosVerifier::verify_with_imports(const TelosModule& mod,
         const insight::GraphMetricsReport metrics = stats_analyzer.analyze(lowered.graph);
 
         std::unordered_map<std::string, size_t> fn_id_to_index;
-        fn_id_to_index.reserve(mod.functions.size());
-        for (size_t i = 0; i < mod.functions.size(); ++i) {
-            fn_id_to_index.emplace(mod.functions[i].id, i);
+        fn_id_to_index.reserve(concrete_mod.functions.size());
+        for (size_t i = 0; i < concrete_mod.functions.size(); ++i) {
+            fn_id_to_index.emplace(concrete_mod.functions[i].id, i);
         }
         std::unordered_set<std::string> test_target_ids;
-        for (const auto& t : mod.tests) {
+        for (const auto& t : concrete_mod.tests) {
             test_target_ids.insert(t.target_fn_id);
         }
 
@@ -1193,8 +1215,8 @@ TelosVerifyOutcome TelosVerifier::verify_with_imports(const TelosModule& mod,
                 continue;
             }
             const size_t fn_idx = it->second;
-            const auto& fn = mod.functions[fn_idx];
-            const bool is_public_v5 = (mod.ir_version >= 5 && fn.visibility == Visibility::Public);
+            const auto& fn = concrete_mod.functions[fn_idx];
+            const bool is_public_v5 = (concrete_mod.ir_version >= 5 && fn.visibility == Visibility::Public);
             if (!fn.export_c && fn.name != "main" && !is_public_v5 &&
                 !test_target_ids.contains(fn.id)) {
                 ++outcome.report.unreferenced_internal_symbols;
@@ -1226,7 +1248,7 @@ TelosVerifyOutcome TelosVerifier::verify_with_imports(const TelosModule& mod,
 
     outcome.ok = true;
     outcome.verified.emplace(VerifiedTelosModule(
-        mod,
+        concrete_mod,
         std::move(lowered.graph),
         std::move(lowered.node_id_to_json_path),
         std::move(lowered.symbol_id_to_node_id),
@@ -1248,28 +1270,64 @@ WorkspaceVerifyOutcome TelosVerifier::verify_workspace(const std::vector<TelosMo
         return outcome;
     }
 
-    std::vector<TelosModule> ordered_mods;
-    ordered_mods.reserve(topo.ordered_indices.size());
+    std::vector<TelosModule> ordered_orig_mods;
+    ordered_orig_mods.reserve(topo.ordered_indices.size());
     for (size_t idx : topo.ordered_indices) {
-        ordered_mods.push_back(modules[idx]);
+        ordered_orig_mods.push_back(modules[idx]);
     }
     outcome.ordered_module_names = topo.ordered_module_names;
 
-    std::unordered_map<std::string, const TelosModule*> mod_ptr_by_name;
-    mod_ptr_by_name.reserve(ordered_mods.size());
-    for (const auto& m : ordered_mods) {
-        mod_ptr_by_name.emplace(m.module_name, &m);
+    std::unordered_map<std::string, const TelosModule*> orig_ptr_by_name;
+    orig_ptr_by_name.reserve(ordered_orig_mods.size());
+    for (const auto& m : ordered_orig_mods) {
+        orig_ptr_by_name.emplace(m.module_name, &m);
     }
 
-    // 2. Build ImportedSymbolTable for every module
+    // 2. Build ImportedSymbolTable & Monomorphize in topological order (deps before dependents)
+    std::vector<TelosModule> ordered_mods(ordered_orig_mods.size());
+    std::unordered_map<std::string, const TelosModule*> concrete_ptr_by_name;
+    concrete_ptr_by_name.reserve(ordered_orig_mods.size());
     std::unordered_map<std::string, ImportedSymbolTable> import_tables;
-    import_tables.reserve(ordered_mods.size());
-    for (const auto& mod : ordered_mods) {
-        ImportBuildResult imp = build_imported_symbol_table(mod, mod_ptr_by_name);
+    import_tables.reserve(ordered_orig_mods.size());
+    for (size_t i = 0; i < ordered_orig_mods.size(); ++i) {
+        const auto& orig_mod = ordered_orig_mods[i];
+        ImportBuildResult imp =
+            build_imported_symbol_table(orig_mod, concrete_ptr_by_name, &orig_ptr_by_name);
         if (!imp.ok) {
-            prefix_module_diags(mod.module_name, outcome.diagnostics, std::move(imp.diagnostics));
+            prefix_module_diags(orig_mod.module_name, outcome.diagnostics, std::move(imp.diagnostics));
+            ordered_mods[i] = orig_mod;
+            concrete_ptr_by_name.emplace(orig_mod.module_name, &ordered_mods[i]);
+            import_tables.emplace(orig_mod.module_name, std::move(imp.table));
+            continue;
         }
-        import_tables.emplace(mod.module_name, std::move(imp.table));
+        auto [it, _] = import_tables.emplace(orig_mod.module_name, std::move(imp.table));
+        const ImportedSymbolTable* imp_ptr = &it->second;
+
+        if (orig_mod.ir_version < 1 || orig_mod.ir_version > kMaxIrVersion) {
+            prefix_module_diags(
+                orig_mod.module_name,
+                outcome.diagnostics,
+                {make_diag(
+                    SynthStage::Validate,
+                    ErrorCode::EnumConstraintViolation,
+                    "InvalidIrVersion",
+                    "$.ir_version",
+                    "Unsupported Telos IR version " + std::to_string(orig_mod.ir_version),
+                    "1 | 2 | 3 | 4 | 5 | 6",
+                    std::to_string(orig_mod.ir_version))});
+            ordered_mods[i] = orig_mod;
+            concrete_ptr_by_name.emplace(orig_mod.module_name, &ordered_mods[i]);
+            continue;
+        }
+
+        MonomorphizeOutcome mono = TelosMonomorphizer::monomorphize(orig_mod, imp_ptr);
+        if (!mono.ok) {
+            prefix_module_diags(orig_mod.module_name, outcome.diagnostics, std::move(mono.diagnostics));
+            ordered_mods[i] = orig_mod;
+        } else {
+            ordered_mods[i] = std::move(mono.module);
+        }
+        concrete_ptr_by_name.emplace(orig_mod.module_name, &ordered_mods[i]);
     }
     if (!outcome.diagnostics.empty()) {
         outcome.ok = false;

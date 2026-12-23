@@ -839,7 +839,7 @@ void test_mcp_stdio_agent_self_repair_loop() {
             CHECK((*resp)["id"] == 1);
             CHECK((*resp)["result"]["protocolVersion"] == "2024-11-05");
             CHECK((*resp)["result"]["serverInfo"]["name"] == "telos");
-            CHECK((*resp)["result"]["serverInfo"]["version"] == "0.5.3");
+            CHECK((*resp)["result"]["serverInfo"]["version"] == "0.6.0");
             CHECK((*resp)["result"]["capabilities"].contains("tools"));
             CHECK((*resp)["result"]["capabilities"].contains("resources"));
         }
@@ -1961,12 +1961,12 @@ const std::string kStrongAbsM3Sexpr = R"sexpr((module "strong_abs_m3"
 void test_cli_mutate_and_verify_ambiguity_gate() {
     TempDirGuard tmp("telos_e2e_m3_mutate");
 
-    // 8a. telos --version reports 0.5.3
+    // 8a. telos --version reports 0.6.0
     {
         const ProcResult r = run_telos({"--version"});
         CHECK(r.spawned);
         CHECK(r.exit_code == 0);
-        CHECK(r.stdout_data == "telos 0.5.3\n");
+        CHECK(r.stdout_data == "telos 0.6.0\n");
     }
 
     const auto weak_path = tmp.dir / "weak_abs.telos";
@@ -2333,7 +2333,7 @@ void test_mcp_ten_tools_and_mutate_audit_loop() {
         });
         CHECK(resp.has_value());
         if (resp.has_value()) {
-            CHECK((*resp)["result"]["serverInfo"]["version"] == "0.5.3");
+            CHECK((*resp)["result"]["serverInfo"]["version"] == "0.6.0");
         }
     }
 
@@ -3097,7 +3097,7 @@ void test_mcp_m4_concurrency_verify_and_jit() {
         });
         CHECK(resp.has_value());
         if (resp.has_value()) {
-            CHECK((*resp)["result"]["serverInfo"]["version"] == "0.5.3");
+            CHECK((*resp)["result"]["serverInfo"]["version"] == "0.6.0");
         }
     }
 
@@ -3817,7 +3817,7 @@ void test_mcp_m5a_fifteen_tools_warm_workspace_loop() {
         });
         CHECK(resp.has_value());
         if (resp.has_value()) {
-            CHECK((*resp)["result"]["serverInfo"]["version"] == "0.5.3");
+            CHECK((*resp)["result"]["serverInfo"]["version"] == "0.6.0");
         }
     }
 
@@ -3896,7 +3896,7 @@ void test_mcp_m5a_fifteen_tools_warm_workspace_loop() {
         CHECK(gresp.has_value());
         if (gresp.has_value()) {
             const std::string gtxt = (*gresp)["result"]["contents"][0]["text"].get<std::string>();
-            CHECK(gtxt.find("v0.5") != std::string::npos);
+            CHECK(gtxt.find("v0.6") != std::string::npos);
             CHECK(gtxt.find("(import") != std::string::npos);
             CHECK(gtxt.find("(vis") != std::string::npos);
             CHECK(gtxt.find("::") != std::string::npos);
@@ -5139,7 +5139,7 @@ void test_m6a_cross_ws_deps_lockfile_mcp17_and_onboarding() {
             {"method", "initialize"},
             {"params", {{"protocolVersion", "2024-11-05"}, {"clientInfo", {{"name", "m6a-e2e"}}}}},
         });
-        CHECK(init.has_value() && (*init)["result"]["serverInfo"]["version"] == "0.5.3");
+        CHECK(init.has_value() && (*init)["result"]["serverInfo"]["version"] == "0.6.0");
 
         const auto tl = mcp.rpc_call({
             {"jsonrpc", "2.0"},
@@ -5266,6 +5266,81 @@ void test_m6a_cross_ws_deps_lockfile_mcp17_and_onboarding() {
     }
 }
 
+void test_m6_v6_generics_cli_verify_and_run() {
+    TempDirGuard tmp("telos_m6_generics_e2e");
+
+    const std::string kGenericsTelos = R"sexpr((module "cli_generics"
+  (struct "Pair" (vis public) (type_params T U)
+    (field first (type_param T))
+    (field second (type_param U)))
+  (fn "fn:clamp_t" (name "clamp_t") (export_c false) (vis public) (type_params T)
+    (params (x (type_param T)) (lo (type_param T)) (hi (type_param T)))
+    (ret (type_param T)) (effects pure)
+    (requires (lte (var lo) (var hi)))
+    (ensures (gte (var result) (var lo)) (lte (var result) (var hi)))
+    (body
+      (if (lt (var x) (var lo))
+        (then (ret (var lo)))
+        (else
+          (if (gt (var x) (var hi))
+            (then (ret (var hi)))
+            (else (ret (var x))))))))
+  (fn "fn:main" (name "main") (export_c true) (vis public) (params) (ret i32) (effects pure)
+    (body
+      (let p (type_app Pair i64 u32)
+        (struct_init "Pair" (type_args i64 u32) (i64 500) (u32 7)))
+      (let c64 i64 (call "fn:clamp_t" (type_args i64) (field (var p) first) (i64 0) (i64 35)))
+      (let c32 i32 (call "fn:clamp_t" (type_args i32) (i32 -10) (i32 0) (i32 100)))
+      (ret (add (cast i32 (var c64)) (add (var c32) (cast i32 (field (var p) second))))))))
+)sexpr";
+
+    const auto gen_path = tmp.dir / "generics.telos";
+    CHECK(write_text_file(gen_path, kGenericsTelos));
+
+    // 1. telos verify passes with Z3 proofs on ir_version 6 generic module
+    {
+        const ProcResult vr =
+            run_telos({"verify", "--input", gen_path.string(), "--allow-unkeyed"});
+        CHECK(vr.spawned && vr.exit_code == 0);
+        const auto j = nlohmann::json::parse(vr.stdout_data, nullptr, false);
+        CHECK(!j.is_discarded());
+        if (!j.is_discarded()) {
+            CHECK(j["ok"] == true);
+            CHECK(j["report"]["vc_checks_passed"].get<int>() > 0);
+            CHECK(j["report"]["vc_checks_failed"].get<int>() == 0);
+        }
+    }
+
+    // 2. telos run executes monomorphized generic IR via ORC JIT -> exit_code 42 (35 + 0 + 7)
+    {
+        const ProcResult rr = run_telos({"run", "--input", gen_path.string()});
+        CHECK(rr.spawned && rr.exit_code == 42);
+    }
+
+    // 3. telos fmt preserves generic module losslessly
+    {
+        const ProcResult fr = run_telos({"fmt", "--input", gen_path.string(), "--to", "sexpr"});
+        CHECK(fr.spawned && fr.exit_code == 0);
+        CHECK(fr.stdout_data.find("(type_params T U)") != std::string::npos);
+        CHECK(fr.stdout_data.find("(type_app Pair i64 u32)") != std::string::npos);
+        CHECK(fr.stdout_data.find("(type_args i64)") != std::string::npos);
+    }
+
+    // 4. Negative CLI verify: export_c true on generic function rejected with exit code 2
+    {
+        const auto bad_path = tmp.dir / "bad_export_c_generic.telos";
+        CHECK(write_text_file(bad_path, R"sexpr((module "bad_gen"
+  (fn "fn:id" (name "id") (export_c true) (vis public) (type_params T)
+    (params (x (type_param T))) (ret (type_param T)) (effects pure)
+    (body (ret (var x)))))
+)sexpr"));
+        const ProcResult vr =
+            run_telos({"verify", "--input", bad_path.string(), "--allow-unkeyed"});
+        CHECK(vr.spawned && vr.exit_code == 2);
+        CHECK(vr.stdout_data.find("GenericExportCNotAllowed") != std::string::npos);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -5290,6 +5365,7 @@ int main() {
     test_m5a_antigravity_plugin_integrity();
     test_m5b_ws_run_depfile_mcp16_and_cmake_macros();
     test_m6a_cross_ws_deps_lockfile_mcp17_and_onboarding();
+    test_m6_v6_generics_cli_verify_and_run();
 
     std::cout << "test_telos_e2e: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

@@ -22,10 +22,11 @@ using dendron::ErrorCode;
 using dendron::synth::RepairDiagnostic;
 using dendron::synth::SynthStage;
 
-inline constexpr std::array<std::string_view, 24> kTypeVocab = {{
+inline constexpr std::array<std::string_view, 26> kTypeVocab = {{
     "void", "bool", "i32", "i64", "u8", "str_z", "u32", "u64", "f32", "f64",
     "struct", "enum", "result", "slice", "own", "ref", "mut_ref", "handle",
     "mut_slice", "box", "buf", "mutex", "atomic", "thread_handle",
+    "type_param", "type_app",
 }};
 
 inline constexpr std::array<std::string_view, 3> kTaintRoleVocab = {{
@@ -70,8 +71,8 @@ inline constexpr std::array<std::string_view, 8> kExternClauseVocab = {{
     "c_name", "params", "ret", "effects", "taint", "typestate", "requires", "ensures",
 }};
 
-inline constexpr std::array<std::string_view, 12> kFnClauseVocab = {{
-    "name", "export_c", "vis", "origin", "params", "ret", "effects", "taint", "typestate",
+inline constexpr std::array<std::string_view, 13> kFnClauseVocab = {{
+    "name", "export_c", "vis", "type_params", "origin", "params", "ret", "effects", "taint", "typestate",
     "requires", "ensures", "body",
 }};
 
@@ -255,6 +256,26 @@ void append_escaped_string(std::string& out, std::string_view s) {
     out.push_back('"');
 }
 
+bool is_bare_sexpr_token(std::string_view s) noexcept {
+    if (s.empty()) {
+        return false;
+    }
+    for (char c : s) {
+        if (is_ws(c) || c == '(' || c == ')' || c == '"' || c == ';') {
+            return false;
+        }
+    }
+    return true;
+}
+
+void append_atom_or_string(std::string& out, std::string_view s) {
+    if (is_bare_sexpr_token(s)) {
+        out.append(s);
+    } else {
+        append_escaped_string(out, s);
+    }
+}
+
 void append_indent(std::string& out, size_t spaces) {
     out.append(spaces, ' ');
 }
@@ -282,6 +303,20 @@ void encode_type_sexpr(const TelosType& t, std::string& out, uint32_t depth = 0)
         case TypeKind::Handle:
             out.append("(handle ");
             append_escaped_string(out, t.name);
+            out.push_back(')');
+            return;
+        case TypeKind::TypeParam:
+            out.append("(type_param ");
+            append_atom_or_string(out, t.name);
+            out.push_back(')');
+            return;
+        case TypeKind::TypeApp:
+            out.append("(type_app ");
+            append_atom_or_string(out, t.name);
+            for (const auto& ta : t.type_args) {
+                out.push_back(' ');
+                encode_type_sexpr(ta, out, depth + 1);
+            }
             out.push_back(')');
             return;
         case TypeKind::Result:
@@ -383,6 +418,14 @@ void encode_expr_sexpr_into(const Expr& expr, std::string& out, uint32_t depth =
             } else if constexpr (std::is_same_v<T, Expr::Call>) {
                 out.append("(call ");
                 append_escaped_string(out, node.callee_id);
+                if (!node.type_args.empty()) {
+                    out.append(" (type_args");
+                    for (const auto& ta : node.type_args) {
+                        out.push_back(' ');
+                        encode_type_sexpr(ta, out);
+                    }
+                    out.push_back(')');
+                }
                 for (const auto& arg : node.args) {
                     out.push_back(' ');
                     recurse(arg);
@@ -391,6 +434,14 @@ void encode_expr_sexpr_into(const Expr& expr, std::string& out, uint32_t depth =
             } else if constexpr (std::is_same_v<T, Expr::StructInit>) {
                 out.append("(struct_init ");
                 append_escaped_string(out, node.type_name);
+                if (!node.type_args.empty()) {
+                    out.append(" (type_args");
+                    for (const auto& ta : node.type_args) {
+                        out.push_back(' ');
+                        encode_type_sexpr(ta, out);
+                    }
+                    out.push_back(')');
+                }
                 for (const auto& fv : node.field_values) {
                     out.push_back(' ');
                     recurse(fv);
@@ -1099,6 +1150,23 @@ bool expect_string(const SExpr& node,
     return true;
 }
 
+bool expect_atom_or_string(const SExpr& node,
+                           const std::string& path,
+                           std::string& out,
+                           std::vector<RepairDiagnostic>& diags) {
+    if (node.kind != SExpr::Kind::Atom && node.kind != SExpr::Kind::String) {
+        diags.push_back(make_diag(
+            ErrorCode::AttrTypeMismatch,
+            "ExpectedAtomOrString",
+            path,
+            "Expected identifier atom or quoted string at line " + std::to_string(node.line),
+            "atom | string"));
+        return false;
+    }
+    out = node.text;
+    return true;
+}
+
 bool decode_type_sexpr(const SExpr& node,
                        const std::string& path,
                        TelosType& out,
@@ -1167,6 +1235,55 @@ bool decode_type_sexpr(const SExpr& node,
         }
         return true;
     }
+    if (head == "type_param") {
+        if (node.items.size() != 2) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(type_param <T>) expects exactly 1 type parameter name",
+                "1", std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        std::string name;
+        if (!expect_atom_or_string(node.items[1], path + ".name", name, diags)) {
+            return false;
+        }
+        out = TelosType::make_type_param(std::move(name));
+        return true;
+    }
+    if (head == "type_app") {
+        if (node.items.size() < 3) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(type_app <Name> <type>+) expects a name and at least 1 type argument",
+                ">= 2", std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        std::string name;
+        if (!expect_atom_or_string(node.items[1], path + ".name", name, diags)) {
+            return false;
+        }
+        if (!check_qualified_name_format(name, path + ".name", diags)) {
+            return false;
+        }
+        std::vector<TelosType> targs;
+        targs.reserve(node.items.size() - 2);
+        bool ok = true;
+        for (size_t i = 2; i < node.items.size(); ++i) {
+            TelosType ta;
+            if (decode_type_sexpr(node.items[i],
+                                  path + ".type_args[" + std::to_string(i - 2) + "]",
+                                  ta,
+                                  diags,
+                                  type_depth + 1)) {
+                targs.push_back(std::move(ta));
+            } else {
+                ok = false;
+            }
+        }
+        if (!ok) return false;
+        out = TelosType::make_type_app(std::move(name), std::move(targs));
+        return true;
+    }
     if (head == "slice" || head == "own" || head == "ref" || head == "mut_ref" ||
         head == "mut_slice" || head == "box" || head == "buf" || head == "mutex" ||
         head == "atomic" || head == "thread_handle") {
@@ -1225,10 +1342,62 @@ bool decode_type_sexpr(const SExpr& node,
         "UnknownType",
         path,
         "Unknown compound TelosType '" + head + "' at line " + std::to_string(node.line),
-        "struct | enum | result | slice | own | ref | mut_ref | handle | mut_slice | box | buf | mutex | atomic | thread_handle",
+        "struct | enum | result | slice | own | ref | mut_ref | handle | mut_slice | box | buf | mutex | atomic | thread_handle | type_param | type_app",
         head,
         kTypeVocab));
     return false;
+}
+
+bool decode_type_params_clause(const SExpr& clause,
+                               const std::string& path,
+                               std::vector<std::string>& out,
+                               std::vector<RepairDiagnostic>& diags) {
+    if (clause.kind != SExpr::Kind::List || clause.items.size() < 2 ||
+        clause.items[0].kind != SExpr::Kind::Atom || clause.items[0].text != "type_params") {
+        diags.push_back(make_diag(
+            ErrorCode::WireDecodeError, "InvalidClause", path + ".type_params",
+            "(type_params <T>...) expects at least 1 type parameter name", "(type_params <T>...)"));
+        return false;
+    }
+    bool ok = true;
+    out.reserve(clause.items.size() - 1);
+    for (size_t i = 1; i < clause.items.size(); ++i) {
+        std::string tp;
+        if (expect_atom_or_string(clause.items[i],
+                                  path + ".type_params[" + std::to_string(i - 1) + "]",
+                                  tp, diags)) {
+            out.push_back(std::move(tp));
+        } else {
+            ok = false;
+        }
+    }
+    return ok;
+}
+
+bool decode_type_args_clause(const SExpr& clause,
+                             const std::string& path,
+                             std::vector<TelosType>& out,
+                             std::vector<RepairDiagnostic>& diags) {
+    if (clause.kind != SExpr::Kind::List || clause.items.size() < 2 ||
+        clause.items[0].kind != SExpr::Kind::Atom || clause.items[0].text != "type_args") {
+        diags.push_back(make_diag(
+            ErrorCode::ArityMismatch, "ArityMismatch", path + ".type_args",
+            "(type_args <type>+) expects at least 1 type argument", ">= 1", "0"));
+        return false;
+    }
+    bool ok = true;
+    out.reserve(clause.items.size() - 1);
+    for (size_t i = 1; i < clause.items.size(); ++i) {
+        TelosType ta;
+        if (decode_type_sexpr(clause.items[i],
+                              path + ".type_args[" + std::to_string(i - 1) + "]",
+                              ta, diags, 0)) {
+            out.push_back(std::move(ta));
+        } else {
+            ok = false;
+        }
+    }
+    return ok;
 }
 
 bool expect_memory_order(const SExpr& node,
@@ -1357,6 +1526,7 @@ bool decode_struct_sexpr(const SExpr& node,
     }
     bool ok = expect_string(node.items[1], path + ".name", out.name, diags);
     bool seen_vis = false;
+    bool seen_type_params = false;
     out.fields.reserve(node.items.size() - 2);
     for (size_t i = 2; i < node.items.size(); ++i) {
         const auto& f = node.items[i];
@@ -1370,6 +1540,19 @@ bool decode_struct_sexpr(const SExpr& node,
             } else {
                 seen_vis = true;
                 ok = decode_vis_clause(f, path, out.visibility, diags) && ok;
+            }
+            continue;
+        }
+        if (f.kind == SExpr::Kind::List && !f.items.empty() &&
+            f.items[0].kind == SExpr::Kind::Atom && f.items[0].text == "type_params") {
+            if (seen_type_params) {
+                diags.push_back(make_diag(
+                    ErrorCode::DuplicateDefinition, "DuplicateClause", path + ".type_params",
+                    "Duplicate (type_params ...) clause in struct"));
+                ok = false;
+            } else {
+                seen_type_params = true;
+                ok = decode_type_params_clause(f, path, out.type_params, diags) && ok;
             }
             continue;
         }
@@ -1754,7 +1937,7 @@ bool decode_expr_sexpr(const SExpr& node,
         if (node.items.size() < 2) {
             diags.push_back(make_diag(
                 ErrorCode::ArityMismatch, "ArityMismatch", path,
-                "(call \"<callee_id>\" ...) requires callee_id string", ">= 1", "0"));
+                "(call \"<callee_id>\" [(type_args <type>...)] ...) requires callee_id string", ">= 1", "0"));
             return false;
         }
         std::string callee_id;
@@ -1764,13 +1947,23 @@ bool decode_expr_sexpr(const SExpr& node,
         if (!check_qualified_name_format(callee_id, path + ".callee_id", diags)) {
             return false;
         }
-        std::vector<Expr> args;
-        args.reserve(node.items.size() - 2);
+        std::vector<TelosType> type_args;
+        size_t arg_start = 2;
         bool ok = true;
-        for (size_t i = 2; i < node.items.size(); ++i) {
+        if (node.items.size() > 2 &&
+            node.items[2].kind == SExpr::Kind::List &&
+            !node.items[2].items.empty() &&
+            node.items[2].items[0].kind == SExpr::Kind::Atom &&
+            node.items[2].items[0].text == "type_args") {
+            ok = decode_type_args_clause(node.items[2], path, type_args, diags) && ok;
+            arg_start = 3;
+        }
+        std::vector<Expr> args;
+        args.reserve(node.items.size() - arg_start);
+        for (size_t i = arg_start; i < node.items.size(); ++i) {
             Expr arg;
             if (decode_expr_sexpr(node.items[i],
-                                  path + ".args[" + std::to_string(i - 2) + "]",
+                                  path + ".args[" + std::to_string(i - arg_start) + "]",
                                   depth + 1,
                                   arg,
                                   diags)) {
@@ -1782,7 +1975,7 @@ bool decode_expr_sexpr(const SExpr& node,
         if (!ok) {
             return false;
         }
-        out = Expr::make_call(std::move(callee_id), std::move(args));
+        out = Expr::make_call(std::move(callee_id), std::move(args), std::move(type_args));
         return true;
     }
 
@@ -1790,7 +1983,7 @@ bool decode_expr_sexpr(const SExpr& node,
         if (node.items.size() < 2) {
             diags.push_back(make_diag(
                 ErrorCode::ArityMismatch, "ArityMismatch", path,
-                "(struct_init \"<type_name>\" <expr>...) requires type_name string", ">= 1", "0"));
+                "(struct_init \"<type_name>\" [(type_args <type>...)] <expr>...) requires type_name string", ">= 1", "0"));
             return false;
         }
         std::string type_name;
@@ -1800,13 +1993,23 @@ bool decode_expr_sexpr(const SExpr& node,
         if (!check_qualified_name_format(type_name, path + ".type_name", diags)) {
             return false;
         }
-        std::vector<Expr> vals;
-        vals.reserve(node.items.size() - 2);
+        std::vector<TelosType> type_args;
+        size_t val_start = 2;
         bool ok = true;
-        for (size_t i = 2; i < node.items.size(); ++i) {
+        if (node.items.size() > 2 &&
+            node.items[2].kind == SExpr::Kind::List &&
+            !node.items[2].items.empty() &&
+            node.items[2].items[0].kind == SExpr::Kind::Atom &&
+            node.items[2].items[0].text == "type_args") {
+            ok = decode_type_args_clause(node.items[2], path, type_args, diags) && ok;
+            val_start = 3;
+        }
+        std::vector<Expr> vals;
+        vals.reserve(node.items.size() - val_start);
+        for (size_t i = val_start; i < node.items.size(); ++i) {
             Expr fv;
             if (decode_expr_sexpr(node.items[i],
-                                  path + ".field_values[" + std::to_string(i - 2) + "]",
+                                  path + ".field_values[" + std::to_string(i - val_start) + "]",
                                   depth + 1, fv, diags)) {
                 vals.push_back(std::move(fv));
             } else {
@@ -1814,7 +2017,7 @@ bool decode_expr_sexpr(const SExpr& node,
             }
         }
         if (!ok) return false;
-        out = Expr::make_struct_init(std::move(type_name), std::move(vals));
+        out = Expr::make_struct_init(std::move(type_name), std::move(vals), std::move(type_args));
         return true;
     }
 
@@ -3027,6 +3230,7 @@ bool decode_fn_sexpr(const SExpr& node,
     bool seen_name = false;
     bool seen_export_c = false;
     bool seen_vis = false;
+    bool seen_type_params = false;
     bool seen_origin = false;
     bool seen_params = false;
     bool seen_ret = false;
@@ -3097,6 +3301,16 @@ bool decode_fn_sexpr(const SExpr& node,
                 } else {
                     ok = false;
                 }
+            }
+        } else if (cname == "type_params") {
+            if (seen_type_params) {
+                diags.push_back(make_diag(
+                    ErrorCode::DuplicateDefinition, "DuplicateClause", path + ".type_params",
+                    "Duplicate (type_params ...) clause in fn"));
+                ok = false;
+            } else {
+                seen_type_params = true;
+                ok = decode_type_params_clause(clause, path, out.type_params, diags) && ok;
             }
         } else if (cname == "origin") {
             if (seen_origin || clause.items.size() != 4) {
@@ -3264,7 +3478,7 @@ bool decode_fn_sexpr(const SExpr& node,
             diags.push_back(make_diag(
                 ErrorCode::UnknownAttr, "UnknownClause", path + "." + cname,
                 "Unknown function clause '" + cname + "'",
-                "name | export_c | vis | origin | params | ret | effects | taint | typestate | requires | ensures | body",
+                "name | export_c | vis | type_params | origin | params | ret | effects | taint | typestate | requires | ensures | body",
                 cname,
                 kFnClauseVocab));
             ok = false;
@@ -3432,12 +3646,13 @@ std::string encode_sexpr(const TelosModule& mod) {
     out.append("(module ");
     append_escaped_string(out, mod.module_name);
 
+    const bool has_v6 = uses_v6_features(mod);
     const bool has_v5 = uses_v5_features(mod);
     const bool has_v4 = uses_v4_features(mod);
     const bool has_v3 = uses_v3_features(mod);
     const bool has_v2 = uses_v2_features(mod);
     const uint32_t inferred_ver =
-        has_v5 ? 5U : (has_v4 ? 4U : (has_v3 ? 3U : (has_v2 ? 2U : 1U)));
+        has_v6 ? 6U : (has_v5 ? 5U : (has_v4 ? 4U : (has_v3 ? 3U : (has_v2 ? 2U : 1U))));
     if (mod.ir_version != inferred_ver) {
         out.append("\n  (ir_version ");
         out.append(std::to_string(mod.ir_version));
@@ -3469,6 +3684,14 @@ std::string encode_sexpr(const TelosModule& mod) {
         if (s.visibility != Visibility::Private) {
             out.append(" (vis ");
             out.append(visibility_to_string(s.visibility));
+            out.push_back(')');
+        }
+        if (!s.type_params.empty()) {
+            out.append(" (type_params");
+            for (const auto& tp : s.type_params) {
+                out.push_back(' ');
+                append_atom_or_string(out, tp);
+            }
             out.push_back(')');
         }
         for (const auto& f : s.fields) {
@@ -3570,6 +3793,14 @@ std::string encode_sexpr(const TelosModule& mod) {
             (fn.export_c && (mod.ir_version >= 5 || fn.visibility_explicit))) {
             out.append("(vis ");
             out.append(visibility_to_string(fn.visibility));
+            out.append(") ");
+        }
+        if (!fn.type_params.empty()) {
+            out.append("(type_params");
+            for (const auto& tp : fn.type_params) {
+                out.push_back(' ');
+                append_atom_or_string(out, tp);
+            }
             out.append(") ");
         }
         if (fn.origin.has_value()) {
@@ -3722,7 +3953,7 @@ CodecResult<TelosModule> decode_sexpr(std::string_view sexpr) {
                     ErrorCode::ArityMismatch,
                     "ArityMismatch",
                     "$.ir_version",
-                    "(ir_version <1|2|3|4|5>) expects exactly 1 integer argument",
+                    "(ir_version <1|2|3|4|5|6>) expects exactly 1 integer argument",
                     "1",
                     std::to_string(decl.items.size() - 1)));
                 continue;
@@ -3731,13 +3962,13 @@ CodecResult<TelosModule> decode_sexpr(std::string_view sexpr) {
             if (!parse_signed_int_atom(decl.items[1], "$.ir_version", "ir_version", v, res.diagnostics)) {
                 continue;
             }
-            if (v != 1 && v != 2 && v != 3 && v != 4 && v != 5) {
+            if (v < 1 || v > 6) {
                 res.diagnostics.push_back(make_diag(
                     ErrorCode::EnumConstraintViolation,
                     "UnsupportedIrVersion",
                     "$.ir_version",
-                    "Unsupported TelosIR version; expected 1, 2, 3, 4, or 5",
-                    "1 | 2 | 3 | 4 | 5",
+                    "Unsupported TelosIR version; expected 1, 2, 3, 4, 5, or 6",
+                    "1 | 2 | 3 | 4 | 5 | 6",
                     std::to_string(v)));
                 continue;
             }
@@ -3807,12 +4038,14 @@ CodecResult<TelosModule> decode_sexpr(std::string_view sexpr) {
         res.value.ir_version = *explicit_ir_version;
     } else {
         res.value.ir_version =
-            uses_v5_features(res.value)
-                ? 5U
-                : (uses_v4_features(res.value)
-                       ? 4U
-                       : (uses_v3_features(res.value) ? 3U
-                                                      : (uses_v2_features(res.value) ? 2U : 1U)));
+            uses_v6_features(res.value)
+                ? 6U
+                : (uses_v5_features(res.value)
+                       ? 5U
+                       : (uses_v4_features(res.value)
+                              ? 4U
+                              : (uses_v3_features(res.value) ? 3U
+                                                             : (uses_v2_features(res.value) ? 2U : 1U))));
     }
 
     if (res.value.ir_version >= 5) {
@@ -3875,16 +4108,18 @@ CodecResult<TelosModule> decode_telos_auto(std::string_view text) {
 }
 
 std::string sexpr_grammar_spec() {
-    return R"spec(TelosIR v0.5 Canonical S-Expression Grammar
+    return R"spec(TelosIR v0.6 Canonical S-Expression Grammar
 ===========================================
 
 module   := "(module" STRING ir_ver? decl* ")"
-ir_ver   := "(ir_version" ("1" | "2" | "3" | "4" | "5") ")"
+ir_ver   := "(ir_version" ("1" | "2" | "3" | "4" | "5" | "6") ")"
 decl     := import | struct | enum | global | extern | fn | test
 
 import   := "(import" STRING ("(as" STRING ")")? ("(symbols" STRING* ")")? ")"
 vis      := "(vis" ("public" | "private") ")"
-struct   := "(struct" STRING vis? ("(field" IDENT type ")")* ")"
+tparams  := "(type_params" IDENT+ ")"
+targs    := "(type_args" type+ ")"
+struct   := "(struct" STRING vis? tparams? ("(field" IDENT type ")")* ")"
 enum     := "(enum" STRING vis? ("(variant" IDENT type? ")")* ")"
 global   := "(global" STRING STRING vis? type expr ")"
 
@@ -3903,6 +4138,7 @@ fn       := "(fn" STRING
               "(name" STRING ")"
               "(export_c" BOOL ")"
               vis?
+              tparams?
               origin?
               "(params" param* ")"
               "(ret" type ")"
@@ -3955,8 +4191,8 @@ expr     := "(bool" ("true" | "false") ")"
           | "(" binop expr expr ")"
           | "(cast" type expr ")"
           | "(bitcast" type expr ")"
-          | "(call" STRING expr* ")"
-          | "(struct_init" STRING expr* ")"
+          | "(call" STRING targs? expr* ")"
+          | "(struct_init" STRING targs? expr* ")"
           | "(field" expr IDENT ")"
           | "(enum_init" STRING STRING expr? ")"
           | "(ok" type type expr ")"
@@ -3995,6 +4231,8 @@ type     := "void" | "bool" | "i32" | "i64" | "u8" | "u32" | "u64" | "f32" | "f6
           | "(ref" type ")"
           | "(mut_ref" type ")"
           | "(handle" STRING ")"
+          | "(type_param" IDENT ")"
+          | "(type_app" (IDENT | STRING) type+ ")"
 effect    := "pure" | "read_mem" | "write_mem" | "alloc" | "lock" | "io" | "ffi" | "thread"
 mem_order := "relaxed" | "acquire" | "release" | "acq_rel" | "seq_cst"
 binop     := "add" | "sub" | "mul" | "div" | "%" | "&" | "|" | "^" | "<<" | ">>"

@@ -12,7 +12,8 @@
 
 namespace telos {
 
-inline constexpr std::string_view kTelosVersion = "0.5.3";
+inline constexpr std::string_view kTelosVersion = "0.6.0";
+inline constexpr uint32_t kMaxIrVersion = 6;
 inline constexpr uint32_t kMaxTypeDepth = 16;
 
 enum class TypeKind : uint8_t {
@@ -40,13 +41,16 @@ enum class TypeKind : uint8_t {
     Mutex,
     Atomic,
     ThreadHandle,
+    TypeParam,
+    TypeApp,
 };
 
 struct TelosType {
     TypeKind kind = TypeKind::Void;
-    std::string name;                    // Struct / Enum / Handle tag name
+    std::string name;                    // Struct / Enum / Handle / TypeParam / TypeApp name
     std::unique_ptr<TelosType> elem;     // Slice<T>, Own<T>, Ref<T>, MutRef<T>, Result ok T
     std::unique_ptr<TelosType> err_type; // Result err E
+    std::vector<TelosType> type_args;    // TypeApp<T, U, ...>
 
     TelosType() = default;
     TelosType(TypeKind k) : kind(k) {}
@@ -73,6 +77,8 @@ struct TelosType {
     static TelosType make_mutex(TelosType elem_t);
     static TelosType make_atomic(TelosType elem_t);
     static TelosType make_thread_handle(TelosType ret_t);
+    static TelosType make_type_param(std::string n);
+    static TelosType make_type_app(std::string n, std::vector<TelosType> args);
 };
 
 enum class TaintRole : uint8_t {
@@ -124,6 +130,7 @@ struct StructDecl {
     std::string name;
     std::vector<FieldDecl> fields;
     Visibility visibility = Visibility::Private;
+    std::vector<std::string> type_params{};
 
     bool operator==(const StructDecl&) const = default;
 };
@@ -242,6 +249,7 @@ struct Expr {
     struct Call {
         std::string callee_id;
         std::vector<Expr> args;
+        std::vector<TelosType> type_args{};
 
         bool operator==(const Call& other) const;
     };
@@ -249,6 +257,7 @@ struct Expr {
     struct StructInit {
         std::string type_name;
         std::vector<Expr> field_values;
+        std::vector<TelosType> type_args{};
 
         bool operator==(const StructInit& other) const;
     };
@@ -542,8 +551,12 @@ struct Expr {
     static Expr make_var(std::string name);
     static Expr make_unary(UnaryOp op, Expr operand);
     static Expr make_binary(BinaryOp op, Expr lhs, Expr rhs);
-    static Expr make_call(std::string callee_id, std::vector<Expr> args = {});
-    static Expr make_struct_init(std::string type_name, std::vector<Expr> field_values = {});
+    static Expr make_call(std::string callee_id,
+                          std::vector<Expr> args = {},
+                          std::vector<TelosType> type_args = {});
+    static Expr make_struct_init(std::string type_name,
+                                 std::vector<Expr> field_values = {},
+                                 std::vector<TelosType> type_args = {});
     static Expr make_field_get(Expr base, std::string field_name);
     static Expr make_enum_init(std::string enum_name,
                                std::string variant_name,
@@ -804,6 +817,7 @@ struct FuncDecl {
     TypestateOp typestate_op = TypestateOp::None;
     Visibility visibility = Visibility::Private;
     bool visibility_explicit = false;
+    std::vector<std::string> type_params{};
 
     bool operator==(const FuncDecl& other) const {
         return id == other.id && name == other.name && export_c == other.export_c &&
@@ -811,7 +825,7 @@ struct FuncDecl {
                origin == other.origin && requires_exprs == other.requires_exprs &&
                ensures_exprs == other.ensures_exprs && body == other.body &&
                taint_role == other.taint_role && typestate_op == other.typestate_op &&
-               visibility == other.visibility;
+               visibility == other.visibility && type_params == other.type_params;
     }
 };
 
@@ -898,6 +912,7 @@ struct TelosPatch {
 [[nodiscard]] bool uses_v3_features(const TelosModule& mod) noexcept;
 [[nodiscard]] bool uses_v4_features(const TelosModule& mod) noexcept;
 [[nodiscard]] bool uses_v5_features(const TelosModule& mod) noexcept;
+[[nodiscard]] bool uses_v6_features(const TelosModule& mod) noexcept;
 
 [[nodiscard]] TelosModule make_hello_world_module();
 

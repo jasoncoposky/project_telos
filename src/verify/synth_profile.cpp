@@ -55,12 +55,13 @@ std::string build_telos_json_schema() {
     schema["$schema"] = "https://json-schema.org/draft/2020-12/schema";
     schema["title"] = "TelosModule";
     schema["description"] =
-        "Canonical Telos IR v1/v2/v3/v4/v5 module specification (telos.ir.v1). "
-        "v5 adds multi-module imports, public/private visibility, and qualified alias::symbol references.";
+        "Canonical Telos IR v1/v2/v3/v4/v5/v6 module specification (telos.ir.v1). "
+        "v5 adds multi-module imports, public/private visibility, and qualified alias::symbol references; "
+        "v6 adds zero-overhead monomorphized generics (type_param, type_app, type_params, type_args).";
     schema["type"] = "object";
 
     OrderedJson root_props = OrderedJson::object();
-    root_props["ir_version"] = OrderedJson{{"type", "integer"}, {"enum", OrderedJson::array({1, 2, 3, 4, 5})}};
+    root_props["ir_version"] = OrderedJson{{"type", "integer"}, {"enum", OrderedJson::array({1, 2, 3, 4, 5, 6})}};
     root_props["module_name"] = OrderedJson{{"type", "string"}, {"minLength", 1}};
     root_props["imports"] = OrderedJson{{"type", "array"}, {"items", make_ref("ImportDecl")}};
     root_props["structs"] = OrderedJson{{"type", "array"}, {"items", make_ref("StructDecl")}};
@@ -110,6 +111,15 @@ std::string build_telos_json_schema() {
             "ref", OrderedJson{{"elem", make_ref("TelosType")}}, {"elem"}));
         type_variants.push_back(make_expr_variant_schema(
             "mut_ref", OrderedJson{{"elem", make_ref("TelosType")}}, {"elem"}));
+        type_variants.push_back(make_expr_variant_schema(
+            "type_param", OrderedJson{{"name", OrderedJson{{"type", "string"}, {"minLength", 1}}}}, {"name"}));
+        type_variants.push_back(make_expr_variant_schema(
+            "type_app",
+            OrderedJson{
+                {"name", OrderedJson{{"type", "string"}, {"minLength", 1}}},
+                {"type_args", OrderedJson{{"type", "array"}, {"minItems", 1}, {"items", make_ref("TelosType")}}},
+            },
+            {"name", "type_args"}));
         defs["TelosType"] = OrderedJson{{"oneOf", std::move(type_variants)}};
     }
 
@@ -162,6 +172,7 @@ std::string build_telos_json_schema() {
         s["properties"] = OrderedJson{
             {"name", OrderedJson{{"type", "string"}, {"minLength", 1}}},
             {"visibility", make_ref("Visibility")},
+            {"type_params", OrderedJson{{"type", "array"}, {"items", OrderedJson{{"type", "string"}, {"minLength", 1}}}}},
             {"fields", OrderedJson{{"type", "array"}, {"items", make_ref("FieldDecl")}}},
         };
         s["required"] = OrderedJson::array({"name", "fields"});
@@ -283,6 +294,7 @@ std::string build_telos_json_schema() {
             {"name", OrderedJson{{"type", "string"}, {"minLength", 1}}},
             {"export_c", OrderedJson{{"type", "boolean"}}},
             {"visibility", make_ref("Visibility")},
+            {"type_params", OrderedJson{{"type", "array"}, {"items", OrderedJson{{"type", "string"}, {"minLength", 1}}}}},
             {"params", OrderedJson{{"type", "array"}, {"items", make_ref("ParamDecl")}}},
             {"ret_type", make_ref("TelosType")},
             {"effects", OrderedJson{{"type", "array"}, {"items", make_ref("EffectName")}}},
@@ -471,6 +483,7 @@ std::string build_telos_json_schema() {
             "call",
             OrderedJson{
                 {"callee_id", OrderedJson{{"type", "string"}, {"minLength", 1}}},
+                {"type_args", OrderedJson{{"type", "array"}, {"items", make_ref("TelosType")}}},
                 {"args", OrderedJson{{"type", "array"}, {"items", make_ref("Expr")}}},
             },
             {"callee_id", "args"}));
@@ -478,6 +491,7 @@ std::string build_telos_json_schema() {
             "struct_init",
             OrderedJson{
                 {"type_name", OrderedJson{{"type", "string"}, {"minLength", 1}}},
+                {"type_args", OrderedJson{{"type", "array"}, {"items", make_ref("TelosType")}}},
                 {"field_values", OrderedJson{{"type", "array"}, {"items", make_ref("Expr")}}},
             },
             {"type_name", "field_values"}));

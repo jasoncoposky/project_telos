@@ -1,6 +1,7 @@
 #include "telos/workspace.hpp"
 
 #include "telos/codec.hpp"
+#include "telos/monomorphize.hpp"
 
 #include "insight/analysis/sdg_slicer.hpp"
 #include "insight/graph/edge.hpp"
@@ -378,20 +379,26 @@ std::optional<OrderedLoweredWorkspace> try_lower_workspace_for_slicing(
     if (!topo.ok) {
         return std::nullopt;
     }
-    std::vector<TelosModule> ordered;
-    ordered.reserve(topo.ordered_indices.size());
-    std::unordered_map<std::string, const TelosModule*> mod_ptrs;
+    std::vector<TelosModule> orig_ordered;
+    orig_ordered.reserve(topo.ordered_indices.size());
+    std::unordered_map<std::string, const TelosModule*> orig_ptrs;
     for (size_t idx : topo.ordered_indices) {
-        ordered.push_back(mods[idx]);
+        orig_ordered.push_back(mods[idx]);
     }
-    for (const auto& m : ordered) {
-        mod_ptrs.emplace(m.module_name, &m);
+    for (const auto& m : orig_ordered) {
+        orig_ptrs.emplace(m.module_name, &m);
     }
 
+    std::vector<TelosModule> ordered(orig_ordered.size());
+    std::unordered_map<std::string, const TelosModule*> concrete_ptrs;
     std::unordered_map<std::string, ImportedSymbolTable> import_tables;
-    for (const auto& m : ordered) {
-        auto imp = build_imported_symbol_table(m, mod_ptrs);
-        import_tables.emplace(m.module_name, std::move(imp.table));
+    for (size_t i = 0; i < orig_ordered.size(); ++i) {
+        const auto& m = orig_ordered[i];
+        auto imp = build_imported_symbol_table(m, concrete_ptrs, &orig_ptrs);
+        auto [it, _] = import_tables.emplace(m.module_name, std::move(imp.table));
+        auto mono = TelosMonomorphizer::monomorphize(m, &it->second);
+        ordered[i] = mono.ok ? std::move(mono.module) : m;
+        concrete_ptrs.emplace(m.module_name, &ordered[i]);
     }
     LoweredWorkspaceGraph lowered = lower_workspace_to_insight_graph(ordered, import_tables);
     return OrderedLoweredWorkspace{std::move(ordered), std::move(lowered)};
@@ -399,41 +406,41 @@ std::optional<OrderedLoweredWorkspace> try_lower_workspace_for_slicing(
 
 std::string hash_fn_body(const FuncDecl& fn) {
     TelosModule single;
-    single.ir_version = 5;
     single.module_name = "_sym_hash";
     single.functions.push_back(fn);
+    single.ir_version = uses_v6_features(single) ? 6U : 5U;
     return compute_module_sha256(single);
 }
 
 std::string hash_global_decl(const GlobalDecl& g) {
     TelosModule single;
-    single.ir_version = 5;
     single.module_name = "_sym_hash";
     single.globals.push_back(g);
+    single.ir_version = uses_v6_features(single) ? 6U : 5U;
     return compute_module_sha256(single);
 }
 
 std::string hash_struct_decl(const StructDecl& s) {
     TelosModule single;
-    single.ir_version = 5;
     single.module_name = "_sym_hash";
     single.structs.push_back(s);
+    single.ir_version = uses_v6_features(single) ? 6U : 5U;
     return compute_module_sha256(single);
 }
 
 std::string hash_enum_decl(const EnumDecl& e) {
     TelosModule single;
-    single.ir_version = 5;
     single.module_name = "_sym_hash";
     single.enums.push_back(e);
+    single.ir_version = uses_v6_features(single) ? 6U : 5U;
     return compute_module_sha256(single);
 }
 
 std::string hash_extern_decl(const ExternFuncDecl& ext) {
     TelosModule single;
-    single.ir_version = 5;
     single.module_name = "_sym_hash";
     single.externs.push_back(ext);
+    single.ir_version = uses_v6_features(single) ? 6U : 5U;
     return compute_module_sha256(single);
 }
 

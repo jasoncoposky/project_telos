@@ -1922,6 +1922,129 @@ void test_cross_workspace_dependencies_and_lockfile() {
     }
 }
 
+void test_v6_cross_module_generics_and_cache_invalidation() {
+    using namespace telos;
+    TempDir tmp("v6_generics");
+
+    const std::string kLibV1 = R"sexpr((module "lib"
+  (struct "Pair" (vis public) (type_params T U) (field first (type_param T)) (field second (type_param U)))
+  (fn "fn:clamp_t" (name "clamp_t") (export_c false) (vis public) (type_params T) (params (x (type_param T)) (lo (type_param T)) (hi (type_param T))) (ret (type_param T)) (effects pure)
+    (requires (lte (var lo) (var hi)))
+    (ensures (gte (var result) (var lo)) (lte (var result) (var hi)))
+    (body
+      (if (lt (var x) (var lo))
+        (then
+          (ret (var lo)))
+        (else
+          (if (gt (var x) (var hi))
+            (then
+              (ret (var hi)))
+            (else
+              (ret (var x)))))))))
+)sexpr";
+
+    // Body change in generic function (still satisfies ensures, returns lo when x <= lo instead of x < lo)
+    const std::string kLibV2 = R"sexpr((module "lib"
+  (struct "Pair" (vis public) (type_params T U) (field first (type_param T)) (field second (type_param U)))
+  (fn "fn:clamp_t" (name "clamp_t") (export_c false) (vis public) (type_params T) (params (x (type_param T)) (lo (type_param T)) (hi (type_param T))) (ret (type_param T)) (effects pure)
+    (requires (lte (var lo) (var hi)))
+    (ensures (gte (var result) (var lo)) (lte (var result) (var hi)))
+    (body
+      (if (lte (var x) (var lo))
+        (then
+          (ret (var lo)))
+        (else
+          (if (gte (var x) (var hi))
+            (then
+              (ret (var hi)))
+            (else
+              (ret (var x)))))))))
+)sexpr";
+
+    // Buggy body change in generic function (returns x unclamped -> violates ensures!)
+    const std::string kLibBuggy = R"sexpr((module "lib"
+  (struct "Pair" (vis public) (type_params T U) (field first (type_param T)) (field second (type_param U)))
+  (fn "fn:clamp_t" (name "clamp_t") (export_c false) (vis public) (type_params T) (params (x (type_param T)) (lo (type_param T)) (hi (type_param T))) (ret (type_param T)) (effects pure)
+    (requires (lte (var lo) (var hi)))
+    (ensures (gte (var result) (var lo)) (lte (var result) (var hi)))
+    (body
+      (ret (var x)))))
+)sexpr";
+
+    const std::string kAppSrc = R"sexpr((module "app"
+  (import "lib")
+  (fn "fn:main" (name "main") (export_c true) (vis public) (params) (ret i64) (effects pure)
+    (body
+      (let p (type_app lib::Pair i64 u32) (struct_init "lib::Pair" (type_args i64 u32) (i64 250) (u32 12)))
+      (let c i64 (call "lib::fn:clamp_t" (type_args i64) (field (var p) first) (i64 0) (i64 100)))
+      (ret (add (var c) (cast i64 (field (var p) second)))))))
+)sexpr";
+
+    auto init_res = TelosWorkspace::init(tmp.path, "generics_ws", "sexpr");
+    CHECK(init_res.ok && init_res.workspace != nullptr);
+    if (!init_res.ok) return;
+
+    CHECK(write_file_atomic(tmp.path / "modules" / "lib.telos", kLibV1).ok);
+    CHECK(write_file_atomic(tmp.path / "modules" / "app.telos", kAppSrc).ok);
+    WorkspaceManifest m;
+    m.schema_version = 1;
+    m.workspace_name = "generics_ws";
+    m.default_format = "sexpr";
+    m.modules = {
+        WorkspaceModuleEntry{"lib", "modules/lib.telos"},
+        WorkspaceModuleEntry{"app", "modules/app.telos"},
+    };
+    CHECK(save_workspace_manifest_atomic(tmp.path, m).ok);
+
+    auto open_res = TelosWorkspace::open(tmp.path);
+    CHECK(open_res.ok && open_res.workspace != nullptr);
+    if (!open_res.ok) return;
+    auto& ws = *open_res.workspace;
+
+    // 1. Cold verify: Z3 proves instantiated lib::fn:clamp_t<i64> inside app!
+    const auto v1 = ws.verify(strict_vc_opts());
+    if (!v1.ok) dump_diags(v1.diagnostics, "v6_ws_cold");
+    CHECK(v1.ok && v1.verified.has_value());
+    CHECK(v1.report.vc_checks_passed > 0);
+    CHECK(v1.proof_cache_misses > 0);
+
+    const std::string app_obj_key_v1 = ws.compute_obj_cache_key("app", "O2", "generic", {}, {});
+    CHECK(!app_obj_key_v1.empty());
+
+    // 2. Warm re-verify: 0 misses, all proof cache hits!
+    const auto v1_warm = ws.verify(strict_vc_opts());
+    CHECK(v1_warm.ok);
+    CHECK(v1_warm.proof_cache_misses == 0);
+    CHECK(v1_warm.proof_cache_hits > 0);
+
+    // 3. Edit generic function BODY in `lib` -> MUST invalidate `lib` interface_sha256,
+    //    mark `app` dirty, change `app`'s .o cache key, and trigger Z3 proof cache miss on `app`!
+    CHECK(write_file_atomic(tmp.path / "modules" / "lib.telos", kLibV2).ok);
+    const auto sync2 = ws.sync();
+    CHECK(sync2.ok);
+    CHECK(std::find(sync2.dirty_modules.begin(), sync2.dirty_modules.end(), "lib") !=
+          sync2.dirty_modules.end());
+    CHECK(std::find(sync2.dirty_modules.begin(), sync2.dirty_modules.end(), "app") !=
+          sync2.dirty_modules.end());
+
+    const std::string app_obj_key_v2 = ws.compute_obj_cache_key("app", "O2", "generic", {}, {});
+    CHECK(!app_obj_key_v2.empty());
+    CHECK(app_obj_key_v2 != app_obj_key_v1);
+
+    const auto v2 = ws.verify(strict_vc_opts());
+    if (!v2.ok) dump_diags(v2.diagnostics, "v6_ws_after_body_edit");
+    CHECK(v2.ok);
+    CHECK(v2.proof_cache_misses > 0);  // Monomorphized body in `app` was re-proved!
+
+    // 4. Buggy generic function body edit in `lib` -> MUST fail Z3 verification in `app`!
+    CHECK(write_file_atomic(tmp.path / "modules" / "lib.telos", kLibBuggy).ok);
+    const auto sync_bug = ws.sync();
+    CHECK(sync_bug.ok);
+    const auto v_bug = ws.verify(strict_vc_opts());
+    CHECK(!v_bug.ok);
+    CHECK(v_bug.report.vc_checks_failed > 0);
+}
+
 }  // namespace
 
 int main() {
@@ -1935,6 +2058,7 @@ int main() {
     test_sync_fail_closed_and_patch_autosync();
     test_stage2_hardening_regressions();
     test_cross_workspace_dependencies_and_lockfile();
+    test_v6_cross_module_generics_and_cache_invalidation();
 
     std::cout << "test_telos_workspace: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;
