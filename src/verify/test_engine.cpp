@@ -664,6 +664,24 @@ private:
             } else if (param.type.kind == TypeKind::U8) {
                 wj[param.name] =
                     static_cast<uint8_t>(std::get<Expr::LitI32>(scalar_expr->node).value);
+            } else if (param.type.kind == TypeKind::U32) {
+                wj[param.name] = std::get<Expr::LitU32>(scalar_expr->node).value;
+            } else if (param.type.kind == TypeKind::U64) {
+                wj[param.name] = std::get<Expr::LitU64>(scalar_expr->node).value;
+            } else if (param.type.kind == TypeKind::F32) {
+                const float v = std::get<Expr::LitF32>(scalar_expr->node).value;
+                if (std::isfinite(v)) {
+                    wj[param.name] = v;
+                } else {
+                    wj[param.name] = std::isnan(v) ? "NaN" : (v < 0.0f ? "-Inf" : "Inf");
+                }
+            } else if (param.type.kind == TypeKind::F64) {
+                const double v = std::get<Expr::LitF64>(scalar_expr->node).value;
+                if (std::isfinite(v)) {
+                    wj[param.name] = v;
+                } else {
+                    wj[param.name] = std::isnan(v) ? "NaN" : (v < 0.0 ? "-Inf" : "Inf");
+                }
             }
             rec.witness_args.push_back(std::move(*scalar_expr));
         }
@@ -954,9 +972,39 @@ PathCoverageReport analyze_path_coverage(
     }
     const std::vector<const TestDecl*> empty_tests;
 
+    auto is_scalar_path_testable_param = [](TypeKind k) noexcept {
+        switch (k) {
+            case TypeKind::Bool:
+            case TypeKind::I32:
+            case TypeKind::I64:
+            case TypeKind::U8:
+            case TypeKind::U32:
+            case TypeKind::U64:
+            case TypeKind::F32:
+            case TypeKind::F64:
+            case TypeKind::StrZ:
+                return true;
+            default:
+                return false;
+        }
+    };
+
     for (size_t i = 0; i < mod.functions.size(); ++i) {
         const FuncDecl& fn = mod.functions[i];
         if (!fn_filter.empty() && fn.id != fn_filter && fn.name != fn_filter) {
+            continue;
+        }
+        // TestDecl only accepts scalar/StrZ literal arguments; skip functions with
+        // non-scalar parameters (e.g., slice<u8>, mut_slice<u8>, structs, handles)
+        // so --require-path-complete does not emit spurious ProofTimeout errors.
+        bool all_params_scalar_testable = true;
+        for (const auto& p : fn.params) {
+            if (!is_scalar_path_testable_param(p.type.kind)) {
+                all_params_scalar_testable = false;
+                break;
+            }
+        }
+        if (!all_params_scalar_testable) {
             continue;
         }
         const auto it = tests_by_fn.find(fn.id);

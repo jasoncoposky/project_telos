@@ -1426,6 +1426,68 @@ void test_bitnot_postcondition_audit() {
     }
 }
 
+void test_require_path_complete_skips_non_scalar_param_fns() {
+    using namespace telos;
+
+    TelosModule base;
+    base.ir_version = 5;
+    base.module_name = "slice_path_complete";
+
+    // Function taking slice<u8> (non-scalar literal parameter)
+    FuncDecl slice_fn;
+    slice_fn.id = "fn:slice_len_u64";
+    slice_fn.name = "slice_len_u64";
+    slice_fn.visibility = Visibility::Public;
+    slice_fn.export_c = true;
+    slice_fn.params = {ParamDecl{"buf", TelosType::make_slice(TelosType{TypeKind::U8})}};
+    slice_fn.ret_type = TelosType{TypeKind::I64};
+    slice_fn.body.push_back(Stmt::Return{Expr::make_slice_len(Expr::make_var("buf"))});
+    base.functions.push_back(std::move(slice_fn));
+
+    // Scalar helper function with 2 feasible paths
+    FuncDecl scalar_fn;
+    scalar_fn.id = "fn:clamp_pos";
+    scalar_fn.name = "clamp_pos";
+    scalar_fn.visibility = Visibility::Public;
+    scalar_fn.export_c = true;
+    scalar_fn.params = {ParamDecl{"x", TelosType{TypeKind::I32}}};
+    scalar_fn.ret_type = TelosType{TypeKind::I32};
+    {
+        Stmt::If if_s;
+        if_s.cond = Expr::make_binary(BinaryOp::Lt, Expr::make_var("x"), Expr::make_i32(0));
+        if_s.then_body.push_back(Stmt::Return{Expr::make_i32(0)});
+        if_s.else_body.push_back(Stmt::Return{Expr::make_var("x")});
+        scalar_fn.body.push_back(std::move(if_s));
+    }
+    base.functions.push_back(std::move(scalar_fn));
+
+    TelosVerifyOptions strict_opts;
+    strict_opts.require_path_complete_tests = true;
+
+    // Without tests: scalar helper is uncovered (TestCoverageIncomplete),
+    // and slice<u8> function does NOT emit spurious ProofTimeout!
+    {
+        const TelosVerifyOutcome ver = TelosVerifier::verify(base, strict_opts);
+        CHECK(!ver.ok);
+        CHECK(find_diag(ver.diagnostics, "ProofTimeout") == nullptr);
+        CHECK(count_diags(ver.diagnostics, "UncoveredFeasiblePath") == 2);
+    }
+
+    // With tests covering both paths of scalar helper: strict require_path_complete PASSES 100%!
+    {
+        TelosModule covered = base;
+        covered.tests.push_back(TestDecl{
+            "test:clamp_neg", "fn:clamp_pos", {Expr::make_i32(-5)}, Expr::make_i32(0), false});
+        covered.tests.push_back(TestDecl{
+            "test:clamp_pos", "fn:clamp_pos", {Expr::make_i32(7)}, Expr::make_i32(7), false});
+        const TelosVerifyOutcome ver = TelosVerifier::verify(covered, strict_opts);
+        CHECK(ver.ok && ver.verified.has_value());
+        CHECK(find_diag(ver.diagnostics, "ProofTimeout") == nullptr);
+        CHECK(ver.report.feasible_paths == 2);
+        CHECK(ver.report.covered_paths == 2);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1436,6 +1498,7 @@ int main() {
     test_expanded_edge_cases();
     test_path_coverage_truncated_flag();
     test_bitnot_postcondition_audit();
+    test_require_path_complete_skips_non_scalar_param_fns();
 
     std::cout << "test_telos_tests: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;
