@@ -10,6 +10,9 @@ find_package(nlohmann_json REQUIRED)
 find_package(Threads REQUIRED)
 
 # Ecosystem dependencies (ZERO Clang!)
+# Bootstrap guard: project_telos builds the `telos` binary itself, so its
+# embedded lite3-cpp (via project_dendron) must build without circularly invoking `telos`.
+set(LITE3CPP_USE_TELOS OFF CACHE BOOL "Build embedded lite3-cpp without circular telos dependency" FORCE)
 set(DENDRON_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../project_dendron" CACHE PATH "Path to project_dendron")
 if(NOT TARGET dendron_core)
     add_subdirectory(${DENDRON_DIR} ${CMAKE_CURRENT_BINARY_DIR}/dendron EXCLUDE_FROM_ALL)
