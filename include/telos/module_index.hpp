@@ -68,6 +68,20 @@ struct ImportedGenericFunc {
     bool operator==(const ImportedGenericFunc&) const = default;
 };
 
+// Full (public + private) declaration index of a workspace module, used by the monomorphizer to
+// resolve bare names inside imported generic templates strictly in their OWNER module's scope
+// (never in the instantiating module's scope). Function and global entries are keyed by both id
+// and name. Generic declarations are tracked separately in canonical_generic_{structs,funcs}.
+struct ModuleDeclIndex {
+    std::string module_name;
+    std::unordered_map<std::string, Visibility> structs;  // non-generic structs by name
+    std::unordered_map<std::string, Visibility> enums;    // enums by name
+    std::unordered_map<std::string, Visibility> funcs;    // non-generic functions by id and name
+    std::unordered_map<std::string, Visibility> globals;  // globals by id and name
+    std::unordered_map<std::string, Visibility> externs;  // externs by id (never exportable)
+    std::unordered_map<std::string, std::string> import_aliases;  // alias -> module_name
+};
+
 struct ImportedModuleView {
     std::string module_name;
     std::string alias;
@@ -108,6 +122,12 @@ struct ImportedSymbolTable {
     std::unordered_map<std::string, EnumDecl> canonical_enums;
     std::unordered_map<std::string, ImportedGenericStruct> canonical_generic_structs;
     std::unordered_map<std::string, ImportedGenericFunc> canonical_generic_funcs;
+    // NOTE: canonical_generic_{structs,funcs} hold BOTH public and private generic templates of every
+    // other workspace module so that a public generic can be specialized together with the private
+    // generic helpers it reaches (private templates are never exposed through modules_by_alias).
+
+    // Full declaration index of every other workspace module, keyed by module_name.
+    std::unordered_map<std::string, ModuleDeclIndex> module_decls;
 
     [[nodiscard]] bool has_alias(std::string_view alias) const noexcept;
     [[nodiscard]] const ImportedModuleView* find_module_by_alias(std::string_view alias) const noexcept;

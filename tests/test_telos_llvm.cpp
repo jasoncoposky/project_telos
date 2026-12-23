@@ -7607,6 +7607,159 @@ void test_v6_monomorphized_generics_z3_jit_and_aot() {
     }
 }
 
+// M6 review regressions: owner-scoped generic resolution, canonical specialization identities,
+// private generic helpers and injective names — all JIT-verified end to end.
+void test_v6_review_owner_scoped_generics_jit() {
+    using namespace telos;
+    const auto has_code = [](const std::vector<dendron::synth::RepairDiagnostic>& diags,
+                             std::string_view code) {
+        for (const auto& d : diags) {
+            if (d.code == code) return true;
+        }
+        return false;
+    };
+    const auto dump = [](const std::vector<dendron::synth::RepairDiagnostic>& diags, const char* tag) {
+        for (const auto& d : diags) {
+            std::cerr << tag << " diag: " << d.code << " @ " << d.json_path << ": " << d.message << "\n";
+        }
+    };
+    TelosVerifyOptions vopts;
+    vopts.verify_contracts = false;
+    vopts.strict_overflow_checks = false;
+    vopts.strict_dead_code = false;
+
+    // 1. B's public generic calling B's helper must call B's helper (JIT: 1), never A's (2);
+    //    a PRIVATE helper fails closed with GenericBodyReferencesPrivateSymbol.
+    const auto make_lib = [](const char* helper_vis) {
+        return decode_sexpr(std::string(R"sexpr((module "lib"
+  (fn "fn:helper" (name "helper") (export_c false) (vis )sexpr") + helper_vis + R"sexpr() (params) (ret i64) (effects pure)
+    (body (ret (i64 1))))
+  (fn "fn:f" (name "f") (export_c false) (vis public) (type_params T) (params (x (type_param T)))
+    (ret i64) (effects pure) (body (ret (call "fn:helper")))))
+)sexpr");
+    };
+    const auto app1 = decode_sexpr(R"sexpr((module "app"
+  (import "lib")
+  (fn "fn:helper" (name "helper") (export_c false) (vis private) (params) (ret i64) (effects pure)
+    (body (ret (i64 2))))
+  (fn "fn:run_all" (name "run_all") (export_c true) (vis public) (params) (ret i64) (effects pure)
+    (body (ret (add (mul (call "lib::fn:f" (type_args i64) (i64 0)) (i64 10)) (call "fn:helper"))))))
+)sexpr");
+    {
+        const auto lib_priv = make_lib("private");
+        CHECK(lib_priv.ok && app1.ok);
+        const auto ws = TelosVerifier::verify_workspace({lib_priv.value, app1.value}, vopts);
+        CHECK(!ws.ok);
+        CHECK(has_code(ws.diagnostics, "GenericBodyReferencesPrivateSymbol"));
+    }
+    {
+        const auto lib_pub = make_lib("public");
+        CHECK(lib_pub.ok);
+        const auto ws = TelosVerifier::verify_workspace({lib_pub.value, app1.value}, vopts);
+        if (!ws.ok) dump(ws.diagnostics, "review_owner_helper");
+        CHECK(ws.ok && ws.verified.has_value());
+        if (ws.verified.has_value()) {
+            const auto jit = TelosLlvmBackend::run_workspace_jit(*ws.verified, "app", "run_all");
+            CHECK(jit.ok);
+            CHECK(jit.exit_value == 12);  // lib helper (1) * 10 + app helper (2)
+        }
+    }
+
+    // 2. Canonical type identities: lib::Pair<lib::Point> reuses lib's specialization and
+    //    interoperates with lib's non-generic `use_pair(Pair<Point>)`; lib::Pair<app::Point> is distinct.
+    {
+        const auto lib = decode_sexpr(R"sexpr((module "lib"
+  (struct "Point" (vis public) (field x i64))
+  (struct "Pair" (vis public) (type_params T) (field a (type_param T)) (field b (type_param T)))
+  (fn "fn:use_pair" (name "use_pair") (export_c false) (vis public)
+    (params (p (type_app Pair (struct "Point")))) (ret i64) (effects pure)
+    (body (ret (add (field (field (var p) a) x) (field (field (var p) b) x))))))
+)sexpr");
+        const auto app = decode_sexpr(R"sexpr((module "app"
+  (import "lib")
+  (struct "Point" (vis public) (field x i64))
+  (fn "fn:run_all" (name "run_all") (export_c true) (vis public) (params) (ret i64) (effects pure)
+    (body
+      (let mine (type_app lib::Pair (struct "Point"))
+        (struct_init "lib::Pair" (type_args (struct "Point"))
+          (struct_init "Point" (i64 100)) (struct_init "Point" (i64 200))))
+      (let theirs (type_app lib::Pair (struct "lib::Point"))
+        (struct_init "lib::Pair" (type_args (struct "lib::Point"))
+          (struct_init "lib::Point" (i64 3)) (struct_init "lib::Point" (i64 4))))
+      (ret (add (field (field (var mine) b) x) (call "lib::fn:use_pair" (var theirs)))))))
+)sexpr");
+        CHECK(lib.ok && app.ok);
+        const auto ws = TelosVerifier::verify_workspace({lib.value, app.value}, vopts);
+        if (!ws.ok) dump(ws.diagnostics, "review_canonical_reuse");
+        CHECK(ws.ok && ws.verified.has_value());
+        if (ws.verified.has_value()) {
+            const auto jit = TelosLlvmBackend::run_workspace_jit(*ws.verified, "app", "run_all");
+            CHECK(jit.ok);
+            CHECK(jit.exit_value == 207);  // 200 + (3 + 4)
+        }
+
+        // Passing lib::Pair<app::Point> to use_pair(Pair<lib::Point>) fails closed (distinct types).
+        TelosModule bad_app = app.value;
+        auto& ret = std::get<Stmt::Return>(bad_app.functions[0].body[2].node);
+        ret.value = Expr::make_call("lib::fn:use_pair", {Expr::make_var("mine")});
+        const auto ws_bad = TelosVerifier::verify_workspace({lib.value, bad_app}, vopts);
+        CHECK(!ws_bad.ok);
+        CHECK(has_code(ws_bad.diagnostics, "TypeMismatch"));
+    }
+
+    // 6. Public generic -> PRIVATE generic helper in the same owner, instantiated cross-module.
+    {
+        const auto lib = decode_sexpr(R"sexpr((module "lib"
+  (fn "fn:dbl" (name "dbl") (export_c false) (vis private) (type_params T) (params (x (type_param T)))
+    (ret (type_param T)) (effects pure) (body (ret (add (var x) (var x)))))
+  (fn "fn:f" (name "f") (export_c false) (vis public) (type_params T) (params (x (type_param T)))
+    (ret (type_param T)) (effects pure) (body (ret (call "fn:dbl" (type_args (type_param T)) (var x))))))
+)sexpr");
+        const auto app = decode_sexpr(R"sexpr((module "app"
+  (import "lib")
+  (fn "fn:run_all" (name "run_all") (export_c true) (vis public) (params) (ret i64) (effects pure)
+    (body (ret (call "lib::fn:f" (type_args i64) (i64 21))))))
+)sexpr");
+        CHECK(lib.ok && app.ok);
+        const auto ws = TelosVerifier::verify_workspace({lib.value, app.value}, vopts);
+        if (!ws.ok) dump(ws.diagnostics, "review_private_generic_helper");
+        CHECK(ws.ok && ws.verified.has_value());
+        if (ws.verified.has_value()) {
+            const auto jit = TelosLlvmBackend::run_workspace_jit(*ws.verified, "app", "run_all");
+            CHECK(jit.ok);
+            CHECK(jit.exit_value == 42);
+        }
+        // The private generic is NOT directly importable.
+        TelosModule direct = app.value;
+        auto& ret = std::get<Stmt::Return>(direct.functions[0].body[0].node);
+        ret.value = Expr::make_call("lib::fn:dbl", {Expr::make_i64(21)}, {TelosType{TypeKind::I64}});
+        const auto ws_direct = TelosVerifier::verify_workspace({lib.value, direct}, vopts);
+        CHECK(!ws_direct.ok);
+    }
+
+    // 4. Injective names: fn:a<i32,i64> and fn:a__i32<i64> coexist (JIT: 1 + 2).
+    {
+        const auto m = decode_sexpr(R"sexpr((module "inj"
+  (fn "fn:a" (name "a") (export_c false) (vis private) (type_params T U)
+    (params (x (type_param T)) (y (type_param U))) (ret i64) (effects pure) (body (ret (i64 1))))
+  (fn "fn:a__i32" (name "a__i32") (export_c false) (vis private) (type_params U)
+    (params (y (type_param U))) (ret i64) (effects pure) (body (ret (i64 2))))
+  (fn "fn:run_all" (name "run_all") (export_c true) (vis public) (params) (ret i64) (effects pure)
+    (body (ret (add (call "fn:a" (type_args i32 i64) (i32 0) (i64 0))
+                    (call "fn:a__i32" (type_args i64) (i64 0)))))))
+)sexpr");
+        CHECK(m.ok);
+        const auto ver = TelosVerifier::verify(m.value, vopts);
+        if (!ver.ok) dump(ver.diagnostics, "review_injective");
+        CHECK(ver.ok && ver.verified.has_value());
+        if (ver.verified.has_value()) {
+            const auto jit = TelosLlvmBackend::run_jit(*ver.verified, "run_all");
+            CHECK(jit.ok);
+            CHECK(jit.exit_value == 3);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -7632,6 +7785,7 @@ int main() {
     test_v5_symbol_isolation_and_collision_fail_closed();
     test_v5_byte_primitives_bitcast_subslice_slice_copy_jit_and_aot();
     test_v6_monomorphized_generics_z3_jit_and_aot();
+    test_v6_review_owner_scoped_generics_jit();
 
     std::cout << "test_telos_llvm: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

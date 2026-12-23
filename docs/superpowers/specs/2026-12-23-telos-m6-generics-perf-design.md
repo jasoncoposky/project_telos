@@ -39,7 +39,7 @@
   - Polymorphic recursion / excessive specialization (`depth > 16` or `instantiations > 256`) → `MonomorphizationCycle` / `MonomorphizationLimitExceeded`.
   - Substituting `TypeParam` inside `requires`, `ensures`, `invariant`, `decreases`, `params`, `ret_type`, `body`, `Stmt::Let`, `Expr::Cast`, `Expr::BitCast`, `Expr::Ok`, `Expr::Err`, `Expr::StructInit`, `Expr::Call`, and nested `TypeApp`s!
   - Deterministic injective mangling (`mangle_type` → e.g. `Pair__i64__u32`, `fn:clamp_t__i32`), removing uninstantiated generic templates so downstream `TypeChecker`, `BorrowChecker`, `VCProver`, `TestEngine`, and `LLVM` see 100% concrete zero-overhead IR!
-  - Supports cross-module generic structs and generic functions imported across workspace modules!
+  - Supports cross-module generic structs and generic functions imported across workspace modules! (Note: independent downstream instantiations of a generic struct `lib::Pair<i64>` in two distinct sibling modules are distinct nominal types unless `lib` itself instantiates and exports it; passing values between them fails closed with `TypeMismatch`.)
 
 ---
 

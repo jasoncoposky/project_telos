@@ -48,20 +48,72 @@ bool is_reserved_primitive_name(std::string_view s) noexcept {
            s == "f64" || s == "str_z";
 }
 
+// Injective, reversible identifier sanitizer:
+//   [A-Za-z0-9] -> itself, '_' -> "__", any other byte -> "_xHH" (lowercase hex).
+// After a '_' the next byte is either '_' (literal underscore) or 'x' (escape), so decoding is
+// unambiguous and distinct inputs (e.g. "a.b" vs "a_x2e_b") can never collide.
 std::string sanitize_ident_segment(std::string_view sv) {
     std::string out;
     out.reserve(sv.size());
     for (unsigned char c : sv) {
-        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-            (c >= '0' && c <= '9') || c == '_') {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
             out.push_back(static_cast<char>(c));
+        } else if (c == '_') {
+            out.append("__");
         } else {
             char hex[8];
-            std::snprintf(hex, sizeof(hex), "_x%02x_", static_cast<unsigned>(c));
+            std::snprintf(hex, sizeof(hex), "_x%02x", static_cast<unsigned>(c));
             out.append(hex);
         }
     }
     return out;
+}
+
+// Length-prefixed sanitized segment: "<len>_<sanitized>".
+void append_segment(std::string& out, std::string_view raw) {
+    const std::string s = sanitize_ident_segment(raw);
+    out.append(std::to_string(s.size()));
+    out.push_back('_');
+    out.append(s);
+}
+
+bool has_reserved_prefix(std::string_view s) noexcept {
+    if (s.starts_with("fn:")) {
+        s.remove_prefix(3);
+    }
+    return s.starts_with(kMonomorphReservedPrefix);
+}
+
+// Maximum nesting depth of a type (leaf = 0). Saturates just above kMaxTypeDepth.
+uint32_t type_depth_of(const TelosType& t, uint32_t depth = 0) {
+    if (depth > kMaxTypeDepth) {
+        return depth;
+    }
+    uint32_t best = depth;
+    if (t.elem) best = std::max(best, type_depth_of(*t.elem, depth + 1));
+    if (t.err_type) best = std::max(best, type_depth_of(*t.err_type, depth + 1));
+    for (const auto& ta : t.type_args) {
+        best = std::max(best, type_depth_of(ta, depth + 1));
+        if (best > kMaxTypeDepth) break;
+    }
+    return best;
+}
+
+// Node count of a type, saturating at `cap + 1`.
+size_t count_type_nodes(const TelosType& t, size_t cap, uint32_t depth = 0) {
+    if (depth > kMaxTypeDepth + 1) {
+        return cap + 1;
+    }
+    size_t n = 1;
+    if (t.elem) n += count_type_nodes(*t.elem, cap, depth + 1);
+    if (n > cap) return cap + 1;
+    if (t.err_type) n += count_type_nodes(*t.err_type, cap, depth + 1);
+    if (n > cap) return cap + 1;
+    for (const auto& ta : t.type_args) {
+        n += count_type_nodes(ta, cap, depth + 1);
+        if (n > cap) return cap + 1;
+    }
+    return n;
 }
 
 RepairDiagnostic make_diag(ErrorCode err_code,
@@ -81,97 +133,38 @@ RepairDiagnostic make_diag(ErrorCode err_code,
     return d;
 }
 
-// Strictly injective, prefix-free mangling of concrete TelosTypes into valid identifiers.
-std::string mangle_concrete_type(const TelosType& t, uint32_t depth = 0) {
-    if (depth > kMaxTypeDepth) {
-        return "void";
+enum class MangleStatus : uint8_t { Ok, DepthExceeded, LengthExceeded };
+
+const char* primitive_mangle_code(TypeKind k) noexcept {
+    switch (k) {
+        case TypeKind::Void: return "void";
+        case TypeKind::Bool: return "bool";
+        case TypeKind::I32:  return "i32";
+        case TypeKind::I64:  return "i64";
+        case TypeKind::U8:   return "u8";
+        case TypeKind::U32:  return "u32";
+        case TypeKind::U64:  return "u64";
+        case TypeKind::F32:  return "f32";
+        case TypeKind::F64:  return "f64";
+        case TypeKind::StrZ: return "strz";
+        default:             return nullptr;
     }
-    switch (t.kind) {
-        case TypeKind::Void:         return "void";
-        case TypeKind::Bool:         return "bool";
-        case TypeKind::I32:          return "i32";
-        case TypeKind::I64:          return "i64";
-        case TypeKind::U8:           return "u8";
-        case TypeKind::U32:          return "u32";
-        case TypeKind::U64:          return "u64";
-        case TypeKind::F32:          return "f32";
-        case TypeKind::F64:          return "f64";
-        case TypeKind::StrZ:         return "str_z";
-        case TypeKind::Struct: {
-            if (const auto q = split_qualified_name(t.name); q.has_value()) {
-                const std::string sm = sanitize_ident_segment(q->alias);
-                const std::string sl = sanitize_ident_segment(q->local);
-                return "QS" + std::to_string(sm.size()) + "_" + sm + "_" +
-                       std::to_string(sl.size()) + "_" + sl;
-            }
-            const std::string sn = sanitize_ident_segment(t.name);
-            return "S" + std::to_string(sn.size()) + "_" + sn;
-        }
-        case TypeKind::Enum: {
-            if (const auto q = split_qualified_name(t.name); q.has_value()) {
-                const std::string sm = sanitize_ident_segment(q->alias);
-                const std::string sl = sanitize_ident_segment(q->local);
-                return "QE" + std::to_string(sm.size()) + "_" + sm + "_" +
-                       std::to_string(sl.size()) + "_" + sl;
-            }
-            const std::string sn = sanitize_ident_segment(t.name);
-            return "E" + std::to_string(sn.size()) + "_" + sn;
-        }
-        case TypeKind::Handle: {
-            const std::string sn = sanitize_ident_segment(t.name);
-            return "H" + std::to_string(sn.size()) + "_" + sn;
-        }
-        case TypeKind::Slice:
-            return "Sl_" + (t.elem ? mangle_concrete_type(*t.elem, depth + 1) : std::string("void"));
-        case TypeKind::MutSlice:
-            return "MSl_" + (t.elem ? mangle_concrete_type(*t.elem, depth + 1) : std::string("void"));
-        case TypeKind::Box:
-            return "Box_" + (t.elem ? mangle_concrete_type(*t.elem, depth + 1) : std::string("void"));
-        case TypeKind::Buf:
-            return "Buf_" + (t.elem ? mangle_concrete_type(*t.elem, depth + 1) : std::string("void"));
-        case TypeKind::Mutex:
-            return "Mtx_" + (t.elem ? mangle_concrete_type(*t.elem, depth + 1) : std::string("void"));
-        case TypeKind::Atomic:
-            return "Atm_" + (t.elem ? mangle_concrete_type(*t.elem, depth + 1) : std::string("void"));
-        case TypeKind::ThreadHandle:
-            return "Thr_" + (t.elem ? mangle_concrete_type(*t.elem, depth + 1) : std::string("void"));
-        case TypeKind::Own:
-            return "Own_" + (t.elem ? mangle_concrete_type(*t.elem, depth + 1) : std::string("void"));
-        case TypeKind::Ref:
-            return "Ref_" + (t.elem ? mangle_concrete_type(*t.elem, depth + 1) : std::string("void"));
-        case TypeKind::MutRef:
-            return "MRef_" + (t.elem ? mangle_concrete_type(*t.elem, depth + 1) : std::string("void"));
-        case TypeKind::Result:
-            return "Res_" +
-                   (t.elem ? mangle_concrete_type(*t.elem, depth + 1) : std::string("void")) + "_" +
-                   (t.err_type ? mangle_concrete_type(*t.err_type, depth + 1) : std::string("void"));
-        case TypeKind::TypeParam: {
-            const std::string sn = sanitize_ident_segment(t.name);
-            return "TP" + std::to_string(sn.size()) + "_" + sn;
-        }
-        case TypeKind::TypeApp: {
-            const std::string sn = sanitize_ident_segment(t.name);
-            std::string out = "TA" + std::to_string(sn.size()) + "_" + sn + "_" +
-                              std::to_string(t.type_args.size());
-            for (const auto& ta : t.type_args) {
-                out.push_back('_');
-                out.append(mangle_concrete_type(ta, depth + 1));
-            }
-            return out;
-        }
-    }
-    return "void";
 }
 
-std::string mangle_type_arg_list(const std::vector<TelosType>& args) {
-    std::string out;
-    for (size_t i = 0; i < args.size(); ++i) {
-        if (i > 0) {
-            out.append("__");
-        }
-        out.append(mangle_concrete_type(args[i], 0));
+const char* wrapper_mangle_code(TypeKind k) noexcept {
+    switch (k) {
+        case TypeKind::Slice:        return "Sl_";
+        case TypeKind::MutSlice:     return "MSl_";
+        case TypeKind::Box:          return "Box_";
+        case TypeKind::Buf:          return "Buf_";
+        case TypeKind::Mutex:        return "Mtx_";
+        case TypeKind::Atomic:       return "Atm_";
+        case TypeKind::ThreadHandle: return "Thr_";
+        case TypeKind::Own:          return "Own_";
+        case TypeKind::Ref:          return "Ref_";
+        case TypeKind::MutRef:       return "MRef_";
+        default:                     return nullptr;
     }
-    return out;
 }
 
 bool imports_have_generics(const ImportedSymbolTable* imports) noexcept {
@@ -192,24 +185,54 @@ bool imports_have_generics(const ImportedSymbolTable* imports) noexcept {
 struct TemplateContext {
     bool is_local = true;
     std::string owner_module;
-    std::string alias_in_root;  // empty if local or transitive non-direct
+    std::string template_desc;  // e.g. "lib::fn:f" (diagnostics only)
     const std::unordered_map<std::string, std::string>* owner_import_aliases = nullptr;
 };
 
 struct ResolvedGenericStruct {
     bool is_local = true;
+    bool foreign_private = false;  // private template of a module other than the referencing owner
     std::string owner_module;
-    std::string alias_in_root;
     const StructDecl* decl = nullptr;
     const std::unordered_map<std::string, std::string>* owner_import_aliases = nullptr;
 };
 
 struct ResolvedGenericFunc {
     bool is_local = true;
+    bool foreign_private = false;
     std::string owner_module;
-    std::string alias_in_root;
     const FuncDecl* decl = nullptr;
     const std::unordered_map<std::string, std::string>* owner_import_aliases = nullptr;
+};
+
+enum class OwnerSymKind : uint8_t { Type, Func, Global };
+
+// RAII lexical scope for local-binder tracking inside imported generic templates.
+class LocalScopeGuard {
+public:
+    LocalScopeGuard(std::vector<std::unordered_set<std::string>>& scopes, bool active)
+        : scopes_(scopes), active_(active) {
+        if (active_) {
+            scopes_.emplace_back();
+        }
+    }
+    ~LocalScopeGuard() {
+        if (active_ && !scopes_.empty()) {
+            scopes_.pop_back();
+        }
+    }
+    LocalScopeGuard(const LocalScopeGuard&) = delete;
+    LocalScopeGuard& operator=(const LocalScopeGuard&) = delete;
+
+    void bind(const std::string& name) {
+        if (active_ && !scopes_.empty()) {
+            scopes_.back().insert(name);
+        }
+    }
+
+private:
+    std::vector<std::unordered_set<std::string>>& scopes_;
+    bool active_;
 };
 
 class MonomorphizerImpl {
@@ -218,6 +241,7 @@ public:
         : mod_(mod), imports_(imports) {
         root_ctx_.is_local = true;
         root_ctx_.owner_module = mod.module_name;
+        root_ctx_.template_desc = mod.module_name;
 
         for (const auto& s : mod_.structs) {
             if (!s.type_params.empty()) {
@@ -246,7 +270,11 @@ public:
         }
         if (imports_ != nullptr) {
             for (const auto& [alias, view] : imports_->modules_by_alias) {
-                module_to_root_alias_.emplace(view.module_name, alias);
+                // Deterministic choice if one module is imported under several aliases.
+                auto [it, inserted] = module_to_root_alias_.emplace(view.module_name, alias);
+                if (!inserted && alias < it->second) {
+                    it->second = alias;
+                }
             }
         }
     }
@@ -420,117 +448,144 @@ private:
         return {};
     }
 
-    std::optional<ResolvedGenericStruct> resolve_generic_struct(
+    // Resolve a generic struct/function template reference in `ctx`:
+    //  - root module (ctx.is_local): bare -> local template, `alias::x` -> PUBLIC template of the
+    //    module imported under `alias` (via modules_by_alias).
+    //  - imported template (owner module O): bare -> template of O (public or private),
+    //    `a::x` -> template of the module O imports as `a`; private templates of a module other
+    //    than O are flagged `foreign_private` (callers fail closed).
+    template <typename Resolved, typename Imported>
+    std::optional<Resolved> resolve_generic_impl(
         std::string_view name,
-        const TemplateContext& ctx) const {
+        const TemplateContext& ctx,
+        const std::unordered_map<std::string, Imported>& canonical,
+        const Imported* (ImportedModuleView::*view_find)(std::string_view) const noexcept,
+        const std::unordered_map<std::string, const std::remove_cvref_t<decltype(std::declval<Imported>().decl)>*>& locals) const {
+        const auto make = [&](const Imported& g, bool foreign_private) {
+            Resolved r;
+            r.is_local = false;
+            r.foreign_private = foreign_private;
+            r.owner_module = g.owner_module;
+            r.decl = &g.decl;
+            r.owner_import_aliases = &g.import_aliases;
+            return r;
+        };
         if (const auto q = split_qualified_name(name); q.has_value()) {
             if (imports_ == nullptr) {
                 return std::nullopt;
             }
             if (ctx.is_local) {
                 if (const auto* view = imports_->find_module_by_alias(q->alias); view != nullptr) {
-                    if (const auto* gs = view->find_generic_struct(q->local); gs != nullptr) {
-                        return ResolvedGenericStruct{
-                            false, gs->owner_module, view->alias, &gs->decl, &gs->import_aliases};
+                    if (const auto* g = (view->*view_find)(q->local); g != nullptr) {
+                        return make(*g, false);
                     }
                 }
                 return std::nullopt;
             }
-            // Inside an imported template: map alias through owner_import_aliases -> canonical module
-            std::string target_mod(q->alias);
-            if (ctx.owner_import_aliases != nullptr) {
-                if (const auto it = ctx.owner_import_aliases->find(std::string(q->alias));
-                    it != ctx.owner_import_aliases->end()) {
-                    target_mod = it->second;
-                }
+            if (ctx.owner_import_aliases == nullptr) {
+                return std::nullopt;
             }
-            const std::string canon_key = target_mod + "::" + std::string(q->local);
-            if (const auto it = imports_->canonical_generic_structs.find(canon_key);
-                it != imports_->canonical_generic_structs.end()) {
-                return ResolvedGenericStruct{
-                    false, it->second.owner_module, find_root_alias_for_module(it->second.owner_module),
-                    &it->second.decl, &it->second.import_aliases};
+            const auto ait = ctx.owner_import_aliases->find(std::string(q->alias));
+            if (ait == ctx.owner_import_aliases->end()) {
+                return std::nullopt;  // Never treat an unknown owner alias as a module name.
+            }
+            const std::string canon_key = ait->second + "::" + std::string(q->local);
+            if (const auto it = canonical.find(canon_key); it != canonical.end()) {
+                const bool foreign_private = it->second.decl.visibility != Visibility::Public &&
+                                             it->second.owner_module != ctx.owner_module;
+                return make(it->second, foreign_private);
             }
             return std::nullopt;
         }
 
         if (ctx.is_local) {
-            if (const auto it = local_generic_structs_.find(std::string(name));
-                it != local_generic_structs_.end()) {
-                return ResolvedGenericStruct{true, mod_.module_name, {}, it->second, nullptr};
+            if (const auto it = locals.find(std::string(name)); it != locals.end()) {
+                Resolved r;
+                r.is_local = true;
+                r.owner_module = mod_.module_name;
+                r.decl = it->second;
+                return r;
             }
             return std::nullopt;
         }
 
-        // Unqualified inside an imported template: resolve in ctx.owner_module
+        // Unqualified inside an imported template: resolve strictly in ctx.owner_module.
         if (imports_ != nullptr) {
             const std::string canon_key = ctx.owner_module + "::" + std::string(name);
-            if (const auto it = imports_->canonical_generic_structs.find(canon_key);
-                it != imports_->canonical_generic_structs.end()) {
-                return ResolvedGenericStruct{
-                    false, it->second.owner_module, find_root_alias_for_module(it->second.owner_module),
-                    &it->second.decl, &it->second.import_aliases};
+            if (const auto it = canonical.find(canon_key); it != canonical.end()) {
+                return make(it->second, false);
             }
         }
         return std::nullopt;
+    }
+
+    std::optional<ResolvedGenericStruct> resolve_generic_struct(
+        std::string_view name,
+        const TemplateContext& ctx) const {
+        static const std::unordered_map<std::string, ImportedGenericStruct> kEmpty;
+        return resolve_generic_impl<ResolvedGenericStruct, ImportedGenericStruct>(
+            name, ctx, imports_ != nullptr ? imports_->canonical_generic_structs : kEmpty,
+            &ImportedModuleView::find_generic_struct, local_generic_structs_);
     }
 
     std::optional<ResolvedGenericFunc> resolve_generic_func(
         std::string_view callee_id,
         const TemplateContext& ctx) const {
-        if (const auto q = split_qualified_name(callee_id); q.has_value()) {
-            if (imports_ == nullptr) {
-                return std::nullopt;
-            }
-            if (ctx.is_local) {
-                if (const auto* view = imports_->find_module_by_alias(q->alias); view != nullptr) {
-                    if (const auto* gf = view->find_generic_func(q->local); gf != nullptr) {
-                        return ResolvedGenericFunc{
-                            false, gf->owner_module, view->alias, &gf->decl, &gf->import_aliases};
-                    }
-                }
-                return std::nullopt;
-            }
-            std::string target_mod(q->alias);
-            if (ctx.owner_import_aliases != nullptr) {
-                if (const auto it = ctx.owner_import_aliases->find(std::string(q->alias));
-                    it != ctx.owner_import_aliases->end()) {
-                    target_mod = it->second;
-                }
-            }
-            const std::string canon_key = target_mod + "::" + std::string(q->local);
-            if (const auto it = imports_->canonical_generic_funcs.find(canon_key);
-                it != imports_->canonical_generic_funcs.end()) {
-                return ResolvedGenericFunc{
-                    false, it->second.owner_module, find_root_alias_for_module(it->second.owner_module),
-                    &it->second.decl, &it->second.import_aliases};
-            }
-            return std::nullopt;
-        }
-
-        if (ctx.is_local) {
-            if (const auto it = local_generic_funcs_.find(std::string(callee_id));
-                it != local_generic_funcs_.end()) {
-                return ResolvedGenericFunc{true, mod_.module_name, {}, it->second, nullptr};
-            }
-            return std::nullopt;
-        }
-
-        if (imports_ != nullptr) {
-            const std::string canon_key = ctx.owner_module + "::" + std::string(callee_id);
-            if (const auto it = imports_->canonical_generic_funcs.find(canon_key);
-                it != imports_->canonical_generic_funcs.end()) {
-                return ResolvedGenericFunc{
-                    false, it->second.owner_module, find_root_alias_for_module(it->second.owner_module),
-                    &it->second.decl, &it->second.import_aliases};
-            }
-        }
-        return std::nullopt;
+        static const std::unordered_map<std::string, ImportedGenericFunc> kEmpty;
+        return resolve_generic_impl<ResolvedGenericFunc, ImportedGenericFunc>(
+            callee_id, ctx, imports_ != nullptr ? imports_->canonical_generic_funcs : kEmpty,
+            &ImportedModuleView::find_generic_func, local_generic_funcs_);
     }
 
     // =========================================================================
     // Phase 1: Strict Validation
     // =========================================================================
+
+    void push_ir_depth_diag(const std::string& path, uint32_t depth) {
+        diags_.push_back(make_diag(
+            ErrorCode::DepthLimitExceeded,
+            "DepthLimitExceeded",
+            path,
+            "IR nesting depth exceeds kMaxIrDepth (" + std::to_string(kMaxIrDepth) +
+                ") during monomorphization",
+            "<= " + std::to_string(kMaxIrDepth),
+            std::to_string(depth)));
+    }
+
+    // Generated specializations use the reserved prefix kMonomorphReservedPrefix; generic-using
+    // modules may not declare identifiers carrying it, so reuse of a dependency specialization can
+    // never be spoofed by a hand-written declaration.
+    void validate_reserved_identifiers() {
+        const auto check = [&](std::string_view ident, const std::string& path) {
+            if (has_reserved_prefix(ident)) {
+                diags_.push_back(make_diag(
+                    ErrorCode::DomainValidationFailed,
+                    "ReservedIdentifier",
+                    path,
+                    "Identifier '" + std::string(ident) + "' uses the reserved monomorphization prefix '" +
+                        std::string(kMonomorphReservedPrefix) + "'",
+                    "identifier not starting with '" + std::string(kMonomorphReservedPrefix) + "'",
+                    std::string(ident)));
+            }
+        };
+        for (size_t i = 0; i < mod_.structs.size(); ++i) {
+            check(mod_.structs[i].name, "$.structs[" + std::to_string(i) + "].name");
+        }
+        for (size_t i = 0; i < mod_.enums.size(); ++i) {
+            check(mod_.enums[i].name, "$.enums[" + std::to_string(i) + "].name");
+        }
+        for (size_t i = 0; i < mod_.globals.size(); ++i) {
+            check(mod_.globals[i].id, "$.globals[" + std::to_string(i) + "].id");
+            check(mod_.globals[i].name, "$.globals[" + std::to_string(i) + "].name");
+        }
+        for (size_t i = 0; i < mod_.externs.size(); ++i) {
+            check(mod_.externs[i].id, "$.externs[" + std::to_string(i) + "].id");
+        }
+        for (size_t i = 0; i < mod_.functions.size(); ++i) {
+            check(mod_.functions[i].id, "$.functions[" + std::to_string(i) + "].id");
+            check(mod_.functions[i].name, "$.functions[" + std::to_string(i) + "].name");
+        }
+    }
 
     void validate_type_params(const std::vector<std::string>& type_params,
                               const std::string& base_path,
@@ -655,6 +710,7 @@ private:
                             const std::string& path,
                             uint32_t depth = 0) {
         if (depth > kMaxIrDepth) {
+            push_ir_depth_diag(path, depth);
             return;
         }
         std::visit(
@@ -736,8 +792,8 @@ private:
                     if (const auto resolved = resolve_generic_func(node.callee_id, ctx);
                         resolved.has_value()) {
                         diags_.push_back(make_diag(
-                            ErrorCode::ArityMismatch,
-                            "TypeArgCountMismatch",
+                            ErrorCode::DomainValidationFailed,
+                            "GenericSpawnTarget",
                             path + ".callee_id",
                             "Cannot spawn generic function '" + node.callee_id +
                                 "' directly; wrap a concrete instantiation in a non-generic function",
@@ -807,6 +863,7 @@ private:
                              const std::string& path,
                              uint32_t depth = 0) {
         if (depth > kMaxIrDepth) {
+            push_ir_depth_diag(path, depth);
             return;
         }
         for (size_t i = 0; i < stmts.size(); ++i) {
@@ -874,6 +931,10 @@ private:
 
     void validate_all_decls() {
         const std::unordered_set<std::string> empty_scope;
+
+        if (uses_v6_features(mod_)) {
+            validate_reserved_identifiers();
+        }
 
         for (size_t i = 0; i < mod_.structs.size(); ++i) {
             const auto& s = mod_.structs[i];
@@ -959,8 +1020,8 @@ private:
             if (const auto resolved = resolve_generic_func(t.target_fn_id, root_ctx_);
                 resolved.has_value()) {
                 diags_.push_back(make_diag(
-                    ErrorCode::ArityMismatch,
-                    "TypeArgCountMismatch",
+                    ErrorCode::DomainValidationFailed,
+                    "GenericTestTarget",
                     tpath + ".target_fn_id",
                     "Test '" + t.id + "' cannot target generic function '" + t.target_fn_id +
                         "' directly; test a concrete wrapper function",
@@ -981,69 +1042,327 @@ private:
     // Phase 2: Demand-Driven Substitution & Monomorphization
     // =========================================================================
 
-    std::string rewrite_concrete_symbol_in_ctx(std::string_view sym,
-                                               const TemplateContext& ctx,
-                                               bool is_type_name) const {
+    // -------------------------------------------------------------------------
+    // Canonical, owner-scoped type identities & injective specialization names
+    // -------------------------------------------------------------------------
+
+    // Canonical (module_name, local_name) identity of a nominal type name written in ROOT scope.
+    // Root module's own types are tagged with the root module name, so a dependency's encoding of
+    // its own types equals the root's encoding of the same (imported) types.
+    std::pair<std::string, std::string> canonical_nominal(std::string_view name) const {
+        if (const auto q = split_qualified_name(name); q.has_value()) {
+            if (imports_ != nullptr) {
+                if (const auto* view = imports_->find_module_by_alias(q->alias); view != nullptr) {
+                    return {view->module_name, std::string(q->local)};
+                }
+            }
+            return {std::string(q->alias), std::string(q->local)};
+        }
+        return {mod_.module_name, std::string(name)};
+    }
+
+    // Prefix-free canonical encoding of a concrete (root-scope) type. Never truncates: fails with
+    // DepthExceeded / LengthExceeded instead.
+    MangleStatus append_canonical_type(std::string& out, const TelosType& t, uint32_t depth) const {
+        if (depth > kMaxTypeDepth) {
+            return MangleStatus::DepthExceeded;
+        }
+        if (out.size() > kMaxMonomorphNameLength) {
+            return MangleStatus::LengthExceeded;
+        }
+        if (const char* prim = primitive_mangle_code(t.kind); prim != nullptr) {
+            out.append(prim);
+        } else if (const char* wrap = wrapper_mangle_code(t.kind); wrap != nullptr) {
+            out.append(wrap);
+            if (t.elem) {
+                if (const auto st = append_canonical_type(out, *t.elem, depth + 1); st != MangleStatus::Ok) {
+                    return st;
+                }
+            } else {
+                out.append("void");
+            }
+        } else {
+            switch (t.kind) {
+                case TypeKind::Struct:
+                case TypeKind::Enum: {
+                    const auto [m, l] = canonical_nominal(t.name);
+                    out.append(t.kind == TypeKind::Struct ? "NS" : "NE");
+                    append_segment(out, m);
+                    append_segment(out, l);
+                    break;
+                }
+                case TypeKind::Handle:
+                    out.append("NH");
+                    append_segment(out, t.name);
+                    break;
+                case TypeKind::Result: {
+                    out.append("Res_");
+                    for (const auto* part : {t.elem.get(), t.err_type.get()}) {
+                        if (part != nullptr) {
+                            if (const auto st = append_canonical_type(out, *part, depth + 1);
+                                st != MangleStatus::Ok) {
+                                return st;
+                            }
+                        } else {
+                            out.append("void");
+                        }
+                        out.push_back('_');
+                    }
+                    break;
+                }
+                case TypeKind::TypeParam:
+                    out.append("TP");
+                    append_segment(out, t.name);
+                    break;
+                case TypeKind::TypeApp: {
+                    out.append("TA");
+                    append_segment(out, t.name);
+                    out.append(std::to_string(t.type_args.size()));
+                    for (const auto& ta : t.type_args) {
+                        out.push_back('_');
+                        if (const auto st = append_canonical_type(out, ta, depth + 1); st != MangleStatus::Ok) {
+                            return st;
+                        }
+                    }
+                    break;
+                }
+                default:
+                    out.append("void");
+                    break;
+            }
+        }
+        return out.size() > kMaxMonomorphNameLength ? MangleStatus::LengthExceeded : MangleStatus::Ok;
+    }
+
+    // Injective specialization name:
+    //   "__tg" <S|F> <len>_<owner_module> <len>_<template> <arity> ("_" <canonical type>)*
+    // The same string is the cache key, so equal names <=> same template + same canonical args.
+    std::optional<std::string> mangle_specialization(char kind,
+                                                     const std::string& owner_module,
+                                                     const std::string& template_name,
+                                                     const std::vector<TelosType>& args,
+                                                     const std::string& display,
+                                                     const std::string& tmpl_key,
+                                                     const std::string& path) {
+        std::string out(kMonomorphReservedPrefix);
+        out.push_back(kind);
+        append_segment(out, owner_module);
+        append_segment(out, template_name);
+        out.append(std::to_string(args.size()));
+        MangleStatus st = MangleStatus::Ok;
+        for (const auto& a : args) {
+            out.push_back('_');
+            st = append_canonical_type(out, a, 0);
+            if (st != MangleStatus::Ok) {
+                break;
+            }
+        }
+        if (st == MangleStatus::Ok && out.size() > kMaxMonomorphNameLength) {
+            st = MangleStatus::LengthExceeded;
+        }
+        if (st == MangleStatus::Ok) {
+            return out;
+        }
+        if (st == MangleStatus::DepthExceeded) {
+            diags_.push_back(make_diag(
+                ErrorCode::DepthLimitExceeded,
+                "MonomorphizationDepthExceeded",
+                path,
+                "Type argument of '" + display + "' exceeds kMaxTypeDepth (" +
+                    std::to_string(kMaxTypeDepth) + ")",
+                "<= " + std::to_string(kMaxTypeDepth),
+                "> " + std::to_string(kMaxTypeDepth)));
+        } else {
+            diags_.push_back(make_diag(
+                ErrorCode::DomainValidationFailed,
+                "MonomorphizationLimitExceeded",
+                path,
+                "Specialization name of '" + display + "' exceeds maximum length (" +
+                    std::to_string(kMaxMonomorphNameLength) + " bytes)",
+                "<= " + std::to_string(kMaxMonomorphNameLength),
+                "> " + std::to_string(kMaxMonomorphNameLength)));
+            if (is_active_cycle(tmpl_key)) {
+                diags_.push_back(make_diag(
+                    ErrorCode::DepthLimitExceeded,
+                    "MonomorphizationCycle",
+                    path,
+                    "Polymorphic recursion / monomorphization cycle while instantiating '" + display +
+                        "' (type arguments grow without bound)",
+                    "finite set of specializations",
+                    display));
+            }
+        }
+        return std::nullopt;
+    }
+
+    // -------------------------------------------------------------------------
+    // Owner-scoped resolution of non-generic symbols inside imported templates
+    // -------------------------------------------------------------------------
+
+    void push_owner_ref_diag(const char* code,
+                             const TemplateContext& ctx,
+                             std::string_view sym,
+                             const std::string& owner,
+                             const std::string& detail,
+                             const std::string& path) {
+        diags_.push_back(make_diag(
+            ErrorCode::DomainValidationFailed,
+            code,
+            path,
+            "Generic '" + ctx.template_desc + "' (owner module '" + ctx.owner_module +
+                "') references symbol '" + std::string(sym) + "' of module '" + owner + "': " + detail,
+            "public symbol reachable from instantiating module '" + mod_.module_name + "'",
+            std::string(sym)));
+    }
+
+    // Resolve `sym` (as written inside an imported template) STRICTLY in the owner module's scope
+    // and return the equivalent root-scope reference. Never falls back to the bare name; failures
+    // emit GenericBodyReferences{Private,Unreachable,Unresolved}Symbol and return `sym` (poisoned).
+    std::string resolve_in_owner(std::string_view sym,
+                                 OwnerSymKind kind,
+                                 const TemplateContext& ctx,
+                                 const std::string& path) {
         if (ctx.is_local) {
             return std::string(sym);
         }
+        std::string target_mod;
+        std::string local;
         if (const auto q = split_qualified_name(sym); q.has_value()) {
-            std::string target_mod(q->alias);
-            if (ctx.owner_import_aliases != nullptr) {
-                if (const auto it = ctx.owner_import_aliases->find(std::string(q->alias));
-                    it != ctx.owner_import_aliases->end()) {
-                    target_mod = it->second;
-                }
+            const auto* aliases = ctx.owner_import_aliases;
+            const auto ait = aliases != nullptr ? aliases->find(std::string(q->alias))
+                                                : std::unordered_map<std::string, std::string>::const_iterator{};
+            if (aliases == nullptr || ait == aliases->end()) {
+                push_owner_ref_diag("GenericBodyReferencesUnresolvedSymbol", ctx, sym, ctx.owner_module,
+                                    "alias '" + std::string(q->alias) + "' is not imported by the owner module",
+                                    path);
+                return std::string(sym);
             }
-            const std::string root_alias = find_root_alias_for_module(target_mod);
-            if (!root_alias.empty()) {
-                return root_alias + "::" + std::string(q->local);
-            }
-            return target_mod + "::" + std::string(q->local);
+            target_mod = ait->second;
+            local = std::string(q->local);
+        } else {
+            target_mod = ctx.owner_module;
+            local = std::string(sym);
         }
-        // Unqualified symbol inside an imported template: if it is a concrete symbol
-        // declared in ctx.owner_module and exposed via root alias, qualify it!
-        if (!ctx.alias_in_root.empty() && imports_ != nullptr) {
-            if (const auto* view = imports_->find_module_by_alias(ctx.alias_in_root);
-                view != nullptr) {
-                if (is_type_name) {
-                    if (view->find_struct(sym) != nullptr || view->find_enum(sym) != nullptr) {
-                        return ctx.alias_in_root + "::" + std::string(sym);
-                    }
-                } else {
-                    if (view->find_func(sym) != nullptr || view->find_global(sym) != nullptr) {
-                        return ctx.alias_in_root + "::" + std::string(sym);
-                    }
-                }
+
+        const ModuleDeclIndex* decls = nullptr;
+        if (imports_ != nullptr) {
+            if (const auto it = imports_->module_decls.find(target_mod); it != imports_->module_decls.end()) {
+                decls = &it->second;
             }
         }
-        return std::string(sym);
+        std::optional<Visibility> vis;
+        bool is_extern = false;
+        if (decls != nullptr) {
+            const auto find_in = [&](const std::unordered_map<std::string, Visibility>& m) {
+                if (const auto it = m.find(local); it != m.end()) {
+                    vis = it->second;
+                    return true;
+                }
+                return false;
+            };
+            switch (kind) {
+                case OwnerSymKind::Type:
+                    if (!find_in(decls->structs)) find_in(decls->enums);
+                    break;
+                case OwnerSymKind::Func:
+                    if (!find_in(decls->funcs) && find_in(decls->externs)) is_extern = true;
+                    break;
+                case OwnerSymKind::Global:
+                    find_in(decls->globals);
+                    break;
+            }
+        }
+        if (!vis.has_value()) {
+            push_owner_ref_diag("GenericBodyReferencesUnresolvedSymbol", ctx, sym, target_mod,
+                                "no such declaration in module '" + target_mod + "'", path);
+            return std::string(sym);
+        }
+        if (is_extern || *vis != Visibility::Public) {
+            push_owner_ref_diag("GenericBodyReferencesPrivateSymbol", ctx, sym, target_mod,
+                                std::string(is_extern ? "extern declaration" : "private symbol") +
+                                    " of module '" + target_mod +
+                                    "' cannot be referenced from a specialization emitted into module '" +
+                                    mod_.module_name + "' (make it public or wrap it in a public function)",
+                                path);
+            return std::string(sym);
+        }
+        const std::string root_alias = find_root_alias_for_module(target_mod);
+        const ImportedModuleView* view =
+            root_alias.empty() ? nullptr : imports_->find_module_by_alias(root_alias);
+        bool exported = false;
+        if (view != nullptr) {
+            switch (kind) {
+                case OwnerSymKind::Type:
+                    exported = view->find_struct(local) != nullptr || view->find_enum(local) != nullptr;
+                    break;
+                case OwnerSymKind::Func:
+                    exported = view->find_func(local) != nullptr;
+                    break;
+                case OwnerSymKind::Global:
+                    exported = view->find_global(local) != nullptr;
+                    break;
+            }
+        }
+        if (!exported) {
+            push_owner_ref_diag("GenericBodyReferencesUnreachableSymbol", ctx, sym, target_mod,
+                                "instantiating module '" + mod_.module_name +
+                                    "' does not import it (add (import \"" + target_mod +
+                                    "\") exposing this symbol)",
+                                path);
+            return std::string(sym);
+        }
+        return root_alias + "::" + local;
     }
 
-    std::string instantiate_struct(const ResolvedGenericStruct& resolved,
-                                   const std::vector<TelosType>& concrete_args,
-                                   const std::string& path,
-                                   uint32_t mono_depth) {
-        const std::string mangled_args = mangle_type_arg_list(concrete_args);
-        const std::string cache_key =
-            resolved.owner_module + "::" + resolved.decl->name + "<" + mangled_args + ">";
-        if (const auto it = struct_cache_.find(cache_key); it != struct_cache_.end()) {
-            return it->second;
-        }
-
-        // If imported and the dependency already emitted this concrete public specialization,
-        // reuse the exact imported nominal struct type so cross-module signatures stay identical!
-        const std::string local_mangled = resolved.decl->name + "__" + mangled_args;
-        if (!resolved.is_local && !resolved.alias_in_root.empty() && imports_ != nullptr) {
-            if (const auto* view = imports_->find_module_by_alias(resolved.alias_in_root);
-                view != nullptr && view->find_struct(local_mangled) != nullptr) {
-                const std::string qualified = resolved.alias_in_root + "::" + local_mangled;
-                struct_cache_.emplace(cache_key, qualified);
-                return qualified;
+    bool is_bound_local(const std::string& name) const {
+        for (auto it = local_scopes_.rbegin(); it != local_scopes_.rend(); ++it) {
+            if (it->contains(name)) {
+                return true;
             }
         }
+        return false;
+    }
 
-        const std::string tmpl_key = "struct:" + resolved.owner_module + "::" + resolved.decl->name;
+    // Variable-like reference (Var, borrow targets, assignment targets, join handles).
+    std::string resolve_var_name(const std::string& name,
+                                 const TemplateContext& ctx,
+                                 const std::string& path) {
+        if (ctx.is_local) {
+            return name;
+        }
+        if (name.find("::") == std::string::npos && is_bound_local(name)) {
+            return name;
+        }
+        return resolve_in_owner(name, OwnerSymKind::Global, ctx, path);
+    }
+
+    void push_foreign_private_template_diag(const TemplateContext& ctx,
+                                            std::string_view sym,
+                                            const std::string& owner,
+                                            const std::string& path) {
+        push_owner_ref_diag("GenericBodyReferencesPrivateSymbol", ctx, sym, owner,
+                            "private generic template of another module", path);
+    }
+
+    static constexpr const char* kPoisonName = "__tg_invalid";
+
+    TemplateContext make_child_ctx(bool is_local,
+                                   const std::string& owner_module,
+                                   const std::string& tmpl_name,
+                                   const std::unordered_map<std::string, std::string>* aliases) const {
+        TemplateContext c;
+        c.is_local = is_local;
+        c.owner_module = owner_module;
+        c.template_desc = owner_module + "::" + tmpl_name;
+        c.owner_import_aliases = aliases;
+        return c;
+    }
+
+    bool check_mono_limits(const std::string& kind_desc,
+                           const std::string& display,
+                           const std::string& tmpl_key,
+                           const std::string& path,
+                           uint32_t mono_depth) {
         if (mono_depth > kMaxMonomorphDepth) {
             const bool is_cycle = is_active_cycle(tmpl_key);
             diags_.push_back(make_diag(
@@ -1052,11 +1371,11 @@ private:
                 path,
                 std::string(is_cycle ? "Polymorphic recursion / monomorphization cycle"
                                      : "Monomorphization nesting depth exceeded") +
-                    " while instantiating struct '" + resolved.decl->name + "' (depth > " +
+                    " while instantiating " + kind_desc + " '" + display + "' (depth > " +
                     std::to_string(kMaxMonomorphDepth) + ")",
                 "<= " + std::to_string(kMaxMonomorphDepth),
                 std::to_string(mono_depth)));
-            return local_mangled;
+            return false;
         }
         if (total_instantiations_ >= kMaxMonomorphInstantiations) {
             diags_.push_back(make_diag(
@@ -1067,18 +1386,48 @@ private:
                     std::to_string(kMaxMonomorphInstantiations) + ")",
                 "<= " + std::to_string(kMaxMonomorphInstantiations),
                 std::to_string(total_instantiations_ + 1)));
-            return local_mangled;
+            return false;
+        }
+        return true;
+    }
+
+    std::string instantiate_struct(const ResolvedGenericStruct& resolved,
+                                   const std::vector<TelosType>& concrete_args,
+                                   const std::string& path,
+                                   uint32_t mono_depth) {
+        if (!diags_.empty()) {
+            return kPoisonName;  // Fail fast: no further specialization work after the first error.
+        }
+        const std::string display = resolved.owner_module + "::" + resolved.decl->name;
+        const std::string tmpl_key = "struct:" + display;
+        const auto mangled = mangle_specialization(
+            'S', resolved.owner_module, resolved.decl->name, concrete_args, display, tmpl_key, path);
+        if (!mangled.has_value()) {
+            return kPoisonName;
+        }
+        if (const auto it = struct_cache_.find(*mangled); it != struct_cache_.end()) {
+            return it->second;
         }
 
-        std::string mangled_name;
-        if (resolved.is_local) {
-            mangled_name = local_mangled;
-        } else {
-            const std::string sm = sanitize_ident_segment(resolved.owner_module);
-            mangled_name = "M" + std::to_string(sm.size()) + "_" + sm + "__" +
-                           resolved.decl->name + "__" + mangled_args;
+        // Reuse the owner's own emitted specialization (exact template + exact canonical args,
+        // reserved unforgeable name) so cross-module signatures stay nominally identical.
+        if (!resolved.is_local && imports_ != nullptr) {
+            const std::string root_alias = find_root_alias_for_module(resolved.owner_module);
+            if (!root_alias.empty()) {
+                if (const auto* view = imports_->find_module_by_alias(root_alias);
+                    view != nullptr && view->find_struct(*mangled) != nullptr) {
+                    const std::string qualified = root_alias + "::" + *mangled;
+                    struct_cache_.emplace(*mangled, qualified);
+                    return qualified;
+                }
+            }
         }
 
+        if (!check_mono_limits("struct", display, tmpl_key, path, mono_depth)) {
+            return kPoisonName;
+        }
+
+        const std::string& mangled_name = *mangled;
         if (existing_struct_names_.contains(mangled_name) ||
             existing_enum_names_.contains(mangled_name) ||
             generated_struct_names_.contains(mangled_name)) {
@@ -1090,13 +1439,13 @@ private:
                     "' collides with an existing declaration",
                 "distinct struct name",
                 mangled_name));
-            return mangled_name;
+            return kPoisonName;
         }
 
         ++total_instantiations_;
         generated_struct_names_.insert(mangled_name);
         // Insert into cache BEFORE recursing so self-referential (e.g. Box<Node<T>>) terminates!
-        struct_cache_.emplace(cache_key, mangled_name);
+        struct_cache_.emplace(mangled_name, mangled_name);
 
         SubstMap subst;
         subst.reserve(resolved.decl->type_params.size());
@@ -1104,11 +1453,8 @@ private:
             subst.emplace(resolved.decl->type_params[i], concrete_args[i]);
         }
 
-        TemplateContext child_ctx;
-        child_ctx.is_local = resolved.is_local;
-        child_ctx.owner_module = resolved.owner_module;
-        child_ctx.alias_in_root = resolved.alias_in_root;
-        child_ctx.owner_import_aliases = resolved.owner_import_aliases;
+        const TemplateContext child_ctx = make_child_ctx(
+            resolved.is_local, resolved.owner_module, resolved.decl->name, resolved.owner_import_aliases);
 
         ++active_template_counts_[tmpl_key];
 
@@ -1135,51 +1481,24 @@ private:
                                  const std::vector<TelosType>& concrete_args,
                                  const std::string& path,
                                  uint32_t mono_depth) {
-        const std::string mangled_args = mangle_type_arg_list(concrete_args);
-        const std::string cache_key =
-            resolved.owner_module + "::" + resolved.decl->id + "<" + mangled_args + ">";
-        if (const auto it = func_cache_.find(cache_key); it != func_cache_.end()) {
+        if (!diags_.empty()) {
+            return kPoisonName;
+        }
+        const std::string display = resolved.owner_module + "::" + resolved.decl->id;
+        const std::string tmpl_key = "fn:" + display;
+        const auto mangled = mangle_specialization(
+            'F', resolved.owner_module, resolved.decl->id, concrete_args, display, tmpl_key, path);
+        if (!mangled.has_value()) {
+            return kPoisonName;
+        }
+        const std::string& mangled_name = *mangled;
+        const std::string mangled_id = "fn:" + mangled_name;
+        if (const auto it = func_cache_.find(mangled_id); it != func_cache_.end()) {
             return it->second;
         }
 
-        const std::string tmpl_key = "fn:" + resolved.owner_module + "::" + resolved.decl->id;
-        if (mono_depth > kMaxMonomorphDepth) {
-            const bool is_cycle = is_active_cycle(tmpl_key);
-            diags_.push_back(make_diag(
-                ErrorCode::DepthLimitExceeded,
-                is_cycle ? "MonomorphizationCycle" : "MonomorphizationDepthExceeded",
-                path,
-                std::string(is_cycle ? "Polymorphic recursion / monomorphization cycle"
-                                     : "Monomorphization nesting depth exceeded") +
-                    " while instantiating function '" + resolved.decl->id + "' (depth > " +
-                    std::to_string(kMaxMonomorphDepth) + ")",
-                "<= " + std::to_string(kMaxMonomorphDepth),
-                std::to_string(mono_depth)));
-            return resolved.decl->id + "__" + mangled_args;
-        }
-        if (total_instantiations_ >= kMaxMonomorphInstantiations) {
-            diags_.push_back(make_diag(
-                ErrorCode::DomainValidationFailed,
-                "MonomorphizationLimitExceeded",
-                path,
-                "Total generic specializations exceeded maximum limit (" +
-                    std::to_string(kMaxMonomorphInstantiations) + ")",
-                "<= " + std::to_string(kMaxMonomorphInstantiations),
-                std::to_string(total_instantiations_ + 1)));
-            return resolved.decl->id + "__" + mangled_args;
-        }
-
-        std::string mangled_id;
-        std::string mangled_name;
-        if (resolved.is_local) {
-            mangled_id = resolved.decl->id + "__" + mangled_args;
-            mangled_name = resolved.decl->name + "__" + mangled_args;
-        } else {
-            const std::string sm = sanitize_ident_segment(resolved.owner_module);
-            const std::string sid = sanitize_ident_segment(resolved.decl->id);
-            mangled_id = "fn:M" + std::to_string(sm.size()) + "_" + sm + "__" + sid + "__" + mangled_args;
-            mangled_name = "M" + std::to_string(sm.size()) + "_" + sm + "__" +
-                           resolved.decl->name + "__" + mangled_args;
+        if (!check_mono_limits("function", display, tmpl_key, path, mono_depth)) {
+            return kPoisonName;
         }
 
         if (existing_fn_ids_.contains(mangled_id) ||
@@ -1196,14 +1515,14 @@ private:
                     "') collides with an existing declaration",
                 "distinct function symbol",
                 mangled_id));
-            return mangled_id;
+            return kPoisonName;
         }
 
         ++total_instantiations_;
         generated_fn_ids_.insert(mangled_id);
         generated_fn_names_.insert(mangled_name);
         // Register in cache BEFORE recursing so monomorphic recursive generic functions terminate!
-        func_cache_.emplace(cache_key, mangled_id);
+        func_cache_.emplace(mangled_id, mangled_id);
 
         SubstMap subst;
         subst.reserve(resolved.decl->type_params.size());
@@ -1211,13 +1530,21 @@ private:
             subst.emplace(resolved.decl->type_params[i], concrete_args[i]);
         }
 
-        TemplateContext child_ctx;
-        child_ctx.is_local = resolved.is_local;
-        child_ctx.owner_module = resolved.owner_module;
-        child_ctx.alias_in_root = resolved.alias_in_root;
-        child_ctx.owner_import_aliases = resolved.owner_import_aliases;
+        const TemplateContext child_ctx = make_child_ctx(
+            resolved.is_local, resolved.owner_module, resolved.decl->id, resolved.owner_import_aliases);
 
         ++active_template_counts_[tmpl_key];
+
+        // Fresh lexical binder scopes for this template body (params + `result`).
+        auto saved_scopes = std::move(local_scopes_);
+        local_scopes_.clear();
+        if (!child_ctx.is_local) {
+            local_scopes_.emplace_back();
+            for (const auto& p : resolved.decl->params) {
+                local_scopes_.back().insert(p.name);
+            }
+            local_scopes_.back().insert("result");
+        }
 
         FuncDecl specialized;
         specialized.id = mangled_id;
@@ -1260,6 +1587,7 @@ private:
         specialized.body = substitute_stmts(
             resolved.decl->body, subst, child_ctx, path + ".body", 0, mono_depth + 1);
 
+        local_scopes_ = std::move(saved_scopes);
         decrement_active_template(tmpl_key);
 
         generated_funcs_.push_back(std::move(specialized));
@@ -1297,6 +1625,31 @@ private:
                         t.name));
                     return TelosType{TypeKind::Void};
                 }
+                // Track the REAL depth of the resulting type (insertion point + bound type depth).
+                const uint32_t total_depth = type_depth + type_depth_of(it->second);
+                if (total_depth > kMaxTypeDepth) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::DepthLimitExceeded,
+                        "MonomorphizationDepthExceeded",
+                        path,
+                        "Substituting type parameter '" + t.name +
+                            "' yields a type nested deeper than kMaxTypeDepth (" +
+                            std::to_string(kMaxTypeDepth) + ")",
+                        "<= " + std::to_string(kMaxTypeDepth),
+                        std::to_string(total_depth)));
+                    return TelosType{TypeKind::Void};
+                }
+                if (count_type_nodes(it->second, kMaxMonomorphTypeNodes) > kMaxMonomorphTypeNodes) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::DomainValidationFailed,
+                        "MonomorphizationLimitExceeded",
+                        path,
+                        "Type bound to type parameter '" + t.name + "' exceeds " +
+                            std::to_string(kMaxMonomorphTypeNodes) + " type nodes",
+                        "<= " + std::to_string(kMaxMonomorphTypeNodes),
+                        "> " + std::to_string(kMaxMonomorphTypeNodes)));
+                    return TelosType{TypeKind::Void};
+                }
                 return it->second;
             }
             case TypeKind::TypeApp: {
@@ -1309,6 +1662,10 @@ private:
                         "Unknown generic struct '" + t.name + "'",
                         "declared generic struct",
                         t.name));
+                    return TelosType{TypeKind::Void};
+                }
+                if (resolved->foreign_private) {
+                    push_foreign_private_template_diag(ctx, t.name, resolved->owner_module, path);
                     return TelosType{TypeKind::Void};
                 }
                 if (t.type_args.size() != resolved->decl->type_params.size()) {
@@ -1338,14 +1695,10 @@ private:
                     instantiate_struct(*resolved, concrete_args, path, mono_depth);
                 return TelosType::make_struct(mangled);
             }
-            case TypeKind::Struct: {
-                TelosType out = t;
-                out.name = rewrite_concrete_symbol_in_ctx(t.name, ctx, /*is_type_name=*/true);
-                return out;
-            }
+            case TypeKind::Struct:
             case TypeKind::Enum: {
                 TelosType out = t;
-                out.name = rewrite_concrete_symbol_in_ctx(t.name, ctx, /*is_type_name=*/true);
+                out.name = resolve_in_owner(t.name, OwnerSymKind::Type, ctx, path);
                 return out;
             }
             case TypeKind::Result: {
@@ -1386,6 +1739,7 @@ private:
                          uint32_t expr_depth,
                          uint32_t mono_depth) {
         if (expr_depth > kMaxIrDepth) {
+            push_ir_depth_diag(path, expr_depth);
             return expr.clone();
         }
         return std::visit(
@@ -1402,6 +1756,11 @@ private:
                     }
                     const auto resolved = resolve_generic_func(node.callee_id, ctx);
                     if (resolved.has_value()) {
+                        if (resolved->foreign_private) {
+                            push_foreign_private_template_diag(
+                                ctx, node.callee_id, resolved->owner_module, path + ".callee_id");
+                            return Expr::make_call(node.callee_id, std::move(new_args));
+                        }
                         if (node.type_args.size() != resolved->decl->type_params.size()) {
                             diags_.push_back(make_diag(
                                 ErrorCode::ArityMismatch,
@@ -1440,8 +1799,8 @@ private:
                             "0",
                             std::to_string(node.type_args.size())));
                     }
-                    std::string rewritten_callee =
-                        rewrite_concrete_symbol_in_ctx(node.callee_id, ctx, /*is_type_name=*/false);
+                    std::string rewritten_callee = resolve_in_owner(
+                        node.callee_id, OwnerSymKind::Func, ctx, path + ".callee_id");
                     return Expr::make_call(std::move(rewritten_callee), std::move(new_args));
                 } else if constexpr (std::is_same_v<T, Expr::StructInit>) {
                     std::vector<Expr> new_vals;
@@ -1454,6 +1813,11 @@ private:
                     }
                     const auto resolved = resolve_generic_struct(node.type_name, ctx);
                     if (resolved.has_value()) {
+                        if (resolved->foreign_private) {
+                            push_foreign_private_template_diag(
+                                ctx, node.type_name, resolved->owner_module, path + ".type_name");
+                            return Expr::make_struct_init(node.type_name, std::move(new_vals));
+                        }
                         if (node.type_args.size() != resolved->decl->type_params.size()) {
                             diags_.push_back(make_diag(
                                 ErrorCode::ArityMismatch,
@@ -1492,12 +1856,12 @@ private:
                             "0",
                             std::to_string(node.type_args.size())));
                     }
-                    std::string rewritten_type =
-                        rewrite_concrete_symbol_in_ctx(node.type_name, ctx, /*is_type_name=*/true);
+                    std::string rewritten_type = resolve_in_owner(
+                        node.type_name, OwnerSymKind::Type, ctx, path + ".type_name");
                     return Expr::make_struct_init(std::move(rewritten_type), std::move(new_vals));
                 } else if constexpr (std::is_same_v<T, Expr::EnumInit>) {
-                    std::string rewritten_enum =
-                        rewrite_concrete_symbol_in_ctx(node.enum_name, ctx, /*is_type_name=*/true);
+                    std::string rewritten_enum = resolve_in_owner(
+                        node.enum_name, OwnerSymKind::Type, ctx, path + ".enum_name");
                     std::optional<Expr> new_payload;
                     if (node.payload) {
                         new_payload = substitute_expr(
@@ -1647,15 +2011,33 @@ private:
                             path + ".args[" + std::to_string(i) + "]",
                             expr_depth + 1, mono_depth));
                     }
-                    std::string rewritten_callee =
-                        rewrite_concrete_symbol_in_ctx(node.callee_id, ctx, /*is_type_name=*/false);
+                    if (!ctx.is_local && resolve_generic_func(node.callee_id, ctx).has_value()) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed,
+                            "GenericSpawnTarget",
+                            path + ".callee_id",
+                            "Cannot spawn generic function '" + node.callee_id +
+                                "' directly; wrap a concrete instantiation in a non-generic function",
+                            "non-generic function",
+                            node.callee_id));
+                        return Expr::make_spawn(node.callee_id, std::move(new_args));
+                    }
+                    std::string rewritten_callee = resolve_in_owner(
+                        node.callee_id, OwnerSymKind::Func, ctx, path + ".callee_id");
                     return Expr::make_spawn(std::move(rewritten_callee), std::move(new_args));
                 } else if constexpr (std::is_same_v<T, Expr::Var>) {
-                    if (!ctx.is_local && node.name.find("::") != std::string::npos) {
-                        return Expr::make_var(
-                            rewrite_concrete_symbol_in_ctx(node.name, ctx, /*is_type_name=*/false));
-                    }
-                    return Expr(node);
+                    return Expr::make_var(resolve_var_name(node.name, ctx, path + ".name"));
+                } else if constexpr (std::is_same_v<T, Expr::Borrow> ||
+                                     std::is_same_v<T, Expr::BorrowMut> ||
+                                     std::is_same_v<T, Expr::BufAsSlice> ||
+                                     std::is_same_v<T, Expr::BufAsMutSlice>) {
+                    T copy = node;
+                    copy.var_name = resolve_var_name(node.var_name, ctx, path + ".var_name");
+                    return Expr(std::move(copy));
+                } else if constexpr (std::is_same_v<T, Expr::Join>) {
+                    T copy = node;
+                    copy.handle_var = resolve_var_name(node.handle_var, ctx, path + ".handle_var");
+                    return Expr(std::move(copy));
                 } else {
                     return Expr(node);
                 }
@@ -1670,10 +2052,13 @@ private:
                                        uint32_t stmt_depth,
                                        uint32_t mono_depth) {
         if (stmt_depth > kMaxIrDepth) {
+            push_ir_depth_diag(path, stmt_depth);
             return stmts;
         }
         std::vector<Stmt> out;
         out.reserve(stmts.size());
+        // Lexical block scope for local binders (only tracked inside imported templates).
+        LocalScopeGuard scope_guard(local_scopes_, !ctx.is_local);
         for (size_t i = 0; i < stmts.size(); ++i) {
             const std::string spath = path + "[" + std::to_string(i) + "]";
             out.push_back(std::visit(
@@ -1687,10 +2072,11 @@ private:
                             copy.init = substitute_expr(
                                 *node.init, subst, ctx, spath + ".init", 0, mono_depth);
                         }
+                        scope_guard.bind(node.name);
                         return Stmt(std::move(copy));
                     } else if constexpr (std::is_same_v<T, Stmt::Assign>) {
                         return Stmt(Stmt::Assign{
-                            node.name,
+                            resolve_var_name(node.name, ctx, spath + ".name"),
                             substitute_expr(node.value, subst, ctx, spath + ".value", 0, mono_depth),
                         });
                     } else if constexpr (std::is_same_v<T, Stmt::If>) {
@@ -1730,12 +2116,12 @@ private:
                         });
                     } else if constexpr (std::is_same_v<T, Stmt::FieldSet>) {
                         return Stmt::make_field_set(
-                            node.var_name,
+                            resolve_var_name(node.var_name, ctx, spath + ".var_name"),
                             node.field_name,
                             substitute_expr(node.value, subst, ctx, spath + ".value", 0, mono_depth));
                     } else if constexpr (std::is_same_v<T, Stmt::DerefAssign>) {
                         return Stmt::make_deref_assign(
-                            node.var_name,
+                            resolve_var_name(node.var_name, ctx, spath + ".var_name"),
                             substitute_expr(node.value, subst, ctx, spath + ".value", 0, mono_depth));
                     } else if constexpr (std::is_same_v<T, Stmt::Match>) {
                         Stmt::Match copy;
@@ -1746,6 +2132,10 @@ private:
                             MatchArm arm;
                             arm.variant_name = node.arms[j].variant_name;
                             arm.bind_name = node.arms[j].bind_name;
+                            LocalScopeGuard arm_scope(local_scopes_, !ctx.is_local);
+                            if (arm.bind_name.has_value()) {
+                                arm_scope.bind(*arm.bind_name);
+                            }
                             arm.body = substitute_stmts(
                                 node.arms[j].body, subst, ctx,
                                 spath + ".arms[" + std::to_string(j) + "].body",
@@ -1755,7 +2145,7 @@ private:
                         return Stmt(std::move(copy));
                     } else if constexpr (std::is_same_v<T, Stmt::SliceSet>) {
                         return Stmt::make_slice_set(
-                            node.var_name,
+                            resolve_var_name(node.var_name, ctx, spath + ".var_name"),
                             substitute_expr(node.index, subst, ctx, spath + ".index", 0, mono_depth),
                             substitute_expr(node.value, subst, ctx, spath + ".value", 0, mono_depth));
                     } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
@@ -1772,8 +2162,12 @@ private:
                             node.order);
                     } else {
                         // Stmt::WithLock
+                        Expr mutex_expr = substitute_expr(
+                            node.mutex_expr, subst, ctx, spath + ".mutex_expr", 0, mono_depth);
+                        LocalScopeGuard guard_scope(local_scopes_, !ctx.is_local);
+                        guard_scope.bind(node.guard_name);
                         return Stmt::make_with_lock(
-                            substitute_expr(node.mutex_expr, subst, ctx, spath + ".mutex_expr", 0, mono_depth),
+                            std::move(mutex_expr),
                             node.guard_name,
                             substitute_stmts(
                                 node.body, subst, ctx, spath + ".body", stmt_depth + 1, mono_depth));
@@ -1829,6 +2223,8 @@ private:
     }
 
     std::unordered_map<std::string, size_t> active_template_counts_;
+    // Lexical local-binder scopes of the imported template body currently being specialized.
+    std::vector<std::unordered_set<std::string>> local_scopes_;
     size_t total_instantiations_ = 0;
 
     std::vector<StructDecl> generated_structs_;

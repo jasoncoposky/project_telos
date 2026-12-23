@@ -843,8 +843,10 @@ std::string compute_interface_sha256(const TelosModule& mod) {
 
     std::set<std::string> referenced_aliases;
 
+    // Private GENERIC structs/functions are included as well: downstream modules specialize them
+    // when reached from a public generic template, so edits MUST invalidate dependents.
     for (const auto& s : mod.structs) {
-        if (s.visibility == Visibility::Public) {
+        if (s.visibility == Visibility::Public || !s.type_params.empty()) {
             for (const auto& f : s.fields) {
                 collect_type_aliases(f.type, referenced_aliases);
             }
@@ -883,7 +885,7 @@ std::string compute_interface_sha256(const TelosModule& mod) {
               [](const GlobalDecl& a, const GlobalDecl& b) { return a.id < b.id; });
 
     for (const auto& fn : mod.functions) {
-        if (fn.visibility == Visibility::Public) {
+        if (fn.visibility == Visibility::Public || !fn.type_params.empty()) {
             for (const auto& p : fn.params) {
                 collect_type_aliases(p.type, referenced_aliases);
             }
@@ -908,7 +910,7 @@ std::string compute_interface_sha256(const TelosModule& mod) {
             f_iface.typestate_op = fn.typestate_op;
             f_iface.visibility = fn.visibility;
             f_iface.visibility_explicit = true;
-            // Public generic functions are monomorphized by downstream modules, so their
+            // Public (and private, reachable) generic functions are monomorphized by downstream modules, so their
             // template body MUST participate in the interface hash for cache invalidation!
             if (!fn.type_params.empty()) {
                 f_iface.body = fn.body;
@@ -1089,28 +1091,53 @@ ImportBuildResult build_imported_symbol_table(
     const std::unordered_map<std::string, const TelosModule*>* template_modules) {
     ImportBuildResult res;
 
-    // Index all public generic templates across available (or template) modules so
-    // transitive generic references inside imported generic templates resolve cleanly.
+    // Index ALL (public + private) generic templates and the full declaration set of every other
+    // available (or template) module so bare / owner-qualified references inside imported generic
+    // templates resolve strictly in their owner module's scope. Private templates are only reachable
+    // from templates of the same owner module (never via modules_by_alias).
     const auto& tmpl_source = (template_modules != nullptr) ? *template_modules : available_modules;
     for (const auto& [_, mptr] : tmpl_source) {
         if (mptr == nullptr || mptr->module_name == mod.module_name) {
             continue;
         }
         const auto alias_map = build_import_alias_map(*mptr);
+        ModuleDeclIndex decls;
+        decls.module_name = mptr->module_name;
+        decls.import_aliases = alias_map;
         for (const auto& s : mptr->structs) {
-            if (s.visibility == Visibility::Public && !s.type_params.empty()) {
+            if (!s.type_params.empty()) {
                 res.table.canonical_generic_structs.insert_or_assign(
                     mptr->module_name + "::" + s.name,
                     ImportedGenericStruct{mptr->module_name, s, alias_map});
+            } else {
+                decls.structs.emplace(s.name, s.visibility);
             }
         }
+        for (const auto& e : mptr->enums) {
+            decls.enums.emplace(e.name, e.visibility);
+        }
+        for (const auto& g : mptr->globals) {
+            decls.globals.emplace(g.id, g.visibility);
+            if (!g.name.empty()) {
+                decls.globals.emplace(g.name, g.visibility);
+            }
+        }
+        for (const auto& ext : mptr->externs) {
+            decls.externs.emplace(ext.id, Visibility::Private);
+        }
         for (const auto& fn : mptr->functions) {
-            if (fn.visibility == Visibility::Public && !fn.type_params.empty()) {
+            if (!fn.type_params.empty()) {
                 res.table.canonical_generic_funcs.insert_or_assign(
                     mptr->module_name + "::" + fn.id,
                     ImportedGenericFunc{mptr->module_name, fn, alias_map});
+            } else {
+                decls.funcs.emplace(fn.id, fn.visibility);
+                if (!fn.name.empty()) {
+                    decls.funcs.emplace(fn.name, fn.visibility);
+                }
             }
         }
+        res.table.module_decls.insert_or_assign(mptr->module_name, std::move(decls));
     }
 
     std::vector<std::string> avail_names;

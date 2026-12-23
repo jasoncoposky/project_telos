@@ -5339,6 +5339,90 @@ void test_m6_v6_generics_cli_verify_and_run() {
         CHECK(vr.spawned && vr.exit_code == 2);
         CHECK(vr.stdout_data.find("GenericExportCNotAllowed") != std::string::npos);
     }
+
+    // 5. Empirical multi-module linker check: m1 and m2 BOTH instantiate lib::fn:clamp_t<i64>
+    //    and link into the same executable via `telos ws build --emit-exe` (zero duplicate-symbol errors!).
+    {
+        TempDirGuard ws_tmp("telos_m6_multi_mono_link");
+        const auto ws_dir = ws_tmp.dir / "ws";
+        const auto mods_dir = ws_dir / "modules";
+        std::filesystem::create_directories(mods_dir);
+
+        CHECK(write_text_file(ws_dir / "telos.workspace.json", R"({
+  "schema_version": 1,
+  "workspace_name": "multi_mono_link",
+  "default_format": "sexpr",
+  "modules": [
+    {"name": "lib", "path": "modules/lib.telos"},
+    {"name": "m1",  "path": "modules/m1.telos"},
+    {"name": "m2",  "path": "modules/m2.telos"},
+    {"name": "app", "path": "modules/app.telos"}
+  ],
+  "build": {"opt_level": "O2", "cpu": "generic", "artifact_kind": "exe"}
+})"));
+
+        CHECK(write_text_file(mods_dir / "lib.telos", R"sexpr((module "lib"
+  (fn "fn:clamp_t" (name "clamp_t") (export_c false) (vis public) (type_params T)
+    (params (x (type_param T)) (lo (type_param T)) (hi (type_param T)))
+    (ret (type_param T)) (effects pure)
+    (requires (lte (var lo) (var hi)))
+    (ensures (gte (var result) (var lo)) (lte (var result) (var hi)))
+    (body
+      (if (lt (var x) (var lo))
+        (then (ret (var lo)))
+        (else
+          (if (gt (var x) (var hi))
+            (then (ret (var hi)))
+            (else (ret (var x))))))))
+)
+)sexpr"));
+
+        CHECK(write_text_file(mods_dir / "m1.telos", R"sexpr((module "m1"
+  (import "lib" (as "lib"))
+  (fn "fn:f1" (name "f1") (export_c false) (vis public)
+    (params (x i64)) (ret i64) (effects pure)
+    (ensures (gte (var result) (i64 0)) (lte (var result) (i64 20)))
+    (body
+      (ret (call "lib::fn:clamp_t" (type_args i64) (var x) (i64 0) (i64 20)))))
+)
+)sexpr"));
+
+        CHECK(write_text_file(mods_dir / "m2.telos", R"sexpr((module "m2"
+  (import "lib" (as "lib"))
+  (fn "fn:f2" (name "f2") (export_c false) (vis public)
+    (params (x i64)) (ret i64) (effects pure)
+    (ensures (gte (var result) (i64 0)) (lte (var result) (i64 22)))
+    (body
+      (ret (call "lib::fn:clamp_t" (type_args i64) (var x) (i64 0) (i64 22)))))
+)
+)sexpr"));
+
+        CHECK(write_text_file(mods_dir / "app.telos", R"sexpr((module "app"
+  (import "m1" (as "m1"))
+  (import "m2" (as "m2"))
+  (fn "fn:main" (name "main") (export_c true) (vis public)
+    (params) (ret i32) (effects pure)
+    (body
+      (let a i64 (call "m1::fn:f1" (i64 100)))
+      (let b i64 (call "m2::fn:f2" (i64 100)))
+      (ret (cast i32 (add (var a) (var b))))))
+)
+)sexpr"));
+
+        const auto exe_path = ws_tmp.dir / "multi_mono_exe";
+        const ProcResult br = run_telos({
+            "ws", "build",
+            "--dir", ws_dir.string(),
+            "--emit-exe", exe_path.string(),
+        });
+        CHECK(br.spawned && br.exit_code == 0);
+        if (br.exit_code != 0) {
+            std::cerr << "multi_mono ws build failed:\n" << br.stdout_data << "\n" << br.stderr_data << "\n";
+        }
+        CHECK(std::filesystem::exists(exe_path));
+        const ProcResult er = run_exec({exe_path.string()});
+        CHECK(er.spawned && er.exit_code == 42);
+    }
 }
 
 }  // namespace

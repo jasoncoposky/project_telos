@@ -10,12 +10,14 @@
 #include "utils/hash.hpp"
 
 #include <bit>
+#include <chrono>
 #include <cstring>
 #include <cstdint>
 #include <iostream>
 #include <limits>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -5659,7 +5661,9 @@ void test_v6_generics_bijection_and_monomorphization() {
         CHECK(has_diag_code(mono.diagnostics, "MonomorphizationCycle"));
     }
 
-    // Negative 7: MonomorphizationNameCollision
+    // Negative 7: hand-written declarations can no longer forge specialization names:
+    // the old `Pair__i32__i64` spelling is now an ordinary distinct struct, and any identifier using
+    // the reserved `__tg` prefix is rejected (ReservedIdentifier).
     {
         TelosModule col;
         col.ir_version = 6;
@@ -5692,8 +5696,364 @@ void test_v6_generics_bijection_and_monomorphization() {
         entry.body.push_back(Stmt::Return{Expr::make_field_get(Expr::make_var("p"), "a")});
         col.functions.push_back(std::move(entry));
         const auto mono = TelosMonomorphizer::monomorphize(col);
+        CHECK(mono.ok);
+        CHECK(mono.module.structs.size() == 2);
+
+        TelosModule forged = col;
+        forged.structs[1].name = "__tgS8_mono__col4_Pair2_i32_i64";
+        const auto mono_forged = TelosMonomorphizer::monomorphize(forged);
+        CHECK(!mono_forged.ok);
+        CHECK(has_diag_code(mono_forged.diagnostics, "ReservedIdentifier"));
+    }
+}
+
+// Monomorphize `app` against a single dependency `lib` (template = original, available = concrete).
+telos::MonomorphizeOutcome mono_app_against_lib(const telos::TelosModule& lib,
+                                                const telos::TelosModule& app,
+                                                bool* imports_ok = nullptr) {
+    using namespace telos;
+    const auto lib_mono = TelosMonomorphizer::monomorphize(lib);
+    CHECK(lib_mono.ok);
+    std::unordered_map<std::string, const TelosModule*> avail{{lib.module_name, &lib_mono.module}};
+    std::unordered_map<std::string, const TelosModule*> tmpl{{lib.module_name, &lib}};
+    const auto imp = build_imported_symbol_table(app, avail, &tmpl);
+    if (imports_ok != nullptr) {
+        *imports_ok = imp.ok;
+    }
+    return TelosMonomorphizer::monomorphize(app, &imp.table);
+}
+
+const telos::FuncDecl* find_fn_by_prefix(const telos::TelosModule& m, std::string_view prefix) {
+    for (const auto& fn : m.functions) {
+        if (fn.id.starts_with(prefix)) {
+            return &fn;
+        }
+    }
+    return nullptr;
+}
+
+void test_v6_review_owner_scoped_generics_and_limits() {
+    using namespace telos;
+
+    // C1: bare names inside an imported template resolve in the OWNER module, never the importer.
+    {
+        const auto lib = decode_sexpr(R"sexpr((module "lib"
+  (global "g:cnt" "cnt" (vis public) (atomic i64) (i64 5))
+  (global "g:secret" "secret" (vis private) (atomic i64) (i64 9))
+  (fn "fn:helper" (name "helper") (export_c false) (vis private) (params) (ret i64) (effects pure)
+    (body (ret (i64 1))))
+  (fn "fn:pub_helper" (name "pub_helper") (export_c false) (vis public) (params) (ret i64) (effects pure)
+    (body (ret (i64 1))))
+  (fn "fn:f_priv" (name "f_priv") (export_c false) (vis public) (type_params T) (params (x (type_param T)))
+    (ret i64) (effects pure) (body (ret (call "fn:helper"))))
+  (fn "fn:f_pub" (name "f_pub") (export_c false) (vis public) (type_params T) (params (x (type_param T)))
+    (ret i64) (effects pure) (body (ret (call "fn:pub_helper"))))
+  (fn "fn:g_pub" (name "g_pub") (export_c false) (vis public) (type_params T) (params (x (type_param T)))
+    (ret i64) (effects lock) (body (ret (atomic_load acquire (var cnt)))))
+  (fn "fn:g_priv" (name "g_priv") (export_c false) (vis public) (type_params T) (params (x (type_param T)))
+    (ret i64) (effects lock) (body (ret (atomic_load acquire (var secret)))))
+  (fn "fn:g_local" (name "g_local") (export_c false) (vis public) (type_params T) (params (cnt (type_param T)))
+    (ret (type_param T)) (effects pure) (body (ret (var cnt)))))
+)sexpr");
+        CHECK(lib.ok);
+        const auto make_app = [](const std::string& callee) {
+            return decode_sexpr(R"sexpr((module "app"
+  (import "lib")
+  (global "g:cnt" "cnt" (vis private) (atomic i64) (i64 77))
+  (global "g:secret" "secret" (vis private) (atomic i64) (i64 78))
+  (fn "fn:helper" (name "helper") (export_c false) (vis private) (params) (ret i64) (effects pure)
+    (body (ret (i64 2))))
+  (fn "fn:main" (name "main") (export_c true) (vis public) (params) (ret i64) (effects lock)
+    (body (ret (call ")sexpr" + callee + R"sexpr(" (type_args i64) (i64 0))))))
+)sexpr");
+        };
+        if (lib.ok) {
+            // Private helper of owner -> fail closed (never binds to app's own fn:helper).
+            {
+                const auto app = make_app("lib::fn:f_priv");
+                CHECK(app.ok);
+                const auto mono = mono_app_against_lib(lib.value, app.value);
+                CHECK(!mono.ok);
+                CHECK(has_diag_code(mono.diagnostics, "GenericBodyReferencesPrivateSymbol"));
+            }
+            // Public helper of owner -> qualified with root alias of the owner.
+            {
+                const auto app = make_app("lib::fn:f_pub");
+                const auto mono = mono_app_against_lib(lib.value, app.value);
+                CHECK(mono.ok);
+                const auto* spec = find_fn_by_prefix(mono.module, "fn:__tgF");
+                CHECK(spec != nullptr);
+                if (spec != nullptr) {
+                    const auto& ret = std::get<Stmt::Return>(spec->body[0].node);
+                    CHECK(std::get<Expr::Call>(ret.value->node).callee_id == "lib::fn:pub_helper");
+                }
+            }
+            // Bare global reference: public owner global -> `lib::cnt` (never app's `cnt`).
+            {
+                const auto app = make_app("lib::fn:g_pub");
+                const auto mono = mono_app_against_lib(lib.value, app.value);
+                CHECK(mono.ok);
+                const auto* spec = find_fn_by_prefix(mono.module, "fn:__tgF");
+                CHECK(spec != nullptr);
+                if (spec != nullptr) {
+                    const auto& ret = std::get<Stmt::Return>(spec->body[0].node);
+                    const auto& load = std::get<Expr::AtomicLoad>(ret.value->node);
+                    CHECK(std::get<Expr::Var>(load.target->node).name == "lib::cnt");
+                }
+            }
+            // Private owner global -> fail closed.
+            {
+                const auto app = make_app("lib::fn:g_priv");
+                const auto mono = mono_app_against_lib(lib.value, app.value);
+                CHECK(!mono.ok);
+                CHECK(has_diag_code(mono.diagnostics, "GenericBodyReferencesPrivateSymbol"));
+            }
+            // A local binder shadowing an owner global name stays a local reference.
+            {
+                const auto app = make_app("lib::fn:g_local");
+                const auto mono = mono_app_against_lib(lib.value, app.value);
+                CHECK(mono.ok);
+                const auto* spec = find_fn_by_prefix(mono.module, "fn:__tgF");
+                CHECK(spec != nullptr);
+                if (spec != nullptr) {
+                    const auto& ret = std::get<Stmt::Return>(spec->body[0].node);
+                    CHECK(std::get<Expr::Var>(ret.value->node).name == "cnt");
+                }
+            }
+        }
+    }
+
+    // C1 / I4: transitive A -> B -> C where A does not import C fails closed (never emits `c::x`).
+    {
+        const auto c = decode_sexpr(R"sexpr((module "c"
+  (fn "fn:base" (name "base") (export_c false) (vis public) (params) (ret i64) (effects pure)
+    (body (ret (i64 3)))))
+)sexpr");
+        const auto b = decode_sexpr(R"sexpr((module "b"
+  (import "c" (as "cc"))
+  (fn "fn:f" (name "f") (export_c false) (vis public) (type_params T) (params (x (type_param T)))
+    (ret i64) (effects pure) (body (ret (call "cc::fn:base")))))
+)sexpr");
+        const auto a = decode_sexpr(R"sexpr((module "a"
+  (import "b")
+  (fn "fn:main" (name "main") (export_c true) (vis public) (params) (ret i64) (effects pure)
+    (body (ret (call "b::fn:f" (type_args i64) (i64 0))))))
+)sexpr");
+        CHECK(c.ok && b.ok && a.ok);
+        if (c.ok && b.ok && a.ok) {
+            const auto c_m = TelosMonomorphizer::monomorphize(c.value);
+            std::unordered_map<std::string, const TelosModule*> b_avail{{"c", &c_m.module}};
+            const auto b_imp = build_imported_symbol_table(b.value, b_avail);
+            const auto b_m = TelosMonomorphizer::monomorphize(b.value, &b_imp.table);
+            CHECK(b_m.ok);
+            std::unordered_map<std::string, const TelosModule*> a_avail{{"c", &c_m.module}, {"b", &b_m.module}};
+            std::unordered_map<std::string, const TelosModule*> a_tmpl{{"c", &c.value}, {"b", &b.value}};
+            const auto a_imp = build_imported_symbol_table(a.value, a_avail, &a_tmpl);
+            CHECK(a_imp.ok);
+            const auto a_m = TelosMonomorphizer::monomorphize(a.value, &a_imp.table);
+            CHECK(!a_m.ok);
+            CHECK(has_diag_code(a_m.diagnostics, "GenericBodyReferencesUnreachableSymbol"));
+
+            // Once A imports C (under any alias), the reference is re-qualified with A's alias.
+            TelosModule a2 = a.value;
+            a2.imports.push_back(ImportDecl{"c", "zz", {}});
+            const auto a2_imp = build_imported_symbol_table(a2, a_avail, &a_tmpl);
+            CHECK(a2_imp.ok);
+            const auto a2_m = TelosMonomorphizer::monomorphize(a2, &a2_imp.table);
+            CHECK(a2_m.ok);
+            const auto* spec = find_fn_by_prefix(a2_m.module, "fn:__tgF");
+            CHECK(spec != nullptr);
+            if (spec != nullptr) {
+                const auto& ret = std::get<Stmt::Return>(spec->body[0].node);
+                CHECK(std::get<Expr::Call>(ret.value->node).callee_id == "zz::fn:base");
+            }
+        }
+    }
+
+    // C2: canonical owner-scoped type identities for specialization reuse.
+    {
+        const auto lib = decode_sexpr(R"sexpr((module "lib"
+  (struct "Point" (vis public) (field x i64))
+  (struct "Pair" (vis public) (type_params T) (field a (type_param T)) (field b (type_param T)))
+  (fn "fn:use_pair" (name "use_pair") (export_c false) (vis public)
+    (params (p (type_app Pair (struct "Point")))) (ret i64) (effects pure)
+    (body (ret (field (field (var p) a) x)))))
+)sexpr");
+        const auto app = decode_sexpr(R"sexpr((module "app"
+  (import "lib")
+  (struct "Point" (vis public) (field x i64))
+  (fn "fn:main" (name "main") (export_c true) (vis public) (params) (ret i64) (effects pure)
+    (body
+      (let mine (type_app lib::Pair (struct "Point"))
+        (struct_init "lib::Pair" (type_args (struct "Point"))
+          (struct_init "Point" (i64 1)) (struct_init "Point" (i64 2))))
+      (let theirs (type_app lib::Pair (struct "lib::Point"))
+        (struct_init "lib::Pair" (type_args (struct "lib::Point"))
+          (struct_init "lib::Point" (i64 3)) (struct_init "lib::Point" (i64 4))))
+      (ret (add (field (field (var mine) a) x) (call "lib::fn:use_pair" (var theirs)))))))
+)sexpr");
+        CHECK(lib.ok && app.ok);
+        if (lib.ok && app.ok) {
+            const auto mono = mono_app_against_lib(lib.value, app.value);
+            CHECK(mono.ok);
+            const auto& body = mono.module.functions[0].body;
+            const auto& mine = std::get<Stmt::Let>(body[0].node);
+            const auto& theirs = std::get<Stmt::Let>(body[1].node);
+            // lib::Pair<lib::Point> reuses lib's own specialization; lib::Pair<app::Point> does not.
+            CHECK(theirs.type.name.starts_with("lib::__tgS"));
+            CHECK(!mine.type.name.starts_with("lib::"));
+            CHECK(mine.type.name.starts_with("__tgS"));
+            CHECK(mine.type.name != theirs.type.name.substr(5));
+        }
+    }
+
+    // I3 / M3: injective specialization names (fn:a<i32,i64> vs fn:a__i32<i64>).
+    {
+        const auto m = decode_sexpr(R"sexpr((module "inj"
+  (fn "fn:a" (name "a") (export_c false) (vis private) (type_params T U)
+    (params (x (type_param T)) (y (type_param U))) (ret i64) (effects pure) (body (ret (i64 1))))
+  (fn "fn:a__i32" (name "a__i32") (export_c false) (vis private) (type_params U)
+    (params (y (type_param U))) (ret i64) (effects pure) (body (ret (i64 2))))
+  (fn "fn:main" (name "main") (export_c true) (vis public) (params) (ret i64) (effects pure)
+    (body (ret (add (call "fn:a" (type_args i32 i64) (i32 0) (i64 0))
+                    (call "fn:a__i32" (type_args i64) (i64 0)))))))
+)sexpr");
+        CHECK(m.ok);
+        if (m.ok) {
+            const auto mono = TelosMonomorphizer::monomorphize(m.value);
+            CHECK(mono.ok);
+            CHECK(mono.module.functions.size() == 3);
+            if (mono.module.functions.size() == 3) {
+                CHECK(mono.module.functions[1].id != mono.module.functions[2].id);
+                CHECK(mono.module.functions[1].name != mono.module.functions[2].name);
+            }
+            CHECK(TelosTypeChecker{}.check(mono.module).ok);
+        }
+    }
+
+    // I1: 4-ary nested TypeApp blow-up is bounded -> MonomorphizationLimitExceeded, quickly.
+    {
+        const auto m = decode_sexpr(R"sexpr((module "blow4"
+  (struct "P" (type_params A B C D) (field a (type_param A)) (field b (type_param B))
+    (field c (type_param C)) (field d (type_param D)))
+  (struct "S" (type_params T) (field f (box (type_app S (type_app P (type_param T) (type_param T) (type_param T) (type_param T))))))
+  (fn "fn:f" (name "f") (export_c false) (vis private) (type_params T) (params) (ret i32) (effects pure)
+    (body (ret (call "fn:f" (type_args (type_app P (type_param T) (type_param T) (type_param T) (type_param T)))))))
+  (fn "fn:main" (name "main") (export_c true) (vis public) (params) (ret i32) (effects pure)
+    (body (ret (call "fn:f" (type_args i64))))))
+)sexpr");
+        CHECK(m.ok);
+        if (m.ok) {
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto mono = TelosMonomorphizer::monomorphize(m.value);
+            const auto elapsed = std::chrono::steady_clock::now() - t0;
+            CHECK(!mono.ok);
+            CHECK(has_diag_code(mono.diagnostics, "MonomorphizationLimitExceeded"));
+            CHECK(elapsed < std::chrono::seconds(5));
+
+            TelosModule s_only = m.value;
+            s_only.functions[1].body = {Stmt::Let{"s", TelosType::make_type_app("S", {TelosType{TypeKind::I64}}),
+                                                  std::nullopt},
+                                        Stmt::Return{Expr::make_i32(0)}};
+            const auto t1 = std::chrono::steady_clock::now();
+            const auto mono_s = TelosMonomorphizer::monomorphize(s_only);
+            CHECK(!mono_s.ok);
+            CHECK(has_diag_code(mono_s.diagnostics, "MonomorphizationLimitExceeded"));
+            CHECK(std::chrono::steady_clock::now() - t1 < std::chrono::seconds(5));
+        }
+    }
+
+    // I2: deep-type substitution never truncates -> explicit MonomorphizationDepthExceeded.
+    {
+        TelosType deep_i32{TypeKind::I32};
+        TelosType deep_i64{TypeKind::I64};
+        for (uint32_t i = 0; i < kMaxTypeDepth; ++i) {
+            deep_i32 = TelosType::make_box(std::move(deep_i32));
+            deep_i64 = TelosType::make_box(std::move(deep_i64));
+        }
+        TelosModule m;
+        m.ir_version = 6;
+        m.module_name = "deep";
+        FuncDecl g;
+        g.id = "fn:g";
+        g.name = "g";
+        g.type_params = {"U"};
+        g.ret_type = TelosType{TypeKind::I32};
+        g.body.push_back(Stmt::Return{Expr::make_i32(0)});
+        m.functions.push_back(std::move(g));
+        FuncDecl f;
+        f.id = "fn:f";
+        f.name = "f";
+        f.type_params = {"T"};
+        f.ret_type = TelosType{TypeKind::I32};
+        f.body.push_back(Stmt::Return{Expr::make_call(
+            "fn:g", {}, {TelosType::make_box(TelosType::make_type_param("T"))})});
+        m.functions.push_back(std::move(f));
+        FuncDecl entry;
+        entry.id = "fn:main";
+        entry.name = "main";
+        entry.export_c = true;
+        entry.visibility = Visibility::Public;
+        entry.ret_type = TelosType{TypeKind::I32};
+        entry.body.push_back(Stmt::Return{Expr::make_binary(
+            BinaryOp::Add, Expr::make_call("fn:f", {}, {deep_i32}),
+            Expr::make_call("fn:f", {}, {deep_i64}))});
+        m.functions.push_back(std::move(entry));
+        const auto mono = TelosMonomorphizer::monomorphize(m);
         CHECK(!mono.ok);
-        CHECK(has_diag_code(mono.diagnostics, "MonomorphizationNameCollision"));
+        CHECK(has_diag_code(mono.diagnostics, "MonomorphizationDepthExceeded"));
+    }
+
+    // M2: dedicated diagnostics for generic test/spawn targets.
+    {
+        const auto m = decode_sexpr(R"sexpr((module "m2codes"
+  (fn "fn:id" (name "id") (export_c false) (vis private) (type_params T) (params (x (type_param T)))
+    (ret (type_param T)) (effects pure) (body (ret (var x))))
+  (test "test:bad" (target "fn:id") (args (i64 1)) (expect (i64 1))))
+)sexpr");
+        CHECK(m.ok);
+        if (m.ok) {
+            const auto mono = TelosMonomorphizer::monomorphize(m.value);
+            CHECK(!mono.ok);
+            CHECK(has_diag_code(mono.diagnostics, "GenericTestTarget"));
+            TelosModule sp = m.value;
+            sp.tests.clear();
+            FuncDecl runner;
+            runner.id = "fn:runner";
+            runner.name = "runner";
+            runner.ret_type = TelosType{TypeKind::I32};
+            runner.body.push_back(Stmt::ExprStmt{Expr::make_spawn("fn:id", {Expr::make_i64(1)})});
+            runner.body.push_back(Stmt::Return{Expr::make_i32(0)});
+            sp.functions.push_back(std::move(runner));
+            const auto mono_sp = TelosMonomorphizer::monomorphize(sp);
+            CHECK(!mono_sp.ok);
+            CHECK(has_diag_code(mono_sp.diagnostics, "GenericSpawnTarget"));
+        }
+    }
+
+    // M6: JSON codec bounds nested type_app depth; ir_version < 6 generics rejected by the verifier
+    // pipeline stages (monomorphizer + TypeChecker UnspecializedGeneric guard).
+    {
+        std::string deep = "\"i64\"";
+        for (int i = 0; i < 20; ++i) {
+            deep = R"({"kind":"type_app","name":"Pair","type_args":[)" + deep + "]}";
+        }
+        const std::string json = R"({"ir_version":6,"module_name":"deepjson","functions":[{"id":"fn:f","name":"f","export_c":false,"params":[{"name":"x","type":)" +
+                                 deep + R"(}],"ret_type":"i32","effects":[],"body":[]}]})";
+        const auto dec = decode_json(json);
+        CHECK(!dec.ok);
+        CHECK(has_diag_code(dec.diagnostics, "DepthLimitExceeded"));
+
+        const auto v5 = decode_sexpr(R"sexpr((module "v5gen" (ir_version 5)
+  (fn "fn:id" (name "id") (export_c false) (vis private) (type_params T) (params (x (type_param T)))
+    (ret (type_param T)) (effects pure) (body (ret (var x))))))sexpr");
+        if (v5.ok) {
+            CHECK(v5.value.ir_version == 5);
+            const auto mono = TelosMonomorphizer::monomorphize(v5.value);
+            CHECK(!mono.ok && has_diag_code(mono.diagnostics, "InvalidIrVersion"));
+            const auto tc = TelosTypeChecker{}.check(v5.value);
+            CHECK(!tc.ok && has_diag_code(tc.diagnostics, "UnspecializedGeneric"));
+        }
     }
 }
 
@@ -5735,6 +6095,7 @@ int main() {
     test_v5_stage2_quality_regressions();
     test_v5_byte_primitives_bijection_and_typecheck();
     test_v6_generics_bijection_and_monomorphization();
+    test_v6_review_owner_scoped_generics_and_limits();
 
     std::cout << "test_telos_ir: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

@@ -397,7 +397,11 @@ std::optional<OrderedLoweredWorkspace> try_lower_workspace_for_slicing(
         auto imp = build_imported_symbol_table(m, concrete_ptrs, &orig_ptrs);
         auto [it, _] = import_tables.emplace(m.module_name, std::move(imp.table));
         auto mono = TelosMonomorphizer::monomorphize(m, &it->second);
-        ordered[i] = mono.ok ? std::move(mono.module) : m;
+        if (!mono.ok) {
+            // Fail closed: never feed raw (unmonomorphized) generic modules into graph lowering.
+            return std::nullopt;
+        }
+        ordered[i] = std::move(mono.module);
         concrete_ptrs.emplace(m.module_name, &ordered[i]);
     }
     LoweredWorkspaceGraph lowered = lower_workspace_to_insight_graph(ordered, import_tables);
