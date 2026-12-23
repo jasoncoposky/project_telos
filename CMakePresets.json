@@ -47,6 +47,14 @@
       "output": {
         "outputOnFailure": true
       }
+    },
+    {
+      "name": "debug",
+      "displayName": "Run CTest (Debug)",
+      "configurePreset": "debug",
+      "output": {
+        "outputOnFailure": true
+      }
     }
   ]
 }

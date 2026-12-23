@@ -1,4 +1,5 @@
 build/
 build-ninja/
 build-debug/
+CMakeUserPresets.json
 .superpowers/

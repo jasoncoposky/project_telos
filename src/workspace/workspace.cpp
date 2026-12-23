@@ -708,29 +708,52 @@ WorkspaceSyncResult TelosWorkspace::sync(bool force_rebuild) {
     std::vector<ResolvedDependencyWorkspace> next_resolved_deps;
     std::unordered_map<std::string, size_t> visited_dep_by_canon;
     std::vector<std::pair<std::filesystem::path, std::string>> visiting_stack;
+    std::filesystem::path root_canon;
     {
         std::error_code ec;
-        std::filesystem::path root_canon = std::filesystem::weakly_canonical(root_dir_, ec);
+        root_canon = std::filesystem::weakly_canonical(root_dir_, ec);
         if (ec) {
             root_canon = root_dir_;
         }
         visiting_stack.emplace_back(root_canon, next_manifest.workspace_name);
     }
 
+    auto normalize_dep_path_for_lock = [&](const std::filesystem::path& dep_canon) -> std::string {
+        std::filesystem::path rel = dep_canon.lexically_relative(root_canon);
+        std::string posix = rel.generic_string();
+        if (posix.empty()) {
+            posix = dep_canon.generic_string();
+        }
+        return posix;
+    };
+
     auto discover_deps = [&](auto&& self,
                              const std::filesystem::path& cur_root,
                              const WorkspaceManifest& cur_manifest,
-                             bool is_root) -> void {
-        std::vector<WorkspaceDependency> sorted_deps = cur_manifest.dependencies;
+                             bool is_root,
+                             const std::string& parent_prefix) -> void {
+        struct IndexedDep {
+            size_t orig_idx;
+            WorkspaceDependency dep;
+        };
+        std::vector<IndexedDep> sorted_deps;
+        sorted_deps.reserve(cur_manifest.dependencies.size());
+        for (size_t idx = 0; idx < cur_manifest.dependencies.size(); ++idx) {
+            sorted_deps.push_back(IndexedDep{idx, cur_manifest.dependencies[idx]});
+        }
         std::sort(sorted_deps.begin(), sorted_deps.end(),
-                  [](const WorkspaceDependency& a, const WorkspaceDependency& b) {
-                      if (a.name != b.name) return a.name < b.name;
-                      return a.path < b.path;
+                  [](const IndexedDep& a, const IndexedDep& b) {
+                      if (a.dep.name != b.dep.name) return a.dep.name < b.dep.name;
+                      if (a.dep.path != b.dep.path) return a.dep.path < b.dep.path;
+                      return a.orig_idx < b.orig_idx;
                   });
 
-        for (size_t i = 0; i < sorted_deps.size(); ++i) {
-            const auto& dep = sorted_deps[i];
-            const std::string dep_jp = "$.dependencies[" + std::to_string(i) + "]";
+        std::unordered_set<std::string> seen_local_dep_canons;
+
+        for (const auto& item : sorted_deps) {
+            const auto& dep = item.dep;
+            const std::string dep_jp =
+                parent_prefix + "$.dependencies[" + std::to_string(item.orig_idx) + "]";
 
             if (!is_valid_workspace_dependency_path(dep.path)) {
                 res.diagnostics.push_back(make_ws_diag(
@@ -762,7 +785,7 @@ WorkspaceSyncResult TelosWorkspace::sync(bool force_rebuild) {
             // Cycle detection against active DFS stack
             auto cyc_it = std::find_if(
                 visiting_stack.begin(), visiting_stack.end(),
-                [&](const auto& item) { return item.first == dep_canon; });
+                [&](const auto& st_item) { return st_item.first == dep_canon; });
             if (cyc_it != visiting_stack.end()) {
                 std::string chain;
                 for (auto it = cyc_it; it != visiting_stack.end(); ++it) {
@@ -781,14 +804,28 @@ WorkspaceSyncResult TelosWorkspace::sync(bool force_rebuild) {
             }
 
             const std::string canon_key = dep_canon.string();
+            if (!seen_local_dep_canons.insert(canon_key).second) {
+                res.diagnostics.push_back(make_ws_diag(
+                    ErrorCode::DuplicateDefinition,
+                    "DuplicateDependencyPath",
+                    dep_jp + ".path",
+                    "Duplicate dependency path '" + dep.path + "' resolving to '" +
+                        normalize_dep_path_for_lock(dep_canon) + "' in manifest",
+                    "unique dependency workspace directory",
+                    dep.path));
+                continue;
+            }
+
+            const std::string norm_lock_path = normalize_dep_path_for_lock(dep_canon);
+
             if (auto vit = visited_dep_by_canon.find(canon_key);
                 vit != visited_dep_by_canon.end()) {
-                // Diamond dependency: already loaded. If declared directly by root,
-                // prefer root's direct name/path/git/rev metadata for telos.lock.
+                // Diamond dependency: already loaded transitively. If declared directly by root,
+                // prefer root's direct name/git/rev metadata while preserving canonical root-relative path.
                 if (is_root) {
                     auto& existing = next_resolved_deps[vit->second];
                     existing.name = dep.name;
-                    existing.declared_path = dep.path;
+                    existing.declared_path = norm_lock_path;
                     existing.git = dep.git;
                     existing.rev = dep.rev;
                 }
@@ -798,7 +835,7 @@ WorkspaceSyncResult TelosWorkspace::sync(bool force_rebuild) {
             auto dep_man_res = load_workspace_manifest(dep_canon);
             if (!dep_man_res.ok) {
                 for (auto& d : dep_man_res.diagnostics) {
-                    d.json_path = "dep:" + dep.name + ":" + d.json_path;
+                    d.json_path = parent_prefix + "dep:" + dep.name + ":" + d.json_path;
                     res.diagnostics.push_back(std::move(d));
                 }
                 continue;
@@ -819,19 +856,20 @@ WorkspaceSyncResult TelosWorkspace::sync(bool force_rebuild) {
 
             ResolvedDependencyWorkspace rdw;
             rdw.name = dep.name;
-            rdw.declared_path = dep.path;
+            rdw.declared_path = norm_lock_path;
             rdw.git = dep.git;
             rdw.rev = dep.rev;
             rdw.root_dir = dep_canon;
             rdw.workspace_name = dep_man_res.manifest.workspace_name;
 
+            const std::string next_prefix = parent_prefix + "dep:" + dep.name + ":";
             const std::string owner_label =
                 dep.name + " (" + dep_man_res.manifest.workspace_name + ")";
 
             for (size_t mi = 0; mi < dep_man_res.manifest.modules.size(); ++mi) {
                 const auto& mentry = dep_man_res.manifest.modules[mi];
                 const std::string mod_jp =
-                    "dep:" + dep.name + ":$.modules[" + std::to_string(mi) + "]";
+                    next_prefix + "$.modules[" + std::to_string(mi) + "]";
 
                 if (auto own_it = seen_module_owner.find(mentry.name);
                     own_it != seen_module_owner.end()) {
@@ -890,7 +928,7 @@ WorkspaceSyncResult TelosWorkspace::sync(bool force_rebuild) {
                     auto parsed = decode_telos_auto(*file_text);
                     if (!parsed.ok) {
                         for (auto& d : parsed.diagnostics) {
-                            d.json_path = "dep:" + dep.name + ":" + mentry.name + ":" + d.json_path;
+                            d.json_path = next_prefix + mentry.name + ":" + d.json_path;
                             res.diagnostics.push_back(std::move(d));
                         }
                         continue;
@@ -963,18 +1001,21 @@ WorkspaceSyncResult TelosWorkspace::sync(bool force_rebuild) {
             visited_dep_by_canon.emplace(canon_key, dep_idx);
 
             // Recurse into transitive dependencies
-            self(self, dep_canon, dep_man_res.manifest, /*is_root=*/false);
+            self(self, dep_canon, dep_man_res.manifest, /*is_root=*/false, next_prefix);
 
             visiting_stack.pop_back();
         }
     };
 
-    discover_deps(discover_deps, root_dir_, next_manifest, /*is_root=*/true);
+    discover_deps(discover_deps, root_canon, next_manifest, /*is_root=*/true, "");
 
     std::sort(next_resolved_deps.begin(), next_resolved_deps.end(),
               [](const ResolvedDependencyWorkspace& a, const ResolvedDependencyWorkspace& b) {
                   if (a.name != b.name) return a.name < b.name;
                   if (a.declared_path != b.declared_path) return a.declared_path < b.declared_path;
+                  if (a.workspace_sha256 != b.workspace_sha256) {
+                      return a.workspace_sha256 < b.workspace_sha256;
+                  }
                   return a.root_dir < b.root_dir;
               });
 
@@ -1807,6 +1848,42 @@ WorkspaceRefactorOutcome TelosWorkspace::run_refactor(const RefactorRequest& req
         return out;
     }
 
+    // Fail fast if any explicit refactor target is a read-only dependency module
+    auto reject_if_dep_target = [&](const std::string& mod_name, std::string_view field_jp) -> bool {
+        if (!mod_name.empty() && dep_module_names_.contains(mod_name)) {
+            out.ok = false;
+            out.committed = false;
+            out.diagnostics.push_back(make_ws_diag(
+                ErrorCode::DomainValidationFailed,
+                "DependencyModuleReadOnly",
+                std::string(field_jp),
+                "Cannot refactor read-only dependency module '" + mod_name + "'"));
+            return true;
+        }
+        return false;
+    };
+
+    switch (req.op) {
+        case RefactorOpKind::RenameSymbol:
+            if (reject_if_dep_target(req.rename.module_name, "$.module_name")) return out;
+            break;
+        case RefactorOpKind::MoveSymbol:
+            if (reject_if_dep_target(req.move.from_module, "$.from_module")) return out;
+            if (reject_if_dep_target(req.move.to_module, "$.to_module")) return out;
+            break;
+        case RefactorOpKind::ExtractFunction:
+            if (reject_if_dep_target(req.extract.module_name, "$.module_name")) return out;
+            break;
+        case RefactorOpKind::InlineFunction:
+            if (reject_if_dep_target(req.inline_fn.module_name, "$.module_name")) return out;
+            break;
+        case RefactorOpKind::DeadCodeElim:
+            if (reject_if_dep_target(req.dce.module_name, "$.module_name")) return out;
+            break;
+        case RefactorOpKind::ModRefCluster:
+            break;
+    }
+
     RefactorResult rres;
     switch (req.op) {
         case RefactorOpKind::RenameSymbol:
@@ -1834,6 +1911,13 @@ WorkspaceRefactorOutcome TelosWorkspace::run_refactor(const RefactorRequest& req
         out.summary = std::move(rres.summary);
         out.diagnostics = std::move(rres.diagnostics);
         return out;
+    }
+
+    // For workspace-wide DCE (module_name empty), keep read-only dependency modules untouched
+    if (req.op == RefactorOpKind::DeadCodeElim && req.dce.module_name.empty()) {
+        for (const auto& dep_mod : dep_module_names_) {
+            rres.patch.module_patches.erase(dep_mod);
+        }
     }
 
     WorkspacePatchOutcome pres = apply_and_verify_patch(rres.patch, opts, dry_run);
@@ -2121,7 +2205,8 @@ WorkspaceLockResult TelosWorkspace::generate_lockfile(bool write_to_disk) {
     std::sort(lf.dependencies.begin(), lf.dependencies.end(),
               [](const LockfileDependencyEntry& a, const LockfileDependencyEntry& b) {
                   if (a.name != b.name) return a.name < b.name;
-                  return a.path < b.path;
+                  if (a.path != b.path) return a.path < b.path;
+                  return a.workspace_sha256 < b.workspace_sha256;
               });
 
     res.lockfile = std::move(lf);

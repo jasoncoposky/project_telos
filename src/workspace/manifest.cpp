@@ -314,7 +314,7 @@ bool is_safe_workspace_relative_path(const std::filesystem::path& workspace_root
 
     const std::filesystem::path lex_norm = rel.lexically_normal();
     if (lex_norm.empty() || lex_norm == "." || lex_norm.is_absolute() ||
-        lex_norm == kWorkspaceManifestFilename) {
+        lex_norm == kWorkspaceManifestFilename || lex_norm == kWorkspaceLockFilename) {
         return false;
     }
     for (const auto& part : lex_norm) {
@@ -337,9 +337,10 @@ bool is_safe_workspace_relative_path(const std::filesystem::path& workspace_root
         return false;
     }
 
-    // Re-check canonicalized relative path so symlinks into .telos_ws/ or telos.workspace.json fail closed
+    // Re-check canonicalized relative path so symlinks into .telos_ws/, telos.workspace.json, or telos.lock fail closed
     const std::filesystem::path rel_canon = full_canon.lexically_relative(root_canon);
-    if (rel_canon.empty() || rel_canon == "." || rel_canon == kWorkspaceManifestFilename) {
+    if (rel_canon.empty() || rel_canon == "." || rel_canon == kWorkspaceManifestFilename ||
+        rel_canon == kWorkspaceLockFilename) {
         return false;
     }
     for (const auto& part : rel_canon) {
@@ -785,7 +786,8 @@ std::string serialize_workspace_lockfile(const WorkspaceLockfile& lockfile) {
     std::sort(sorted_deps.begin(), sorted_deps.end(),
               [](const LockfileDependencyEntry& a, const LockfileDependencyEntry& b) {
                   if (a.name != b.name) return a.name < b.name;
-                  return a.path < b.path;
+                  if (a.path != b.path) return a.path < b.path;
+                  return a.workspace_sha256 < b.workspace_sha256;
               });
 
     nlohmann::ordered_json deps_j = nlohmann::ordered_json::array();
@@ -865,6 +867,17 @@ WorkspaceLockResult load_workspace_lockfile(const std::filesystem::path& lockfil
         return res;
     }
 
+    for (auto it = j.begin(); it != j.end(); ++it) {
+        const std::string& k = it.key();
+        if (k != "schema_version" && k != "workspace_name" && k != "dependencies") {
+            res.error = "Unknown field '" + k + "' in telos.lock root";
+            res.diagnostics.push_back(make_manifest_diag(
+                ErrorCode::DomainValidationFailed, "UnknownLockfileField",
+                "$." + k, res.error));
+            return res;
+        }
+    }
+
     WorkspaceLockfile lf;
     if (!j.contains("schema_version") ||
         (!j["schema_version"].is_number_unsigned() && !j["schema_version"].is_number_integer())) {
@@ -924,6 +937,17 @@ WorkspaceLockResult load_workspace_lockfile(const std::filesystem::path& lockfil
                 ErrorCode::TypeMismatch, "InvalidLockfileDependency", base, res.error));
             return res;
         }
+        for (auto it = dj.begin(); it != dj.end(); ++it) {
+            const std::string& k = it.key();
+            if (k != "name" && k != "path" && k != "git" && k != "rev" &&
+                k != "workspace_sha256" && k != "interface_sha256" && k != "modules") {
+                res.error = "Unknown field '" + k + "' in telos.lock dependency at " + base;
+                res.diagnostics.push_back(make_manifest_diag(
+                    ErrorCode::DomainValidationFailed, "UnknownLockfileField",
+                    base + "." + k, res.error));
+                return res;
+            }
+        }
         LockfileDependencyEntry dep;
         dep.name = dj["name"].get<std::string>();
         dep.path = dj["path"].get<std::string>();
@@ -960,6 +984,17 @@ WorkspaceLockResult load_workspace_lockfile(const std::filesystem::path& lockfil
                 res.diagnostics.push_back(make_manifest_diag(
                     ErrorCode::TypeMismatch, "InvalidLockfileModule", mbase, res.error));
                 return res;
+            }
+            for (auto it = mj.begin(); it != mj.end(); ++it) {
+                const std::string& k = it.key();
+                if (k != "name" && k != "path" && k != "module_sha256" &&
+                    k != "interface_sha256") {
+                    res.error = "Unknown field '" + k + "' in telos.lock module at " + mbase;
+                    res.diagnostics.push_back(make_manifest_diag(
+                        ErrorCode::DomainValidationFailed, "UnknownLockfileField",
+                        mbase + "." + k, res.error));
+                    return res;
+                }
             }
             dep.modules.push_back(LockfileModuleEntry{
                 mj["name"].get<std::string>(),

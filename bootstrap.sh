@@ -94,11 +94,21 @@ if [[ "$has_z3" -eq 0 ]]; then
     missing_pkgs+=("libz3-dev")
 fi
 
+has_nlohmann_json=0
+if [[ -f /usr/include/nlohmann/json.hpp || -f /usr/local/include/nlohmann/json.hpp ]] ||
+   (command -v pkg-config >/dev/null 2>&1 && pkg-config --exists nlohmann_json 2>/dev/null); then
+    has_nlohmann_json=1
+fi
+if [[ "$has_nlohmann_json" -eq 0 ]]; then
+    missing_tools+=("nlohmann-json")
+    missing_pkgs+=("nlohmann-json3-dev")
+fi
+
 if [[ ${#missing_tools[@]} -gt 0 ]]; then
     echo "Error: missing required build dependencies: ${missing_tools[*]}" >&2
     echo "" >&2
     echo "Install them on Debian/Ubuntu with:" >&2
-    echo "  sudo apt-get update && sudo apt-get install -y ${missing_pkgs[*]} nlohmann-json3-dev" >&2
+    echo "  sudo apt-get update && sudo apt-get install -y ${missing_pkgs[*]}" >&2
     exit 1
 fi
 
@@ -132,11 +142,7 @@ else
     (cd "${SCRIPT_DIR}" && cmake --build --preset "${PRESET}")
     if [[ "$RUN_TESTS" -eq 1 ]]; then
         echo "==> Running CTest suite (preset: ${PRESET})"
-        if [[ "$PRESET" == "default" ]]; then
-            (cd "${SCRIPT_DIR}" && ctest --preset default)
-        else
-            ctest --test-dir "${BUILD_DIR}" --output-on-failure
-        fi
+        (cd "${SCRIPT_DIR}" && ctest --preset "${PRESET}")
     fi
 fi
 

@@ -2316,14 +2316,14 @@ void test_cli_verify_v3_security_and_slice_build() {
 }
 
 // ============================================================================
-// Test 10: MCP Milestone 3 — 15 Tools & telos_mutate_audit Resolution Loop
+// Test 10: MCP Milestone 3 — 17 Tools & telos_mutate_audit Resolution Loop
 // ============================================================================
 
 void test_mcp_ten_tools_and_mutate_audit_loop() {
     McpSession mcp;
     CHECK(mcp.start({"--allow-unkeyed"}, /*use_mcp_subcommand=*/true));
 
-    // 10a. initialize -> version 0.5.2
+    // 10a. initialize -> version 0.5.3
     {
         const auto resp = mcp.rpc_call({
             {"jsonrpc", "2.0"},
@@ -3079,7 +3079,7 @@ void test_cli_m4_concurrency_and_multithreaded_build() {
 }
 
 // ============================================================================
-// Test 13: Milestone 4 MCP — v0.5.2, strict_concurrency, Deadlock Reject &
+// Test 13: Milestone 4 MCP — v0.5.3, strict_concurrency, Deadlock Reject &
 //          2-Thread Fork-Join Parallel Slice Sum via ORC JIT
 // ============================================================================
 
@@ -3087,7 +3087,7 @@ void test_mcp_m4_concurrency_verify_and_jit() {
     McpSession mcp;
     CHECK(mcp.start({"--allow-unkeyed"}, /*use_mcp_subcommand=*/true));
 
-    // 13a. initialize -> serverInfo.version == "0.5.2"
+    // 13a. initialize -> serverInfo.version == "0.5.3"
     {
         const auto resp = mcp.rpc_call({
             {"jsonrpc", "2.0"},
@@ -3807,7 +3807,7 @@ void test_mcp_m5a_fifteen_tools_warm_workspace_loop() {
     McpSession mcp;
     CHECK(mcp.start({"--allow-unkeyed"}, /*use_mcp_subcommand=*/true));
 
-    // 15a. initialize -> version 0.5.2
+    // 15a. initialize -> version 0.5.3
     {
         const auto resp = mcp.rpc_call({
             {"jsonrpc", "2.0"},
@@ -5249,7 +5249,7 @@ void test_m6a_cross_ws_deps_lockfile_mcp17_and_onboarding() {
         CHECK(!presets_j.is_discarded() && presets_j["version"] == 6);
         CHECK(presets_j["configurePresets"].is_array() && presets_j["configurePresets"].size() >= 2);
         CHECK(presets_j["buildPresets"].is_array() && presets_j["buildPresets"].size() >= 2);
-        CHECK(presets_j["testPresets"].is_array() && presets_j["testPresets"].size() >= 1);
+        CHECK(presets_j["testPresets"].is_array() && presets_j["testPresets"].size() >= 2);
 
         const auto boot_path = src_dir / "bootstrap.sh";
         CHECK(std::filesystem::is_regular_file(boot_path));
