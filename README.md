@@ -32,6 +32,23 @@ Project Telos separates **intent** from **implementation**:
 
 ---
 
+## Ecosystem Architecture
+
+Project Telos is part of a unified zero-copy data, compute, verification, and visualization stack—with zero-breakage strangler aliases preserving legacy CMake targets and C++ namespaces:
+
+| Component | Legacy / Repo Name | Role in the Stack |
+| :--- | :--- | :--- |
+| **Morphe** | `lite3-cpp` (`morphe::morphe`, `<morphe/morphe.hpp>`) | Telos-verified, zero-copy mutable B-tree binary format. **`main` now runs 100% on 8 Z3-verified Telos modules (Waves 1–4, 1,801 VCs, 33/33 path-complete tests)** with legacy C++ archived on branch `cpp` and `LITE3CPP_USE_TELOS=OFF` fallback preserved. |
+| **MorpheKV** | `L3KV` (`morphekv::engine`, `<morphekv/morphekv.hpp>`) | Persistent geo-distributed key-value store with direct append-only WAL & zero-copy shard scans |
+| **MorpheKVG** | `l3kvg` (`morphekvg::engine`, `<morphekvg/morphekvg.hpp>`) | Federated sharded property graph mesh with bifurcated native adjacency substrate (backing `.telos_ws/`) |
+| **Dendron** | `project_dendron` | Zero-allocation active-data compute substrate: AST/bytecode VM, zero-copy lenses, Active Objects & `dendron_synth` |
+| **Insight** | `project_insight` | Generalized code indexer, CFG/DFG/SDG static analysis (IFDS/IDE/Concurrency), and C++ → Telos migration bridge |
+| **Lithos** | `project_lithos` | Split-plane data management control plane with Merkle dataset versioning, POSIX/S3/iRODS access & policy sets |
+| **Telos** | `project_telos` | Proof-carrying AST-to-LLVM 18 synthesis compiler & Z3/IFDS/borrow verification engine (zero Clang dependency) |
+| **Prisma** | `project_prisma` | Standalone ESM multi-lens `<prisma-canvas>` Web Component visualizing Lithos, Dendron, Telos & MorpheKVG graphs |
+
+---
+
 ## Architecture
 
 ```mermaid
