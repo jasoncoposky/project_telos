@@ -341,6 +341,35 @@ struct StoredGraphEdge {
     double weight = 1.0;
 };
 
+struct WorkspaceCdcBlock {
+    std::string op;
+    std::string color;
+    std::vector<std::string> args;
+};
+
+struct WorkspaceCdcNode {
+    uint64_t node_id = 0;
+    std::string id;
+    std::string parent_id;
+    int level = 0;
+    std::string kind;
+    std::string title;
+    std::string subtitle;
+    std::string status;
+    std::string agent;
+    std::vector<std::string> badges;
+    std::vector<WorkspaceCdcBlock> blocks;
+};
+
+struct WorkspaceCdcEdge {
+    uint64_t src_id = 0;
+    uint64_t dst_id = 0;
+    std::string id;
+    std::string source;
+    std::string target;
+    std::string label;
+};
+
 class IWorkspaceStore : public IVcProofCache {
 public:
     ~IWorkspaceStore() override = default;
@@ -375,6 +404,13 @@ public:
     [[nodiscard]] virtual size_t graph_node_count() const = 0;
     [[nodiscard]] virtual size_t graph_edge_count() const = 0;
 
+    [[nodiscard]] virtual bool is_cdc_enabled() const { return false; }
+    [[nodiscard]] virtual std::string cdc_endpoint() const { return {}; }
+    virtual void publish_cdc_node(const WorkspaceCdcNode& /*node*/) {}
+    virtual void publish_cdc_node_del(uint64_t /*node_id*/, std::string_view /*id*/) {}
+    virtual void publish_cdc_edge(const WorkspaceCdcEdge& /*edge*/) {}
+    virtual void publish_cdc_kv(std::string_view /*key*/, std::string_view /*json_payload*/) {}
+
     virtual void flush() = 0;
 };
 
@@ -385,7 +421,8 @@ struct WorkspaceStoreOpenResult {
 };
 
 [[nodiscard]] WorkspaceStoreOpenResult make_l3kvg_workspace_store(
-    const std::filesystem::path& db_dir);
+    const std::filesystem::path& db_dir,
+    std::string_view cdc_pub_endpoint = {});
 
 // ============================================================================
 // Persistent transactional TelosWorkspace
@@ -421,6 +458,12 @@ public:
     [[nodiscard]] std::vector<StoredSymbolRecord> stored_symbols() const;
     [[nodiscard]] const WorkspaceManifest& manifest() const noexcept { return manifest_; }
     [[nodiscard]] const std::filesystem::path& root_dir() const noexcept { return root_dir_; }
+    [[nodiscard]] bool is_cdc_enabled() const noexcept {
+        return store_ && store_->is_cdc_enabled();
+    }
+    [[nodiscard]] std::string cdc_endpoint() const {
+        return store_ ? store_->cdc_endpoint() : std::string{};
+    }
     [[nodiscard]] const std::vector<TelosModule>& modules() const noexcept { return modules_; }
     [[nodiscard]] const std::vector<ResolvedDependencyWorkspace>& resolved_dependencies() const noexcept {
         return resolved_dependencies_;
@@ -484,6 +527,11 @@ private:
         const std::unordered_map<insight::NodeId, WorkspaceSymbolInfo>& node_to_sym,
         const std::unordered_map<insight::NodeId, std::string>& node_to_jp);
     void persist_verified_graph_and_symbols(const VerifiedWorkspace& verified);
+    void publish_workspace_cdc_topology(const std::vector<TelosModule>& mods,
+                                        std::string_view status,
+                                        std::string_view agent) const;
+    void publish_verified_cdc_results(const VerifiedWorkspace& verified,
+                                      std::string_view agent) const;
 
     std::filesystem::path root_dir_;
     WorkspaceManifest manifest_;

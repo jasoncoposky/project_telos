@@ -1,16 +1,21 @@
 #include "telos/workspace.hpp"
 
 #if defined(TELOS_HAS_L3KVG)
+#include "L3KVG/CdcBus.hpp"
 #include "L3KVG/Engine.hpp"
 #include "engine/store.hpp"
 #include "buffer.hpp"
 #endif
 
+#include <atomic>
 #include <bit>
 #include <charconv>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
+#include <iostream>
 #include <memory>
 #include <optional>
 #include <span>
@@ -65,10 +70,18 @@ uint32_t float_weight_bits(double w) noexcept {
 
 class L3KVGWorkspaceStore final : public IWorkspaceStore {
 public:
-    explicit L3KVGWorkspaceStore(std::unique_ptr<l3kvg::Engine> engine)
-        : engine_(std::move(engine)) {}
+    explicit L3KVGWorkspaceStore(std::unique_ptr<l3kvg::Engine> engine,
+                                 std::unique_ptr<l3kvg::CdcBus> cdc_bus = nullptr)
+        : engine_(std::move(engine)), cdc_bus_(std::move(cdc_bus)) {}
 
     ~L3KVGWorkspaceStore() override {
+        if (cdc_bus_) {
+            try {
+                cdc_bus_->stop();
+            } catch (...) {
+            }
+            cdc_bus_.reset();
+        }
         if (engine_) {
             try {
                 engine_->flush();
@@ -459,6 +472,114 @@ public:
         return engine_->get_adjacency_store().total_active_edges();
     }
 
+    bool is_cdc_enabled() const override {
+        return cdc_bus_ != nullptr && cdc_bus_->is_running();
+    }
+
+    std::string cdc_endpoint() const override {
+        return cdc_bus_ ? cdc_bus_->bound_endpoint() : std::string{};
+    }
+
+    void publish_cdc_node(const WorkspaceCdcNode& node) override {
+        if (!is_cdc_enabled()) return;
+        lite3cpp::Buffer buf(1024);
+        buf.init_object();
+        buf.set_str(0, lite3cpp::HashedKey("id"), node.id);
+        if (!node.parent_id.empty()) {
+            buf.set_str(0, lite3cpp::HashedKey("parentId"), node.parent_id);
+        }
+        buf.set_i64(0, lite3cpp::HashedKey("level"), node.level);
+        buf.set_str(0, lite3cpp::HashedKey("kind"), node.kind);
+        buf.set_str(0, lite3cpp::HashedKey("title"), node.title);
+        if (!node.subtitle.empty()) {
+            buf.set_str(0, lite3cpp::HashedKey("subtitle"), node.subtitle);
+        }
+        if (!node.status.empty()) {
+            buf.set_str(0, lite3cpp::HashedKey("status"), node.status);
+        }
+        if (!node.agent.empty()) {
+            buf.set_str(0, lite3cpp::HashedKey("agent"), node.agent);
+        }
+        if (!node.badges.empty()) {
+            const size_t arr = buf.set_arr(0, lite3cpp::HashedKey("badges"));
+            for (const auto& b : node.badges) {
+                buf.arr_append_str(arr, b);
+            }
+        }
+        if (!node.blocks.empty()) {
+            const size_t blk_arr = buf.set_arr(0, lite3cpp::HashedKey("blocks"));
+            for (const auto& blk : node.blocks) {
+                const size_t obj_ofs = buf.arr_append_obj(blk_arr);
+                buf.set_str(obj_ofs, lite3cpp::HashedKey("op"), blk.op);
+                if (!blk.color.empty()) {
+                    buf.set_str(obj_ofs, lite3cpp::HashedKey("color"), blk.color);
+                }
+                const size_t args_arr = buf.set_arr(obj_ofs, lite3cpp::HashedKey("args"));
+                for (const auto& a : blk.args) {
+                    buf.arr_append_str(args_arr, a);
+                }
+            }
+        }
+
+        l3kvg::GraphCdcEvent ev;
+        ev.op = l3kvg::GraphCdcOp::NODE_PUT;
+        ev.hlc = next_hlc();
+        ev.node_id = node.node_id;
+        ev.key = node.id;
+        ev.payload = buf.move_to_string();
+        cdc_bus_->publish(std::move(ev));
+    }
+
+    void publish_cdc_node_del(uint64_t node_id, std::string_view id) override {
+        if (!is_cdc_enabled()) return;
+        lite3cpp::Buffer buf(256);
+        buf.init_object();
+        buf.set_str(0, lite3cpp::HashedKey("id"), id);
+
+        l3kvg::GraphCdcEvent ev;
+        ev.op = l3kvg::GraphCdcOp::NODE_DEL;
+        ev.hlc = next_hlc();
+        ev.node_id = node_id;
+        ev.key = std::string(id);
+        ev.payload = buf.move_to_string();
+        cdc_bus_->publish(std::move(ev));
+    }
+
+    void publish_cdc_edge(const WorkspaceCdcEdge& edge) override {
+        if (!is_cdc_enabled()) return;
+        lite3cpp::Buffer buf(512);
+        buf.init_object();
+        buf.set_str(0, lite3cpp::HashedKey("id"), edge.id);
+        buf.set_str(0, lite3cpp::HashedKey("source"), edge.source);
+        buf.set_str(0, lite3cpp::HashedKey("target"), edge.target);
+        buf.set_str(0, lite3cpp::HashedKey("label"), edge.label);
+
+        l3kvg::GraphCdcEvent ev;
+        ev.op = l3kvg::GraphCdcOp::EDGE_PUT;
+        ev.hlc = next_hlc();
+        ev.src_id = edge.src_id;
+        ev.dst_id = edge.dst_id;
+        ev.label = edge.label;
+        ev.weight = 1.0;
+        ev.payload = buf.move_to_string();
+        cdc_bus_->publish(std::move(ev));
+    }
+
+    void publish_cdc_kv(std::string_view key, std::string_view json_payload) override {
+        if (!is_cdc_enabled()) return;
+        l3kvg::GraphCdcEvent ev;
+        ev.op = l3kvg::GraphCdcOp::KV_PUT;
+        ev.hlc = next_hlc();
+        ev.key = std::string(key);
+        try {
+            lite3cpp::Buffer buf = lite3cpp::lite3_json::from_json_string(std::string(json_payload));
+            ev.payload = buf.move_to_string();
+        } catch (...) {
+            ev.payload = std::string(json_payload);
+        }
+        cdc_bus_->publish(std::move(ev));
+    }
+
     void flush() override {
         if (engine_) {
             engine_->flush();
@@ -466,6 +587,14 @@ public:
     }
 
 private:
+    l3kvg::HLCTimestamp next_hlc() noexcept {
+        const uint64_t now_ms = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch())
+                .count());
+        const uint16_t logical = hlc_logical_.fetch_add(1, std::memory_order_relaxed);
+        return l3kvg::HLCTimestamp{now_ms, logical, /*node_id=*/1};
+    }
     static std::optional<StoredModuleRecord> decode_module_record(const lite3cpp::Buffer& buf) {
         if (buf.size() < lite3cpp::config::node_size) {
             return std::nullopt;
@@ -528,11 +657,14 @@ private:
     }
 
     std::unique_ptr<l3kvg::Engine> engine_;
+    std::unique_ptr<l3kvg::CdcBus> cdc_bus_;
+    std::atomic<uint16_t> hlc_logical_{0};
 };
 
 }  // namespace
 
-WorkspaceStoreOpenResult make_l3kvg_workspace_store(const std::filesystem::path& db_dir) {
+WorkspaceStoreOpenResult make_l3kvg_workspace_store(const std::filesystem::path& db_dir,
+                                                    std::string_view cdc_pub_endpoint) {
     WorkspaceStoreOpenResult res;
     try {
         std::error_code ec;
@@ -549,7 +681,26 @@ WorkspaceStoreOpenResult make_l3kvg_workspace_store(const std::filesystem::path&
 
         auto engine = std::make_unique<l3kvg::Engine>(
             db_dir.string(), /*node_id=*/1, /*ring=*/nullptr, /*thread_pool_size=*/2, settings);
-        res.store = std::make_unique<L3KVGWorkspaceStore>(std::move(engine));
+
+        std::string resolved_cdc_ep(cdc_pub_endpoint);
+        if (resolved_cdc_ep.empty()) {
+            if (const char* env_ep = std::getenv("TELOS_CDC_PUB_ENDPOINT");
+                env_ep != nullptr && env_ep[0] != '\0') {
+                resolved_cdc_ep = env_ep;
+            }
+        }
+        std::unique_ptr<l3kvg::CdcBus> cdc_bus;
+        if (!resolved_cdc_ep.empty()) {
+            auto bus = std::make_unique<l3kvg::CdcBus>();
+            if (bus->start(resolved_cdc_ep)) {
+                cdc_bus = std::move(bus);
+            } else {
+                std::cerr << "[TelosWorkspace] Warning: failed to start CDC bus on '"
+                          << resolved_cdc_ep << "'; continuing without live CDC\n";
+            }
+        }
+
+        res.store = std::make_unique<L3KVGWorkspaceStore>(std::move(engine), std::move(cdc_bus));
         res.ok = true;
     } catch (const std::exception& e) {
         res.error = std::string("Failed to initialize l3kvg::Engine at '") + db_dir.string() +
@@ -562,8 +713,10 @@ WorkspaceStoreOpenResult make_l3kvg_workspace_store(const std::filesystem::path&
 
 #else
 
-WorkspaceStoreOpenResult make_l3kvg_workspace_store(const std::filesystem::path& db_dir) {
+WorkspaceStoreOpenResult make_l3kvg_workspace_store(const std::filesystem::path& db_dir,
+                                                    std::string_view cdc_pub_endpoint) {
     (void)db_dir;
+    (void)cdc_pub_endpoint;
     WorkspaceStoreOpenResult res;
     res.ok = false;
     res.error =

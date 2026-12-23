@@ -94,6 +94,54 @@ void append_lp(std::string& out, std::string_view sv) {
     out.push_back(';');
 }
 
+uint64_t cdc_fnv1a64(std::string_view sv) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : sv) {
+        h ^= static_cast<uint64_t>(c);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+std::string json_escape_str(std::string_view sv) {
+    std::string out;
+    out.reserve(sv.size() + 8);
+    for (unsigned char c : sv) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20u) {
+                    out += ' ';
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+std::string format_effects_summary(uint32_t effects) {
+    if (effects == EffectBits::Pure) return "pure";
+    std::string out;
+    auto add = [&](const char* name) {
+        if (!out.empty()) out += ", ";
+        out += name;
+    };
+    if (effects & EffectBits::ReadMem) add("read_mem");
+    if (effects & EffectBits::WriteMem) add("write_mem");
+    if (effects & EffectBits::Alloc) add("alloc");
+    if (effects & EffectBits::Lock) add("lock");
+    if (effects & EffectBits::Io) add("io");
+    if (effects & EffectBits::Ffi) add("ffi");
+    if (effects & EffectBits::Thread) add("thread");
+    return out.empty() ? "pure" : out;
+}
+
 bool is_valid_hex_key(std::string_view key) noexcept {
     if (key.empty() || key.size() > 128) {
         return false;
@@ -1290,6 +1338,108 @@ void TelosWorkspace::persist_verified_graph_and_symbols(const VerifiedWorkspace&
         verified.node_id_to_json_path());
 }
 
+void TelosWorkspace::publish_workspace_cdc_topology(const std::vector<TelosModule>& mods,
+                                                    std::string_view status,
+                                                    std::string_view agent) const {
+    if (!store_ || !store_->is_cdc_enabled()) {
+        return;
+    }
+
+    for (const auto& mod : mods) {
+        WorkspaceCdcNode mnode;
+        mnode.id = "mod:" + mod.module_name;
+        mnode.node_id = cdc_fnv1a64(mnode.id);
+        mnode.level = 0;
+        mnode.kind = "module";
+        mnode.title = mod.module_name;
+        mnode.subtitle = std::to_string(mod.functions.size()) + " fns · IR v" +
+                         std::to_string(mod.ir_version);
+        mnode.status = std::string(status);
+        mnode.agent = std::string(agent);
+        mnode.badges.push_back("IR v" + std::to_string(mod.ir_version));
+        mnode.badges.push_back(std::to_string(mod.functions.size()) + " fns");
+        store_->publish_cdc_node(mnode);
+
+        for (const auto& fn : mod.functions) {
+            WorkspaceCdcNode fnode;
+            fnode.id = "fn:" + mod.module_name + ":" + fn.id;
+            fnode.node_id = cdc_fnv1a64(fnode.id);
+            fnode.parent_id = mnode.id;
+            fnode.level = 1;
+            fnode.kind = fn.type_params.empty() ? "function" : "generic_fn";
+            fnode.title = fn.name.empty() ? fn.id : fn.name;
+            fnode.subtitle = format_effects_summary(fn.effects);
+            fnode.status = std::string(status);
+            fnode.agent = std::string(agent);
+            if (fn.export_c) fnode.badges.push_back("EXPORT_C");
+            if (!fn.type_params.empty()) fnode.badges.push_back("GENERIC");
+            fnode.badges.push_back(format_effects_summary(fn.effects));
+
+            if (!fn.requires_exprs.empty()) {
+                fnode.blocks.push_back(WorkspaceCdcBlock{
+                    "REQUIRES", "#f59e0b",
+                    {std::to_string(fn.requires_exprs.size()) + " precondition(s)"}});
+            }
+            fnode.blocks.push_back(WorkspaceCdcBlock{
+                "EFFECTS", "#38bdf8", {format_effects_summary(fn.effects)}});
+            if (!fn.ensures_exprs.empty()) {
+                fnode.blocks.push_back(WorkspaceCdcBlock{
+                    "ENSURES", "#10b981",
+                    {std::to_string(fn.ensures_exprs.size()) + " postcondition(s)"}});
+            }
+            store_->publish_cdc_node(fnode);
+        }
+    }
+
+    for (const auto& mod : mods) {
+        const std::string dst_id = "mod:" + mod.module_name;
+        for (const auto& imp : mod.imports) {
+            const std::string src_id = "mod:" + imp.module_name;
+            WorkspaceCdcEdge edge;
+            edge.id = "imp:" + imp.module_name + ":" + mod.module_name;
+            edge.source = src_id;
+            edge.target = dst_id;
+            edge.src_id = cdc_fnv1a64(src_id);
+            edge.dst_id = cdc_fnv1a64(dst_id);
+            edge.label = "IMPORTS";
+            store_->publish_cdc_edge(edge);
+        }
+    }
+}
+
+void TelosWorkspace::publish_verified_cdc_results(const VerifiedWorkspace& verified,
+                                                  std::string_view agent) const {
+    if (!store_ || !store_->is_cdc_enabled()) {
+        return;
+    }
+    const size_t cache_hits = verified.proof_cache_hits();
+    const size_t cache_misses = verified.proof_cache_misses();
+
+    for (const auto& vm : verified.ordered_modules()) {
+        const auto& mod = vm.module();
+        const auto& rep = vm.report();
+        const std::string node_id = "mod:" + mod.module_name;
+        const std::string subtitle = std::to_string(rep.vc_checks_passed) + " VCs proved · " +
+                                     std::to_string(rep.loops_proved) + " loops";
+        std::string payload = "{";
+        payload += "\"nodeId\":\"" + json_escape_str(node_id) + "\",";
+        payload += "\"agent\":\"" + json_escape_str(agent) + "\",";
+        payload += "\"status\":\"verified\",";
+        payload += "\"subtitle\":\"" + json_escape_str(subtitle) + "\",";
+        payload += "\"summary\":\"" + json_escape_str(mod.module_name + ": " + subtitle) + "\",";
+        payload += "\"badges\":[\"Z3 Verified\",\"" + std::to_string(rep.vc_checks_passed) +
+                   " VCs\",\"" + std::to_string(rep.loops_proved) + " loops\"],";
+        payload += "\"vcs_passed\":" + std::to_string(rep.vc_checks_passed) + ",";
+        payload += "\"vcs_failed\":" + std::to_string(rep.vc_checks_failed) + ",";
+        payload += "\"loops_proved\":" + std::to_string(rep.loops_proved) + ",";
+        payload += "\"slice_bounds_proved\":" + std::to_string(rep.slice_bounds_proved) + ",";
+        payload += "\"proof_cache_hits\":" + std::to_string(cache_hits) + ",";
+        payload += "\"proof_cache_misses\":" + std::to_string(cache_misses);
+        payload += "}";
+        store_->publish_cdc_kv("telos:z3:result:" + mod.module_name, payload);
+    }
+}
+
 WorkspaceVerifyOutcome TelosWorkspace::verify(TelosVerifyOptions opts) {
     auto sync_res = sync(/*force_rebuild=*/false);
     if (!sync_res.ok) {
@@ -1298,6 +1448,8 @@ WorkspaceVerifyOutcome TelosWorkspace::verify(TelosVerifyOptions opts) {
         out.diagnostics = std::move(sync_res.diagnostics);
         return out;
     }
+
+    publish_workspace_cdc_topology(modules_, "proving", "Verifier");
 
     const std::vector<std::string> dirty_snapshot = dirty_modules_;
     StagingProofCache staging_cache(*store_);
@@ -1318,6 +1470,15 @@ WorkspaceVerifyOutcome TelosWorkspace::verify(TelosVerifyOptions opts) {
 
         topological_order_ = out.ordered_module_names;
         dirty_modules_.clear();
+
+        publish_verified_cdc_results(*out.verified, "Verifier");
+    } else if (store_ && store_->is_cdc_enabled()) {
+        std::string first_err =
+            out.diagnostics.empty() ? "Verification failed" : out.diagnostics.front().message;
+        std::string payload = "{\"agent\":\"Verifier\",\"status\":\"failed\",\"summary\":\"" +
+                              json_escape_str(first_err) + "\",\"diagnostics\":" +
+                              std::to_string(out.diagnostics.size()) + "}";
+        store_->publish_cdc_kv("telos:z3:failed:" + manifest_.workspace_name, payload);
     }
 
     return out;
@@ -1824,6 +1985,17 @@ WorkspacePatchOutcome TelosWorkspace::apply_and_verify_patch(const WorkspacePatc
     }
     dirty_modules_.clear();
 
+    if (store_ && store_->is_cdc_enabled()) {
+        for (const auto& rem_name : out.blast_radius.removed_modules) {
+            const std::string rem_id = "mod:" + rem_name;
+            store_->publish_cdc_node_del(cdc_fnv1a64(rem_id), rem_id);
+        }
+        publish_workspace_cdc_topology(modules_, "verified", "Implementer");
+        if (vres.verified.has_value()) {
+            publish_verified_cdc_results(*vres.verified, "Verifier");
+        }
+    }
+
     out.ok = true;
     out.committed = true;
     out.verified = std::move(vres.verified);
@@ -2206,6 +2378,18 @@ WorkspaceIoResult TelosWorkspace::record_cached_obj(const std::string& mod_name,
     rec.cpu = cpu;
     store_->save_obj_cache(rec);
     store_->flush();
+    if (store_->is_cdc_enabled()) {
+        const std::string node_id = "mod:" + mod_name;
+        std::string payload = "{";
+        payload += "\"nodeId\":\"" + json_escape_str(node_id) + "\",";
+        payload += "\"agent\":\"Builder\",";
+        payload += "\"status\":\"verified\",";
+        payload += "\"summary\":\"" + json_escape_str(mod_name + " compiled (-" + opt_level + " " + cpu + ")") + "\",";
+        payload += "\"opt_level\":\"" + json_escape_str(opt_level) + "\",";
+        payload += "\"cpu\":\"" + json_escape_str(cpu) + "\"";
+        payload += "}";
+        store_->publish_cdc_kv("telos:build:" + mod_name, payload);
+    }
     return {true, {}};
 }
 
