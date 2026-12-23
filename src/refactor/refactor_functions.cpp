@@ -126,6 +126,9 @@ void collect_expr_vars(const Expr& expr,
             } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
                 if (node.slice) collect_expr_vars(*node.slice, inner_shadows, out_vars, depth + 1);
                 if (node.index) collect_expr_vars(*node.index, inner_shadows, out_vars, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::SliceLoadLe>) {
+                if (node.slice) collect_expr_vars(*node.slice, inner_shadows, out_vars, depth + 1);
+                if (node.offset) collect_expr_vars(*node.offset, inner_shadows, out_vars, depth + 1);
             } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
                 if (node.slice) collect_expr_vars(*node.slice, inner_shadows, out_vars, depth + 1);
                 if (node.start) collect_expr_vars(*node.start, inner_shadows, out_vars, depth + 1);
@@ -205,6 +208,10 @@ void collect_used_vars_in_stmts(const std::vector<Stmt>& stmts,
                     }
                 } else if constexpr (std::is_same_v<T, Stmt::SliceSet>) {
                     collect_expr_vars(node.index, inner_shadows, out_vars, depth + 1);
+                    collect_expr_vars(node.value, inner_shadows, out_vars, depth + 1);
+                    record(node.var_name);
+                } else if constexpr (std::is_same_v<T, Stmt::SliceStoreLe>) {
+                    collect_expr_vars(node.offset, inner_shadows, out_vars, depth + 1);
                     collect_expr_vars(node.value, inner_shadows, out_vars, depth + 1);
                     record(node.var_name);
                 } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
@@ -379,6 +386,15 @@ void analyze_slice_expr(const Expr& expr,
                 }
                 if (node.index) {
                     analyze_slice_expr(*node.index, pre_env, global_names, slice_shadows,
+                                       eff_lookup, out, depth + 1);
+                }
+            } else if constexpr (std::is_same_v<T, Expr::SliceLoadLe>) {
+                if (node.slice) {
+                    analyze_slice_expr(*node.slice, pre_env, global_names, slice_shadows,
+                                       eff_lookup, out, depth + 1);
+                }
+                if (node.offset) {
+                    analyze_slice_expr(*node.offset, pre_env, global_names, slice_shadows,
                                        eff_lookup, out, depth + 1);
                 }
             } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
@@ -604,6 +620,31 @@ void analyze_slice_stmts(const std::vector<Stmt>& stmts,
                             out.unknown_vars.insert(node.var_name);
                         }
                     }
+                } else if constexpr (std::is_same_v<T, Stmt::SliceStoreLe>) {
+                    analyze_slice_expr(node.offset, pre_env, global_names, slice_shadows, eff_lookup,
+                                       out, depth + 1);
+                    analyze_slice_expr(node.value, pre_env, global_names, slice_shadows, eff_lookup,
+                                       out, depth + 1);
+                    if (const TelosType* vt = lookup_type(node.var_name); vt != nullptr) {
+                        if ((vt->kind == TypeKind::MutSlice || vt->kind == TypeKind::MutRef) &&
+                            !guard_names.contains(node.var_name)) {
+                            out.effects |= EffectBits::WriteMem;
+                        }
+                    }
+                    if (node.var_name.find("::") == std::string::npos &&
+                        !is_shadowed(slice_shadows, node.var_name)) {
+                        if (auto pit = pre_env.find(node.var_name); pit != pre_env.end()) {
+                            if (!out.overwritten_top_level.contains(node.var_name)) {
+                                out.read_before_write_pre.insert(node.var_name);
+                            }
+                            if (pit->second.kind != TypeKind::MutSlice &&
+                                pit->second.kind != TypeKind::MutRef) {
+                                out.mutated_pre.insert(node.var_name);
+                            }
+                        } else if (!global_names.contains(node.var_name)) {
+                            out.unknown_vars.insert(node.var_name);
+                        }
+                    }
                 } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
                     out.effects |= EffectBits::ReadMem | EffectBits::WriteMem;
                     analyze_slice_expr(node.dst, pre_env, global_names, slice_shadows, eff_lookup,
@@ -683,6 +724,9 @@ void collect_callees_in_expr(const Expr& expr,
             } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
                 if (node.slice) collect_callees_in_expr(*node.slice, out, depth + 1);
                 if (node.index) collect_callees_in_expr(*node.index, out, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::SliceLoadLe>) {
+                if (node.slice) collect_callees_in_expr(*node.slice, out, depth + 1);
+                if (node.offset) collect_callees_in_expr(*node.offset, out, depth + 1);
             } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
                 if (node.slice) collect_callees_in_expr(*node.slice, out, depth + 1);
                 if (node.start) collect_callees_in_expr(*node.start, out, depth + 1);
@@ -740,6 +784,9 @@ void collect_callees_in_stmts(const std::vector<Stmt>& stmts,
                     for (const auto& arm : node.arms) collect_callees_in_stmts(arm.body, out, depth + 1);
                 } else if constexpr (std::is_same_v<T, Stmt::SliceSet>) {
                     collect_callees_in_expr(node.index, out, depth + 1);
+                    collect_callees_in_expr(node.value, out, depth + 1);
+                } else if constexpr (std::is_same_v<T, Stmt::SliceStoreLe>) {
+                    collect_callees_in_expr(node.offset, out, depth + 1);
                     collect_callees_in_expr(node.value, out, depth + 1);
                 } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
                     collect_callees_in_expr(node.dst, out, depth + 1);
@@ -842,6 +889,9 @@ void alpha_rename_expr(Expr& expr, const RenameMapStack& stack, uint32_t depth =
             } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
                 if (node.slice) alpha_rename_expr(*node.slice, stack, depth + 1);
                 if (node.index) alpha_rename_expr(*node.index, stack, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::SliceLoadLe>) {
+                if (node.slice) alpha_rename_expr(*node.slice, stack, depth + 1);
+                if (node.offset) alpha_rename_expr(*node.offset, stack, depth + 1);
             } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
                 if (node.slice) alpha_rename_expr(*node.slice, stack, depth + 1);
                 if (node.start) alpha_rename_expr(*node.start, stack, depth + 1);
@@ -921,6 +971,10 @@ void alpha_rename_stmts(std::vector<Stmt>& stmts,
                     }
                 } else if constexpr (std::is_same_v<T, Stmt::SliceSet>) {
                     alpha_rename_expr(node.index, stack, depth + 1);
+                    alpha_rename_expr(node.value, stack, depth + 1);
+                    remap(node.var_name);
+                } else if constexpr (std::is_same_v<T, Stmt::SliceStoreLe>) {
+                    alpha_rename_expr(node.offset, stack, depth + 1);
                     alpha_rename_expr(node.value, stack, depth + 1);
                     remap(node.var_name);
                 } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
@@ -1291,6 +1345,11 @@ size_t count_calls_in_expr(const Expr& expr,
                 if (node.slice) n += count_calls_in_expr(*node.slice, target_callee_id, depth + 1);
                 if (node.index) n += count_calls_in_expr(*node.index, target_callee_id, depth + 1);
                 return n;
+            } else if constexpr (std::is_same_v<T, Expr::SliceLoadLe>) {
+                size_t n = 0;
+                if (node.slice) n += count_calls_in_expr(*node.slice, target_callee_id, depth + 1);
+                if (node.offset) n += count_calls_in_expr(*node.offset, target_callee_id, depth + 1);
+                return n;
             } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
                 size_t n = 0;
                 if (node.slice) n += count_calls_in_expr(*node.slice, target_callee_id, depth + 1);
@@ -1572,6 +1631,18 @@ struct InlinerContext {
                         inline_nested_in_expr(*node.index, hoisted_before, in_short_circuit_rhs,
                                               sl_nt, depth + 1);
                     }
+                } else if constexpr (std::is_same_v<T, Expr::SliceLoadLe>) {
+                    bool sl_nt = blocked_by_earlier_effect;
+                    if (node.slice) {
+                        const bool was_nt = !expr_is_pure_and_trap_free(*node.slice);
+                        inline_nested_in_expr(*node.slice, hoisted_before, in_short_circuit_rhs,
+                                              blocked_by_earlier_effect, depth + 1);
+                        if (was_nt || !expr_is_pure_and_trap_free(*node.slice)) sl_nt = true;
+                    }
+                    if (node.offset) {
+                        inline_nested_in_expr(*node.offset, hoisted_before, in_short_circuit_rhs,
+                                              sl_nt, depth + 1);
+                    }
                 } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
                     bool sub_nt = blocked_by_earlier_effect;
                     if (node.slice) {
@@ -1825,6 +1896,11 @@ struct InlinerContext {
                 inline_nested_in_expr(ss->index, out, false, false, depth + 1);
                 inline_nested_in_expr(ss->value, out, false,
                                       idx_nt || !expr_is_pure_and_trap_free(ss->index), depth + 1);
+            } else if (auto* sl = std::get_if<Stmt::SliceStoreLe>(&s.node)) {
+                const bool ofs_nt = !expr_is_pure_and_trap_free(sl->offset);
+                inline_nested_in_expr(sl->offset, out, false, false, depth + 1);
+                inline_nested_in_expr(sl->value, out, false,
+                                      ofs_nt || !expr_is_pure_and_trap_free(sl->offset), depth + 1);
             } else if (auto* sc = std::get_if<Stmt::SliceCopy>(&s.node)) {
                 bool nt = false;
                 auto step = [&](Expr& e) {

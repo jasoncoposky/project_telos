@@ -742,6 +742,15 @@ private:
                         collect_mut_borrowed_outer_vars_expr(
                             *node.index, outer_scopes, inner_scopes, modified_vars, depth + 1);
                     }
+                } else if constexpr (std::is_same_v<T, Expr::SliceLoadLe>) {
+                    if (node.slice) {
+                        collect_mut_borrowed_outer_vars_expr(
+                            *node.slice, outer_scopes, inner_scopes, modified_vars, depth + 1);
+                    }
+                    if (node.offset) {
+                        collect_mut_borrowed_outer_vars_expr(
+                            *node.offset, outer_scopes, inner_scopes, modified_vars, depth + 1);
+                    }
                 } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
                     if (node.slice) {
                         collect_mut_borrowed_outer_vars_expr(
@@ -897,6 +906,16 @@ private:
                     } else if constexpr (std::is_same_v<T, Stmt::SliceSet>) {
                         collect_mut_borrowed_outer_vars_expr(
                             node.index, outer_scopes, inner_scopes, modified_vars, depth + 1);
+                        collect_mut_borrowed_outer_vars_expr(
+                            node.value, outer_scopes, inner_scopes, modified_vars, depth + 1);
+                        if (!is_shadowed(inner_scopes, node.var_name)) {
+                            if (const auto vid = lookup_var(outer_scopes, node.var_name); vid.has_value()) {
+                                modified_vars.insert(*vid);
+                            }
+                        }
+                    } else if constexpr (std::is_same_v<T, Stmt::SliceStoreLe>) {
+                        collect_mut_borrowed_outer_vars_expr(
+                            node.offset, outer_scopes, inner_scopes, modified_vars, depth + 1);
                         collect_mut_borrowed_outer_vars_expr(
                             node.value, outer_scopes, inner_scopes, modified_vars, depth + 1);
                         if (!is_shadowed(inner_scopes, node.var_name)) {
@@ -1633,6 +1652,40 @@ private:
                         cur_bb = ix.tail_bb;
                         if (ix.value_node != 0) {
                             deps.push_back(ix.value_node);
+                        }
+                    }
+                    std::sort(deps.begin(), deps.end());
+                    deps.erase(std::unique(deps.begin(), deps.end()), deps.end());
+                    if (deps.empty()) {
+                        return LoweredExpr{cur_bb, 0, {}, false, false, false};
+                    }
+                    if (deps.size() == 1) {
+                        return LoweredExpr{cur_bb, deps[0], deps, false, false, false};
+                    }
+                    const insight::NodeId tmp_id = create_temp_var(fn_sym, stmt_path);
+                    ws_out_.graph.add_edge(cur_bb, tmp_id, insight::EdgeKind::DECLARES);
+                    ws_out_.graph.add_edge(cur_bb, tmp_id, insight::EdgeKind::DEFINES);
+                    for (insight::NodeId d : deps) {
+                        ws_out_.graph.add_edge(d, tmp_id, insight::EdgeKind::DFG);
+                    }
+                    return LoweredExpr{cur_bb, tmp_id, {tmp_id}, false, false, false};
+                } else if constexpr (std::is_same_v<T, Expr::SliceLoadLe>) {
+                    insight::NodeId cur_bb = pred_bb;
+                    std::vector<insight::NodeId> deps;
+                    if (node.slice) {
+                        LoweredExpr sl =
+                            lower_expr_anf(*node.slice, cur_bb, fn_sym, stmt_path, scopes, depth + 1);
+                        cur_bb = sl.tail_bb;
+                        if (sl.value_node != 0) {
+                            deps.push_back(sl.value_node);
+                        }
+                    }
+                    if (node.offset) {
+                        LoweredExpr ox =
+                            lower_expr_anf(*node.offset, cur_bb, fn_sym, stmt_path, scopes, depth + 1);
+                        cur_bb = ox.tail_bb;
+                        if (ox.value_node != 0) {
+                            deps.push_back(ox.value_node);
                         }
                     }
                     std::sort(deps.begin(), deps.end());
@@ -2742,6 +2795,40 @@ private:
                         const insight::NodeId set_bb = add_bb(
                             fn_sym,
                             "slice_set_" + std::to_string(block_counter_++),
+                            stmt_path);
+                        ws_out_.graph.add_edge(val_res.tail_bb, set_bb, insight::EdgeKind::FLOWS_TO);
+                        if (target_var_id.has_value()) {
+                            add_bb_use(set_bb, *target_var_id);
+                            if (!val_res.is_sanitizer_call) {
+                                const auto g_it = guard_to_global_shadow_.find(*target_var_id);
+                                for (insight::NodeId u : val_res.deps) {
+                                    if (u != 0 && u != *target_var_id) {
+                                        ws_out_.graph.add_edge(u, *target_var_id, insight::EdgeKind::DFG);
+                                        if (g_it != guard_to_global_shadow_.end() &&
+                                            u != g_it->second) {
+                                            ws_out_.graph.add_edge(
+                                                u, g_it->second, insight::EdgeKind::DFG);
+                                        }
+                                    }
+                                }
+                            }
+                            bump_ssa_version(*target_var_id);
+                        }
+                        curr_tail = set_bb;
+                    } else if constexpr (std::is_same_v<T, Stmt::SliceStoreLe>) {
+                        const auto target_var_id = lookup_var(scopes, node.var_name);
+                        const insight::NodeId eval_bb = add_bb(
+                            fn_sym,
+                            "slice_store_le_eval_" + std::to_string(block_counter_++),
+                            stmt_path);
+                        ws_out_.graph.add_edge(*curr_tail, eval_bb, insight::EdgeKind::FLOWS_TO);
+                        const LoweredExpr ofs_res = lower_expr_anf(
+                            node.offset, eval_bb, fn_sym, stmt_path, scopes, depth + 1);
+                        const LoweredExpr val_res = lower_expr_anf(
+                            node.value, ofs_res.tail_bb, fn_sym, stmt_path, scopes, depth + 1);
+                        const insight::NodeId set_bb = add_bb(
+                            fn_sym,
+                            "slice_store_le_" + std::to_string(block_counter_++),
                             stmt_path);
                         ws_out_.graph.add_edge(val_res.tail_bb, set_bb, insight::EdgeKind::FLOWS_TO);
                         if (target_var_id.has_value()) {

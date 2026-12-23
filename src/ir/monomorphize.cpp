@@ -823,6 +823,10 @@ private:
                 } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
                     if (node.slice) validate_expr_refs(*node.slice, scope, ctx, path + ".slice", depth + 1);
                     if (node.index) validate_expr_refs(*node.index, scope, ctx, path + ".index", depth + 1);
+                } else if constexpr (std::is_same_v<T, Expr::SliceLoadLe>) {
+                    validate_type_refs(node.target_type, scope, ctx, path + ".target_type");
+                    if (node.slice) validate_expr_refs(*node.slice, scope, ctx, path + ".slice", depth + 1);
+                    if (node.offset) validate_expr_refs(*node.offset, scope, ctx, path + ".offset", depth + 1);
                 } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
                     if (node.slice) validate_expr_refs(*node.slice, scope, ctx, path + ".slice", depth + 1);
                     if (node.start) validate_expr_refs(*node.start, scope, ctx, path + ".start", depth + 1);
@@ -910,6 +914,10 @@ private:
                         }
                     } else if constexpr (std::is_same_v<T, Stmt::SliceSet>) {
                         validate_expr_refs(node.index, scope, ctx, spath + ".index");
+                        validate_expr_refs(node.value, scope, ctx, spath + ".value");
+                    } else if constexpr (std::is_same_v<T, Stmt::SliceStoreLe>) {
+                        validate_type_refs(node.value_type, scope, ctx, spath + ".value_type");
+                        validate_expr_refs(node.offset, scope, ctx, spath + ".offset");
                         validate_expr_refs(node.value, scope, ctx, spath + ".value");
                     } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
                         validate_expr_refs(node.dst, scope, ctx, spath + ".dst");
@@ -1917,6 +1925,15 @@ private:
                         node.index ? substitute_expr(*node.index, subst, ctx, path + ".index",
                                                      expr_depth + 1, mono_depth)
                                    : Expr::make_i32(0));
+                } else if constexpr (std::is_same_v<T, Expr::SliceLoadLe>) {
+                    return Expr::make_slice_load_le(
+                        substitute_type(node.target_type, subst, ctx, path + ".target_type", 0, mono_depth),
+                        node.slice ? substitute_expr(*node.slice, subst, ctx, path + ".slice",
+                                                     expr_depth + 1, mono_depth)
+                                   : Expr::make_i32(0),
+                        node.offset ? substitute_expr(*node.offset, subst, ctx, path + ".offset",
+                                                      expr_depth + 1, mono_depth)
+                                    : Expr::make_i64(0));
                 } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
                     return Expr::make_subslice(
                         node.slice ? substitute_expr(*node.slice, subst, ctx, path + ".slice",
@@ -2147,6 +2164,12 @@ private:
                         return Stmt::make_slice_set(
                             resolve_var_name(node.var_name, ctx, spath + ".var_name"),
                             substitute_expr(node.index, subst, ctx, spath + ".index", 0, mono_depth),
+                            substitute_expr(node.value, subst, ctx, spath + ".value", 0, mono_depth));
+                    } else if constexpr (std::is_same_v<T, Stmt::SliceStoreLe>) {
+                        return Stmt::make_slice_store_le(
+                            substitute_type(node.value_type, subst, ctx, spath + ".value_type", 0, mono_depth),
+                            resolve_var_name(node.var_name, ctx, spath + ".var_name"),
+                            substitute_expr(node.offset, subst, ctx, spath + ".offset", 0, mono_depth),
                             substitute_expr(node.value, subst, ctx, spath + ".value", 0, mono_depth));
                     } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
                         return Stmt::make_slice_copy(

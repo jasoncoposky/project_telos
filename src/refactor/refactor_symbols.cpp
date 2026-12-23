@@ -566,6 +566,11 @@ bool rewrite_expr(Expr& expr,
                 if (node.slice) ch |= rewrite_expr(*node.slice, rules, shadows, depth + 1);
                 if (node.index) ch |= rewrite_expr(*node.index, rules, shadows, depth + 1);
                 return ch;
+            } else if constexpr (std::is_same_v<T, Expr::SliceLoadLe>) {
+                bool ch = false;
+                if (node.slice) ch |= rewrite_expr(*node.slice, rules, shadows, depth + 1);
+                if (node.offset) ch |= rewrite_expr(*node.offset, rules, shadows, depth + 1);
+                return ch;
             } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
                 bool ch = false;
                 if (node.slice) ch |= rewrite_expr(*node.slice, rules, shadows, depth + 1);
@@ -694,6 +699,11 @@ bool rewrite_stmt_list(std::vector<Stmt>& stmts,
                     return ch;
                 } else if constexpr (std::is_same_v<T, Stmt::SliceSet>) {
                     bool ch = rewrite_expr(node.index, rules, shadows, depth + 1);
+                    ch |= rewrite_expr(node.value, rules, shadows, depth + 1);
+                    ch |= maybe_rewrite_var(node.var_name);
+                    return ch;
+                } else if constexpr (std::is_same_v<T, Stmt::SliceStoreLe>) {
+                    bool ch = rewrite_expr(node.offset, rules, shadows, depth + 1);
                     ch |= rewrite_expr(node.value, rules, shadows, depth + 1);
                     ch |= maybe_rewrite_var(node.var_name);
                     return ch;
@@ -868,6 +878,9 @@ struct CaptureChecker {
                 } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
                     if (node.slice) check_expr(*node.slice, shadows, depth + 1);
                     if (node.index) check_expr(*node.index, shadows, depth + 1);
+                } else if constexpr (std::is_same_v<T, Expr::SliceLoadLe>) {
+                    if (node.slice) check_expr(*node.slice, shadows, depth + 1);
+                    if (node.offset) check_expr(*node.offset, shadows, depth + 1);
                 } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
                     if (node.slice) check_expr(*node.slice, shadows, depth + 1);
                     if (node.start) check_expr(*node.start, shadows, depth + 1);
@@ -934,6 +947,10 @@ struct CaptureChecker {
                         }
                     } else if constexpr (std::is_same_v<T, Stmt::SliceSet>) {
                         check_expr(node.index, shadows, depth + 1);
+                        check_expr(node.value, shadows, depth + 1);
+                        check_var(node.var_name, shadows);
+                    } else if constexpr (std::is_same_v<T, Stmt::SliceStoreLe>) {
+                        check_expr(node.offset, shadows, depth + 1);
                         check_expr(node.value, shadows, depth + 1);
                         check_var(node.var_name, shadows);
                     } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
@@ -1698,6 +1715,9 @@ void collect_refs_in_expr(const Expr& expr,
             } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
                 if (node.slice) collect_refs_in_expr(*node.slice, owner_mod, shadows, refs, depth + 1);
                 if (node.index) collect_refs_in_expr(*node.index, owner_mod, shadows, refs, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::SliceLoadLe>) {
+                if (node.slice) collect_refs_in_expr(*node.slice, owner_mod, shadows, refs, depth + 1);
+                if (node.offset) collect_refs_in_expr(*node.offset, owner_mod, shadows, refs, depth + 1);
             } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
                 if (node.slice) collect_refs_in_expr(*node.slice, owner_mod, shadows, refs, depth + 1);
                 if (node.start) collect_refs_in_expr(*node.start, owner_mod, shadows, refs, depth + 1);
@@ -1793,6 +1813,10 @@ void collect_refs_in_stmts(const std::vector<Stmt>& stmts,
                     }
                 } else if constexpr (std::is_same_v<T, Stmt::SliceSet>) {
                     collect_refs_in_expr(node.index, owner_mod, shadows, refs, depth + 1);
+                    collect_refs_in_expr(node.value, owner_mod, shadows, refs, depth + 1);
+                    record_var(node.var_name);
+                } else if constexpr (std::is_same_v<T, Stmt::SliceStoreLe>) {
+                    collect_refs_in_expr(node.offset, owner_mod, shadows, refs, depth + 1);
                     collect_refs_in_expr(node.value, owner_mod, shadows, refs, depth + 1);
                     record_var(node.var_name);
                 } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {

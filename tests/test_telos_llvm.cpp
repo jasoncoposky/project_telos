@@ -7832,6 +7832,225 @@ void test_m7_workspace_lto_cross_module_inlining_and_link() {
     std::filesystem::remove_all(tmp_dir, ec);
 }
 
+void test_m7_slice_le_and_inline_slice_copy() {
+    using namespace telos;
+
+    // 1. Positive Z3 round-trip proof + codec round-trip (sexpr <-> json <-> lite3) + JIT execution
+    const char* src = R"sexpr((module "slice_le_mod"
+  (ir_version 5)
+  (fn "fn:le_roundtrip_proof" (name "le_roundtrip_proof") (export_c false) (vis public)
+    (params (buf (mut_slice u8)) (ofs i64) (v32 u32) (v64 u64))
+    (ret bool)
+    (effects read_mem write_mem)
+    (requires (and (gte (var ofs) (i64 0))
+                   (and (gte (slice_len (var buf)) (i64 16))
+                        (lte (var ofs) (sub (slice_len (var buf)) (i64 16))))))
+    (ensures (eq (var result) (bool true)))
+    (body
+      (slice_store_u32_le buf (add (var ofs) (i64 1)) (var v32))
+      (let r32 u32 (slice_load_u32_le (var buf) (add (var ofs) (i64 1))))
+      (slice_store_u64_le buf (add (var ofs) (i64 5)) (var v64))
+      (let r64 u64 (slice_load_u64_le (var buf) (add (var ofs) (i64 5))))
+      (ret (and (eq (var r32) (var v32)) (eq (var r64) (var v64))))))
+
+  (fn "fn:test_le_bytes" (name "test_le_bytes") (export_c true) (vis public)
+    (params)
+    (ret i32)
+    (effects alloc read_mem write_mem)
+    (body
+      (match (buf_alloc u8 (i64 32))
+        (arm "Ok" b
+          (slice_store_u32_le b (i64 1) (u32 305419896))
+          (let b1 u8 (slice_index (var b) (i64 1)))
+          (let b2 u8 (slice_index (var b) (i64 2)))
+          (let b3 u8 (slice_index (var b) (i64 3)))
+          (let b4 u8 (slice_index (var b) (i64 4)))
+          (let r32 u32 (slice_load_u32_le (var b) (i64 1)))
+          (slice_store_u64_le b (i64 7) (u64 81985529216486895))
+          (let r64 u64 (slice_load_u64_le (var b) (i64 7)))
+          (let b7 u8 (slice_index (var b) (i64 7)))
+          (let b14 u8 (slice_index (var b) (i64 14)))
+          (if (and (eq (var r32) (u32 305419896))
+              (and (eq (var b1) (cast u8 (u32 120)))
+              (and (eq (var b2) (cast u8 (u32 86)))
+              (and (eq (var b3) (cast u8 (u32 52)))
+              (and (eq (var b4) (cast u8 (u32 18)))
+              (and (eq (var r64) (u64 81985529216486895))
+              (and (eq (var b7) (cast u8 (u32 239)))
+                   (eq (var b14) (cast u8 (u32 1))))))))))
+            (then (ret (i32 42)))
+            (else (ret (i32 1)))))
+        (arm "Err" _ (ret (i32 2))))))
+
+  (fn "fn:test_overlap_copy_case" (name "test_overlap_copy_case") (export_c false) (vis private)
+    (params (len i64) (src_ofs i64) (dst_ofs i64))
+    (ret bool)
+    (effects alloc read_mem write_mem)
+    (requires (and (gte (var len) (i64 0))
+              (and (lte (var len) (i64 48))
+              (and (gte (var src_ofs) (i64 0))
+              (and (lte (var src_ofs) (i64 16))
+              (and (gte (var dst_ofs) (i64 0))
+                   (lte (var dst_ofs) (i64 16))))))))
+    (body
+      (match (buf_alloc u8 (i64 64))
+        (arm "Ok" b
+          (let i i64 (i64 0))
+          (while (lt (var i) (i64 64))
+            (invariant (and (gte (var i) (i64 0)) (lte (var i) (i64 64))))
+            (decreases (sub (i64 64) (var i)))
+            (body
+              (slice_set b (var i) (cast u8 (add (var i) (i64 10))))
+              (set i (add (var i) (i64 1)))))
+          (slice_copy (buf_as_mut_slice b) (var dst_ofs) (buf_as_mut_slice b) (var src_ofs) (var len))
+          (let j i64 (i64 0))
+          (let ok_flag bool (bool true))
+          (while (lt (var j) (var len))
+            (invariant (and (gte (var j) (i64 0)) (lte (var j) (var len))))
+            (decreases (sub (var len) (var j)))
+            (body
+              (let got u8 (slice_index (var b) (add (var dst_ofs) (var j))))
+              (let exp u8 (cast u8 (add (add (var src_ofs) (var j)) (i64 10))))
+              (if (neq (var got) (var exp))
+                (then (set ok_flag (bool false))))
+              (set j (add (var j) (i64 1)))))
+          (ret (var ok_flag)))
+        (arm "Err" _ (ret (bool false))))))
+
+  (fn "fn:test_inline_slice_copy_all" (name "test_inline_slice_copy_all") (export_c true) (vis public)
+    (params)
+    (ret i32)
+    (effects alloc read_mem write_mem)
+    (body
+      (let len i64 (i64 0))
+      (while (lte (var len) (i64 48))
+        (invariant (and (gte (var len) (i64 0)) (lte (var len) (i64 49))))
+        (decreases (sub (i64 49) (var len)))
+        (body
+          ; Forward overlap (dst_ofs = src_ofs + 3), backward overlap (dst_ofs = src_ofs - 3), and disjoint
+          (if (not (call "fn:test_overlap_copy_case" (var len) (i64 4) (i64 7)))
+            (then (ret (i32 10))))
+          (if (not (call "fn:test_overlap_copy_case" (var len) (i64 7) (i64 4)))
+            (then (ret (i32 20))))
+          (if (not (call "fn:test_overlap_copy_case" (var len) (i64 2) (i64 2)))
+            (then (ret (i32 30))))
+          (set len (add (var len) (i64 1)))))
+      (ret (i32 77))))
+))sexpr";
+
+    auto dec = decode_sexpr(src);
+    CHECK(dec.ok);
+    if (!dec.ok) return;
+
+    // Codec round-trips: S-expr -> JSON -> Lite3 -> S-expr
+    const std::string json_s = encode_json(dec.value);
+    auto from_json = decode_json(json_s);
+    CHECK(from_json.ok);
+    CHECK(from_json.value == dec.value);
+
+    auto l3_enc = encode_lite3(dec.value);
+    CHECK(l3_enc.ok);
+    if (l3_enc.ok) {
+        auto from_l3 = decode_lite3(l3_enc.value);
+        CHECK(from_l3.ok);
+        CHECK(from_l3.value == dec.value);
+    }
+
+    const std::string sexpr_rt = encode_sexpr(dec.value);
+    auto from_sexpr = decode_sexpr(sexpr_rt);
+    CHECK(from_sexpr.ok);
+    CHECK(from_sexpr.value == dec.value);
+
+    // Z3 verify (proves le_roundtrip_proof postcondition + all slice bounds)
+    TelosVerifyOptions vopts;
+    vopts.strict_overflow_checks = false;
+    const auto ver = TelosVerifier::verify(dec.value, vopts);
+    CHECK(ver.ok && ver.verified.has_value());
+    if (!ver.ok || !ver.verified.has_value()) return;
+
+    // Emit LLVM IR and check unaligned load/store i32/i64 instructions exist
+    const auto ir_res = TelosLlvmBackend::emit_ir(*ver.verified, CodegenOptions{.opt_level = OptLevel::O3});
+    CHECK(ir_res.ok);
+    CHECK(ir_res.llvm_ir.find("align 1") != std::string::npos);
+
+    // JIT execute both LE test and exhaustive 0..48 overlap-safe SliceCopy test
+    const auto jit_le = TelosLlvmBackend::run_jit(*ver.verified, "test_le_bytes");
+    CHECK(jit_le.ok);
+    CHECK(jit_le.exit_value == 42);
+
+    const auto jit_cp = TelosLlvmBackend::run_jit(*ver.verified, "test_inline_slice_copy_all");
+    CHECK(jit_cp.ok);
+    CHECK(jit_cp.exit_value == 77);
+
+    // 2. Negative Z3 check: OOB slice_load_u32_le (len - 3 leaves only 3 bytes)
+    {
+        auto bad_load = decode_sexpr(R"sexpr((module "bad_le_load"
+  (ir_version 5)
+  (fn "fn:f" (name "f") (export_c false) (vis public)
+    (params (buf (slice u8)))
+    (ret u32)
+    (effects read_mem)
+    (requires (gte (slice_len (var buf)) (i64 4)))
+    (body
+      (ret (slice_load_u32_le (var buf) (sub (slice_len (var buf)) (i64 3))))))
+))sexpr");
+        CHECK(bad_load.ok);
+        const auto bv = TelosVerifier::verify(bad_load.value, vopts);
+        CHECK(!bv.ok);
+        bool saw_oob = false;
+        for (const auto& d : bv.diagnostics) {
+            if (d.code == "SliceOutOfBounds") saw_oob = true;
+        }
+        CHECK(saw_oob);
+    }
+
+    // 3. Negative Z3 check: OOB slice_store_u64_le (len - 7 leaves only 7 bytes)
+    {
+        auto bad_store = decode_sexpr(R"sexpr((module "bad_le_store"
+  (ir_version 5)
+  (fn "fn:f" (name "f") (export_c false) (vis public)
+    (params (buf (mut_slice u8)) (v u64))
+    (ret void)
+    (effects write_mem)
+    (requires (gte (slice_len (var buf)) (i64 8)))
+    (body
+      (slice_store_u64_le buf (sub (slice_len (var buf)) (i64 7)) (var v))
+      (ret)))
+))sexpr");
+        CHECK(bad_store.ok);
+        const auto bv = TelosVerifier::verify(bad_store.value, vopts);
+        CHECK(!bv.ok);
+        bool saw_oob = false;
+        for (const auto& d : bv.diagnostics) {
+            if (d.code == "SliceOutOfBounds") saw_oob = true;
+        }
+        CHECK(saw_oob);
+    }
+
+    // 4. Negative effect check: slice_store_u32_le without write_mem effect
+    {
+        auto bad_eff = decode_sexpr(R"sexpr((module "bad_le_eff"
+  (ir_version 5)
+  (fn "fn:f" (name "f") (export_c false) (vis public)
+    (params (buf (mut_slice u8)))
+    (ret void)
+    (effects read_mem)
+    (requires (gte (slice_len (var buf)) (i64 4)))
+    (body
+      (slice_store_u32_le buf (i64 0) (u32 1))
+      (ret)))
+))sexpr");
+        CHECK(bad_eff.ok);
+        const auto bv = TelosVerifier::verify(bad_eff.value, vopts);
+        CHECK(!bv.ok);
+        bool saw_eff = false;
+        for (const auto& d : bv.diagnostics) {
+            if (d.code == "MissingEffect") saw_eff = true;
+        }
+        CHECK(saw_eff);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -7859,6 +8078,7 @@ int main() {
     test_v6_monomorphized_generics_z3_jit_and_aot();
     test_v6_review_owner_scoped_generics_jit();
     test_m7_workspace_lto_cross_module_inlining_and_link();
+    test_m7_slice_le_and_inline_slice_copy();
 
     std::cout << "test_telos_llvm: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

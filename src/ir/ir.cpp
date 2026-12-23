@@ -112,6 +112,16 @@ Expr::Variant clone_expr_variant(const Expr::Variant& v) {
                     copy.index = std::make_unique<Expr>(node.index->clone());
                 }
                 return copy;
+            } else if constexpr (std::is_same_v<T, Expr::SliceLoadLe>) {
+                Expr::SliceLoadLe copy;
+                copy.target_type = node.target_type;
+                if (node.slice) {
+                    copy.slice = std::make_unique<Expr>(node.slice->clone());
+                }
+                if (node.offset) {
+                    copy.offset = std::make_unique<Expr>(node.offset->clone());
+                }
+                return copy;
             } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
                 Expr::SubSlice copy;
                 if (node.slice) {
@@ -295,6 +305,13 @@ Stmt::Variant clone_stmt_variant(const Stmt::Variant& v) {
                     node.src_ofs.clone(),
                     node.len.clone(),
                 };
+            } else if constexpr (std::is_same_v<T, Stmt::SliceStoreLe>) {
+                return Stmt::SliceStoreLe{
+                    node.value_type,
+                    node.var_name,
+                    node.offset.clone(),
+                    node.value.clone(),
+                };
             } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
                 return Stmt::AtomicStore{node.target.clone(), node.value.clone(), node.order};
             } else {
@@ -449,6 +466,8 @@ bool expr_uses_v4(const Expr& expr) noexcept {
             } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
                 return (node.slice && expr_uses_v4(*node.slice)) ||
                        (node.index && expr_uses_v4(*node.index));
+            } else if constexpr (std::is_same_v<T, Expr::SliceLoadLe>) {
+                return true;
             } else if constexpr (std::is_same_v<T, Expr::Deref>) {
                 return node.operand && expr_uses_v4(*node.operand);
             } else {
@@ -465,6 +484,7 @@ bool stmts_use_v4(const std::vector<Stmt>& stmts) noexcept {
                 using T = std::decay_t<decltype(node)>;
                 if constexpr (std::is_same_v<T, Stmt::SliceSet> ||
                               std::is_same_v<T, Stmt::SliceCopy> ||
+                              std::is_same_v<T, Stmt::SliceStoreLe> ||
                               std::is_same_v<T, Stmt::AtomicStore> ||
                               std::is_same_v<T, Stmt::WithLock>) {
                     return true;
@@ -886,6 +906,10 @@ bool expr_uses_v6(const Expr& expr, uint32_t depth = 0) noexcept {
             } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
                 return (node.slice && expr_uses_v6(*node.slice, depth + 1)) ||
                        (node.index && expr_uses_v6(*node.index, depth + 1));
+            } else if constexpr (std::is_same_v<T, Expr::SliceLoadLe>) {
+                return has_v6_type(node.target_type) ||
+                       (node.slice && expr_uses_v6(*node.slice, depth + 1)) ||
+                       (node.offset && expr_uses_v6(*node.offset, depth + 1));
             } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
                 return (node.slice && expr_uses_v6(*node.slice, depth + 1)) ||
                        (node.start && expr_uses_v6(*node.start, depth + 1)) ||
@@ -966,6 +990,9 @@ bool stmts_use_v6(const std::vector<Stmt>& stmts, uint32_t depth = 0) noexcept {
                     return expr_uses_v6(node.dst) || expr_uses_v6(node.dst_ofs) ||
                            expr_uses_v6(node.src) || expr_uses_v6(node.src_ofs) ||
                            expr_uses_v6(node.len);
+                } else if constexpr (std::is_same_v<T, Stmt::SliceStoreLe>) {
+                    return has_v6_type(node.value_type) ||
+                           expr_uses_v6(node.offset) || expr_uses_v6(node.value);
                 } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
                     return expr_uses_v6(node.target) || expr_uses_v6(node.value);
                 } else if constexpr (std::is_same_v<T, Stmt::WithLock>) {
@@ -1028,6 +1055,7 @@ bool expr_uses_v5(const Expr& expr, uint32_t depth = 0) noexcept {
                 return (node.slice && expr_uses_v5(*node.slice, depth + 1)) ||
                        (node.index && expr_uses_v5(*node.index, depth + 1));
             } else if constexpr (std::is_same_v<T, Expr::SubSlice> ||
+                                 std::is_same_v<T, Expr::SliceLoadLe> ||
                                  std::is_same_v<T, Expr::BitCast>) {
                 return true;
             } else if constexpr (std::is_same_v<T, Expr::Deref>) {
@@ -1102,7 +1130,8 @@ bool stmts_use_v5(const std::vector<Stmt>& stmts, uint32_t depth = 0) noexcept {
                 } else if constexpr (std::is_same_v<T, Stmt::SliceSet>) {
                     return node.var_name.find("::") != std::string::npos ||
                            expr_uses_v5(node.index) || expr_uses_v5(node.value);
-                } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
+                } else if constexpr (std::is_same_v<T, Stmt::SliceCopy> ||
+                                     std::is_same_v<T, Stmt::SliceStoreLe>) {
                     return true;
                 } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
                     return expr_uses_v5(node.target) || expr_uses_v5(node.value);
@@ -1318,6 +1347,11 @@ bool Expr::SubSlice::operator==(const SubSlice& other) const {
            expr_ptr_equal(len, other.len);
 }
 
+bool Expr::SliceLoadLe::operator==(const SliceLoadLe& other) const {
+    return target_type == other.target_type &&
+           expr_ptr_equal(slice, other.slice) && expr_ptr_equal(offset, other.offset);
+}
+
 bool Expr::Deref::operator==(const Deref& other) const {
     return expr_ptr_equal(operand, other.operand);
 }
@@ -1386,6 +1420,7 @@ Expr::Expr(ErrExpr v) : node(std::move(v)) {}
 Expr::Expr(SliceLen v) : node(std::move(v)) {}
 Expr::Expr(SliceIndex v) : node(std::move(v)) {}
 Expr::Expr(SubSlice v) : node(std::move(v)) {}
+Expr::Expr(SliceLoadLe v) : node(std::move(v)) {}
 Expr::Expr(Borrow v) : node(std::move(v)) {}
 Expr::Expr(BorrowMut v) : node(std::move(v)) {}
 Expr::Expr(Deref v) : node(std::move(v)) {}
@@ -1506,6 +1541,14 @@ Expr Expr::make_subslice(Expr slice, Expr start, Expr len) {
         std::make_unique<Expr>(std::move(slice)),
         std::make_unique<Expr>(std::move(start)),
         std::make_unique<Expr>(std::move(len)),
+    });
+}
+
+Expr Expr::make_slice_load_le(TelosType target_type, Expr slice, Expr offset) {
+    return Expr(SliceLoadLe{
+        std::move(target_type),
+        std::make_unique<Expr>(std::move(slice)),
+        std::make_unique<Expr>(std::move(offset)),
     });
 }
 
@@ -1664,6 +1707,11 @@ bool Stmt::SliceCopy::operator==(const SliceCopy& other) const {
            src_ofs == other.src_ofs && len == other.len;
 }
 
+bool Stmt::SliceStoreLe::operator==(const SliceStoreLe& other) const {
+    return value_type == other.value_type && var_name == other.var_name &&
+           offset == other.offset && value == other.value;
+}
+
 bool Stmt::AtomicStore::operator==(const AtomicStore& other) const {
     return target == other.target && value == other.value && order == other.order;
 }
@@ -1684,6 +1732,7 @@ Stmt::Stmt(DerefAssign v) : node(std::move(v)) {}
 Stmt::Stmt(Match v) : node(std::move(v)) {}
 Stmt::Stmt(SliceSet v) : node(std::move(v)) {}
 Stmt::Stmt(SliceCopy v) : node(std::move(v)) {}
+Stmt::Stmt(SliceStoreLe v) : node(std::move(v)) {}
 Stmt::Stmt(AtomicStore v) : node(std::move(v)) {}
 Stmt::Stmt(WithLock v) : node(std::move(v)) {}
 Stmt::Stmt(Variant v) : node(std::move(v)) {}
@@ -1744,6 +1793,18 @@ Stmt Stmt::make_slice_copy(Expr dst, Expr dst_ofs, Expr src, Expr src_ofs, Expr 
         std::move(src),
         std::move(src_ofs),
         std::move(len),
+    });
+}
+
+Stmt Stmt::make_slice_store_le(TelosType value_type,
+                               std::string var_name,
+                               Expr offset,
+                               Expr value) {
+    return Stmt(SliceStoreLe{
+        std::move(value_type),
+        std::move(var_name),
+        std::move(offset),
+        std::move(value),
     });
 }
 

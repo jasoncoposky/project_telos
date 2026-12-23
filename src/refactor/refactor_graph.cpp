@@ -210,6 +210,9 @@ struct WorkspaceDceContext {
                 } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
                     if (node.slice) visit_expr(cur_mod, *node.slice, shadows, depth + 1);
                     if (node.index) visit_expr(cur_mod, *node.index, shadows, depth + 1);
+                } else if constexpr (std::is_same_v<T, Expr::SliceLoadLe>) {
+                    if (node.slice) visit_expr(cur_mod, *node.slice, shadows, depth + 1);
+                    if (node.offset) visit_expr(cur_mod, *node.offset, shadows, depth + 1);
                 } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
                     if (node.slice) visit_expr(cur_mod, *node.slice, shadows, depth + 1);
                     if (node.start) visit_expr(cur_mod, *node.start, shadows, depth + 1);
@@ -287,6 +290,10 @@ struct WorkspaceDceContext {
                         }
                     } else if constexpr (std::is_same_v<T, Stmt::SliceSet>) {
                         visit_expr(cur_mod, node.index, shadows, depth + 1);
+                        visit_expr(cur_mod, node.value, shadows, depth + 1);
+                        check_var(node.var_name);
+                    } else if constexpr (std::is_same_v<T, Stmt::SliceStoreLe>) {
+                        visit_expr(cur_mod, node.offset, shadows, depth + 1);
                         visit_expr(cur_mod, node.value, shadows, depth + 1);
                         check_var(node.var_name);
                     } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {

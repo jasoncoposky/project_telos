@@ -72,20 +72,20 @@ inline constexpr std::array<std::string_view, 18> kBinaryOpVocab = {{
     "eq", "neq", "lt", "lte", "gt", "gte", "and", "or",
 }};
 
-inline constexpr std::array<std::string_view, 37> kExprKindVocab = {{
+inline constexpr std::array<std::string_view, 38> kExprKindVocab = {{
     "lit_bool", "lit_i32", "lit_i64", "lit_str_z", "var", "unary", "binary", "call",
     "struct_init", "field_get", "enum_init", "ok", "err",
-    "slice_len", "slice_index", "subslice", "borrow", "borrow_mut", "deref",
+    "slice_len", "slice_index", "subslice", "slice_load_le", "borrow", "borrow_mut", "deref",
     "lit_u32", "lit_u64", "lit_f32", "lit_f64", "cast", "bitcast",
     "box_new", "buf_alloc", "buf_len", "buf_as_slice", "buf_as_mut_slice",
     "mutex_new", "atomic_new", "atomic_load", "atomic_fetch_add", "atomic_cas",
     "spawn", "join",
 }};
 
-inline constexpr std::array<std::string_view, 13> kStmtKindVocab = {{
+inline constexpr std::array<std::string_view, 14> kStmtKindVocab = {{
     "let", "assign", "if", "while", "return", "expr",
     "field_set", "deref_assign", "match",
-    "slice_set", "slice_copy", "atomic_store", "with_lock",
+    "slice_set", "slice_copy", "slice_store_le", "atomic_store", "with_lock",
 }};
 
 bool is_primitive_kind(TypeKind k) noexcept {
@@ -445,6 +445,11 @@ OrderedJson encode_expr_json(const Expr& expr) {
                 obj["slice"] = node.slice ? encode_expr_json(*node.slice) : OrderedJson(nullptr);
                 obj["start"] = node.start ? encode_expr_json(*node.start) : OrderedJson(nullptr);
                 obj["len"] = node.len ? encode_expr_json(*node.len) : OrderedJson(nullptr);
+            } else if constexpr (std::is_same_v<T, Expr::SliceLoadLe>) {
+                obj["kind"] = "slice_load_le";
+                obj["target_type"] = encode_type_json(node.target_type);
+                obj["slice"] = node.slice ? encode_expr_json(*node.slice) : OrderedJson(nullptr);
+                obj["offset"] = node.offset ? encode_expr_json(*node.offset) : OrderedJson(nullptr);
             } else if constexpr (std::is_same_v<T, Expr::Borrow>) {
                 obj["kind"] = "borrow";
                 obj["var_name"] = node.var_name;
@@ -624,6 +629,12 @@ OrderedJson encode_stmt_json(const Stmt& stmt) {
                 obj["kind"] = "slice_set";
                 obj["var_name"] = node.var_name;
                 obj["index"] = encode_expr_json(node.index);
+                obj["value"] = encode_expr_json(node.value);
+            } else if constexpr (std::is_same_v<T, Stmt::SliceStoreLe>) {
+                obj["kind"] = "slice_store_le";
+                obj["value_type"] = encode_type_json(node.value_type);
+                obj["var_name"] = node.var_name;
+                obj["offset"] = encode_expr_json(node.offset);
                 obj["value"] = encode_expr_json(node.value);
             } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
                 obj["kind"] = "slice_copy";
@@ -2016,6 +2027,45 @@ bool decode_expr_json(const Json& j,
         return true;
     }
 
+    if (kind == "slice_load_le") {
+        static constexpr std::array<std::string_view, 4> kKeys = {
+            {"kind", "target_type", "slice", "offset"}};
+        bool ok = reject_unknown_keys(j, kKeys, path, diags);
+        TelosType target_t;
+        Expr s;
+        Expr ofs;
+        auto tt_it = j.find("target_type");
+        if (tt_it == j.end()) {
+            diags.push_back(make_diag(
+                ErrorCode::MissingRequiredAttr, "MissingField", path + ".target_type",
+                "slice_load_le expression requires 'target_type'", "TelosType"));
+            ok = false;
+        } else {
+            ok = decode_type_value(*tt_it, path + ".target_type", target_t, diags) && ok;
+        }
+        auto sit = j.find("slice");
+        if (sit == j.end()) {
+            diags.push_back(make_diag(
+                ErrorCode::MissingRequiredAttr, "MissingField", path + ".slice",
+                "slice_load_le expression requires 'slice'", "Expr"));
+            ok = false;
+        } else {
+            ok = decode_expr_json(*sit, path + ".slice", depth + 1, s, diags) && ok;
+        }
+        auto oit = j.find("offset");
+        if (oit == j.end()) {
+            diags.push_back(make_diag(
+                ErrorCode::MissingRequiredAttr, "MissingField", path + ".offset",
+                "slice_load_le expression requires 'offset'", "Expr"));
+            ok = false;
+        } else {
+            ok = decode_expr_json(*oit, path + ".offset", depth + 1, ofs, diags) && ok;
+        }
+        if (!ok) return false;
+        out = Expr::make_slice_load_le(std::move(target_t), std::move(s), std::move(ofs));
+        return true;
+    }
+
     if (kind == "subslice") {
         static constexpr std::array<std::string_view, 4> kKeys = {{"kind", "slice", "start", "len"}};
         bool ok = reject_unknown_keys(j, kKeys, path, diags);
@@ -2895,6 +2945,48 @@ bool decode_stmt_json(const Json& j,
         return true;
     }
 
+    if (kind == "slice_store_le") {
+        static constexpr std::array<std::string_view, 5> kKeys = {
+            {"kind", "value_type", "var_name", "offset", "value"}};
+        bool ok = reject_unknown_keys(j, kKeys, path, diags);
+        TelosType val_t;
+        auto vt_it = j.find("value_type");
+        if (vt_it == j.end()) {
+            diags.push_back(make_diag(
+                ErrorCode::MissingRequiredAttr, "MissingField", path + ".value_type",
+                "slice_store_le requires 'value_type'", "TelosType"));
+            ok = false;
+        } else {
+            ok = decode_type_value(*vt_it, path + ".value_type", val_t, diags) && ok;
+        }
+        std::string var_name;
+        ok = decode_required_string(j, "var_name", path, var_name, diags) && ok;
+        Expr ofs;
+        Expr val;
+        auto o_it = j.find("offset");
+        if (o_it == j.end()) {
+            diags.push_back(make_diag(
+                ErrorCode::MissingRequiredAttr, "MissingField", path + ".offset",
+                "slice_store_le requires 'offset'", "Expr"));
+            ok = false;
+        } else {
+            ok = decode_expr_json(*o_it, path + ".offset", depth + 1, ofs, diags) && ok;
+        }
+        auto v_it = j.find("value");
+        if (v_it == j.end()) {
+            diags.push_back(make_diag(
+                ErrorCode::MissingRequiredAttr, "MissingField", path + ".value",
+                "slice_store_le requires 'value'", "Expr"));
+            ok = false;
+        } else {
+            ok = decode_expr_json(*v_it, path + ".value", depth + 1, val, diags) && ok;
+        }
+        if (!ok) return false;
+        out = Stmt::make_slice_store_le(
+            std::move(val_t), std::move(var_name), std::move(ofs), std::move(val));
+        return true;
+    }
+
     if (kind == "slice_copy") {
         static constexpr std::array<std::string_view, 6> kKeys = {
             {"kind", "dst", "dst_ofs", "src", "src_ofs", "len"}};
@@ -3434,6 +3526,8 @@ inline constexpr lite3cpp::HashedKey kL3Symbols("symbols");
 inline constexpr lite3cpp::HashedKey kL3Visibility("visibility");
 inline constexpr lite3cpp::HashedKey kL3TypeParams("type_params");
 inline constexpr lite3cpp::HashedKey kL3TypeArgs("type_args");
+inline constexpr lite3cpp::HashedKey kL3Offset("offset");
+inline constexpr lite3cpp::HashedKey kL3ValueType("value_type");
 
 std::string_view l3_type_name(lite3cpp::Type t) noexcept {
     switch (t) {
@@ -3922,6 +4016,24 @@ bool encode_expr_l3(lite3cpp::Buffer& buf,
                 }
                 const size_t ln_ofs = buf.set_obj(obj_ofs, kL3Len);
                 return encode_expr_l3(buf, ln_ofs, *node.len, path + ".len", depth + 1, diags);
+            } else if constexpr (std::is_same_v<T, Expr::SliceLoadLe>) {
+                if (!node.slice || !node.offset) {
+                    diags.push_back(make_diag(
+                        ErrorCode::MissingRequiredAttr, "NullOperand", path,
+                        "SliceLoadLe has null slice or offset"));
+                    return false;
+                }
+                buf.set_str(obj_ofs, kL3Kind, "slice_load_le");
+                if (!encode_type_l3(buf, obj_ofs, kL3TargetType, node.target_type,
+                                    path + ".target_type", 0, diags)) {
+                    return false;
+                }
+                const size_t s_ofs = buf.set_obj(obj_ofs, kL3Slice);
+                if (!encode_expr_l3(buf, s_ofs, *node.slice, path + ".slice", depth + 1, diags)) {
+                    return false;
+                }
+                const size_t o_ofs = buf.set_obj(obj_ofs, kL3Offset);
+                return encode_expr_l3(buf, o_ofs, *node.offset, path + ".offset", depth + 1, diags);
             } else if constexpr (std::is_same_v<T, Expr::Borrow>) {
                 if (!check_encode_size_l3(buf, node.var_name.size(), path + ".var_name", diags)) {
                     return false;
@@ -4328,6 +4440,22 @@ bool encode_stmt_l3(lite3cpp::Buffer& buf,
                 buf.set_str(obj_ofs, kL3VarName, node.var_name);
                 const size_t idx_ofs = buf.set_obj(obj_ofs, kL3Index);
                 if (!encode_expr_l3(buf, idx_ofs, node.index, path + ".index", depth + 1, diags)) {
+                    return false;
+                }
+                const size_t val_ofs = buf.set_obj(obj_ofs, kL3Value);
+                return encode_expr_l3(buf, val_ofs, node.value, path + ".value", depth + 1, diags);
+            } else if constexpr (std::is_same_v<T, Stmt::SliceStoreLe>) {
+                if (!check_encode_size_l3(buf, node.var_name.size(), path + ".var_name", diags)) {
+                    return false;
+                }
+                buf.set_str(obj_ofs, kL3Kind, "slice_store_le");
+                if (!encode_type_l3(buf, obj_ofs, kL3ValueType, node.value_type,
+                                    path + ".value_type", 0, diags)) {
+                    return false;
+                }
+                buf.set_str(obj_ofs, kL3VarName, node.var_name);
+                const size_t ofs_ofs = buf.set_obj(obj_ofs, kL3Offset);
+                if (!encode_expr_l3(buf, ofs_ofs, node.offset, path + ".offset", depth + 1, diags)) {
                     return false;
                 }
                 const size_t val_ofs = buf.set_obj(obj_ofs, kL3Value);
@@ -5849,6 +5977,37 @@ bool decode_expr_l3(Lite3DecodeCtx& ctx,
         return true;
     }
 
+    if (kind == "slice_load_le") {
+        static constexpr std::array<std::string_view, 4> kKeys = {
+            {"kind", "target_type", "slice", "offset"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        TelosType target_t;
+        ok = decode_type_field_l3(ctx, obj_ofs, kL3TargetType, path, target_t) && ok;
+        const auto s_ofs = view.try_get_obj(obj_ofs, kL3Slice);
+        const auto o_ofs = view.try_get_obj(obj_ofs, kL3Offset);
+        Expr s;
+        Expr ofs;
+        if (!s_ofs.has_value()) {
+            diags.push_back(make_diag(
+                ErrorCode::MissingRequiredAttr, "MissingField", path + ".slice",
+                "slice_load_le expression requires object 'slice'", "Expr"));
+            ok = false;
+        } else {
+            ok = decode_expr_l3(ctx, *s_ofs, path + ".slice", depth + 1, s) && ok;
+        }
+        if (!o_ofs.has_value()) {
+            diags.push_back(make_diag(
+                ErrorCode::MissingRequiredAttr, "MissingField", path + ".offset",
+                "slice_load_le expression requires object 'offset'", "Expr"));
+            ok = false;
+        } else {
+            ok = decode_expr_l3(ctx, *o_ofs, path + ".offset", depth + 1, ofs) && ok;
+        }
+        if (!ok) return false;
+        out = Expr::make_slice_load_le(std::move(target_t), std::move(s), std::move(ofs));
+        return true;
+    }
+
     if (kind == "subslice") {
         static constexpr std::array<std::string_view, 4> kKeys = {{"kind", "slice", "start", "len"}};
         bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
@@ -6831,6 +6990,40 @@ bool decode_stmt_l3(Lite3DecodeCtx& ctx,
         }
         if (!ok) return false;
         out = Stmt::make_slice_set(std::move(var_name), std::move(idx), std::move(val));
+        return true;
+    }
+
+    if (kind == "slice_store_le") {
+        static constexpr std::array<std::string_view, 5> kKeys = {
+            {"kind", "value_type", "var_name", "offset", "value"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        TelosType val_t;
+        ok = decode_type_field_l3(ctx, obj_ofs, kL3ValueType, path, val_t) && ok;
+        std::string var_name;
+        ok = decode_required_string_l3(view, obj_ofs, kL3VarName, path, var_name, diags) && ok;
+        const auto o_ofs = view.try_get_obj(obj_ofs, kL3Offset);
+        const auto v_ofs = view.try_get_obj(obj_ofs, kL3Value);
+        Expr ofs;
+        Expr val;
+        if (!o_ofs.has_value()) {
+            diags.push_back(make_diag(
+                ErrorCode::MissingRequiredAttr, "MissingField", path + ".offset",
+                "slice_store_le requires object 'offset'", "Expr"));
+            ok = false;
+        } else {
+            ok = decode_expr_l3(ctx, *o_ofs, path + ".offset", depth + 1, ofs) && ok;
+        }
+        if (!v_ofs.has_value()) {
+            diags.push_back(make_diag(
+                ErrorCode::MissingRequiredAttr, "MissingField", path + ".value",
+                "slice_store_le requires object 'value'", "Expr"));
+            ok = false;
+        } else {
+            ok = decode_expr_l3(ctx, *v_ofs, path + ".value", depth + 1, val) && ok;
+        }
+        if (!ok) return false;
+        out = Stmt::make_slice_store_le(
+            std::move(val_t), std::move(var_name), std::move(ofs), std::move(val));
         return true;
     }
 

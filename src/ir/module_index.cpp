@@ -164,6 +164,9 @@ void collect_expr_aliases(const Expr& expr,
             } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
                 if (node.slice) collect_expr_aliases(*node.slice, aliases, depth + 1);
                 if (node.index) collect_expr_aliases(*node.index, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::SliceLoadLe>) {
+                if (node.slice) collect_expr_aliases(*node.slice, aliases, depth + 1);
+                if (node.offset) collect_expr_aliases(*node.offset, aliases, depth + 1);
             } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
                 if (node.slice) collect_expr_aliases(*node.slice, aliases, depth + 1);
                 if (node.start) collect_expr_aliases(*node.start, aliases, depth + 1);
@@ -246,6 +249,10 @@ void collect_stmts_aliases(const std::vector<Stmt>& stmts,
                 } else if constexpr (std::is_same_v<T, Stmt::SliceSet>) {
                     maybe_record(node.var_name);
                     collect_expr_aliases(node.index, aliases);
+                    collect_expr_aliases(node.value, aliases);
+                } else if constexpr (std::is_same_v<T, Stmt::SliceStoreLe>) {
+                    maybe_record(node.var_name);
+                    collect_expr_aliases(node.offset, aliases);
                     collect_expr_aliases(node.value, aliases);
                 } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
                     collect_expr_aliases(node.dst, aliases);

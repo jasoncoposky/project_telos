@@ -49,22 +49,24 @@ inline constexpr std::array<std::string_view, 8> kEffectVocab = {{
     "alloc", "ffi", "io", "lock", "pure", "read_mem", "thread", "write_mem",
 }};
 
-inline constexpr std::array<std::string_view, 56> kExprHeadVocab = {{
+inline constexpr std::array<std::string_view, 58> kExprHeadVocab = {{
     "bool", "i32", "i64", "u32", "u64", "f32", "f64", "str_z", "var",
     "neg", "not", "~",
     "add", "sub", "mul", "div", "%", "&", "|", "^", "<<", ">>",
     "eq", "neq", "lt", "lte", "gt", "gte", "and", "or",
     "call", "struct_init", "field", "enum_init", "ok", "err",
-    "slice_len", "slice_index", "subslice", "borrow", "borrow_mut", "deref",
+    "slice_len", "slice_index", "subslice", "slice_load_u32_le", "slice_load_u64_le",
+    "borrow", "borrow_mut", "deref",
     "cast", "bitcast", "box_new", "buf_alloc", "buf_len", "buf_as_slice", "buf_as_mut_slice",
     "mutex_new", "atomic_new", "atomic_load", "atomic_fetch_add", "atomic_cas",
     "spawn", "join",
 }};
 
-inline constexpr std::array<std::string_view, 13> kStmtHeadVocab = {{
+inline constexpr std::array<std::string_view, 15> kStmtHeadVocab = {{
     "let", "set", "if", "while", "ret", "expr",
     "field_set", "deref_set", "match",
-    "slice_set", "slice_copy", "atomic_store", "with_lock",
+    "slice_set", "slice_copy", "slice_store_u32_le", "slice_store_u64_le",
+    "atomic_store", "with_lock",
 }};
 
 inline constexpr std::array<std::string_view, 8> kExternClauseVocab = {{
@@ -533,6 +535,22 @@ void encode_expr_sexpr_into(const Expr& expr, std::string& out, uint32_t depth =
                     out.append("(i64 0)");
                 }
                 out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::SliceLoadLe>) {
+                out.append(node.target_type.kind == TypeKind::U64
+                               ? "(slice_load_u64_le "
+                               : "(slice_load_u32_le ");
+                if (node.slice) {
+                    recurse(*node.slice);
+                } else {
+                    out.append("(i32 0)");
+                }
+                out.push_back(' ');
+                if (node.offset) {
+                    recurse(*node.offset);
+                } else {
+                    out.append("(i64 0)");
+                }
+                out.push_back(')');
             } else if constexpr (std::is_same_v<T, Expr::Borrow>) {
                 out.append("(borrow ");
                 out.append(node.var_name);
@@ -846,6 +864,16 @@ void encode_stmt_sexpr(const Stmt& stmt, size_t indent, std::string& out) {
                 encode_expr_sexpr(node.src_ofs, out);
                 out.push_back(' ');
                 encode_expr_sexpr(node.len, out);
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Stmt::SliceStoreLe>) {
+                out.append(node.value_type.kind == TypeKind::U64
+                               ? "(slice_store_u64_le "
+                               : "(slice_store_u32_le ");
+                out.append(node.var_name);
+                out.push_back(' ');
+                encode_expr_sexpr(node.offset, out);
+                out.push_back(' ');
+                encode_expr_sexpr(node.value, out);
                 out.push_back(')');
             } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
                 out.append("(atomic_store ");
@@ -2118,6 +2146,25 @@ bool decode_expr_sexpr(const SExpr& node,
         return true;
     }
 
+    if (head == "slice_load_u32_le" || head == "slice_load_u64_le") {
+        if (node.items.size() != 3) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(" + head + " <slice> <offset>) expects exactly 2 arguments", "2",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        Expr s;
+        Expr ofs;
+        bool ok = decode_expr_sexpr(node.items[1], path + ".slice", depth + 1, s, diags);
+        ok = decode_expr_sexpr(node.items[2], path + ".offset", depth + 1, ofs, diags) && ok;
+        if (!ok) return false;
+        out = Expr::make_slice_load_le(
+            TelosType{head == "slice_load_u64_le" ? TypeKind::U64 : TypeKind::U32},
+            std::move(s), std::move(ofs));
+        return true;
+    }
+
     if (head == "subslice") {
         if (node.items.size() != 4) {
             diags.push_back(make_diag(
@@ -2847,6 +2894,27 @@ bool decode_stmt_sexpr(const SExpr& node,
         ok = decode_expr_sexpr(node.items[3], path + ".value", depth + 1, val, diags) && ok;
         if (!ok) return false;
         out = Stmt::make_slice_set(std::move(vname), std::move(idx), std::move(val));
+        return true;
+    }
+
+    if (head == "slice_store_u32_le" || head == "slice_store_u64_le") {
+        if (node.items.size() != 4) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(" + head + " <var> <offset> <value>) expects 3 arguments", "3",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        std::string vname;
+        Expr ofs;
+        Expr val;
+        bool ok = expect_atom(node.items[1], path + ".var_name", vname, diags);
+        ok = decode_expr_sexpr(node.items[2], path + ".offset", depth + 1, ofs, diags) && ok;
+        ok = decode_expr_sexpr(node.items[3], path + ".value", depth + 1, val, diags) && ok;
+        if (!ok) return false;
+        out = Stmt::make_slice_store_le(
+            TelosType{head == "slice_store_u64_le" ? TypeKind::U64 : TypeKind::U32},
+            std::move(vname), std::move(ofs), std::move(val));
         return true;
     }
 
@@ -4169,6 +4237,8 @@ stmt     := "(let" IDENT type expr? ")"
           | "(field_set" IDENT IDENT expr ")"
           | "(deref_set" IDENT expr ")"
           | "(slice_set" IDENT expr expr ")"
+          | "(slice_store_u32_le" IDENT expr expr ")"
+          | "(slice_store_u64_le" IDENT expr expr ")"
           | "(slice_copy" expr expr expr expr expr ")"
           | "(atomic_store" mem_order expr expr ")"
           | "(with_lock" expr IDENT stmt* ")"
@@ -4199,6 +4269,8 @@ expr     := "(bool" ("true" | "false") ")"
           | "(err" type type expr ")"
           | "(slice_len" expr ")"
           | "(slice_index" expr expr ")"
+          | "(slice_load_u32_le" expr expr ")"
+          | "(slice_load_u64_le" expr expr ")"
           | "(subslice" expr expr expr ")"
           | "(borrow" IDENT ")"
           | "(borrow_mut" IDENT ")"

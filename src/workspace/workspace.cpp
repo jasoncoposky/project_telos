@@ -2003,7 +2003,7 @@ std::string TelosWorkspace::compute_obj_cache_key(
 
     std::string payload;
     payload.reserve(1024);
-    append_lp(payload, "telos.obj.v1");
+    append_lp(payload, "telos.obj.v3");
     append_lp(payload, kTelosVersion);
     append_lp(payload, opt_level);
     append_lp(payload, cpu);
@@ -2091,7 +2091,7 @@ std::string TelosWorkspace::compute_workspace_lto_cache_key(
 
     std::string payload;
     payload.reserve(4096);
-    append_lp(payload, "telos.ws_lto.v1");
+    append_lp(payload, "telos.ws_lto.v7");
     append_lp(payload, kTelosVersion);
     append_lp(payload, opt_level);
     append_lp(payload, cpu);

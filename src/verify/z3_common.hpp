@@ -242,6 +242,15 @@ inline void collect_mut_borrowed_outer_vars_expr(
                     collect_mut_borrowed_outer_vars_expr(
                         *node.index, outer_names, local_scopes, modified);
                 }
+            } else if constexpr (std::is_same_v<T, Expr::SliceLoadLe>) {
+                if (node.slice) {
+                    collect_mut_borrowed_outer_vars_expr(
+                        *node.slice, outer_names, local_scopes, modified);
+                }
+                if (node.offset) {
+                    collect_mut_borrowed_outer_vars_expr(
+                        *node.offset, outer_names, local_scopes, modified);
+                }
             } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
                 if (node.slice) {
                     collect_mut_borrowed_outer_vars_expr(
@@ -396,6 +405,14 @@ inline void collect_modified_outer_vars_block(
                 } else if constexpr (std::is_same_v<T, Stmt::SliceSet>) {
                     collect_mut_borrowed_outer_vars_expr(
                         node.index, outer_names, local_scopes, modified);
+                    collect_mut_borrowed_outer_vars_expr(
+                        node.value, outer_names, local_scopes, modified);
+                    if (!is_shadowed(node.var_name) && outer_names.contains(node.var_name)) {
+                        modified.insert(node.var_name);
+                    }
+                } else if constexpr (std::is_same_v<T, Stmt::SliceStoreLe>) {
+                    collect_mut_borrowed_outer_vars_expr(
+                        node.offset, outer_names, local_scopes, modified);
                     collect_mut_borrowed_outer_vars_expr(
                         node.value, outer_names, local_scopes, modified);
                     if (!is_shadowed(node.var_name) && outer_names.contains(node.var_name)) {

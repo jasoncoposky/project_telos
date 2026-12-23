@@ -897,6 +897,11 @@ private:
                         }
                     }
                     return {std::nullopt, true, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::SliceLoadLe>) {
+                    if (node.slice) {
+                        (void)infer_expr_readonly(*node.slice, scopes, depth + 1);
+                    }
+                    return {node.target_type, false, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
                     if (!node.slice) return {};
                     const ExprCheckInfo st = infer_expr_readonly(*node.slice, scopes, depth + 1);
@@ -1083,6 +1088,13 @@ private:
                     }
                     if (node.index) {
                         collect_call_arg_uses(*node.index, scopes, /*allow_move=*/true, counts, depth + 1);
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::SliceLoadLe>) {
+                    if (node.slice) {
+                        collect_call_arg_uses(*node.slice, scopes, /*allow_move=*/false, counts, depth + 1);
+                    }
+                    if (node.offset) {
+                        collect_call_arg_uses(*node.offset, scopes, /*allow_move=*/true, counts, depth + 1);
                     }
                 } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
                     if (node.slice) {
@@ -1406,6 +1418,28 @@ private:
                                 "UseAfterMove",
                                 path + ".var_name",
                                 "Cannot slice_set on moved variable '" + node.var_name + "'",
+                                "owned mut_slice/buf variable",
+                                node.var_name));
+                        } else {
+                            check_not_locked(sidx, node.var_name, path + ".var_name",
+                                             "mutate element of");
+                            check_not_pinned(scopes, sidx, node.var_name, *slot,
+                                             /*allow_sync_interior_mut=*/false, path + ".var_name",
+                                             "mutate element of");
+                        }
+                    }
+                    return false;
+                } else if constexpr (std::is_same_v<T, Stmt::SliceStoreLe>) {
+                    (void)check_expr(node.offset, path + ".offset", scopes, /*allow_move=*/true, depth + 1);
+                    (void)check_expr(node.value, path + ".value", scopes, /*allow_move=*/true, depth + 1);
+                    if (auto found = lookup_var_scoped(scopes, node.var_name)) {
+                        const size_t sidx = found->first;
+                        VarSlot* slot = found->second;
+                        if (!slot->is_copy && slot->state != MoveState::Owned) {
+                            diags_.push_back(make_diag(
+                                "UseAfterMove",
+                                path + ".var_name",
+                                "Cannot slice_store_le on moved variable '" + node.var_name + "'",
                                 "owned mut_slice/buf variable",
                                 node.var_name));
                         } else {
@@ -1989,6 +2023,17 @@ private:
                             /*allow_buf_as_slice=*/true);
                     }
                     return {TelosType{TypeKind::I64}, false, std::nullopt};
+                } else if constexpr (std::is_same_v<T, Expr::SliceLoadLe>) {
+                    if (node.slice) {
+                        (void)check_expr(
+                            *node.slice, path + ".slice", scopes, /*allow_move=*/false, depth + 1,
+                            /*allow_buf_as_slice=*/true);
+                    }
+                    if (node.offset) {
+                        (void)check_expr(
+                            *node.offset, path + ".offset", scopes, /*allow_move=*/true, depth + 1);
+                    }
+                    return {node.target_type, false, std::nullopt};
                 } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
                     ExprCheckInfo sty;
                     if (node.slice) {

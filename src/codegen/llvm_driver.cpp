@@ -912,6 +912,33 @@ CodegenResult TelosLlvmBackend::emit_workspace_lto_object(
         if (!exported_c_symbols.contains(fn.getName().str())) {
             fn.setLinkage(llvm::GlobalValue::InternalLinkage);
             fn.setDSOLocal(true);
+            // At -O3, aggressively inline internal non-recursive helpers:
+            //  - pre-SROA Telos IR carries ~3-4x alloca load/store overhead that disappears
+            //    under mem2reg/SROA, so a 1200-inst pre-opt helper optimizes to ~150-300 insts.
+            //  - inline small-to-medium shared helpers (<= 4 callers, <= 1200 pre-opt IR insts,
+            //    e.g. factored loop/commit stages and shared B-tree/WAL lookup cores wrapped by
+            //    typed export_c entrypoints) to eliminate multi-arg / sret stack frames.
+            if (opts.opt_level == OptLevel::O3 &&
+                !fn.hasFnAttribute(llvm::Attribute::NoInline)) {
+                const unsigned icount = fn.getInstructionCount();
+                size_t call_uses = 0;
+                bool self_recursive = false;
+                for (const llvm::User* u : fn.users()) {
+                    ++call_uses;
+                    if (const auto* inst = llvm::dyn_cast<llvm::Instruction>(u)) {
+                        if (inst->getFunction() == &fn) {
+                            self_recursive = true;
+                            break;
+                        }
+                    }
+                }
+                if (!self_recursive &&
+                    (call_uses >= 1 && call_uses <= 4 && icount <= 1200)) {
+                    fn.addFnAttr(llvm::Attribute::AlwaysInline);
+                } else if (icount <= 1600) {
+                    fn.addFnAttr(llvm::Attribute::InlineHint);
+                }
+            }
         }
     }
     for (llvm::GlobalVariable& gv : merged->globals()) {

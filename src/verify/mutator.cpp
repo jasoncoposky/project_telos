@@ -851,6 +851,13 @@ private:
                     if (node.index) {
                         walk_expr(*node.index, path + ".index", pass, depth + 1);
                     }
+                } else if constexpr (std::is_same_v<T, Expr::SliceLoadLe>) {
+                    if (node.slice) {
+                        walk_expr(*node.slice, path + ".slice", pass, depth + 1);
+                    }
+                    if (node.offset) {
+                        walk_expr(*node.offset, path + ".offset", pass, depth + 1);
+                    }
                 } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
                     if (node.slice) {
                         walk_expr(*node.slice, path + ".slice", pass, depth + 1);
@@ -949,6 +956,11 @@ private:
                             walk_expr(node.src, p + ".src", pass, depth + 1);
                             walk_expr(node.src_ofs, p + ".src_ofs", pass, depth + 1);
                             walk_expr(node.len, p + ".len", pass, depth + 1);
+                        }
+                    } else if constexpr (std::is_same_v<T, Stmt::SliceStoreLe>) {
+                        if (pass != MutPass::RetZero) {
+                            walk_expr(node.offset, p + ".offset", pass, depth + 1);
+                            walk_expr(node.value, p + ".value", pass, depth + 1);
                         }
                     }
                 },

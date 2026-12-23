@@ -314,6 +314,14 @@ struct Expr {
         bool operator==(const SubSlice& other) const;
     };
 
+    struct SliceLoadLe {
+        TelosType target_type{};
+        std::unique_ptr<Expr> slice;
+        std::unique_ptr<Expr> offset;
+
+        bool operator==(const SliceLoadLe& other) const;
+    };
+
     struct Borrow {
         std::string var_name;
 
@@ -471,6 +479,7 @@ struct Expr {
         SliceLen,
         SliceIndex,
         SubSlice,
+        SliceLoadLe,
         Borrow,
         BorrowMut,
         Deref,
@@ -512,6 +521,7 @@ struct Expr {
     Expr(SliceLen v);
     Expr(SliceIndex v);
     Expr(SubSlice v);
+    Expr(SliceLoadLe v);
     Expr(Borrow v);
     Expr(BorrowMut v);
     Expr(Deref v);
@@ -566,6 +576,7 @@ struct Expr {
     static Expr make_slice_len(Expr slice);
     static Expr make_slice_index(Expr slice, Expr index);
     static Expr make_subslice(Expr slice, Expr start, Expr len);
+    static Expr make_slice_load_le(TelosType target_type, Expr slice, Expr offset);
     static Expr make_borrow(std::string var_name);
     static Expr make_borrow_mut(std::string var_name);
     static Expr make_deref(Expr operand);
@@ -698,6 +709,15 @@ struct Stmt {
         bool operator==(const SliceCopy& other) const;
     };
 
+    struct SliceStoreLe {
+        TelosType value_type{};
+        std::string var_name;
+        Expr offset;
+        Expr value;
+
+        bool operator==(const SliceStoreLe& other) const;
+    };
+
     struct AtomicStore {
         Expr target;
         Expr value;
@@ -726,6 +746,7 @@ struct Stmt {
         Match,
         SliceSet,
         SliceCopy,
+        SliceStoreLe,
         AtomicStore,
         WithLock>;
 
@@ -743,6 +764,7 @@ struct Stmt {
     Stmt(Match v);
     Stmt(SliceSet v);
     Stmt(SliceCopy v);
+    Stmt(SliceStoreLe v);
     Stmt(AtomicStore v);
     Stmt(WithLock v);
     explicit Stmt(Variant v);
@@ -765,6 +787,10 @@ struct Stmt {
     static Stmt make_match(Expr scrutinee, std::vector<MatchArm> arms = {});
     static Stmt make_slice_set(std::string var_name, Expr index, Expr value);
     static Stmt make_slice_copy(Expr dst, Expr dst_ofs, Expr src, Expr src_ofs, Expr len);
+    static Stmt make_slice_store_le(TelosType value_type,
+                                    std::string var_name,
+                                    Expr offset,
+                                    Expr value);
     static Stmt make_atomic_store(Expr target, Expr value, MemoryOrder order = MemoryOrder::SeqCst);
     static Stmt make_with_lock(Expr mutex_expr,
                                std::string guard_name,

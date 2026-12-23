@@ -8,6 +8,7 @@
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Intrinsics.h>
+#include <llvm/IR/MDBuilder.h>
 #include <llvm/IR/Metadata.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Type.h>
@@ -91,6 +92,9 @@ void collect_callees_in_expr(const Expr& expr, std::unordered_set<std::string>& 
             } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
                 if (node.slice) collect_callees_in_expr(*node.slice, out);
                 if (node.index) collect_callees_in_expr(*node.index, out);
+            } else if constexpr (std::is_same_v<T, Expr::SliceLoadLe>) {
+                if (node.slice) collect_callees_in_expr(*node.slice, out);
+                if (node.offset) collect_callees_in_expr(*node.offset, out);
             } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
                 if (node.slice) collect_callees_in_expr(*node.slice, out);
                 if (node.start) collect_callees_in_expr(*node.start, out);
@@ -146,6 +150,9 @@ void collect_callees_in_stmts(const std::vector<Stmt>& stmts,
                     collect_callees_in_expr(node.value, out);
                 } else if constexpr (std::is_same_v<T, Stmt::SliceSet>) {
                     collect_callees_in_expr(node.index, out);
+                    collect_callees_in_expr(node.value, out);
+                } else if constexpr (std::is_same_v<T, Stmt::SliceStoreLe>) {
+                    collect_callees_in_expr(node.offset, out);
                     collect_callees_in_expr(node.value, out);
                 } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
                     collect_callees_in_expr(node.dst, out);
@@ -283,6 +290,9 @@ bool expr_touches_mutex(const Expr& expr,
             } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
                 return (node.slice && expr_touches_mutex(*node.slice, structs, enums)) ||
                        (node.index && expr_touches_mutex(*node.index, structs, enums));
+            } else if constexpr (std::is_same_v<T, Expr::SliceLoadLe>) {
+                return (node.slice && expr_touches_mutex(*node.slice, structs, enums)) ||
+                       (node.offset && expr_touches_mutex(*node.offset, structs, enums));
             } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
                 return (node.slice && expr_touches_mutex(*node.slice, structs, enums)) ||
                        (node.start && expr_touches_mutex(*node.start, structs, enums)) ||
@@ -322,6 +332,9 @@ bool stmts_touch_mutex(const std::vector<Stmt>& stmts,
                     return expr_touches_mutex(node.value, structs, enums);
                 } else if constexpr (std::is_same_v<T, Stmt::SliceSet>) {
                     return expr_touches_mutex(node.index, structs, enums) ||
+                           expr_touches_mutex(node.value, structs, enums);
+                } else if constexpr (std::is_same_v<T, Stmt::SliceStoreLe>) {
+                    return expr_touches_mutex(node.offset, structs, enums) ||
                            expr_touches_mutex(node.value, structs, enums);
                 } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
                     return expr_touches_mutex(node.dst, structs, enums) ||
@@ -2795,6 +2808,54 @@ ModuleLowerer::TypedValue ModuleLowerer::lower_expr(const Expr& expr,
                 tv.is_projected = true;
                 tv.rooted_in_borrow = true;  // Element is borrowed from slice/buf!
                 return tv;
+            } else if constexpr (std::is_same_v<T, Expr::SliceLoadLe>) {
+                if (!node.slice || !node.offset) {
+                    set_error("Null operand in SliceLoadLe");
+                    return {};
+                }
+                TypedValue sv =
+                    lower_expr(*node.slice, cur_fn, scopes, depth + 1, /*allow_move=*/false);
+                if (sv.val == nullptr) {
+                    return {};
+                }
+                TypedValue ov =
+                    lower_expr(*node.offset, cur_fn, scopes, depth + 1, /*allow_move=*/true);
+                if (ov.val == nullptr) {
+                    return {};
+                }
+                const TelosType* elem_ty = nullptr;
+                llvm::Value* sb_val = load_slice_or_buf_value(sv, elem_ty, "SliceLoadLe");
+                if (sb_val == nullptr || elem_ty == nullptr) {
+                    return {};
+                }
+                if (elem_ty->kind != TypeKind::U8) {
+                    set_error("SliceLoadLe requires u8 element type during LLVM lowering");
+                    return {};
+                }
+                llvm::Type* int_ty = (node.target_type.kind == TypeKind::U64)
+                                         ? llvm::Type::getInt64Ty(ctx_)
+                                         : llvm::Type::getInt32Ty(ctx_);
+                llvm::Value* data_ptr =
+                    tag(builder_.CreateExtractValue(sb_val, {0}, "slice_le.data"));
+                llvm::Value* ofs64 = ov.val;
+                if (unwrap_own(ov.type).kind == TypeKind::I32) {
+                    ofs64 = tag(builder_.CreateSExt(
+                        ov.val, llvm::Type::getInt64Ty(ctx_), "ofs.sext"));
+                }
+                // Z3 proved 0 <= ofs64 <= len - width -> zero runtime bounds check!
+                llvm::Value* byte_ptr = tag(builder_.CreateInBoundsGEP(
+                    llvm::Type::getInt8Ty(ctx_), data_ptr, ofs64, "slice_le.ptr"));
+                llvm::Value* val = tag(builder_.CreateAlignedLoad(
+                    int_ty, byte_ptr, llvm::Align(1), "slice_le.val"));
+                if (llvm_mod_->getDataLayout().isBigEndian()) {
+                    llvm::Function* bswap = llvm::Intrinsic::getDeclaration(
+                        llvm_mod_.get(), llvm::Intrinsic::bswap, {int_ty});
+                    val = tag(builder_.CreateCall(bswap, {val}, "slice_le.bswap"));
+                }
+                TypedValue tv;
+                tv.val = val;
+                tv.type = node.target_type;
+                return tv;
             } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
                 if (!node.slice || !node.start || !node.len) {
                     set_error("Null operand in SubSlice");
@@ -3791,6 +3852,77 @@ bool ModuleLowerer::lower_stmt_list(const std::vector<Stmt>& stmts,
                     tag(builder_.CreateStore(to_mem_value(vv.val, elem_ty), elem_ptr));
                     flush_temp_drops(temp_mark, cur_fn);
                     return true;
+                } else if constexpr (std::is_same_v<T, Stmt::SliceStoreLe>) {
+                    const size_t temp_mark = temp_drops_.size();
+                    TypedValue ov =
+                        lower_expr(node.offset, cur_fn, scopes, depth + 1, /*allow_move=*/true);
+                    if (ov.val == nullptr) {
+                        temp_drops_.resize(temp_mark);
+                        return false;
+                    }
+                    TypedValue vv =
+                        lower_expr(node.value, cur_fn, scopes, depth + 1, /*allow_move=*/true);
+                    if (vv.val == nullptr) {
+                        temp_drops_.resize(temp_mark);
+                        return false;
+                    }
+                    const VarSlot* slot = lookup_var(scopes, node.var_name);
+                    if (slot == nullptr) {
+                        temp_drops_.resize(temp_mark);
+                        set_error("SliceStoreLe on undeclared variable during LLVM lowering: " +
+                                  node.var_name);
+                        return false;
+                    }
+                    const TelosType* cur = &slot->telos_type;
+                    bool is_mut_ref = false;
+                    while ((cur->kind == TypeKind::Own || cur->kind == TypeKind::MutRef) &&
+                           cur->elem) {
+                        if (cur->kind == TypeKind::MutRef) {
+                            is_mut_ref = true;
+                        }
+                        cur = cur->elem.get();
+                    }
+                    if ((cur->kind != TypeKind::MutSlice && cur->kind != TypeKind::Buf) ||
+                        !cur->elem || cur->elem->kind != TypeKind::U8) {
+                        temp_drops_.resize(temp_mark);
+                        set_error("SliceStoreLe requires mut_slice<u8>/buf<u8> variable: " +
+                                  node.var_name);
+                        return false;
+                    }
+                    llvm::Value* slice_val = nullptr;
+                    if (is_mut_ref) {
+                        llvm::StructType* bty = lower_buf_type(*cur->elem);
+                        llvm::Value* buf_ptr = tag(builder_.CreateLoad(
+                            llvm::PointerType::getUnqual(ctx_),
+                            slot->alloca,
+                            node.var_name + ".ptr"));
+                        slice_val = tag(builder_.CreateLoad(bty, buf_ptr, node.var_name + ".buf"));
+                    } else {
+                        slice_val = tag(builder_.CreateLoad(
+                            slot->llvm_type, slot->alloca, node.var_name + ".load"));
+                    }
+                    llvm::Value* data_ptr =
+                        tag(builder_.CreateExtractValue(slice_val, {0}, "slice_le.data"));
+                    llvm::Value* ofs64 = ov.val;
+                    if (unwrap_own(ov.type).kind == TypeKind::I32) {
+                        ofs64 = tag(builder_.CreateSExt(
+                            ov.val, llvm::Type::getInt64Ty(ctx_), "ofs.sext"));
+                    }
+                    llvm::Value* store_val = vv.val;
+                    if (llvm_mod_->getDataLayout().isBigEndian()) {
+                        llvm::Type* int_ty = (node.value_type.kind == TypeKind::U64)
+                                                 ? llvm::Type::getInt64Ty(ctx_)
+                                                 : llvm::Type::getInt32Ty(ctx_);
+                        llvm::Function* bswap = llvm::Intrinsic::getDeclaration(
+                            llvm_mod_.get(), llvm::Intrinsic::bswap, {int_ty});
+                        store_val = tag(builder_.CreateCall(bswap, {store_val}, "slice_le.bswap"));
+                    }
+                    // Z3 proved 0 <= ofs64 <= len - width -> zero runtime bounds check!
+                    llvm::Value* byte_ptr = tag(builder_.CreateInBoundsGEP(
+                        llvm::Type::getInt8Ty(ctx_), data_ptr, ofs64, "slice_le.ptr"));
+                    tag(builder_.CreateAlignedStore(store_val, byte_ptr, llvm::Align(1)));
+                    flush_temp_drops(temp_mark, cur_fn);
+                    return true;
                 } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
                     const size_t temp_mark = temp_drops_.size();
                     TypedValue dstv =
@@ -3859,14 +3991,115 @@ bool ModuleLowerer::lower_stmt_list(const std::vector<Stmt>& stmts,
                     llvm::Value* src_ptr = tag(builder_.CreateInBoundsGEP(
                         i8_ty, src_base, src_ofsv.val, "slice_copy.src.ptr"));
                     const bool src_is_mut = (unwrap_own(srcv.type).kind == TypeKind::MutSlice);
-                    if (src_is_mut) {
-                        tag(builder_.CreateMemMove(
-                            dst_ptr, llvm::Align(1), src_ptr, llvm::Align(1), lenv.val));
+                    if (llvm::isa<llvm::ConstantInt>(lenv.val)) {
+                        if (src_is_mut) {
+                            tag(builder_.CreateMemMove(
+                                dst_ptr, llvm::Align(1), src_ptr, llvm::Align(1), lenv.val));
+                        } else {
+                            tag(builder_.CreateMemCpy(
+                                dst_ptr, llvm::Align(1), src_ptr, llvm::Align(1), lenv.val));
+                        }
+                        tag(builder_.CreateBr(done_bb));
                     } else {
-                        tag(builder_.CreateMemCpy(
-                            dst_ptr, llvm::Align(1), src_ptr, llvm::Align(1), lenv.val));
+                        // Load-all-then-store-all overlap-safe inline small copy for 1..32 bytes:
+                        // eliminates glibc memcpy@PLT / memmove@PLT overhead on short keys, values,
+                        // and B-tree array shifts while remaining 100% overlap-safe for mut_slice.
+                        llvm::Type* i64_ty = llvm::Type::getInt64Ty(ctx_);
+                        llvm::Type* i32_ty = llvm::Type::getInt32Ty(ctx_);
+                        llvm::Type* i16_ty = llvm::Type::getInt16Ty(ctx_);
+                        llvm::Type* v16i8_ty = llvm::FixedVectorType::get(i8_ty, 16);
+
+                        auto emit_pair_copy = [&](llvm::Type* elem_ty, int64_t width) {
+                            llvm::Value* tail_ofs = tag(builder_.CreateSub(
+                                lenv.val, llvm::ConstantInt::get(i64_ty, width), "sc.tail_ofs"));
+                            llvm::Value* s1 = tag(builder_.CreateInBoundsGEP(i8_ty, src_ptr, tail_ofs));
+                            llvm::Value* d1 = tag(builder_.CreateInBoundsGEP(i8_ty, dst_ptr, tail_ofs));
+                            // Load BOTH ends BEFORE storing either end -> strictly overlap-safe!
+                            llvm::Value* v0 = tag(builder_.CreateAlignedLoad(elem_ty, src_ptr, llvm::Align(1)));
+                            llvm::Value* v1 = tag(builder_.CreateAlignedLoad(elem_ty, s1, llvm::Align(1)));
+                            tag(builder_.CreateAlignedStore(v0, dst_ptr, llvm::Align(1)));
+                            tag(builder_.CreateAlignedStore(v1, d1, llvm::Align(1)));
+                            tag(builder_.CreateBr(done_bb));
+                        };
+
+                        llvm::BasicBlock* small_le32_bb =
+                            llvm::BasicBlock::Create(ctx_, "slice_copy.le32", cur_fn);
+                        llvm::BasicBlock* large_bb =
+                            llvm::BasicBlock::Create(ctx_, "slice_copy.large", cur_fn);
+                        llvm::BasicBlock* copy17_32_bb =
+                            llvm::BasicBlock::Create(ctx_, "slice_copy.17_32", cur_fn);
+                        llvm::BasicBlock* le16_bb =
+                            llvm::BasicBlock::Create(ctx_, "slice_copy.le16", cur_fn);
+                        llvm::BasicBlock* copy8_16_bb =
+                            llvm::BasicBlock::Create(ctx_, "slice_copy.8_16", cur_fn);
+                        llvm::BasicBlock* lt8_bb =
+                            llvm::BasicBlock::Create(ctx_, "slice_copy.lt8", cur_fn);
+                        llvm::BasicBlock* copy4_7_bb =
+                            llvm::BasicBlock::Create(ctx_, "slice_copy.4_7", cur_fn);
+                        llvm::BasicBlock* lt4_bb =
+                            llvm::BasicBlock::Create(ctx_, "slice_copy.lt4", cur_fn);
+                        llvm::BasicBlock* copy2_3_bb =
+                            llvm::BasicBlock::Create(ctx_, "slice_copy.2_3", cur_fn);
+                        llvm::BasicBlock* copy1_bb =
+                            llvm::BasicBlock::Create(ctx_, "slice_copy.1", cur_fn);
+
+                        llvm::Value* is_le32 = tag(builder_.CreateICmpULE(
+                            lenv.val, llvm::ConstantInt::get(i64_ty, 32)));
+                        llvm::BranchInst* le32_br =
+                            builder_.CreateCondBr(is_le32, small_le32_bb, large_bb);
+                        tag(le32_br);
+                        llvm::MDBuilder mdb(ctx_);
+                        le32_br->setMetadata(
+                            llvm::LLVMContext::MD_prof,
+                            mdb.createBranchWeights(1000, 1));
+
+                        builder_.SetInsertPoint(small_le32_bb);
+                        llvm::Value* is_gt16 = tag(builder_.CreateICmpSGT(
+                            lenv.val, llvm::ConstantInt::get(i64_ty, 16)));
+                        tag(builder_.CreateCondBr(is_gt16, copy17_32_bb, le16_bb));
+
+                        builder_.SetInsertPoint(copy17_32_bb);
+                        emit_pair_copy(v16i8_ty, 16);
+
+                        builder_.SetInsertPoint(le16_bb);
+                        llvm::Value* is_ge8 = tag(builder_.CreateICmpSGE(
+                            lenv.val, llvm::ConstantInt::get(i64_ty, 8)));
+                        tag(builder_.CreateCondBr(is_ge8, copy8_16_bb, lt8_bb));
+
+                        builder_.SetInsertPoint(copy8_16_bb);
+                        emit_pair_copy(i64_ty, 8);
+
+                        builder_.SetInsertPoint(lt8_bb);
+                        llvm::Value* is_ge4 = tag(builder_.CreateICmpSGE(
+                            lenv.val, llvm::ConstantInt::get(i64_ty, 4)));
+                        tag(builder_.CreateCondBr(is_ge4, copy4_7_bb, lt4_bb));
+
+                        builder_.SetInsertPoint(copy4_7_bb);
+                        emit_pair_copy(i32_ty, 4);
+
+                        builder_.SetInsertPoint(lt4_bb);
+                        llvm::Value* is_ge2 = tag(builder_.CreateICmpSGE(
+                            lenv.val, llvm::ConstantInt::get(i64_ty, 2)));
+                        tag(builder_.CreateCondBr(is_ge2, copy2_3_bb, copy1_bb));
+
+                        builder_.SetInsertPoint(copy2_3_bb);
+                        emit_pair_copy(i16_ty, 2);
+
+                        builder_.SetInsertPoint(copy1_bb);
+                        llvm::Value* b0 = tag(builder_.CreateAlignedLoad(i8_ty, src_ptr, llvm::Align(1)));
+                        tag(builder_.CreateAlignedStore(b0, dst_ptr, llvm::Align(1)));
+                        tag(builder_.CreateBr(done_bb));
+
+                        builder_.SetInsertPoint(large_bb);
+                        if (src_is_mut) {
+                            tag(builder_.CreateMemMove(
+                                dst_ptr, llvm::Align(1), src_ptr, llvm::Align(1), lenv.val));
+                        } else {
+                            tag(builder_.CreateMemCpy(
+                                dst_ptr, llvm::Align(1), src_ptr, llvm::Align(1), lenv.val));
+                        }
+                        tag(builder_.CreateBr(done_bb));
                     }
-                    tag(builder_.CreateBr(done_bb));
 
                     builder_.SetInsertPoint(done_bb);
                     flush_temp_drops(temp_mark, cur_fn);
