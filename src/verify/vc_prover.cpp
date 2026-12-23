@@ -1372,6 +1372,38 @@ private:
         return std::nullopt;
     }
 
+    static const Expr* unwrap_subslice_root(const Expr* expr) noexcept {
+        const Expr* cur = expr;
+        uint32_t hops = 0;
+        while (cur != nullptr && hops < kMaxIrDepth) {
+            if (const auto* ss = std::get_if<Expr::SubSlice>(&cur->node)) {
+                cur = ss->slice.get();
+                ++hops;
+            } else {
+                break;
+            }
+        }
+        return cur;
+    }
+
+    static std::optional<std::string> resolve_mut_slice_root_var(const Expr& expr,
+                                                                 const SymEnv& env) {
+        const Expr* root = unwrap_subslice_root(&expr);
+        if (root == nullptr) {
+            return std::nullopt;
+        }
+        if (const auto* bms = std::get_if<Expr::BufAsMutSlice>(&root->node)) {
+            return bms->var_name;
+        }
+        if (const auto* v = std::get_if<Expr::Var>(&root->node)) {
+            if (const SymVal* cur = env.lookup(v->name);
+                cur != nullptr && cur->type.kind == TypeKind::MutSlice) {
+                return v->name;
+            }
+        }
+        return std::nullopt;
+    }
+
     static SymVal ite_symval(const z3::expr& cond, const SymVal& a, const SymVal& b) {
         SymVal out;
         out.type = (a.type.kind != TypeKind::Void) ? a.type : b.type;
@@ -1956,18 +1988,22 @@ private:
                         if (!havoc_mut_borrows) {
                             return;
                         }
-                        for (const auto& arg : node.args) {
-                            const Expr* unwrapped_arg = &arg;
-                            uint32_t sub_hops = 0;
-                            while (unwrapped_arg != nullptr && sub_hops < kMaxIrDepth) {
-                                if (const auto* ss = std::get_if<Expr::SubSlice>(&unwrapped_arg->node)) {
-                                    unwrapped_arg = ss->slice.get();
-                                    ++sub_hops;
-                                } else {
-                                    break;
+                        for (size_t k = 0; k < node.args.size(); ++k) {
+                            const Expr& arg = node.args[k];
+                            const Expr* unwrapped_arg = unwrap_subslice_root(&arg);
+                            const bool is_mut_arg_val =
+                                (k < arg_vals.size()) &&
+                                (arg_vals[k].type.kind == TypeKind::MutSlice ||
+                                 arg_vals[k].type.kind == TypeKind::MutRef);
+                            if (unwrapped_arg == nullptr) {
+                                if (is_mut_arg_val) {
+                                    fail_incomplete(
+                                        "ProofIncomplete",
+                                        path + ".args[" + std::to_string(k) + "]",
+                                        "Cannot resolve mutable slice/reference root variable for call argument havoc");
                                 }
+                                continue;
                             }
-                            if (unwrapped_arg == nullptr) continue;
                             if (const auto* bm = std::get_if<Expr::BorrowMut>(&unwrapped_arg->node)) {
                                 if (const SymVal* cur = env.lookup(bm->var_name)) {
                                     z3::expr assump = ctx_.bool_val(true);
@@ -2012,6 +2048,11 @@ private:
                                         }
                                     }
                                 }
+                            } else if (is_mut_arg_val) {
+                                fail_incomplete(
+                                    "ProofIncomplete",
+                                    path + ".args[" + std::to_string(k) + "]",
+                                    "Cannot resolve mutable slice/reference root variable for call argument havoc");
                             }
                         }
                     };
@@ -2111,8 +2152,8 @@ private:
                     // post-call state rather than stale pre-call values!
                     havoc_call_mut_args();
 
-                    // Bind post-havoc state for BorrowMut / BufAsMutSlice params into callee_env
-                    // before assuming callee postconditions.
+                    // Bind post-havoc state for BorrowMut / BufAsMutSlice / MutSlice (including SubSlice)
+                    // params into callee_env before assuming callee postconditions.
                     if (havoc_mut_borrows) {
                         for (size_t k = 0; k < n_params; ++k) {
                             if (const auto* bm = std::get_if<Expr::BorrowMut>(&node.args[k].node)) {
@@ -2122,18 +2163,21 @@ private:
                                     callee_env.scopes.back().insert_or_assign(
                                         (*callee.params)[k].name, std::move(wrapped));
                                 }
-                            } else if (const auto* bms =
-                                           std::get_if<Expr::BufAsMutSlice>(&node.args[k].node)) {
-                                if (const SymVal* post = env.lookup(bms->var_name)) {
-                                    SymVal wrapped = *post;
-                                    wrapped.type = (*callee.params)[k].type;
+                            } else if (const auto root_name =
+                                           resolve_mut_slice_root_var(node.args[k], env);
+                                       root_name.has_value()) {
+                                if (const SymVal* post = env.lookup(*root_name)) {
+                                    // Preserve subslice's type, slice_len, and slice_data_offset while
+                                    // rebinding slice_data to the freshly havoced post-call backing array!
+                                    SymVal updated = arg_vals[k];
+                                    updated.type = (*callee.params)[k].type;
+                                    updated.slice_data = post->slice_data;
                                     callee_env.scopes.back().insert_or_assign(
-                                        (*callee.params)[k].name, std::move(wrapped));
+                                        (*callee.params)[k].name, std::move(updated));
                                 }
                             } else if (const auto* v = std::get_if<Expr::Var>(&node.args[k].node)) {
                                 if (const SymVal* post = env.lookup(v->name)) {
-                                    if (post->type.kind == TypeKind::MutRef ||
-                                        post->type.kind == TypeKind::MutSlice) {
+                                    if (post->type.kind == TypeKind::MutRef) {
                                         callee_env.scopes.back().insert_or_assign(
                                             (*callee.params)[k].name, *post);
                                     }
@@ -2649,27 +2693,18 @@ private:
                     if (!op.expr.has_value()) {
                         return SymVal{};
                     }
-                    const TypeKind src_k = op.type.kind;
-                    const TypeKind dst_k = node.target_type.kind;
-                    if ((src_k == TypeKind::F64 && dst_k == TypeKind::U64) ||
-                        (src_k == TypeKind::F32 && dst_k == TypeKind::U32)) {
-                        return SymVal{
-                            node.target_type,
-                            z3::expr(ctx_, Z3_mk_fpa_to_ieee_bv(ctx_, *op.expr))};
+                    const auto res = detail::z3_eval_bitcast_scalar(
+                        ctx_,
+                        op.type.kind,
+                        node.target_type.kind,
+                        *op.expr,
+                        pc,
+                        &extra_pc,
+                        fresh_counter_);
+                    if (!res.expr.has_value()) {
+                        return SymVal{};
                     }
-                    if (src_k == TypeKind::U64 && dst_k == TypeKind::F64) {
-                        const z3::sort fp64(ctx_, Z3_mk_fpa_sort_64(ctx_));
-                        return SymVal{
-                            node.target_type,
-                            z3::expr(ctx_, Z3_mk_fpa_to_fp_bv(ctx_, *op.expr, fp64))};
-                    }
-                    if (src_k == TypeKind::U32 && dst_k == TypeKind::F32) {
-                        const z3::sort fp32(ctx_, Z3_mk_fpa_sort_32(ctx_));
-                        return SymVal{
-                            node.target_type,
-                            z3::expr(ctx_, Z3_mk_fpa_to_fp_bv(ctx_, *op.expr, fp32))};
-                    }
-                    return SymVal{};
+                    return SymVal{node.target_type, res.expr};
                 } else if constexpr (std::is_same_v<T, Expr::BoxNew>) {
                     SymVal val;
                     if (node.value != nullptr) {
@@ -3403,33 +3438,31 @@ private:
                     }
 
                     // Havoc slice_data of the underlying mutated destination while preserving slice_len!
-                    const Expr* cur_dst = &node.dst;
-                    uint32_t hops = 0;
-                    std::string dst_var_name;
-                    while (cur_dst != nullptr && hops < kMaxIrDepth) {
-                        if (const auto* ss = std::get_if<Expr::SubSlice>(&cur_dst->node)) {
-                            cur_dst = ss->slice.get();
-                            ++hops;
-                            continue;
-                        }
-                        if (const auto* v = std::get_if<Expr::Var>(&cur_dst->node)) {
-                            dst_var_name = v->name;
-                        } else if (const auto* bms = std::get_if<Expr::BufAsMutSlice>(&cur_dst->node)) {
-                            dst_var_name = bms->var_name;
-                        }
-                        break;
+                    // Fail closed if the destination root variable cannot be resolved.
+                    const auto dst_var_name = resolve_mut_slice_root_var(node.dst, env);
+                    if (!dst_var_name.has_value()) {
+                        fail_incomplete(
+                            "ProofIncomplete",
+                            stmt_path + ".dst",
+                            "Cannot resolve root variable to havoc SliceCopy destination");
+                        return false;
                     }
-                    if (!dst_var_name.empty()) {
-                        if (SymVal* target = env.lookup_mut(dst_var_name)) {
-                            if (target->slice_data.has_value()) {
-                                const std::string arr_name =
-                                    "slicecopy_" + sanitize_ident(dst_var_name) + "_f" +
-                                    std::to_string(fn_idx_) + "_" +
-                                    std::to_string(++fresh_counter_);
-                                target->slice_data = ctx_.constant(
-                                    arr_name.c_str(), target->slice_data->get_sort());
-                            }
-                        }
+                    SymVal* target = env.lookup_mut(*dst_var_name);
+                    if (target == nullptr) {
+                        fail_incomplete(
+                            "ProofIncomplete",
+                            stmt_path + ".dst",
+                            "Cannot locate symbolic destination variable '" + *dst_var_name +
+                                "' for SliceCopy havoc");
+                        return false;
+                    }
+                    if (target->slice_data.has_value()) {
+                        const std::string arr_name =
+                            "slicecopy_" + sanitize_ident(*dst_var_name) + "_f" +
+                            std::to_string(fn_idx_) + "_" +
+                            std::to_string(++fresh_counter_);
+                        target->slice_data = ctx_.constant(
+                            arr_name.c_str(), target->slice_data->get_sort());
                     }
                     return false;
                 } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
@@ -3579,16 +3612,7 @@ private:
                             if (node.rhs) self_e(self_e, *node.rhs);
                         } else if constexpr (std::is_same_v<E, Expr::Call>) {
                             for (const auto& a : node.args) {
-                                const Expr* ua = &a;
-                                uint32_t sub_hops = 0;
-                                while (ua != nullptr && sub_hops < kMaxIrDepth) {
-                                    if (const auto* ss = std::get_if<Expr::SubSlice>(&ua->node)) {
-                                        ua = ss->slice.get();
-                                        ++sub_hops;
-                                    } else {
-                                        break;
-                                    }
-                                }
+                                const Expr* ua = unwrap_subslice_root(&a);
                                 if (ua != nullptr) {
                                     if (const auto* av = std::get_if<Expr::Var>(&ua->node)) {
                                         if (!is_sh(av->name) && outer_names.contains(av->name)) {

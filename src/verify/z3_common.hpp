@@ -927,4 +927,59 @@ inline Z3ScalarEvalResult z3_eval_binary_scalar(z3::context& ctx,
     return {};
 }
 
+// IEEE-754 bitcast in Z3 FP/BV theory.
+// In SMT-LIB2 FP theory, all NaN bit patterns collapse into a single canonical NaN value,
+// so raw Z3_mk_fpa_to_ieee_bv(NaN) would unsoundly equate distinct NaN payloads (and leave
+// NaN bits unconstrained). For float->uint bitcasts, branch on Z3_mk_fpa_is_nan and return
+// a fresh bitvector constrained to a valid IEEE-754 NaN bit pattern.
+inline Z3ScalarEvalResult z3_eval_bitcast_scalar(z3::context& ctx,
+                                                 TypeKind src_kind,
+                                                 TypeKind dst_kind,
+                                                 const z3::expr& op,
+                                                 z3::expr& pc_out,
+                                                 z3::expr* extra_pc_out,
+                                                 uint64_t& fresh_counter) {
+    if (src_kind == TypeKind::F64 && dst_kind == TypeKind::U64) {
+        const std::string nan_name = "__bitcast_nan64_" + std::to_string(++fresh_counter);
+        const z3::expr nan_bv = ctx.bv_const(nan_name.c_str(), 64);
+        const z3::expr exp_mask = ctx.bv_val(uint64_t{0x7ff0000000000000ULL}, 64u);
+        const z3::expr mant_mask = ctx.bv_val(uint64_t{0x000fffffffffffffULL}, 64u);
+        const z3::expr zero64 = ctx.bv_val(uint64_t{0ULL}, 64u);
+        const z3::expr is_valid_nan_bv =
+            ((nan_bv & exp_mask) == exp_mask) && ((nan_bv & mant_mask) != zero64);
+        pc_out = pc_out && is_valid_nan_bv;
+        if (extra_pc_out != nullptr) {
+            *extra_pc_out = (*extra_pc_out) && is_valid_nan_bv;
+        }
+        const z3::expr is_nan(ctx, Z3_mk_fpa_is_nan(ctx, op));
+        const z3::expr ieee_bv(ctx, Z3_mk_fpa_to_ieee_bv(ctx, op));
+        return {TypeKind::U64, z3::ite(is_nan, nan_bv, ieee_bv)};
+    }
+    if (src_kind == TypeKind::F32 && dst_kind == TypeKind::U32) {
+        const std::string nan_name = "__bitcast_nan32_" + std::to_string(++fresh_counter);
+        const z3::expr nan_bv = ctx.bv_const(nan_name.c_str(), 32);
+        const z3::expr exp_mask = ctx.bv_val(0x7f800000u, 32);
+        const z3::expr mant_mask = ctx.bv_val(0x007fffffu, 32);
+        const z3::expr zero32 = ctx.bv_val(0u, 32);
+        const z3::expr is_valid_nan_bv =
+            ((nan_bv & exp_mask) == exp_mask) && ((nan_bv & mant_mask) != zero32);
+        pc_out = pc_out && is_valid_nan_bv;
+        if (extra_pc_out != nullptr) {
+            *extra_pc_out = (*extra_pc_out) && is_valid_nan_bv;
+        }
+        const z3::expr is_nan(ctx, Z3_mk_fpa_is_nan(ctx, op));
+        const z3::expr ieee_bv(ctx, Z3_mk_fpa_to_ieee_bv(ctx, op));
+        return {TypeKind::U32, z3::ite(is_nan, nan_bv, ieee_bv)};
+    }
+    if (src_kind == TypeKind::U64 && dst_kind == TypeKind::F64) {
+        const z3::sort fp64(ctx, Z3_mk_fpa_sort_64(ctx));
+        return {TypeKind::F64, z3::expr(ctx, Z3_mk_fpa_to_fp_bv(ctx, op, fp64))};
+    }
+    if (src_kind == TypeKind::U32 && dst_kind == TypeKind::F32) {
+        const z3::sort fp32(ctx, Z3_mk_fpa_sort_32(ctx));
+        return {TypeKind::F32, z3::expr(ctx, Z3_mk_fpa_to_fp_bv(ctx, op, fp32))};
+    }
+    return {};
+}
+
 }  // namespace telos::detail

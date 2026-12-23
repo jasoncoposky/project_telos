@@ -2495,6 +2495,269 @@ void test_vc_v5_byte_primitives_bitcast_subslice_slice_copy() {
     check_copy_oob(Expr::make_i64(0), Expr::make_i64(-1), Expr::make_i64(4));   // neg src_ofs
     check_copy_oob(Expr::make_i64(std::numeric_limits<int64_t>::max()), Expr::make_i64(0),
                    Expr::make_i64(1));                                          // i64 overflow edge
+
+    // 4. Stage 2 Soundness Regression: post-call callee_env rebinding through SubSlice!
+    //    callee(subslice(buf_as_mut_slice(b), 4, 4)) with callee ensures s[0] == 99 after
+    //    pre-call slice_set(b, 4, 11):
+    //    - pc MUST stay satisfiable (bogus ensures / DivByZero after call MUST FAIL, zero ex-falso!)
+    //    - caller MUST observe b[4] == 99 via subslice offset rebinding!
+    {
+        auto make_subslice_call_mod = [&](bool include_div_by_zero, int expected_b4) {
+            TelosModule mod;
+            mod.ir_version = 5;
+            mod.module_name = "vc_subslice_call_rebind";
+
+            FuncDecl callee;
+            callee.id = "fn:write_99";
+            callee.name = "write_99";
+            callee.visibility = Visibility::Public;
+            callee.effects = EffectBits::WriteMem;
+            callee.params = {ParamDecl{"s", TelosType::make_mut_slice(TelosType{TypeKind::U8})}};
+            callee.ret_type = TelosType{TypeKind::Void};
+            callee.requires_exprs.push_back(Expr::make_binary(
+                BinaryOp::Gt, Expr::make_slice_len(Expr::make_var("s")), Expr::make_i64(0)));
+            callee.ensures_exprs.push_back(Expr::make_binary(
+                BinaryOp::Eq,
+                Expr::make_slice_index(Expr::make_var("s"), Expr::make_i64(0)),
+                Expr::make_cast(TelosType{TypeKind::U8}, Expr::make_i32(99))));
+            callee.body.push_back(Stmt::make_slice_set(
+                "s", Expr::make_i64(0),
+                Expr::make_cast(TelosType{TypeKind::U8}, Expr::make_i32(99))));
+            callee.body.push_back(Stmt::Return{std::nullopt});
+            mod.functions.push_back(std::move(callee));
+
+            FuncDecl caller;
+            caller.id = "fn:caller";
+            caller.name = "caller";
+            caller.export_c = true;
+            caller.visibility = Visibility::Public;
+            caller.effects = EffectBits::WriteMem;
+            caller.params = {ParamDecl{"b", TelosType::make_buf(TelosType{TypeKind::U8})}};
+            caller.ret_type = TelosType{TypeKind::U8};
+            caller.requires_exprs.push_back(Expr::make_binary(
+                BinaryOp::Gte, Expr::make_buf_len(Expr::make_var("b")), Expr::make_i64(8)));
+            caller.ensures_exprs.push_back(Expr::make_binary(
+                BinaryOp::Eq,
+                Expr::make_var("result"),
+                Expr::make_cast(TelosType{TypeKind::U8}, Expr::make_i32(expected_b4))));
+            caller.body.push_back(Stmt::make_slice_set(
+                "b", Expr::make_i64(4),
+                Expr::make_cast(TelosType{TypeKind::U8}, Expr::make_i32(11))));
+            caller.body.push_back(Stmt::ExprStmt{Expr::make_call(
+                "fn:write_99",
+                {Expr::make_subslice(
+                    Expr::make_buf_as_mut_slice("b"), Expr::make_i64(4), Expr::make_i64(4))})});
+            if (include_div_by_zero) {
+                caller.body.push_back(Stmt::Let{"z", TelosType{TypeKind::I32}, Expr::make_i32(0)});
+                caller.body.push_back(Stmt::Let{
+                    "bad", TelosType{TypeKind::I32},
+                    Expr::make_binary(BinaryOp::Div, Expr::make_i32(1), Expr::make_var("z"))});
+            }
+            caller.body.push_back(Stmt::Return{
+                Expr::make_slice_index(Expr::make_buf_as_slice("b"), Expr::make_i64(4))});
+            mod.functions.push_back(std::move(caller));
+            return mod;
+        };
+
+        // 4a. Caller observes callee's postcondition at b[4] == 99 -> PASS
+        CHECK(TelosVerifier::verify(make_subslice_call_mod(false, 99)).ok);
+
+        // 4b. Stale pre-call value b[4] == 11 MUST FAIL (not vacuously true!)
+        {
+            const TelosVerifyOutcome out = TelosVerifier::verify(make_subslice_call_mod(false, 11));
+            CHECK(!out.ok);
+            CHECK(find_diag(out.diagnostics, "PostconditionNotMet") != nullptr);
+        }
+
+        // 4c. Intentional DivByZero after call MUST FAIL (proves pc is satisfiable, no ex-falso!)
+        {
+            const TelosVerifyOutcome out = TelosVerifier::verify(make_subslice_call_mod(true, 99));
+            CHECK(!out.ok);
+            CHECK(find_diag(out.diagnostics, "DivByZero") != nullptr);
+        }
+    }
+
+    // 5. Stage 2 Soundness Regression: NaN bitcast non-congruence + valid IEEE NaN bit invariant
+    {
+        // 5a. Distinct NaN bit patterns MUST NOT be proved equal via bitcast!
+        {
+            TelosModule mod;
+            mod.ir_version = 5;
+            mod.module_name = "vc_nan_non_congruence";
+            FuncDecl fn;
+            fn.id = "fn:nan_eq";
+            fn.name = "nan_eq";
+            fn.export_c = true;
+            fn.visibility = Visibility::Public;
+            fn.ret_type = TelosType{TypeKind::Bool};
+            fn.ensures_exprs.push_back(Expr::make_var("result"));
+            fn.body.push_back(Stmt::Let{
+                "b1", TelosType{TypeKind::U64},
+                Expr::make_bitcast(
+                    TelosType{TypeKind::U64},
+                    Expr::make_bitcast(TelosType{TypeKind::F64},
+                                       Expr::make_u64(0x7ff8000000000001ULL)))});
+            fn.body.push_back(Stmt::Let{
+                "b2", TelosType{TypeKind::U64},
+                Expr::make_bitcast(
+                    TelosType{TypeKind::U64},
+                    Expr::make_bitcast(TelosType{TypeKind::F64},
+                                       Expr::make_u64(0x7ff8000000000002ULL)))});
+            fn.body.push_back(Stmt::Return{
+                Expr::make_binary(BinaryOp::Eq, Expr::make_var("b1"), Expr::make_var("b2"))});
+            mod.functions.push_back(std::move(fn));
+            const TelosVerifyOutcome out = TelosVerifier::verify(mod);
+            CHECK(!out.ok);
+            CHECK(find_diag(out.diagnostics, "PostconditionNotMet") != nullptr);
+        }
+
+        // 5b. isnan(x) (x != x) => bitcast<u64>(x) has IEEE-754 NaN exponent & non-zero mantissa
+        //     (for BOTH f64->u64 and f32->u32!)
+        {
+            TelosModule mod;
+            mod.ir_version = 5;
+            mod.module_name = "vc_nan_bits_valid";
+
+            FuncDecl f64_fn;
+            f64_fn.id = "fn:nan_bits64";
+            f64_fn.name = "nan_bits64";
+            f64_fn.export_c = true;
+            f64_fn.visibility = Visibility::Public;
+            f64_fn.params = {ParamDecl{"x", TelosType{TypeKind::F64}}};
+            f64_fn.ret_type = TelosType{TypeKind::U64};
+            f64_fn.requires_exprs.push_back(
+                Expr::make_binary(BinaryOp::Neq, Expr::make_var("x"), Expr::make_var("x")));
+            f64_fn.ensures_exprs.push_back(Expr::make_binary(
+                BinaryOp::And,
+                Expr::make_binary(
+                    BinaryOp::Eq,
+                    Expr::make_binary(BinaryOp::BitAnd, Expr::make_var("result"),
+                                      Expr::make_u64(0x7ff0000000000000ULL)),
+                    Expr::make_u64(0x7ff0000000000000ULL)),
+                Expr::make_binary(
+                    BinaryOp::Neq,
+                    Expr::make_binary(BinaryOp::BitAnd, Expr::make_var("result"),
+                                      Expr::make_u64(0x000fffffffffffffULL)),
+                    Expr::make_u64(0ULL))));
+            f64_fn.body.push_back(Stmt::Return{
+                Expr::make_bitcast(TelosType{TypeKind::U64}, Expr::make_var("x"))});
+            mod.functions.push_back(std::move(f64_fn));
+
+            FuncDecl f32_fn;
+            f32_fn.id = "fn:nan_bits32";
+            f32_fn.name = "nan_bits32";
+            f32_fn.export_c = true;
+            f32_fn.visibility = Visibility::Public;
+            f32_fn.params = {ParamDecl{"x", TelosType{TypeKind::F32}}};
+            f32_fn.ret_type = TelosType{TypeKind::U32};
+            f32_fn.requires_exprs.push_back(
+                Expr::make_binary(BinaryOp::Neq, Expr::make_var("x"), Expr::make_var("x")));
+            f32_fn.ensures_exprs.push_back(Expr::make_binary(
+                BinaryOp::And,
+                Expr::make_binary(
+                    BinaryOp::Eq,
+                    Expr::make_binary(BinaryOp::BitAnd, Expr::make_var("result"),
+                                      Expr::make_u32(0x7f800000u)),
+                    Expr::make_u32(0x7f800000u)),
+                Expr::make_binary(
+                    BinaryOp::Neq,
+                    Expr::make_binary(BinaryOp::BitAnd, Expr::make_var("result"),
+                                      Expr::make_u32(0x007fffffu)),
+                    Expr::make_u32(0u))));
+            f32_fn.body.push_back(Stmt::Return{
+                Expr::make_bitcast(TelosType{TypeKind::U32}, Expr::make_var("x"))});
+            mod.functions.push_back(std::move(f32_fn));
+
+            CHECK(TelosVerifier::verify(mod).ok);
+        }
+    }
+
+    // 6. Nested subslice(subslice(s, 2, 10), 3, 4) offset & length propagation
+    {
+        TelosModule mod;
+        mod.ir_version = 5;
+        mod.module_name = "vc_nested_subslice";
+        FuncDecl fn;
+        fn.id = "fn:nested_read";
+        fn.name = "nested_read";
+        fn.export_c = true;
+        fn.visibility = Visibility::Public;
+        fn.params = {ParamDecl{"s", TelosType::make_slice(TelosType{TypeKind::U8})}};
+        fn.ret_type = TelosType{TypeKind::U8};
+        fn.requires_exprs.push_back(Expr::make_binary(
+            BinaryOp::Gte, Expr::make_slice_len(Expr::make_var("s")), Expr::make_i64(12)));
+        fn.ensures_exprs.push_back(Expr::make_binary(
+            BinaryOp::Eq, Expr::make_var("result"),
+            Expr::make_slice_index(Expr::make_var("s"), Expr::make_i64(6))));
+        fn.body.push_back(Stmt::Let{
+            "inner_len", TelosType{TypeKind::I64},
+            Expr::make_slice_len(Expr::make_subslice(
+                Expr::make_subslice(Expr::make_var("s"), Expr::make_i64(2), Expr::make_i64(10)),
+                Expr::make_i64(3), Expr::make_i64(4)))});
+        fn.body.push_back(Stmt::Return{Expr::make_slice_index(
+            Expr::make_subslice(
+                Expr::make_subslice(Expr::make_var("s"), Expr::make_i64(2), Expr::make_i64(10)),
+                Expr::make_i64(3), Expr::make_var("inner_len")),
+            Expr::make_i64(1))});
+        mod.functions.push_back(std::move(fn));
+        CHECK(TelosVerifier::verify(mod).ok);
+    }
+
+    // 7. slice_copy inside a while loop: havocs slice_data while preserving slice_len!
+    {
+        TelosModule mod;
+        mod.ir_version = 5;
+        mod.module_name = "vc_slice_copy_while";
+        FuncDecl fn;
+        fn.id = "fn:loop_copy";
+        fn.name = "loop_copy";
+        fn.export_c = true;
+        fn.visibility = Visibility::Public;
+        fn.effects = EffectBits::ReadMem | EffectBits::WriteMem;
+        fn.params = {
+            ParamDecl{"dst", TelosType::make_mut_slice(TelosType{TypeKind::U8})},
+            ParamDecl{"src", TelosType::make_slice(TelosType{TypeKind::U8})},
+        };
+        fn.ret_type = TelosType{TypeKind::I64};
+        fn.requires_exprs.push_back(Expr::make_binary(
+            BinaryOp::Gte, Expr::make_slice_len(Expr::make_var("dst")), Expr::make_i64(8)));
+        fn.requires_exprs.push_back(Expr::make_binary(
+            BinaryOp::Gte, Expr::make_slice_len(Expr::make_var("src")), Expr::make_i64(8)));
+        fn.ensures_exprs.push_back(Expr::make_binary(
+            BinaryOp::Eq, Expr::make_var("result"), Expr::make_slice_len(Expr::make_var("dst"))));
+        fn.body.push_back(Stmt::make_slice_set(
+            "dst", Expr::make_i64(0), Expr::make_cast(TelosType{TypeKind::U8}, Expr::make_i32(42))));
+        fn.body.push_back(Stmt::Let{"i", TelosType{TypeKind::I64}, Expr::make_i64(0)});
+        fn.body.push_back(Stmt::make_while(
+            Expr::make_binary(BinaryOp::Lt, Expr::make_var("i"), Expr::make_i64(2)),
+            {
+                Expr::make_binary(BinaryOp::Gte, Expr::make_var("i"), Expr::make_i64(0)),
+                Expr::make_binary(BinaryOp::Lte, Expr::make_var("i"), Expr::make_i64(2)),
+            },
+            Expr::make_binary(BinaryOp::Sub, Expr::make_i64(2), Expr::make_var("i")),
+            {
+                Stmt::make_slice_copy(
+                    Expr::make_var("dst"), Expr::make_i64(0),
+                    Expr::make_var("src"), Expr::make_i64(0), Expr::make_i64(4)),
+                Stmt::Assign{
+                    "i", Expr::make_binary(BinaryOp::Add, Expr::make_var("i"), Expr::make_i64(1))},
+            }));
+        fn.body.push_back(Stmt::Return{Expr::make_slice_len(Expr::make_var("dst"))});
+        mod.functions.push_back(std::move(fn));
+
+        // Preserves slice_len across loop -> PASS
+        CHECK(TelosVerifier::verify(mod).ok);
+
+        // Stale dst[0] == 42 after loop MUST FAIL because slice_copy inside while havocs dst!
+        TelosModule stale = mod;
+        stale.functions[0].ensures_exprs.push_back(Expr::make_binary(
+            BinaryOp::Eq,
+            Expr::make_slice_index(Expr::make_var("dst"), Expr::make_i64(0)),
+            Expr::make_cast(TelosType{TypeKind::U8}, Expr::make_i32(42))));
+        const TelosVerifyOutcome stale_out = TelosVerifier::verify(stale);
+        CHECK(!stale_out.ok);
+        CHECK(find_diag(stale_out.diagnostics, "PostconditionNotMet") != nullptr);
+    }
 }
 
 }  // namespace

@@ -203,27 +203,15 @@ public:
                     if (!op.expr.has_value()) {
                         return SymVal{TelosType{TypeKind::Void}, std::nullopt};
                     }
-                    const TypeKind src_k = op.type.kind;
-                    const TypeKind dst_k = node.target_type.kind;
-                    if ((src_k == TypeKind::F64 && dst_k == TypeKind::U64) ||
-                        (src_k == TypeKind::F32 && dst_k == TypeKind::U32)) {
-                        return SymVal{
-                            node.target_type,
-                            z3::expr(ctx_, Z3_mk_fpa_to_ieee_bv(ctx_, *op.expr))};
-                    }
-                    if (src_k == TypeKind::U64 && dst_k == TypeKind::F64) {
-                        const z3::sort fp64(ctx_, Z3_mk_fpa_sort_64(ctx_));
-                        return SymVal{
-                            node.target_type,
-                            z3::expr(ctx_, Z3_mk_fpa_to_fp_bv(ctx_, *op.expr, fp64))};
-                    }
-                    if (src_k == TypeKind::U32 && dst_k == TypeKind::F32) {
-                        const z3::sort fp32(ctx_, Z3_mk_fpa_sort_32(ctx_));
-                        return SymVal{
-                            node.target_type,
-                            z3::expr(ctx_, Z3_mk_fpa_to_fp_bv(ctx_, *op.expr, fp32))};
-                    }
-                    return SymVal{TelosType{TypeKind::Void}, std::nullopt};
+                    const auto res = detail::z3_eval_bitcast_scalar(
+                        ctx_,
+                        op.type.kind,
+                        node.target_type.kind,
+                        *op.expr,
+                        extra_pc,
+                        nullptr,
+                        fresh_counter_);
+                    return SymVal{TelosType{res.kind}, res.expr};
                 } else if constexpr (std::is_same_v<T, Expr::LitStrZ>) {
                     return SymVal{TelosType{TypeKind::StrZ}, intern_str_lit(node.value)};
                 } else if constexpr (std::is_same_v<T, Expr::Var>) {

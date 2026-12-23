@@ -2199,8 +2199,9 @@ private:
                             "EscapingBorrow",
                             path,
                             "buf_as_slice creates a second-class borrowed slice and may only appear "
-                            "directly as an argument to call, spawn, slice_len, or slice_index",
-                            "direct call, spawn, slice_len, or slice_index operand",
+                            "directly as an argument to call, spawn, slice_len, slice_index, "
+                            "subslice, or slice_copy",
+                            "direct call, spawn, slice_len, slice_index, subslice, or slice_copy operand",
                             "buf_as_slice(" + node.var_name + ")"));
                     }
                     auto found = lookup_var_scoped(scopes, node.var_name);

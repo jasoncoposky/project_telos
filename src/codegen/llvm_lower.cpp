@@ -2820,6 +2820,10 @@ ModuleLowerer::TypedValue ModuleLowerer::lower_expr(const Expr& expr,
                 if (sb_val == nullptr || elem_ty == nullptr) {
                     return {};
                 }
+                if (elem_ty->kind != TypeKind::U8) {
+                    set_error("SubSlice requires u8 element type during LLVM lowering");
+                    return {};
+                }
                 llvm::Type* i8_ty = llvm::Type::getInt8Ty(ctx_);
                 llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(ctx_);
                 llvm::Value* base_ptr =
@@ -2831,7 +2835,7 @@ ModuleLowerer::TypedValue ModuleLowerer::lower_expr(const Expr& expr,
                     tag(builder_.CreateInBoundsGEP(i8_ty, base_ptr, startv.val, "subslice.gep"));
                 llvm::Value* new_ptr =
                     tag(builder_.CreateSelect(is_null, null_ptr, shifted_ptr, "subslice.ptr"));
-                llvm::Value* res = llvm::UndefValue::get(sb_val->getType());
+                llvm::Value* res = llvm::PoisonValue::get(sb_val->getType());
                 res = tag(builder_.CreateInsertValue(res, new_ptr, {0}, "subslice.set_ptr"));
                 res = tag(builder_.CreateInsertValue(res, lenv.val, {1}, "subslice.set_len"));
                 TypedValue tv;
@@ -3825,6 +3829,12 @@ bool ModuleLowerer::lower_stmt_list(const std::vector<Stmt>& stmts,
                     llvm::Value* src_sb = load_slice_or_buf_value(srcv, src_elem, "SliceCopy.src");
                     if (dst_sb == nullptr || src_sb == nullptr) {
                         temp_drops_.resize(temp_mark);
+                        return false;
+                    }
+                    if (dst_elem == nullptr || dst_elem->kind != TypeKind::U8 ||
+                        src_elem == nullptr || src_elem->kind != TypeKind::U8) {
+                        temp_drops_.resize(temp_mark);
+                        set_error("SliceCopy requires u8 element type during LLVM lowering");
                         return false;
                     }
                     llvm::Value* dst_base =

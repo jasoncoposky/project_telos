@@ -2373,6 +2373,237 @@ void test_v5_stage2_canonical_and_fail_closed_borrow() {
     }
 }
 
+void test_v5_byte_primitives_borrow_and_aliasing() {
+    // 1. subslice(buf_as_slice(b), ...) escaping in Let, Return, StructInit -> EscapingBorrow
+    {
+        TelosModule mod;
+        mod.ir_version = 5;
+        mod.module_name = "subslice_escape";
+        mod.structs.push_back(StructDecl{
+            "Wrap", {FieldDecl{"s", TelosType::make_slice(TelosType{TypeKind::U8})}}});
+
+        auto make_sub = []() {
+            return Expr::make_subslice(
+                Expr::make_buf_as_slice("b"), Expr::make_i64(0), Expr::make_i64(4));
+        };
+
+        // 1a. Let
+        {
+            TelosModule m = mod;
+            FuncDecl fn;
+            fn.id = "fn:esc_let";
+            fn.name = "esc_let";
+            fn.params = {ParamDecl{"b", TelosType::make_buf(TelosType{TypeKind::U8})}};
+            fn.ret_type = TelosType{TypeKind::Void};
+            fn.body.push_back(
+                Stmt::Let{"s", TelosType::make_slice(TelosType{TypeKind::U8}), make_sub()});
+            fn.body.push_back(Stmt::Return{std::nullopt});
+            m.functions.push_back(std::move(fn));
+            const auto bc = TelosBorrowChecker{}.check(m);
+            CHECK(!bc.ok);
+            CHECK(has_diag_code(bc.diagnostics, "EscapingBorrow"));
+        }
+        // 1b. Return
+        {
+            TelosModule m = mod;
+            FuncDecl fn;
+            fn.id = "fn:esc_ret";
+            fn.name = "esc_ret";
+            fn.params = {ParamDecl{"b", TelosType::make_buf(TelosType{TypeKind::U8})}};
+            fn.ret_type = TelosType::make_slice(TelosType{TypeKind::U8});
+            fn.body.push_back(Stmt::Return{make_sub()});
+            m.functions.push_back(std::move(fn));
+            const auto bc = TelosBorrowChecker{}.check(m);
+            CHECK(!bc.ok);
+            CHECK(has_diag_code(bc.diagnostics, "EscapingBorrow"));
+        }
+        // 1c. StructInit
+        {
+            TelosModule m = mod;
+            FuncDecl fn;
+            fn.id = "fn:esc_struct";
+            fn.name = "esc_struct";
+            fn.params = {ParamDecl{"b", TelosType::make_buf(TelosType{TypeKind::U8})}};
+            fn.ret_type = TelosType{TypeKind::Void};
+            fn.body.push_back(Stmt::ExprStmt{Expr::make_struct_init("Wrap", {make_sub()})});
+            fn.body.push_back(Stmt::Return{std::nullopt});
+            m.functions.push_back(std::move(fn));
+            const auto bc = TelosBorrowChecker{}.check(m);
+            CHECK(!bc.ok);
+            CHECK(has_diag_code(bc.diagnostics, "EscapingBorrow"));
+        }
+    }
+
+    // 2. Dual-subslice call aliasing:
+    //    2a. subslice(buf_as_mut_slice(b), ...) + subslice(buf_as_mut_slice(b), ...) -> BorrowConflict
+    //    2b. subslice(buf_as_mut_slice(b), ...) + subslice(buf_as_slice(b), ...) -> BorrowConflict
+    //    2c. subslice(ms, ...) + subslice(ms, ...) on mut_slice<u8> param -> UseAfterMove
+    {
+        TelosModule base;
+        base.ir_version = 5;
+        base.module_name = "subslice_call_alias";
+
+        FuncDecl take_mm;
+        take_mm.id = "fn:take_mm";
+        take_mm.name = "take_mm";
+        take_mm.params = {
+            ParamDecl{"a", TelosType::make_mut_slice(TelosType{TypeKind::U8})},
+            ParamDecl{"b", TelosType::make_mut_slice(TelosType{TypeKind::U8})},
+        };
+        take_mm.ret_type = TelosType{TypeKind::Void};
+        take_mm.body.push_back(Stmt::Return{std::nullopt});
+        base.functions.push_back(std::move(take_mm));
+
+        FuncDecl take_ms;
+        take_ms.id = "fn:take_ms";
+        take_ms.name = "take_ms";
+        take_ms.params = {
+            ParamDecl{"a", TelosType::make_mut_slice(TelosType{TypeKind::U8})},
+            ParamDecl{"b", TelosType::make_slice(TelosType{TypeKind::U8})},
+        };
+        take_ms.ret_type = TelosType{TypeKind::Void};
+        take_ms.body.push_back(Stmt::Return{std::nullopt});
+        base.functions.push_back(std::move(take_ms));
+
+        // 2a
+        {
+            TelosModule m = base;
+            FuncDecl c;
+            c.id = "fn:c1";
+            c.name = "c1";
+            c.params = {ParamDecl{"b", TelosType::make_buf(TelosType{TypeKind::U8})}};
+            c.ret_type = TelosType{TypeKind::Void};
+            c.body.push_back(Stmt::ExprStmt{Expr::make_call(
+                "fn:take_mm",
+                {
+                    Expr::make_subslice(Expr::make_buf_as_mut_slice("b"), Expr::make_i64(0), Expr::make_i64(4)),
+                    Expr::make_subslice(Expr::make_buf_as_mut_slice("b"), Expr::make_i64(4), Expr::make_i64(4)),
+                })});
+            c.body.push_back(Stmt::Return{std::nullopt});
+            m.functions.push_back(std::move(c));
+            CHECK(TelosTypeChecker{}.check(m).ok);
+            const auto bc = TelosBorrowChecker{}.check(m);
+            CHECK(!bc.ok);
+            CHECK(has_diag_code(bc.diagnostics, "BorrowConflict"));
+        }
+        // 2b
+        {
+            TelosModule m = base;
+            FuncDecl c;
+            c.id = "fn:c2";
+            c.name = "c2";
+            c.params = {ParamDecl{"b", TelosType::make_buf(TelosType{TypeKind::U8})}};
+            c.ret_type = TelosType{TypeKind::Void};
+            c.body.push_back(Stmt::ExprStmt{Expr::make_call(
+                "fn:take_ms",
+                {
+                    Expr::make_subslice(Expr::make_buf_as_mut_slice("b"), Expr::make_i64(0), Expr::make_i64(4)),
+                    Expr::make_subslice(Expr::make_buf_as_slice("b"), Expr::make_i64(4), Expr::make_i64(4)),
+                })});
+            c.body.push_back(Stmt::Return{std::nullopt});
+            m.functions.push_back(std::move(c));
+            CHECK(TelosTypeChecker{}.check(m).ok);
+            const auto bc = TelosBorrowChecker{}.check(m);
+            CHECK(!bc.ok);
+            CHECK(has_diag_code(bc.diagnostics, "BorrowConflict"));
+        }
+        // 2c
+        {
+            TelosModule m = base;
+            FuncDecl c;
+            c.id = "fn:c3";
+            c.name = "c3";
+            c.params = {ParamDecl{"ms", TelosType::make_mut_slice(TelosType{TypeKind::U8})}};
+            c.ret_type = TelosType{TypeKind::Void};
+            c.body.push_back(Stmt::ExprStmt{Expr::make_call(
+                "fn:take_mm",
+                {
+                    Expr::make_subslice(Expr::make_var("ms"), Expr::make_i64(0), Expr::make_i64(4)),
+                    Expr::make_subslice(Expr::make_var("ms"), Expr::make_i64(4), Expr::make_i64(4)),
+                })});
+            c.body.push_back(Stmt::Return{std::nullopt});
+            m.functions.push_back(std::move(c));
+            CHECK(TelosTypeChecker{}.check(m).ok);
+            const auto bc = TelosBorrowChecker{}.check(m);
+            CHECK(!bc.ok);
+            CHECK(has_diag_code(bc.diagnostics, "UseAfterMove"));
+        }
+    }
+
+    // 3. slice_copy aliasing with subslice(buf_as_slice(b), ...) -> BorrowConflict
+    //    vs valid intra-buffer mut_slice self-copy -> OK
+    {
+        TelosModule m_bad;
+        m_bad.ir_version = 5;
+        m_bad.module_name = "subslice_copy_alias";
+        FuncDecl fn;
+        fn.id = "fn:f";
+        fn.name = "f";
+        fn.effects = EffectBits::ReadMem | EffectBits::WriteMem;
+        fn.params = {ParamDecl{"b", TelosType::make_buf(TelosType{TypeKind::U8})}};
+        fn.ret_type = TelosType{TypeKind::Void};
+        fn.body.push_back(Stmt::make_slice_copy(
+            Expr::make_subslice(Expr::make_buf_as_mut_slice("b"), Expr::make_i64(0), Expr::make_i64(8)),
+            Expr::make_i64(0),
+            Expr::make_subslice(Expr::make_buf_as_slice("b"), Expr::make_i64(4), Expr::make_i64(4)),
+            Expr::make_i64(0),
+            Expr::make_i64(4)));
+        fn.body.push_back(Stmt::Return{std::nullopt});
+        m_bad.functions.push_back(std::move(fn));
+        CHECK(TelosTypeChecker{}.check(m_bad).ok);
+        const auto bc_bad = TelosBorrowChecker{}.check(m_bad);
+        CHECK(!bc_bad.ok);
+        CHECK(has_diag_code(bc_bad.diagnostics, "BorrowConflict"));
+
+        // Valid mut_slice self-copy via subslice (lowers to memmove)
+        TelosModule m_ok = m_bad;
+        std::get<Stmt::SliceCopy>(m_ok.functions[0].body[0].node).src =
+            Expr::make_subslice(Expr::make_buf_as_mut_slice("b"), Expr::make_i64(4), Expr::make_i64(4));
+        CHECK(TelosTypeChecker{}.check(m_ok).ok);
+        CHECK(TelosBorrowChecker{}.check(m_ok).ok);
+    }
+
+    // 4. spawn-pinned subslice(buf_as_slice(b), ...) + slice_copy into b -> BorrowConflict!
+    {
+        TelosModule m;
+        m.ir_version = 5;
+        m.module_name = "spawn_pinned_subslice_copy";
+
+        FuncDecl worker;
+        worker.id = "fn:reader";
+        worker.name = "reader";
+        worker.params = {ParamDecl{"s", TelosType::make_slice(TelosType{TypeKind::U8})}};
+        worker.ret_type = TelosType{TypeKind::I64};
+        worker.body.push_back(Stmt::Return{Expr::make_slice_len(Expr::make_var("s"))});
+        m.functions.push_back(std::move(worker));
+
+        FuncDecl caller;
+        caller.id = "fn:caller";
+        caller.name = "caller";
+        caller.effects = EffectBits::Thread | EffectBits::ReadMem | EffectBits::WriteMem;
+        caller.params = {
+            ParamDecl{"b", TelosType::make_buf(TelosType{TypeKind::U8})},
+            ParamDecl{"src", TelosType::make_slice(TelosType{TypeKind::U8})},
+        };
+        caller.ret_type = TelosType{TypeKind::I64};
+        caller.body.push_back(Stmt::Let{
+            "h", TelosType::make_thread_handle(TelosType{TypeKind::I64}),
+            Expr::make_spawn("fn:reader",
+                             {Expr::make_subslice(Expr::make_buf_as_slice("b"),
+                                                  Expr::make_i64(0), Expr::make_i64(4))})});
+        caller.body.push_back(Stmt::make_slice_copy(
+            Expr::make_buf_as_mut_slice("b"), Expr::make_i64(0),
+            Expr::make_var("src"), Expr::make_i64(0), Expr::make_i64(4)));
+        caller.body.push_back(Stmt::Return{Expr::make_join("h")});
+        m.functions.push_back(std::move(caller));
+
+        CHECK(TelosTypeChecker{}.check(m).ok);
+        const auto bc = TelosBorrowChecker{}.check(m);
+        CHECK(!bc.ok);
+        CHECK(has_diag_code(bc.diagnostics, "SpawnedBorrowConflict"));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2392,6 +2623,7 @@ int main() {
     test_v4_soundness_review_regressions();
     test_v5_cross_module_borrow_checks();
     test_v5_stage2_canonical_and_fail_closed_borrow();
+    test_v5_byte_primitives_borrow_and_aliasing();
 
     std::cout << "test_telos_borrow: " << g_pass << " passed, " << g_fail << " failed\n";
     return g_fail == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

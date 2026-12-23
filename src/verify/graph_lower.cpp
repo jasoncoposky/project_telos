@@ -1657,19 +1657,31 @@ private:
                         LoweredExpr sl =
                             lower_expr_anf(*node.slice, cur_bb, fn_sym, stmt_path, scopes, depth + 1);
                         cur_bb = sl.tail_bb;
-                        if (sl.value_node != 0) deps.push_back(sl.value_node);
+                        if (sl.value_node != 0) {
+                            deps.push_back(sl.value_node);
+                        } else {
+                            deps.insert(deps.end(), sl.deps.begin(), sl.deps.end());
+                        }
                     }
                     if (node.start) {
                         LoweredExpr st =
                             lower_expr_anf(*node.start, cur_bb, fn_sym, stmt_path, scopes, depth + 1);
                         cur_bb = st.tail_bb;
-                        if (st.value_node != 0) deps.push_back(st.value_node);
+                        if (st.value_node != 0) {
+                            deps.push_back(st.value_node);
+                        } else {
+                            deps.insert(deps.end(), st.deps.begin(), st.deps.end());
+                        }
                     }
                     if (node.len) {
                         LoweredExpr ln =
                             lower_expr_anf(*node.len, cur_bb, fn_sym, stmt_path, scopes, depth + 1);
                         cur_bb = ln.tail_bb;
-                        if (ln.value_node != 0) deps.push_back(ln.value_node);
+                        if (ln.value_node != 0) {
+                            deps.push_back(ln.value_node);
+                        } else {
+                            deps.insert(deps.end(), ln.deps.begin(), ln.deps.end());
+                        }
                     }
                     std::sort(deps.begin(), deps.end());
                     deps.erase(std::unique(deps.begin(), deps.end()), deps.end());
@@ -1732,6 +1744,8 @@ private:
                     std::vector<insight::NodeId> mut_borrowed_var_ids;
 
                     for (size_t k = 0; k < node.args.size(); ++k) {
+                        const bool is_subslice_arg =
+                            std::holds_alternative<Expr::SubSlice>(node.args[k].node);
                         bool is_mut_arg =
                             std::holds_alternative<Expr::BorrowMut>(node.args[k].node) ||
                             std::holds_alternative<Expr::BufAsMutSlice>(node.args[k].node);
@@ -1748,9 +1762,40 @@ private:
                                 is_mut_arg = true;
                             }
                         }
+                        // Keep arg_is_borrow_mut[k] = false for SubSlice arguments so a sanitizer
+                        // operating on a partial range does not mark the whole buffer clean, while
+                        // still bumping the root variable's SSA version on mutable subslices!
                         arg_is_borrow_mut[k] = is_mut_arg;
                         if (is_mut_arg && arg_res.value_node != 0) {
                             mut_borrowed_var_ids.push_back(arg_res.value_node);
+                        } else if (is_subslice_arg) {
+                            const Expr* cur = &node.args[k];
+                            uint32_t hops = 0;
+                            while (cur != nullptr && hops < kMaxIrDepth) {
+                                if (const auto* ss = std::get_if<Expr::SubSlice>(&cur->node)) {
+                                    cur = ss->slice.get();
+                                    ++hops;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if (cur != nullptr) {
+                                if (const auto* bms = std::get_if<Expr::BufAsMutSlice>(&cur->node)) {
+                                    if (const auto vid = lookup_var(scopes, bms->var_name);
+                                        vid.has_value()) {
+                                        mut_borrowed_var_ids.push_back(*vid);
+                                    }
+                                } else if (const auto* v = std::get_if<Expr::Var>(&cur->node)) {
+                                    if (const auto vid = lookup_var(scopes, v->name);
+                                        vid.has_value()) {
+                                        if (auto vit = var_node_types_.find(*vid);
+                                            vit != var_node_types_.end() &&
+                                            vit->second.kind == TypeKind::MutSlice) {
+                                            mut_borrowed_var_ids.push_back(*vid);
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -2702,9 +2747,15 @@ private:
                         if (target_var_id.has_value()) {
                             add_bb_use(set_bb, *target_var_id);
                             if (!val_res.is_sanitizer_call) {
+                                const auto g_it = guard_to_global_shadow_.find(*target_var_id);
                                 for (insight::NodeId u : val_res.deps) {
                                     if (u != 0 && u != *target_var_id) {
                                         ws_out_.graph.add_edge(u, *target_var_id, insight::EdgeKind::DFG);
+                                        if (g_it != guard_to_global_shadow_.end() &&
+                                            u != g_it->second) {
+                                            ws_out_.graph.add_edge(
+                                                u, g_it->second, insight::EdgeKind::DFG);
+                                        }
                                     }
                                 }
                             }
@@ -2755,9 +2806,18 @@ private:
                         if (dst_nid != 0) {
                             add_bb_use(copy_bb, dst_nid);
                             if (!src_res.is_sanitizer_call) {
+                                const auto g_it =
+                                    target_var_id.has_value()
+                                        ? guard_to_global_shadow_.find(*target_var_id)
+                                        : guard_to_global_shadow_.end();
                                 for (insight::NodeId u : src_res.deps) {
                                     if (u != 0 && u != dst_nid) {
                                         ws_out_.graph.add_edge(u, dst_nid, insight::EdgeKind::DFG);
+                                        if (g_it != guard_to_global_shadow_.end() &&
+                                            u != g_it->second) {
+                                            ws_out_.graph.add_edge(
+                                                u, g_it->second, insight::EdgeKind::DFG);
+                                        }
                                     }
                                 }
                             }

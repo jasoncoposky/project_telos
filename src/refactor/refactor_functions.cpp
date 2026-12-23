@@ -1346,7 +1346,8 @@ bool build_inline_expansion(const FuncDecl& callee,
         if (std::holds_alternative<Expr::Borrow>(arg.node) ||
             std::holds_alternative<Expr::BorrowMut>(arg.node) ||
             std::holds_alternative<Expr::BufAsSlice>(arg.node) ||
-            std::holds_alternative<Expr::BufAsMutSlice>(arg.node)) {
+            std::holds_alternative<Expr::BufAsMutSlice>(arg.node) ||
+            std::holds_alternative<Expr::SubSlice>(arg.node)) {
             err = "Cannot inline call passing second-class borrow/slice argument into let binding";
             return false;
         }
