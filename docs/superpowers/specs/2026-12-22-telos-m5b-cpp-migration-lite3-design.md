@@ -36,10 +36,12 @@ Milestone 5a (`v0.5.0`) delivered multi-module `TelosIR` v0.5, modular cross-mod
    - `LITE3CPP_USE_TELOS=ON` CMake/Ninja integration (via `TelosMacros.cmake` + `--depfile`) linking `liblite3_telos.a` + `lite3_telos.h` through thin C++ forwarding shims.
    - **Dual Verification Oracle**: 100% of existing `lite3-cpp_test` (2,447 LOC across 4 test suites) passing with BOTH `LITE3CPP_USE_TELOS=ON` and `LITE3CPP_USE_TELOS=OFF`, PLUS a new dedicated differential equivalence suite `test_telos_differential` verifying bit-for-bit parity between legacy C++ and Telos across edge cases, signed-char keys, hash collisions, multi-level B-tree splits, and truncated/malformed buffers.
 
-### Explicit Non-Goals for Milestone 5b
-- **No Wave 3–4 (`Buffer` mutable B-tree splits / `yyjson` JSON bridge) yet** — Waves 3–4 follow cleanly using the exact `telos-cpp-migration` workflow proven in M5b, after which `telos` will replace `main` and the legacy C++ branch will be archived as a historic record.
-- **No cross-repo `telos.lock` package manager or `./bootstrap.sh` `FetchContent` packaging yet** — slated for Milestone 6a.
-- **No Clang inside `project_telos`**, **no LLVM in `telos_{ir,verify,refactor,workspace}`**, **no `l3kvg` outside `telos_workspace`/`telos`**, and **no edits to `project_dendron`, `l3kvg`, or `/home/darkfell/dev/lib/lite3-cpp` (`main`)**.
+### Explicit Non-Goals for Milestone 5b (Tracked on Post-M5b Roadmap)
+- **`Morphe` (`lite3-cpp`) Waves 3–4 + Pure-Telos Systems Primitives**: Mutable `Buffer` B-tree splits, `yyjson` bridge, and pure-Telos `bitcast` (`f64↔u64`/`f32↔u32`), zero-copy `subslice(s, ofs, len)`, and Z3-proved `slice_copy` (`@llvm.memcpy`/`@llvm.memmove`) — followed by promoting `telos` → `main`, archiving the legacy C++ branch as historic record, and executing the ecosystem rename (`Morphe` · `MorpheKV` · `MorpheKVG`).
+- **Milestone 6a — 2-Step Pure-Telos Onboarding & Packaging**: Cross-repo `dependencies` + `telos.lock` in `telos.workspace.json`, `./bootstrap.sh` (`CMakePresets.json` + Ninja + sibling-first `FetchContent`), and GitHub Actions prebuilt release binaries.
+- **`project_prisma` (`<prisma-canvas>`)**: Standalone ESM multi-lens Web Component (`lithos-pep`, `dendron-active`, `telos-workspace`, `morphe-kvg`) + `telos ws export-graph --format prisma-json`.
+- **Milestone 6 — Generics / Monomorphization & Head-to-Head C++ Shootout**: Using `lite3-cpp`'s real-world `benchmark.cpp` / `compare_benchmark.cpp` (`LITE3CPP_USE_TELOS=ON` vs `OFF`).
+- **Strict Boundaries Preserved**: No Clang inside `project_telos`, no LLVM in `telos_{ir,verify,refactor,workspace}`, no `l3kvg` outside `telos_workspace`/`telos`, and no edits to `project_dendron`, `l3kvg`, or `/home/darkfell/dev/lib/lite3-cpp` (`main`).
 
 ---
 
@@ -145,7 +147,7 @@ struct RecordAbiLayout {
      - Infers `effects` (`Pure`, `ReadMem`, `WriteMem`, `Alloc`, `Lock`, `Io`, `Ffi`) from `InsightGraph` + Clang `const`/`noexcept`/side-effect analysis.
      - Seeds candidate `requires` from early guard clauses (`if (vo >= bound) return false;` → bounds hint) and `ContractMiner` invariants.
   3. **Mechanical Pure-Subset Body Lifting**:
-     - Directly lifts Clang AST statements/expressions within the clean pure/scalar/bitwise/slice/bounded-loop subset (`VarDecl`, `BinaryOperator`, `UnaryOperator`, `ImplicitCastExpr`/`CStyleCastExpr`/`CXXStaticCastExpr` including signed-`char` sign-extension!, `IfStmt`, `WhileStmt`/`ForStmt`, `ReturnStmt`, `ArraySubscriptExpr` on byte spans) into canonical `TelosIR` v0.5 JSON/S-expr.
+     - Directly lifts Clang AST statements/expressions within the clean pure/scalar/bitwise/slice/bounded-loop subset (`VarDecl`, `BinaryOperator`, `UnaryOperator`, `ImplicitCastExpr`/`CStyleCastExpr`/`CXXStaticCastExpr` including signed-`char` sign-extension!, `IfStmt`, `WhileStmt`/`ForStmt`, `ReturnStmt`, `ArraySubscriptExpr` on byte spans), using Clang's `Expr::EvaluateAsInt` / constant evaluator to fold `constexpr` constants (`config::node_key_count`, `NODE_GEN_MASK`, `sizeof(...)`) directly into canonical literals and consulting `LLVMLifter` / `InsightGraph` alias/MemorySSA edges when available for effect & mutability inference.
      - For unsupported C++ constructs (`CXXThrowExpr`, `std::vector`, `reinterpret_cast`, placement new, etc.), emits a clean placeholder stub body plus explicit structured `lift_notes[]` entries explaining the exact C++ idiom for the `telos-cpp-migration` agent skill to synthesize and prove!
 
 #### D. `StranglerShimEmitter` (`include/insight/migration/strangler_shim_emitter.hpp`, `src/migration/strangler_shim_emitter.cpp`)
@@ -165,7 +167,8 @@ struct RecordAbiLayout {
 
 ## 4. Section 2 — `project_telos` Pure-Telos Runner, `--depfile`, `TelosMacros.cmake` & `telos-cpp-migration` Skill
 
-### 4.1 `telos ws run` & `telos ws build --depfile`
+### 4.1 `telos ws run`, `telos ws build --depfile` & M5a Minor Polish
+- **M5a Minor Polish (`src/verify/graph_lower.cpp`)**: Mirror `Expr::AtomicCas` `desired` -> `global_data_shadow_[target]` DFG edge (matching `AtomicStore` and `AtomicFetchAdd`) so IFDS taint propagation is 100% uniform across all three atomic write forms.
 - **`telos ws run [--dir <path>] [--module <name>] [--fn <name>] [-O0|-O2|-O3] [--cpu <name>] [strictness flags]`**:
   - Verifies the workspace (using warm `l3kvg` proof cache), locates the entry module (explicit `--module` or auto-detected unique module defining `export_c` `fn` matching `--fn`, default `"main"`), runs `TelosLlvmBackend::run_workspace_jit(*vo.verified, entry_mod, entry_fn, cg_opts)`, and returns structured JSON + exit code `0`/`1`/`2`.
   - Also registers dedicated MCP tool #16 **`telos_ws_run`** (`workspace_dir`, optional `entry_module`, `entry_fn`, `opt_level`, `cpu`, strictness flags) with POSIX stdout capture so pure-Telos agents can run multi-module programs directly in-process!
