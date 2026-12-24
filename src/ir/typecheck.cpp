@@ -4445,29 +4445,40 @@ private:
                         node.target_type.kind == TypeKind::F64 ||
                         node.target_type.kind == TypeKind::U64 ||
                         node.target_type.kind == TypeKind::F32 ||
-                        node.target_type.kind == TypeKind::U32;
+                        node.target_type.kind == TypeKind::U32 ||
+                        node.target_type.kind == TypeKind::Handle;
                     if (!tgt_is_pair_member) {
                         diags_.push_back(make_diag(
                             ErrorCode::TypeMismatch, "InvalidBitCast", path + ".target_type",
-                            "bitcast target type must be one of f64, u64, f32, u32",
-                            "f64 | u64 | f32 | u32", type_to_string(node.target_type)));
+                            "bitcast target type must be one of f64, u64, f32, u32, or handle<Tag>",
+                            "f64 | u64 | f32 | u32 | handle<Tag>", type_to_string(node.target_type)));
                         return std::nullopt;
                     }
                     if (!op_ty.has_value()) {
                         return std::nullopt;
                     }
+                    const bool is_handle_pair =
+                        (op_ty->kind == TypeKind::Handle && node.target_type.kind == TypeKind::U64) ||
+                        (op_ty->kind == TypeKind::U64 && node.target_type.kind == TypeKind::Handle);
+                    if (is_handle_pair && (allowed_effects & EffectBits::Ffi) == 0) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "bitcast between handle<Tag> and u64 requires effect 'ffi'",
+                            "ffi", format_effects(allowed_effects)));
+                    }
                     const bool valid_pair =
                         (op_ty->kind == TypeKind::F64 && node.target_type.kind == TypeKind::U64) ||
                         (op_ty->kind == TypeKind::U64 && node.target_type.kind == TypeKind::F64) ||
                         (op_ty->kind == TypeKind::F32 && node.target_type.kind == TypeKind::U32) ||
-                        (op_ty->kind == TypeKind::U32 && node.target_type.kind == TypeKind::F32);
+                        (op_ty->kind == TypeKind::U32 && node.target_type.kind == TypeKind::F32) ||
+                        is_handle_pair;
                     if (!valid_pair) {
                         diags_.push_back(make_diag(
                             ErrorCode::TypeMismatch, "InvalidBitCast", path,
-                            "bitcast only permits exact IEEE-754 pairs f64<->u64 and f32<->u32; cannot bitcast '" +
+                            "bitcast permits f64<->u64, f32<->u32, or handle<Tag><->u64; cannot bitcast '" +
                                 type_to_string(*op_ty) + "' to '" +
                                 type_to_string(node.target_type) + "'",
-                            "f64<->u64 | f32<->u32",
+                            "f64<->u64 | f32<->u32 | handle<Tag><->u64",
                             type_to_string(*op_ty) + " -> " + type_to_string(node.target_type)));
                         return std::nullopt;
                     }

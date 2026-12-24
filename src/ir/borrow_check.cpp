@@ -2535,10 +2535,17 @@ private:
                     return {TelosType{TypeKind::F32}, false, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::LitF64>) {
                     return {TelosType{TypeKind::F64}, false, std::nullopt, {}};
-                } else if constexpr (std::is_same_v<T, Expr::Cast> ||
-                                     std::is_same_v<T, Expr::BitCast>) {
+                } else if constexpr (std::is_same_v<T, Expr::Cast>) {
                     if (node.operand) {
                         (void)check_expr(*node.operand, path + ".operand", scopes, allow_move, depth + 1);
+                    }
+                    return {canonicalize_local_type(node.target_type), false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::BitCast>) {
+                    if (node.operand) {
+                        // Inspecting a handle's address as u64 does not consume the handle.
+                        const bool op_move =
+                            (node.target_type.kind == TypeKind::U64) ? false : allow_move;
+                        (void)check_expr(*node.operand, path + ".operand", scopes, op_move, depth + 1);
                     }
                     return {canonicalize_local_type(node.target_type), false, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::BoxNew>) {

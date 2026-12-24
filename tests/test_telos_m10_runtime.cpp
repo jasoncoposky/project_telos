@@ -472,9 +472,17 @@ void test_m10_native_runtime_all() {
     (body
       (let nh (handle "RawBuf") (handle_null "RawBuf"))
       (if (not (handle_is_null (var nh))) (then (ret (i64 -1))) (else))
+      (if (neq (bitcast u64 (var nh)) (u64 0)) (then (ret (i64 -11))) (else))
       (let buf (handle "RawBuf") (aligned_alloc_bytes (u64 4096) (u64 8192)))
       (if (handle_is_null (var buf)) (then (ret (i64 -2))) (else))
-      (if (neq (call "ext:check_align4096" (borrow buf)) (i64 1))
+      (let buf_addr u64 (bitcast u64 (var buf)))
+      (if (neq (& (var buf_addr) (u64 4095)) (u64 0))
+        (then
+          (aligned_free_bytes (var buf))
+          (ret (i64 -12)))
+        (else))
+      (let buf_rt (handle "RawBuf") (bitcast (handle "RawBuf") (var buf_addr)))
+      (if (neq (call "ext:check_align4096" (borrow buf_rt)) (i64 1))
         (then
           (aligned_free_bytes (var buf))
           (ret (i64 -3)))

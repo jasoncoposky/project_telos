@@ -3105,7 +3105,14 @@ ModuleLowerer::TypedValue ModuleLowerer::lower_expr(const Expr& expr,
                 if (dst_ty == nullptr) {
                     return {};
                 }
-                llvm::Value* res_val = tag(builder_.CreateBitCast(ov.val, dst_ty, "bitcast"));
+                llvm::Value* res_val = nullptr;
+                if (ov.val->getType()->isPointerTy() && dst_ty->isIntegerTy()) {
+                    res_val = tag(builder_.CreatePtrToInt(ov.val, dst_ty, "bitcast.p2i"));
+                } else if (ov.val->getType()->isIntegerTy() && dst_ty->isPointerTy()) {
+                    res_val = tag(builder_.CreateIntToPtr(ov.val, dst_ty, "bitcast.i2p"));
+                } else {
+                    res_val = tag(builder_.CreateBitCast(ov.val, dst_ty, "bitcast"));
+                }
                 return {res_val, node.target_type};
             } else if constexpr (std::is_same_v<T, Expr::Call>) {
                 auto it = callee_map_.find(node.callee_id);

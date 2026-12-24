@@ -2873,6 +2873,14 @@ private:
                         path + ".operand",
                         check_safety,
                         havoc_mut_borrows);
+                    if ((op.type.kind == TypeKind::Handle && node.target_type.kind == TypeKind::U64) ||
+                        (op.type.kind == TypeKind::U64 && node.target_type.kind == TypeKind::Handle)) {
+                        if (op.expr.has_value()) {
+                            return SymVal{node.target_type, op.expr};
+                        }
+                        z3::expr assump = ctx_.bool_val(true);
+                        return make_fresh_sym("bitcast_h", node.target_type, &assump);
+                    }
                     if (!op.expr.has_value()) {
                         return SymVal{};
                     }
@@ -4484,6 +4492,18 @@ private:
                             if (node.target) self_e(self_e, *node.target);
                             if (node.expected) self_e(self_e, *node.expected);
                             if (node.desired) self_e(self_e, *node.desired);
+                        } else if constexpr (std::is_same_v<E, Expr::VecPush> ||
+                                             std::is_same_v<E, Expr::VecPop> ||
+                                             std::is_same_v<E, Expr::VecRemove>) {
+                            if (node.vec) {
+                                if (const auto* vv = std::get_if<Expr::Var>(&node.vec->node)) {
+                                    if (!is_sh(vv->name) && outer_names.contains(vv->name)) {
+                                        modified_vars.insert(vv->name);
+                                        length_may_change.insert(vv->name);
+                                    }
+                                }
+                                self_e(self_e, *node.vec);
+                            }
                         }
                     },
                     e.node);
@@ -4524,6 +4544,23 @@ private:
                         collect_borrow_mut_expr(collect_borrow_mut_expr, sc->src);
                         collect_borrow_mut_expr(collect_borrow_mut_expr, sc->src_ofs);
                         collect_borrow_mut_expr(collect_borrow_mut_expr, sc->len);
+                    } else if (const auto* vs = std::get_if<Stmt::VecSet>(&s.node)) {
+                        if (const auto* vv = std::get_if<Expr::Var>(&vs->vec.node)) {
+                            if (!is_sh(vv->name) && outer_names.contains(vv->name)) {
+                                modified_vars.insert(vv->name);
+                            }
+                        }
+                        collect_borrow_mut_expr(collect_borrow_mut_expr, vs->vec);
+                        collect_borrow_mut_expr(collect_borrow_mut_expr, vs->index);
+                        collect_borrow_mut_expr(collect_borrow_mut_expr, vs->value);
+                    } else if (const auto* vc = std::get_if<Stmt::VecClear>(&s.node)) {
+                        if (const auto* vv = std::get_if<Expr::Var>(&vc->vec.node)) {
+                            if (!is_sh(vv->name) && outer_names.contains(vv->name)) {
+                                modified_vars.insert(vv->name);
+                                length_may_change.insert(vv->name);
+                            }
+                        }
+                        collect_borrow_mut_expr(collect_borrow_mut_expr, vc->vec);
                     } else if (const auto* as = std::get_if<Stmt::AtomicStore>(&s.node)) {
                         collect_borrow_mut_expr(collect_borrow_mut_expr, as->target);
                         collect_borrow_mut_expr(collect_borrow_mut_expr, as->value);
