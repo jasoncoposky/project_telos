@@ -16,8 +16,8 @@ Traditional text-based programming languages force humans and AI agents to colla
 
 Project Telos separates **intent** from **implementation**:
 
-1. **Humans and AI collaborate on contracts, types, module boundaries, and security policies** (multi-module `import`s, `public`/`private` visibility, qualified `alias::symbol` references, static algebraic types `struct`/`enum`/`result<T,E>`, numeric & bitwise primitives `u32`/`u64`/`f32`/`f64`/`cast`, bounds-tracked `slice<T>` & `mut_slice<T>`, owned heap values `box<T>`/`buf<T>` with deterministic LIFO RAII drops, lexical affine ownership/borrowing `own`/`ref`/`mut_ref`/`handle`, concurrency primitives `GlobalDecl`/`mutex<T>`/`atomic<T>`/`thread_handle<R>`/`with_lock`/`spawn`/`join`, effect capabilities including `thread`, taint/typestate annotations, formal `requires`/`ensures` contracts, inductive `while` loop `invariant`/`decreases` clauses, and first-class `test` declarations).
-2. **Implementation is synthesized directly as a canonical Abstract Syntax Tree (AST)** (`TelosModule`, `ir_version: 1 | 2 | 3 | 4 | 5 | 6`, including zero-overhead monomorphized generics `type_params` / `type_param` / `type_app` / `type_args`), represented losslessly in Draft-2020-12 JSON, compact bijective S-expressions, and binary Lite3 buffers.
+1. **Humans and AI collaborate on contracts, types, module boundaries, and security policies** (multi-module `import`s, zero-config bundled `stdlib/` (`telos_bytes`, `telos_hashmap`, `telos_btree`), `public`/`private` visibility, qualified `alias::symbol` references, static algebraic types `struct` (with `(align N)`, `(linear true)`, `(repr c)`), `enum`, `result<T,E>`, numeric & bitwise primitives `u32`/`u64`/`f32`/`f64`/`cast`/`bitcast`, bounds-tracked `slice<T>` & `mut_slice<T>`, owned zero-copy memory `box<T>`/`buf<T>`/`stack_buf<T,N>`/`arena`/`vec<T>` with deterministic LIFO RAII drops, lexical affine ownership/borrowing `own`/`ref`/`mut_ref`/`handle`/`linear_handle`, concurrency & systems primitives `GlobalDecl`/`mutex<T>`/`rwlock<T>`/`condvar`/`arc<T>`/`atomic<T>`/`fn_ptr`/`thread_handle<R>`/`with_lock`/`with_read_lock`/`with_write_lock`/`spawn`/`join`, C-FFI interop `var_addr_mut`/`raw_ptr_*`/`sizeof_type`, effect capabilities, taint/typestate annotations, formal `requires`/`ensures` contracts, inductive `while` loop `invariant`/`decreases` clauses, bounded recursion `decreases`, and first-class `test` declarations).
+2. **Implementation is synthesized directly as a canonical Abstract Syntax Tree (AST)** (`TelosModule`, `ir_version: 1..11`, including zero-overhead monomorphized generics `type_params` / `type_param` / `type_app` / `type_args`), represented losslessly in Draft-2020-12 JSON, compact bijective S-expressions, and binary Lite3 buffers.
 3. **Every module passes a type-enforced pre-commit verification barrier before code generation**:
    - `TelosTypeChecker` validates scopes, numeric/bitwise/`cast` rules, algebraic types, exhaustive `match` arms, `GlobalDecl` initializers, `DataRaceHazard` rejection for `mut_ref`/`mut_slice` crossing `spawn`, definite returns, literal divide-by-zero, contract/loop/test well-formedness, and transitive effect containment (`callee.effects ⊆ caller.effects`, including `thread` and `lock`), emitting machine-actionable `RepairDiagnostic`s with JSONPath locations and edit-distance candidates.
    - `TelosBorrowChecker` enforces lexical affine ownership, scoped borrowing, `buf<T>`/`box<T>` drop lifetimes, thread-handle join-before-exit discipline, and scoped-spawn borrow soundness (`UseAfterMove`, `UseAfterMoveInLoop`, `BorrowConflict`, `MoveOutOfBorrow`, `EscapingBorrow`, `UnjoinedThread`, `SpawnedBorrowConflict`, `CannotMoveGlobal`), proving aliasing and concurrency soundness without garbage collection.
@@ -44,8 +44,9 @@ Project Telos is part of a unified zero-copy data, compute, verification, and vi
 | **Dendron** | `project_dendron` | Zero-allocation active-data compute substrate: AST/bytecode VM, zero-copy lenses, Active Objects & `dendron_synth` |
 | **Insight** | `project_insight` | Generalized code indexer, CFG/DFG/SDG static analysis (IFDS/IDE/Concurrency), and C++ → Telos migration bridge |
 | **Lithos** | `project_lithos` | Split-plane data management control plane with Merkle dataset versioning, POSIX/S3/iRODS access & policy sets |
-| **Telos** | `project_telos` | Proof-carrying AST-to-LLVM 18 synthesis compiler & Z3/IFDS/borrow verification engine (zero Clang dependency) |
-| **Prisma** | `project_prisma` | Standalone ESM multi-lens `<prisma-canvas>` Web Component visualizing Lithos, Dendron, Telos & MorpheKVG graphs |
+| **Telos** | `project_telos` (**v1.0.0 GA**) | Proof-carrying AST-to-LLVM 18 synthesis compiler, Z3/IFDS/borrow verification engine, verified `stdlib/`, external C-library linker & `--emit-shared` (zero Clang dependency) |
+| **Prisma** | `project_prisma` | Standalone ESM multi-lens `<prisma-canvas>` Web Component & Interactive Visual Programming Studio (L0 Workspace -> L1 Module -> L2 Nested Blockly) with live MorpheKVG CDC & real `telos` Z3 verification |
+| **Conveyor** | `libconveyor` (`telos` branch) | Zero-copy asynchronous I/O buffering library — **100% pure-Telos runtime (9 Z3-verified modules, zero C++ core)** with C11/C++20 ABI parity |
 
 ---
 
@@ -55,13 +56,13 @@ Project Telos is part of a unified zero-copy data, compute, verification, and vi
 flowchart TB
     AGENT["AI Agent / Human<br/>(JSON-Schema AST, Bijective S-Expr, or Antigravity Plugin)"]
 
-    subgraph Telos["project_telos v0.7.0 (Zero Clang Dependency · Zero Custom Runtime)"]
-        IR["telos_ir<br/>• TelosModule v1–v6: Monomorphized Generics (type_params/type_app/type_args), Imports, Visibility, Qualified alias::symbol,<br/>  u32/u64/f32/f64, Bitwise/Cast/BitCast, Struct/Enum/Result, Slice/MutSlice/SubSlice/SliceCopy, Box/Buf RAII, GlobalDecl, Concurrency<br/>• Canonical Lite3 / JSON + Bijective S-Expr Codecs + Owner-Scoped Monomorphizer + Module DAG &amp; interface_sha256<br/>• TelosTypeChecker (Cross-Module, Algebraic, Effects) + TelosBorrowChecker (Affine, Drop, Send/Sync)"]
-        VER["telos_verify (Zero LLVM · Zero L3KVG)<br/>• GraphLowerer: Single-Module &amp; Whole-Workspace Stitched InsightGraph (CFG + DFG + Lock/Thread Edges)<br/>• Pre-Commit Barrier: IFDS Uninit &amp; Taint + IDE Typestate + Stage 3c ConcurrencyAnalyzer<br/>  (Cross-Module DeadlockCycle / DoubleLock / DataRaceHazard) + Z3 SMT + GraphStats + SDGSlicer<br/>• TelosVcProver (Modular Cross-Module Contracts &amp; IVcProofCache) + TelosTestEngine + TelosMutator<br/>• Speculative apply_and_verify_patch() &amp; VerifiedWorkspace + Sealed ExecutableBundle ('telos.ir.v1')"]
+    subgraph Telos["project_telos v1.0.0 GA (Zero Clang Dependency · Zero Custom Runtime)"]
+        IR["telos_ir<br/>• TelosModule v1–v11: Generics, Imports, Visibility, u32/u64/f32/f64, Struct(align/linear/repr c)/Enum/Result,<br/>  Slice/MutSlice/SubSlice/SliceCopy/SliceLoad(LE/BE/U16), Box/Buf/StackBuf/Arena/Vec, GlobalDecl, Mutex/RwLock/CondVar/Arc/Atomic/FnPtr,<br/>  C-FFI Out-Params (var_addr_mut, raw_ptr_offset/load/store, sizeof_type) &amp; Bounded Recursion<br/>• Canonical Lite3 / JSON + Bijective S-Expr Codecs + Owner-Scoped Monomorphizer + Module DAG &amp; interface_sha256<br/>• TelosTypeChecker (Cross-Module, Algebraic, Effects) + TelosBorrowChecker (Affine, Linear, Scoped Reborrow, Send/Sync)"]
+        VER["telos_verify (Zero LLVM · Zero L3KVG)<br/>• GraphLowerer: Single-Module &amp; Whole-Workspace Stitched InsightGraph (CFG + DFG + Lock/Thread Edges)<br/>• Pre-Commit Barrier: IFDS Uninit &amp; Taint + IDE Typestate + Stage 3c ConcurrencyAnalyzer<br/>  (Cross-Module DeadlockCycle / DoubleLock / DataRaceHazard) + Z3 SMT + GraphStats + SDGSlicer<br/>• TelosVcProver (Modular Cross-Module Contracts, var_addr_mut Havoc Soundness, Bounded Recursion &amp; IVcProofCache) + TelosTestEngine + TelosMutator<br/>• Speculative apply_and_verify_patch() &amp; VerifiedWorkspace + Sealed ExecutableBundle ('telos.ir.v1')"]
         REF["telos_refactor (Zero LLVM · Zero L3KVG)<br/>• Graph-Native Transactional Refactoring: rename_symbol, move_symbol, extract_function,<br/>  inline_function, dead_code_elimination &amp; advisory modref_cluster (ModRefClusterer)"]
-        WS["telos_workspace (Zero LLVM · Isolates l3kvg)<br/>• Git-Tracked telos.workspace.json + telos.lock + .telos/.telos.json &lt;-&gt; Git-Ignored .telos_ws/l3kvg<br/>• Cross-Workspace Dependencies (DFS Cycle Guard &amp; Read-Only Safety) + Content-Addressed Z3 &amp; .o Cache<br/>• Transactional WorkspacePatch Atomic Commit / Zero-Mutation Rollback &amp; SDGSlicer Blast Radius"]
-        LLVM["telos_llvm (LLVM 18.1 · Zero L3KVG)<br/>• Type-Enforced Barrier: Accepts ONLY VerifiedTelosModule or VerifiedWorkspace<br/>• Proof-Powered IR: noalias/nonnull/readonly, nsw, inbounds GEP, willreturn, LIFO RAII Drops<br/>• Whole-Workspace LLVM LTO (--lto): Merged IR + Internalization + Cross-Module Inlining<br/>• Inline Hardware Atomics &amp; Zero-Malloc pthread Stack Trampolines<br/>• Incremental Multi-Module .o Emission, ELF (-pthread) / .a / Unified C ABI .h &amp; Multi-Module ORC LLJIT"]
-        CLI["telos CLI (10 Subcommands incl. telos ws run / lock / --depfile) &amp; Warm [mcp] --stdio MCP Server (17 Tools)"]
+        WS["telos_workspace (Zero LLVM · Isolates l3kvg)<br/>• Git-Tracked telos.workspace.json + telos.lock + .telos/.telos.json &lt;-&gt; Git-Ignored .telos_ws/l3kvg<br/>• Zero-Config Bundled stdlib/ Auto-Resolution (telos_bytes, telos_hashmap, telos_btree) &amp; Cross-Workspace Dependencies<br/>• Live MorpheKVG ZMQ CDC Event Publishing + Content-Addressed Z3 &amp; .o Cache + Transactional WorkspacePatch"]
+        LLVM["telos_llvm (LLVM 18.1 · Zero L3KVG)<br/>• Type-Enforced Barrier: Accepts ONLY VerifiedTelosModule or VerifiedWorkspace<br/>• Proof-Powered IR: noalias/nonnull/readonly, nsw, inbounds GEP, willreturn, LIFO RAII Drops<br/>• Whole-Workspace LLVM LTO (--lto): Merged IR + Internalization + Cross-Module Inlining<br/>• External C-Library Linking (-l/-L/--pkg-config/--link-obj), --emit-shared (.so), &amp; ORC LLJIT dlopen<br/>• Inline Hardware Atomics &amp; Zero-Malloc pthread Stack Trampolines + Unified C ABI .h"]
+        CLI["telos 1.0.0 CLI (10 Subcommands incl. telos ws build/run/test/lock) &amp; Warm [mcp] --stdio MCP Server (17 Tools)"]
 
         IR --> VER
         VER --> REF
@@ -106,11 +107,13 @@ flowchart TB
 
 ```bash
 ./bootstrap.sh --test
+# Optional: install `telos`, bundled `stdlib/`, and `TelosConfig.cmake`:
+./bootstrap.sh --install --prefix /usr/local
 # Or using CMakePresets.json directly:
 cmake --preset default && cmake --build --preset default && ctest --preset default
 ```
 
-`bootstrap.sh` checks required host tools (`cmake`, `ninja`, `c++`, `llvm-18`, `z3`), builds with Ninja (`--debug`, `--test`, `--build-dir <dir>` supported), and prints the 1-line `export TELOS_ROOT=... PATH=...` snippet.
+`bootstrap.sh` checks required host tools (`cmake`, `ninja`, `c++`, `llvm-18`, `z3`), builds with Ninja (`--debug`, `--test`, `--build-dir <dir>`, `--install`, `--prefix <dir>` supported), and prints the 1-line `export TELOS_ROOT=... PATH=...` snippet.
 
 ### Manual Configure, Build, and Test
 
@@ -122,23 +125,28 @@ ctest --test-dir build --output-on-failure
 
 Custom sibling paths can be passed via `-DDENDRON_DIR=/path/to/project_dendron`, `-DINSIGHT_DIR=/path/to/project_insight`, and `-DL3KVG_ROOT=/path/to/l3kvg`.
 
-### Test Suites (`ctest` — 13 Suites)
+### Test Suites (`ctest` — 18 Suites)
 
 | Test Target | Coverage |
 |---|---|
-| `test_telos_ir` | Bijective JSON ↔ Lite3 ↔ S-expr round-trips (v1–v6 including monomorphized generics `type_params`/`type_param`/`type_app`/`type_args`, owner-scoped cross-module specialization, depth/size limits, multi-module `ImportDecl`, `Visibility`, qualified `"alias::..."` references, numeric/bitwise/cast, `mut_slice`/`box`/`buf`, `GlobalDecl`/`mutex`/`atomic`/`thread_handle`, `LegacyOrigin`), nesting depth bounds, `TelosTypeChecker` error matrix & edit-distance candidates |
-| `test_telos_borrow` | `TelosBorrowChecker` lexical affine ownership, scoped borrows (`UseAfterMove`, `UseAfterMoveInLoop`, `BorrowConflict`, `MoveOutOfBorrow`, `EscapingBorrow`), `buf<T>`/`box<T>`/`mutex<T>` drop lifetimes, `UnjoinedThread`, `SpawnedBorrowConflict`, `CannotMoveGlobal`, and exhaustive `Match` checking |
+| `test_telos_ir` | Bijective JSON ↔ Lite3 ↔ S-expr round-trips (v1–v11 including monomorphized generics `type_params`/`type_param`/`type_app`/`type_args`, owner-scoped cross-module specialization, depth/size limits, multi-module `ImportDecl`, `Visibility`, qualified `"alias::..."` references, numeric/bitwise/cast, `mut_slice`/`box`/`buf`/`stack_buf`/`arena`/`vec`, `GlobalDecl`/`mutex`/`rwlock`/`condvar`/`arc`/`atomic`/`fn_ptr`/`thread_handle`, `LegacyOrigin`), nesting depth bounds, `TelosTypeChecker` error matrix & edit-distance candidates |
+| `test_telos_borrow` | `TelosBorrowChecker` lexical affine ownership, linear types (`linear_handle`, `(linear true)` structs), scoped reborrows, `buf<T>`/`box<T>`/`mutex<T>` drop lifetimes, `UnjoinedThread`, `SpawnedBorrowConflict`, `CannotMoveGlobal`, and exhaustive `Match` checking |
 | `test_telos_verify` | `InsightGraph` CFG+DFG lowering, IFDS uninitialized variable tracking, Z3 SMT dead-branch detection with SSA versioning, `GraphStatsAnalyzer` dead-code gate, speculative `TelosPatch` rollback + `SDGSlicer` blast radius + O(1) rename, `telos.ir.v1` sealed bundle round-trip |
-| `test_telos_vc` | Modular Z3 bitvector (`bv32`/`bv64`/`bv8`) contract verification (`requires`/`ensures`), `SignedOverflow` / `DivByZero` counterexample witnesses, inductive `while` loop `invariant`/`decreases` proofs, tautological postcondition checks, and cyclic contract guards |
+| `test_telos_vc` | Modular Z3 bitvector (`bv32`/`bv64`/`bv8`) contract verification (`requires`/`ensures`), `SignedOverflow` / `DivByZero` counterexample witnesses, inductive `while` loop `invariant`/`decreases` proofs, bounded recursion `decreases`, tautological postcondition checks, and cyclic contract guards |
 | `test_telos_security` | Z3 `Struct`/`Enum`/`Result` & `slice<T>` bounds VCs (`SliceOutOfBounds` + witnesses), `insight_analysis` IFDS Taint (`TaintViolation`, multi-hop & sanitizer soundness), and IDE Typestate (`TypestateViolation`: `RESOURCE_LEAK`, `USE_AFTER_CLOSE`, `DOUBLE_CLOSE`) |
 | `test_telos_concurrency` | Z3 bitwise/shift (`ShiftOutOfRange`), IEEE-754 `f32`/`f64` & float-to-int (`FloatCastOutOfRange`), `mut_slice`/`buf` bounds & mutation havoc VCs, and Stage 3c `insight::ConcurrencyAnalyzer` (`DeadlockCycle` AB/BA & interprocedural, `DoubleLock` through globals & `ref<mutex<T>>`, `strict_concurrency` toggle) |
 | `test_telos_refactor` | Graph-native transactional refactoring: cross-module `rename_symbol` (with collision & `export_c` guards), `move_symbol` (with `ImportDecl` rewriting & cycle rejection), `extract_function` (free-var/effect/return inference), `inline_function` (capture-avoiding alpha-renaming & single-eval), workspace-wide `dead_code_elimination`, and advisory `modref_cluster` |
-| `test_telos_workspace` | Persistent `l3kvg` workspace engine (`telos_workspace`): v5 cross-module imports/visibility/cycle guards, cross-workspace `dependencies` (DFS cycle detection, diamond DAGs, module collision rejection, read-only dependency patch safety) & deterministic `telos.lock` generation/checking, modular cross-module Z3 contracts, cross-module IFDS Taint / IDE Typestate / Stage 3c `DeadlockCycle`, `L3KVGWorkspaceStore` persistence & `.telos_ws/` wipe + `sync()` re-hydration, content-addressed Z3 proof cache hits & fail-closed invalidation on `interface_sha256` / options change, transactional `WorkspacePatch` commit & zero-mutation rollback, and transitive `.o` cache keys |
-| `test_telos_llvm` | Proof-powered LLVM 18 IR attributes (`noalias nonnull`, `readonly nonnull`, `nsw`, `inbounds` GEP, `willreturn`), `-O3`, v4/v5 multi-module incremental `.o` emission, ELF (`-pthread`) / static `.a` / unified C11+C++20 `.h` header linking & multi-module ORC LLJIT, C-harness parity vs. `clang-18 -O2`, and the **3-Layer Clang-18 vs. Telos Bit-for-Bit Parity Gate** |
-| `test_telos_threads` | Real multi-threaded AOT ELF (`-pthread`) & ORC LLJIT execution: 4-thread shared `GlobalDecl` `mutex<i64>` (`4 × 25,000 = 100,000`), 4-thread lock-free `atomic_fetch_add` & `atomic_cas` (`100,000` with inline `atomicrmw`/`cmpxchg`), zero-malloc fork-join parallel `slice<i32>` sum (`500500`), local `ref<mutex<i64>>` + `pthread_mutex_destroy`, early `return` inside `with_lock`, and non-x86-64-Linux fail-closed guard |
+| `test_telos_workspace` | Persistent `l3kvg` workspace engine (`telos_workspace`): v5+ cross-module imports/visibility/cycle guards, cross-workspace `dependencies` & deterministic `telos.lock` generation/checking, modular cross-module Z3 contracts, cross-module IFDS Taint / IDE Typestate / Stage 3c `DeadlockCycle`, `L3KVGWorkspaceStore` persistence & `.telos_ws/` wipe + `sync()` re-hydration, content-addressed Z3 proof cache & fail-closed invalidation, transactional `WorkspacePatch` commit/rollback, and transitive `.o` cache keys |
+| `test_telos_llvm` | Proof-powered LLVM 18 IR attributes (`noalias nonnull`, `readonly nonnull`, `nsw`, `inbounds` GEP, `willreturn`), `-O3`, v4–v7 multi-module incremental `.o` & whole-workspace `--lto` emission, ELF (`-pthread`) / static `.a` / unified C11+C++20 `.h` header linking & multi-module ORC LLJIT, C-harness parity vs. `clang-18 -O2`, and the **3-Layer Clang-18 vs. Telos Bit-for-Bit Parity Gate** |
+| `test_telos_memory` | IR v7 zero-copy memory primitives: `stack_buf<T,N>`, bump `arena` (`arena_create`/`arena_alloc`/`arena_used`/`arena_cap`/`arena_reset`), struct/field `(align N)` cache-line layout, linear resources (`linear_handle`, `(linear true)` structs), and Z3 arena/alignment proofs |
+| `test_telos_threads` | Real multi-threaded AOT ELF (`-pthread`) & ORC LLJIT execution: 4-thread shared `GlobalDecl` `mutex<i64>` (`4 × 25,000 = 100,000`), 4-thread lock-free `atomic_fetch_add` & `atomic_cas` (`100,000`), zero-malloc fork-join parallel `slice<i32>` sum (`500500`), local `ref<mutex<i64>>` + `pthread_mutex_destroy`, early `return` inside `with_lock`, and non-x86-64-Linux fail-closed guard |
+| `test_telos_m9_runtime` | IR v8 runtime & systems primitives: `fn_ptr` indirect calls & null checks, `condvar` wait/wait-timeout/notify, `rwlock` (`with_read_lock`/`with_write_lock`), atomic `arc<T>` (`arc_new`/`arc_clone`/`arc_deref`/`arc_strong_count`), monotonic & realtime clocks |
+| `test_telos_m10_runtime` | IR v9 runtime primitives: typed growable `vec<T>` (bounds-proved `vec_get`/`vec_borrow`/`vec_borrow_mut`/`vec_as_slice`), `arc_new_with_drop`, raw Arc handles (`arc_into_raw`/`arc_from_raw`/`arc_borrow_raw`/`arc_clone_raw`), `atomic_fetch_sub`/`atomic_swap`, `raw_ptr_as_slice`/`slice_as_raw_ptr`, `aligned_alloc_bytes`/`aligned_free_bytes`, `os_errno_get/set`, `cpu_count`, `thread_yield` |
+| `test_telos_m11_runtime` | IR v10 byte/slice/Vec/endian/sleep primitives (`strz_as_slice`, `slice_cmp`, `slice_eq`, `slice_find_byte`, `slice_fill`, `vec_reserve`, `vec_extend_slice`, `vec_truncate`, `slice_load/store_u32/u64_be`, `slice_load/store_u16_le/be`, `thread_sleep_ns`), bounded recursion `decreases`, and full Z3 + native runtime verification of bundled `stdlib/` (`telos_bytes`, `telos_hashmap`, `telos_btree` — **236 VCs, 0 diagnostics**) |
 | `test_telos_tests` | Test-to-contract soundness ($T \models S$), Z3 CFG path-completeness gate, ORC JIT test thunks & test synthesis (`clamp`, `sum_to`), and `Stmt::While` AOT C ABI parity vs. `clang-18 -O2` |
 | `test_telos_mutation` | Semantic AST mutation engine, Z3 equivalent-mutant filtering, `KilledByContract` / `KilledByTest` (`ContractWeakness`) / `SpecAmbiguity` escalation with concrete distinguishing inputs and ORC JIT `orig_output` vs. `mutant_output` witnesses |
-| `test_telos_e2e` | All 10 `telos` CLI subcommands (including full `telos ws` 10-action multi-module lifecycle, cross-workspace `dependencies`, `telos ws lock [--check]`, `telos ws run`, `--depfile` escaping + dependency propagation, incremental `.o` cache verification, `.telos_ws/` wipe + `sync` recovery, `mutate`, `-O3`/`--cpu`, 4-thread native ELF build & run), fail-closed keyed sealing policy, persistent `[mcp] --stdio` 17-tool warm workspace MCP loop (`telos_ws_run`, `telos_ws_lock`), `cmake/TelosMacros.cmake` Ninja smoke test, `CMakePresets.json` / `bootstrap.sh` checks, and 5-skill Antigravity `plugin/telos/` integrity checks |
+| `test_telos_e2e` | All 10 `telos` CLI subcommands (`telos 1.0.0`, full `telos ws` 10-action multi-module lifecycle, cross-workspace `dependencies`, `telos ws lock [--check]`, `telos ws run`, `--depfile` escaping + dependency propagation, incremental `.o` cache, `.telos_ws/` wipe + `sync`, `mutate`, `-O3`/`--cpu`, 4-thread ELF build & run), fail-closed keyed sealing policy, persistent `[mcp] --stdio` 17-tool warm workspace MCP loop, `cmake/TelosMacros.cmake` Ninja smoke test, `CMakePresets.json` / `bootstrap.sh`, and 5-skill Antigravity `plugin/telos/` integrity |
+| `test_telos_m12_ga` | Telos 1.0.0 GA external C-library & IR v11 integration suite: IR v11 S-expr/JSON/Lite3 bijection, Z3 `var_addr_mut` havoc soundness (`PostconditionNotMet` on stale post-FFI assumptions) & `sizeof_type > 0`, **real host OpenSSL `libcrypto`** (`SHA256("abc")` via `--pkg-config libcrypto`), **real host `zlib`** (`compress2`/`uncompress` with `var_addr_mut` out-params in **both** ORC JIT `dlopen` and native `-l z` ELF), **`liberasurecode`-style** `(repr c)` + `uint8_t***` out-param C library linked into a Telos `--emit-shared` `.so` plugin loaded via `dlopen`/`dlsym`, and zero-config bundled `stdlib/` (`telos_bytes`) workspace import + manifest `build.link_libs` |
 
 ---
 
@@ -302,6 +310,64 @@ Build and run natively (AOT ELF linked with `-pthread`, or directly in-process v
 
 ---
 
+## External C-Library FFI, `--emit-shared`, & Bundled `stdlib/` (`v1.0.0 GA`)
+
+Telos `1.0.0` GA enables direct linking against arbitrary system and third-party C libraries (OpenSSL, `zlib`, `zstd`, `libzmq`, `libfuse`, `liberasurecode`, etc.) from pure verified Telos—both in AOT binaries/shared libraries and in-process via ORC JIT `dlopen`:
+
+```lisp
+(module "zlib_roundtrip"
+  (extern "extern:compress2" (c_name "compress2")
+    (params (dest (handle "RawBuf")) (dest_len (handle "RawBuf"))
+            (source (handle "RawBuf")) (source_len u64) (level i32))
+    (ret i32) (effects ffi read_mem write_mem))
+  (fn "fn:main" (name "main") (export_c true) (params) (ret i32) (effects ffi read_mem write_mem)
+    (body
+      (let comp_buf (stack_buf u8 256) (stack_buf_zero u8 256))
+      (let comp_len u64 (u64 256))
+      ;; var_addr_mut passes &comp_len to C and havocs comp_len in Z3 for soundness
+      (ret (call "extern:compress2"
+        (slice_as_raw_ptr (buf_as_mut_slice comp_buf))
+        (var_addr_mut comp_len)
+        (slice_as_raw_ptr (strz_as_slice (str_z "Hello Telos 1.0.0 GA!")))
+        (u64 21) (i32 6))))))
+```
+
+```bash
+# Run directly via ORC JIT (dlopen loads libz.so):
+./build/telos run --input zlib_roundtrip.telos -l z --allow-unkeyed
+
+# Build a standalone native executable with pkg-config (e.g., OpenSSL libcrypto):
+./build/telos build --input sha256_app.telos --emit-exe ./sha256_app --pkg-config libcrypto --allow-unkeyed
+
+# Emit a C-ABI shared library (.so) linking against custom -L/-l libraries:
+./build/telos build --input ec_plugin.telos --emit-shared ./libec_plugin.so -L ./c_deps -l erasurecode --allow-unkeyed
+```
+
+### Bundled Verified `stdlib/` (Zero-Config Auto-Resolution)
+
+Telos ships a formally verified standard library under [`stdlib/`](stdlib/) (**236 Z3 VCs, 0 diagnostics**):
+- **`telos_bytes`** — FNV-1a 64-bit hashing, prefix/suffix matching, decimal/hex parsing, big-endian/little-endian framing.
+- **`telos_hashmap`** — Open-addressed linear-probing hash table backed by owned `vec<T>` with Z3-proved probe termination & bounds safety.
+- **`telos_btree`** — Cache-friendly sorted B-tree index with Z3-proved binary search termination & split/insert bounds.
+
+Any workspace can simply declare `(import "telos_bytes")` (or `telos_hashmap` / `telos_btree`) with **zero `dependencies` boilerplate** in `telos.workspace.json`—`TelosWorkspace` automatically resolves the bundled `stdlib/` via `TELOS_STDLIB_DIR`, `<exe_dir>/../share/telos/stdlib`, or the build-tree stdlib path. External C library dependencies can also be declared persistently in `telos.workspace.json`:
+
+```json
+{
+  "build": {
+    "artifact_kind": "exe",
+    "lto": true,
+    "opt_level": "O3",
+    "link_libs": ["z", "erasurecode"],
+    "link_dirs": ["/usr/local/lib"],
+    "pkg_config": ["libcrypto", "libzmq"],
+    "extra_objs": []
+  }
+}
+```
+
+---
+
 ## `telos` CLI Quickstart
 
 All CLI commands enforce strict exit-code semantics: `0` = success, `2` = structured repairable diagnostics (`RepairDiagnostic` JSON) or test/coverage failure, `1` = usage / I/O / sealing / toolchain error.
@@ -334,15 +400,18 @@ Sealing (`telos verify`) and unpacking `.l3b` bundles (`telos run` / `telos buil
    ```bash
    ./build/telos patch --base hello.telos --patch add_fn.json --to sexpr --out patched.telos
    ```
-5. **`telos run`** — Verify and execute natively in-process via LLVM 18 ORC JIT (accepts source files or sealed `.l3b` bundles):
+5. **`telos run`** — Verify and execute natively in-process via LLVM 18 ORC JIT (accepts source files or sealed `.l3b` bundles; supports external C libraries via `-l`, `-L`, `--pkg-config` loaded with `dlopen`):
    ```bash
    ./build/telos run --input hello.telos --fn main -O3 --cpu x86-64
+   ./build/telos run --input zlib_app.telos -l z --allow-unkeyed
    ./build/telos run --input hello.l3b --key-file telos.key
    ```
-6. **`telos build`** — Verify and compile AOT via LLVM 18 to a native ELF executable (`--out` or `--emit-exe`, linked with `-pthread`), LLVM IR, object file, and/or C ABI header (`--emit-header` or `--header`):
+6. **`telos build`** — Verify and compile AOT via LLVM 18 to a native ELF executable (`--out` or `--emit-exe`, linked with `-pthread`), shared library (`--emit-shared <.so>`), LLVM IR, object file, and/or C ABI header (`--emit-header` or `--header`), with external C-library linking (`-l`, `-L`, `--pkg-config`, `--link-obj`):
    ```bash
    ./build/telos build --input sum_slice.telos -O3 --cpu x86-64 \
      --emit-obj sum_slice.o --header sum_slice.h
+   ./build/telos build --input ec_plugin.telos -O3 \
+     --emit-shared libec_plugin.so --pkg-config libcrypto -L ./deps -l erasurecode
    ./build/telos build --input hello.l3b --key-file telos.key -O2 \
      --emit-exe ./hello --emit-ir hello.ll --emit-obj hello.o --emit-header hello.h
    ./hello
@@ -399,9 +468,10 @@ Sealing (`telos verify`) and unpacking `.l3b` bundles (`telos run` / `telos buil
       ```bash
       ./build/telos ws test --dir ./my_ws -O2 [--require-path-complete]
       ```
-    - **`telos ws build`** — Incremental content-addressed `.o` compilation OR whole-workspace LLVM LTO cross-module inlining (`--lto` / `--no-lto` / manifest `build.lto`), emitting native ELF executable (`--emit-exe`), static archive (`--emit-lib`), unified C11/C++20 header (`--emit-header`), and atomic GCC/Ninja Makefile depfile (`--depfile <path.d>`, automatically propagating cross-workspace dependency manifests & modules), combinable in a single invocation (also supports `--cpu <name>` incl. `--cpu native` and `--target <triple>`):
+    - **`telos ws build`** — Incremental content-addressed `.o` compilation OR whole-workspace LLVM LTO cross-module inlining (`--lto` / `--no-lto` / manifest `build.lto`), emitting native ELF executable (`--emit-exe`), shared library (`--emit-shared <.so>`), static archive (`--emit-lib` / `--emit-archive`), unified C11/C++20 header (`--emit-header`), and atomic GCC/Ninja Makefile depfile (`--depfile <path.d>`), with external C-library linking (`-l`, `-L`, `--pkg-config`, `--link-obj` merged with manifest `build.link_*`), combinable in a single invocation (also supports `--cpu <name>` incl. `--cpu native` and `--target <triple>`):
       ```bash
-      ./build/telos ws build --dir ./my_ws -O3 --lto [--cpu native] [--target <triple>] --emit-exe ./app --emit-lib ./libapp.a --emit-header ./app.h --depfile ./app.d
+      ./build/telos ws build --dir ./my_ws -O3 --lto [--cpu native] [--target <triple>] \
+        -l z --pkg-config libcrypto --emit-exe ./app --emit-shared ./libapp.so --emit-header ./app.h --depfile ./app.d
       ```
     - **`telos ws lock`** — Atomically generate (`telos.lock`) or verify (`--check`) deterministic SHA-256 lockfile digests (`workspace_sha256`, `interface_sha256`, per-module `module_sha256`/`interface_sha256`) across all resolved workspace dependencies (exits `0` if up to date, `1` if missing/stale/mismatched):
       ```bash
@@ -409,17 +479,23 @@ Sealing (`telos verify`) and unpacking `.l3b` bundles (`telos run` / `telos buil
       ./build/telos ws lock --dir ./my_ws --check
       ```
 
-### Transitional CMake / Ninja Integration (`cmake/TelosMacros.cmake`)
+### CMake / Ninja Integration (`cmake/TelosConfig.cmake` & `cmake/TelosMacros.cmake`)
 
-For strangler-fig C/C++ migrations, include `cmake/TelosMacros.cmake` to build a verified multi-module Telos workspace directly inside an existing CMake + Ninja or Unix Makefiles project with zero-op incremental rebuilds via `--depfile`:
+After `./bootstrap.sh --install`, downstream CMake projects can use standard `find_package(Telos REQUIRED)` via [`cmake/TelosConfig.cmake`](cmake/TelosConfig.cmake) (supporting static `.a`, shared `.so`, executables, and `-l`/`-L`/`--pkg-config`/`--link-obj`), or include [`cmake/TelosMacros.cmake`](cmake/TelosMacros.cmake) directly during strangler-fig migrations:
 
 ```cmake
-include("/path/to/project_telos/cmake/TelosMacros.cmake")
-telos_add_library(my_telos_lib WORKSPACE ${CMAKE_CURRENT_SOURCE_DIR}/telos OPT O3 LTO)
-target_link_libraries(my_cpp_target PRIVATE my_telos_lib)
+find_package(Telos REQUIRED)
+telos_add_workspace_library(my_telos_lib
+    WORKSPACE "${CMAKE_CURRENT_SOURCE_DIR}/telos"
+    OPT_LEVEL 3
+    PKG_CONFIG libcrypto
+    LIBS z
+)
+target_link_libraries(my_app PRIVATE my_telos_lib)
 
-# Or build a standalone verified executable target:
-telos_add_executable(my_telos_app WORKSPACE ${CMAKE_CURRENT_SOURCE_DIR}/telos OPT O3 LTO)
+# Or build a standalone verified executable or shared (.so) plugin:
+telos_add_workspace_executable(my_telos_app WORKSPACE "${CMAKE_CURRENT_SOURCE_DIR}/telos" OPT_LEVEL 3 LIBS z)
+telos_add_workspace_library(my_plugin WORKSPACE "${CMAKE_CURRENT_SOURCE_DIR}/telos" SHARED LIBS erasurecode)
 ```
 
 ---
@@ -571,3 +647,8 @@ Telos separates **Git-committed formal source of truth** from **local derived gr
 - **Milestone 6a (`project_telos` v0.5.3) — Delivered**: Cross-workspace `dependencies` in `telos.workspace.json` (DFS cycle detection, diamond DAG support, module collision rejection, read-only dependency patch safety, `--depfile` prerequisite propagation), deterministic `telos.lock` & `telos ws lock [--check]` CLI + MCP tool #17 `telos_ws_lock`, and 2-step fresh-clone onboarding via `CMakePresets.json` (v6) & executable `./bootstrap.sh`.
 - **Milestone 6 (`project_telos` v0.6.0) — Delivered**: Zero-overhead monomorphized generics (`TelosIR` v6: `TypeKind::TypeParam`, `TypeKind::TypeApp`, `type_params` on structs & functions, `type_args` on `Call` & `StructInit`, deterministic owner-scoped cross-module monomorphizer with canonical specialization identities, injective length-prefixed mangling, fail-closed depth/type-size/instantiation caps, `GenericExportCNotAllowed` guard, and private internal-linkage concrete specializations for conflict-free multi-module linking), native host CPU + feature resolution for `--cpu native` in LLVM 18 codegen, and the head-to-head Telos vs. Clang-18 `-O3` & Morphe performance shootout ([docs/benchmarks/2026-12-23-telos-v0.6.0-perf-shootout.md](docs/benchmarks/2026-12-23-telos-v0.6.0-perf-shootout.md)).
 - **Milestone 7 (`project_telos` v0.7.0) — Delivered**: Whole-workspace LLVM LTO cross-module inlining (`TelosLlvmBackend::emit_workspace_lto_object`, `llvm::Linker` module merging + post-link internalization of all non-`export_c` definitions, content-addressed `.telos_ws/` LTO `.o` caching via `compute_workspace_lto_cache_key`, `--lto`/`--no-lto` CLI flags, manifest `build.lto`, MCP `telos_ws_build` `lto` parameter, and `TelosMacros.cmake` `LTO` keyword). Delivered **1.26x–1.49x end-to-end speedup** across Morphe's 8-module verified B-tree library with **0 cross-module calls** remaining inside `lite3_telos_find_key` and **0 leaked internal symbols**.
+- **Milestone 8 (`project_telos` v0.8.0) — Delivered**: Zero-copy memory & resource safety (`TelosIR` v7): stack-allocated zero-initialized `stack_buf<T,N>`, deterministic bump `arena` (`arena_create`/`arena_alloc`/`arena_used`/`arena_cap`/`arena_reset`), struct/field `(align N)` cache-line alignment, linear resources (`linear_handle`, `(linear true)` structs), and `test_telos_memory`.
+- **Milestone 9 (`project_telos` v0.9.0) — Delivered**: Systems concurrency & live CDC (`TelosIR` v8): function pointers (`fn_ptr`, `fn_addr`, `call_indirect`), `condvar` (`condvar_new`/`wait`/`wait_timeout`/`notify`), `rwlock<T>` (`with_read_lock`/`with_write_lock`), atomic `arc<T>` (`arc_new`/`clone`/`deref`/`strong_count`), monotonic/realtime clocks, live MorpheKVG ZMQ CDC workspace graph publishing (`L0`/`L1`/`L2` AST blocks), and `test_telos_m9_runtime`.
+- **Milestone 10 (`project_telos` v0.10.0) — Delivered**: Self-hosted runtime primitives (`TelosIR` v9): growable `vec<T>` (`vec_new`/`len`/`cap`/`push`/`pop`/`get`/`borrow`/`borrow_mut`/`set`/`remove`/`clear`/`as_slice`/`as_mut_slice`), `arc_new_with_drop` & raw Arc handles (`arc_into_raw`/`from_raw`/`borrow_raw`/`clone_raw`), `atomic_fetch_sub`/`atomic_swap`, `raw_ptr_as_slice`/`raw_ptr_as_mut_slice`/`slice_as_raw_ptr`, `aligned_alloc_bytes`/`aligned_free_bytes`, `os_errno_get/set`, `cpu_count`, `thread_yield`, scoped exclusive reborrowing across calls, and `test_telos_m10_runtime`—enabling the **100% pure-Telos `libconveyor` runtime (9 verified modules, zero C++ core)**.
+- **Milestone 11 (`project_telos` v0.11.0) — Delivered**: Byte/slice/Vec/endian ergonomics, bounded recursion, & verified `stdlib/` (`TelosIR` v10): `strz_as_slice`, `slice_cmp`, `slice_eq`, `slice_find_byte`, `slice_fill`, `vec_reserve`, `vec_extend_slice`, `vec_truncate`, `slice_load/store_u32/u64_be`, `slice_load/store_u16_le/be`, `thread_sleep_ns`, recursive function `decreases` termination proofs, bundled verified `stdlib/` (`telos_bytes`, `telos_hashmap`, `telos_btree` — **236 Z3 VCs, 0 diagnostics**), and `test_telos_m11_runtime`.
+- **Milestone 12 (`project_telos` v1.0.0 GA) — Delivered**: Production General Availability (`TelosIR` v11): external C-library linking (`-l`, `-L` + `-Wl,-rpath`, `--pkg-config`, `--link-obj`), shared library emission (`--emit-shared <.so>`), ORC JIT `dlopen` external library loading, manifest `build.link_*` persistence, C-FFI out-params & struct layout (`(repr c)`, `var_addr_mut` with Z3 havoc soundness, `raw_ptr_offset`, `raw_ptr_load/store_ptr/u32/u64`, `sizeof_type`), zero-config bundled `stdlib/` auto-resolution, `cmake/TelosConfig.cmake` + CMake install rules + `bootstrap.sh --install`, and `test_telos_m12_ga` (**18/18 CTests passing**, verified end-to-end against real host OpenSSL `libcrypto`, `zlib`, and `liberasurecode`-style shared libraries).
