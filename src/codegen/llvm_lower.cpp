@@ -189,6 +189,23 @@ void collect_callees_in_expr(const Expr& expr, std::unordered_set<std::string>& 
             } else if constexpr (std::is_same_v<T, Expr::AlignedAllocBytes>) {
                 if (node.align) collect_callees_in_expr(*node.align, out);
                 if (node.size) collect_callees_in_expr(*node.size, out);
+            } else if constexpr (std::is_same_v<T, Expr::StrzAsSlice>) {
+                if (node.operand) collect_callees_in_expr(*node.operand, out);
+            } else if constexpr (std::is_same_v<T, Expr::SliceCmp> || std::is_same_v<T, Expr::SliceEq>) {
+                if (node.a) collect_callees_in_expr(*node.a, out);
+                if (node.b) collect_callees_in_expr(*node.b, out);
+            } else if constexpr (std::is_same_v<T, Expr::SliceFindByte>) {
+                if (node.slice) collect_callees_in_expr(*node.slice, out);
+                if (node.needle) collect_callees_in_expr(*node.needle, out);
+            } else if constexpr (std::is_same_v<T, Expr::VecReserve>) {
+                if (node.vec) collect_callees_in_expr(*node.vec, out);
+                if (node.additional) collect_callees_in_expr(*node.additional, out);
+            } else if constexpr (std::is_same_v<T, Expr::VecExtendSlice>) {
+                if (node.vec) collect_callees_in_expr(*node.vec, out);
+                if (node.src) collect_callees_in_expr(*node.src, out);
+            } else if constexpr (std::is_same_v<T, Expr::SliceLoadBe> || std::is_same_v<T, Expr::SliceLoadU16>) {
+                if (node.slice) collect_callees_in_expr(*node.slice, out);
+                if (node.offset) collect_callees_in_expr(*node.offset, out);
             }
         },
         expr.node);
@@ -260,6 +277,17 @@ void collect_callees_in_stmts(const std::vector<Stmt>& stmts,
                     collect_callees_in_expr(node.value, out);
                 } else if constexpr (std::is_same_v<T, Stmt::AlignedFreeBytes>) {
                     collect_callees_in_expr(node.ptr, out);
+                } else if constexpr (std::is_same_v<T, Stmt::SliceFill>) {
+                    collect_callees_in_expr(node.dst, out);
+                    collect_callees_in_expr(node.value, out);
+                } else if constexpr (std::is_same_v<T, Stmt::VecTruncate>) {
+                    collect_callees_in_expr(node.vec, out);
+                    collect_callees_in_expr(node.new_len, out);
+                } else if constexpr (std::is_same_v<T, Stmt::SliceStoreBe> || std::is_same_v<T, Stmt::SliceStoreU16>) {
+                    collect_callees_in_expr(node.offset, out);
+                    collect_callees_in_expr(node.value, out);
+                } else if constexpr (std::is_same_v<T, Stmt::ThreadSleepNs>) {
+                    collect_callees_in_expr(node.ns, out);
                 }
             },
             s.node);
@@ -450,6 +478,23 @@ bool expr_touches_mutex(const Expr& expr,
                        (node.len && expr_touches_mutex(*node.len, structs, enums));
             } else if constexpr (std::is_same_v<T, Expr::SliceAsRawPtr>) {
                 return node.slice && expr_touches_mutex(*node.slice, structs, enums);
+            } else if constexpr (std::is_same_v<T, Expr::StrzAsSlice>) {
+                return node.operand && expr_touches_mutex(*node.operand, structs, enums);
+            } else if constexpr (std::is_same_v<T, Expr::SliceCmp> || std::is_same_v<T, Expr::SliceEq>) {
+                return (node.a && expr_touches_mutex(*node.a, structs, enums)) ||
+                       (node.b && expr_touches_mutex(*node.b, structs, enums));
+            } else if constexpr (std::is_same_v<T, Expr::SliceFindByte>) {
+                return (node.slice && expr_touches_mutex(*node.slice, structs, enums)) ||
+                       (node.needle && expr_touches_mutex(*node.needle, structs, enums));
+            } else if constexpr (std::is_same_v<T, Expr::VecReserve>) {
+                return (node.vec && expr_touches_mutex(*node.vec, structs, enums)) ||
+                       (node.additional && expr_touches_mutex(*node.additional, structs, enums));
+            } else if constexpr (std::is_same_v<T, Expr::VecExtendSlice>) {
+                return (node.vec && expr_touches_mutex(*node.vec, structs, enums)) ||
+                       (node.src && expr_touches_mutex(*node.src, structs, enums));
+            } else if constexpr (std::is_same_v<T, Expr::SliceLoadBe> || std::is_same_v<T, Expr::SliceLoadU16>) {
+                return (node.slice && expr_touches_mutex(*node.slice, structs, enums)) ||
+                       (node.offset && expr_touches_mutex(*node.offset, structs, enums));
             }
             return false;
         },
@@ -516,8 +561,19 @@ bool stmts_touch_mutex(const std::vector<Stmt>& stmts,
                     return expr_touches_mutex(node.vec, structs, enums);
                 } else if constexpr (std::is_same_v<T, Stmt::OsErrnoSet> ||
                                      std::is_same_v<T, Stmt::ThreadYield> ||
+                                     std::is_same_v<T, Stmt::ThreadSleepNs> ||
                                      std::is_same_v<T, Stmt::AlignedFreeBytes>) {
                     return true;
+                } else if constexpr (std::is_same_v<T, Stmt::SliceFill>) {
+                    return expr_touches_mutex(node.dst, structs, enums) ||
+                           expr_touches_mutex(node.value, structs, enums);
+                } else if constexpr (std::is_same_v<T, Stmt::VecTruncate>) {
+                    return expr_touches_mutex(node.vec, structs, enums) ||
+                           expr_touches_mutex(node.new_len, structs, enums);
+                } else if constexpr (std::is_same_v<T, Stmt::SliceStoreBe> ||
+                                     std::is_same_v<T, Stmt::SliceStoreU16>) {
+                    return expr_touches_mutex(node.offset, structs, enums) ||
+                           expr_touches_mutex(node.value, structs, enums);
                 }
                 return false;
             },
@@ -1447,6 +1503,64 @@ llvm::Function* ModuleLowerer::get_or_declare_memmove() {
     return fn;
 }
 
+llvm::Function* ModuleLowerer::get_or_declare_strlen() {
+    if (auto* existing = llvm_mod_->getFunction("strlen")) {
+        return existing;
+    }
+    llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(ctx_);
+    llvm::Type* i64_ty = llvm::Type::getInt64Ty(ctx_);
+    auto* fty = llvm::FunctionType::get(i64_ty, {ptr_ty}, /*isVarArg=*/false);
+    auto* fn = llvm::Function::Create(
+        fty, llvm::Function::ExternalLinkage, "strlen", llvm_mod_.get());
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr("target-cpu", cpu_);
+    return fn;
+}
+
+llvm::Function* ModuleLowerer::get_or_declare_memcmp() {
+    if (auto* existing = llvm_mod_->getFunction("memcmp")) {
+        return existing;
+    }
+    llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(ctx_);
+    llvm::Type* i32_ty = llvm::Type::getInt32Ty(ctx_);
+    llvm::Type* i64_ty = llvm::Type::getInt64Ty(ctx_);
+    auto* fty = llvm::FunctionType::get(i32_ty, {ptr_ty, ptr_ty, i64_ty}, /*isVarArg=*/false);
+    auto* fn = llvm::Function::Create(
+        fty, llvm::Function::ExternalLinkage, "memcmp", llvm_mod_.get());
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr("target-cpu", cpu_);
+    return fn;
+}
+
+llvm::Function* ModuleLowerer::get_or_declare_memchr() {
+    if (auto* existing = llvm_mod_->getFunction("memchr")) {
+        return existing;
+    }
+    llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(ctx_);
+    llvm::Type* i32_ty = llvm::Type::getInt32Ty(ctx_);
+    llvm::Type* i64_ty = llvm::Type::getInt64Ty(ctx_);
+    auto* fty = llvm::FunctionType::get(ptr_ty, {ptr_ty, i32_ty, i64_ty}, /*isVarArg=*/false);
+    auto* fn = llvm::Function::Create(
+        fty, llvm::Function::ExternalLinkage, "memchr", llvm_mod_.get());
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr("target-cpu", cpu_);
+    return fn;
+}
+
+llvm::Function* ModuleLowerer::get_or_declare_nanosleep() {
+    if (auto* existing = llvm_mod_->getFunction("nanosleep")) {
+        return existing;
+    }
+    llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(ctx_);
+    llvm::Type* i32_ty = llvm::Type::getInt32Ty(ctx_);
+    auto* fty = llvm::FunctionType::get(i32_ty, {ptr_ty, ptr_ty}, /*isVarArg=*/false);
+    auto* fn = llvm::Function::Create(
+        fty, llvm::Function::ExternalLinkage, "nanosleep", llvm_mod_.get());
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr("target-cpu", cpu_);
+    return fn;
+}
+
 llvm::Function* ModuleLowerer::get_or_declare_errno_location() {
     if (auto* existing = llvm_mod_->getFunction("__errno_location")) {
         return existing;
@@ -2291,7 +2405,9 @@ bool ModuleLowerer::is_addressable_place_expr(const Expr& e, uint32_t depth) noe
         std::holds_alternative<Expr::Borrow>(e.node) ||
         std::holds_alternative<Expr::BorrowMut>(e.node) ||
         std::holds_alternative<Expr::SliceIndex>(e.node) ||
-        std::holds_alternative<Expr::ArcDeref>(e.node)) {
+        std::holds_alternative<Expr::ArcDeref>(e.node) ||
+        std::holds_alternative<Expr::VecBorrow>(e.node) ||
+        std::holds_alternative<Expr::VecBorrowMut>(e.node)) {
         return true;
     }
     if (const auto* fg = std::get_if<Expr::FieldGet>(&e.node)) {
@@ -2424,6 +2540,15 @@ ModuleLowerer::PlacePtr ModuleLowerer::lower_place_ptr(const Expr& expr,
         if (!dr->operand) {
             set_error("Null operand in Deref place expression");
             return {};
+        }
+        // Borrow / BorrowMut / VecBorrow / VecBorrowMut produce a pointer value directly
+        // (not an alloca storing a pointer), so lower_place_ptr already yields the
+        // dereferenced pointee address and pointee type.
+        if (std::holds_alternative<Expr::Borrow>(dr->operand->node) ||
+            std::holds_alternative<Expr::BorrowMut>(dr->operand->node) ||
+            std::holds_alternative<Expr::VecBorrow>(dr->operand->node) ||
+            std::holds_alternative<Expr::VecBorrowMut>(dr->operand->node)) {
+            return lower_place_ptr(*dr->operand, cur_fn, scopes, depth + 1);
         }
         PlacePtr op = lower_place_ptr(*dr->operand, cur_fn, scopes, depth + 1);
         if (op.ptr == nullptr) {
@@ -2830,6 +2955,32 @@ ModuleLowerer::TypedValue ModuleLowerer::lower_expr(const Expr& expr,
                     case UnaryOp::BitNot:
                         return {tag(builder_.CreateNot(operand.val, "bnot")),
                                 std::move(operand.type)};
+                    case UnaryOp::BitCtz: {
+                        llvm::Function* intr = llvm::Intrinsic::getDeclaration(
+                            llvm_mod_.get(), llvm::Intrinsic::cttz, {operand.val->getType()});
+                        return {tag(builder_.CreateCall(
+                                    intr, {operand.val, llvm::ConstantInt::getFalse(ctx_)}, "cttz")),
+                                std::move(operand.type)};
+                    }
+                    case UnaryOp::BitClz: {
+                        llvm::Function* intr = llvm::Intrinsic::getDeclaration(
+                            llvm_mod_.get(), llvm::Intrinsic::ctlz, {operand.val->getType()});
+                        return {tag(builder_.CreateCall(
+                                    intr, {operand.val, llvm::ConstantInt::getFalse(ctx_)}, "ctlz")),
+                                std::move(operand.type)};
+                    }
+                    case UnaryOp::BitPopcnt: {
+                        llvm::Function* intr = llvm::Intrinsic::getDeclaration(
+                            llvm_mod_.get(), llvm::Intrinsic::ctpop, {operand.val->getType()});
+                        return {tag(builder_.CreateCall(intr, {operand.val}, "ctpop")),
+                                std::move(operand.type)};
+                    }
+                    case UnaryOp::BitBswap: {
+                        llvm::Function* intr = llvm::Intrinsic::getDeclaration(
+                            llvm_mod_.get(), llvm::Intrinsic::bswap, {operand.val->getType()});
+                        return {tag(builder_.CreateCall(intr, {operand.val}, "bswap")),
+                                std::move(operand.type)};
+                    }
                 }
                 set_error("Unknown UnaryOp during LLVM lowering");
                 return {};
@@ -5868,6 +6019,429 @@ ModuleLowerer::TypedValue ModuleLowerer::lower_expr(const Expr& expr,
                 llvm::Value* final_ptr = tag(builder_.CreateSelect(
                     ok, out_ptr, llvm::ConstantPointerNull::get(ptr_ty), "aligned_alloc.res"));
                 return TypedValue{final_ptr, TelosType::make_handle("RawBuf")};
+            } else if constexpr (std::is_same_v<T, Expr::StrzAsSlice>) {
+                if (!node.operand) { set_error("Null operand in StrzAsSlice"); return {}; }
+                TypedValue ov = lower_expr(*node.operand, cur_fn, scopes, depth + 1, /*allow_move=*/false);
+                if (ov.val == nullptr) return {};
+                llvm::Value* slen = tag(builder_.CreateCall(get_or_declare_strlen(), {ov.val}, "strz.len"));
+                const TelosType u8_ty{TypeKind::U8};
+                llvm::StructType* sty = lower_slice_type(u8_ty);
+                llvm::Value* s = llvm::PoisonValue::get(sty);
+                s = tag(builder_.CreateInsertValue(s, ov.val, {0}, "strz.slice.ptr"));
+                s = tag(builder_.CreateInsertValue(s, slen, {1}, "strz.slice.len"));
+                return TypedValue{s, TelosType::make_slice(u8_ty)};
+            } else if constexpr (std::is_same_v<T, Expr::SliceCmp>) {
+                if (!node.a || !node.b) { set_error("Null operand in SliceCmp"); return {}; }
+                TypedValue av = lower_expr(*node.a, cur_fn, scopes, depth + 1, /*allow_move=*/false);
+                if (av.val == nullptr) return {};
+                TypedValue bv = lower_expr(*node.b, cur_fn, scopes, depth + 1, /*allow_move=*/false);
+                if (bv.val == nullptr) return {};
+                const TelosType* ea = nullptr;
+                const TelosType* eb = nullptr;
+                llvm::Value* sa = load_slice_or_buf_value(av, ea, "SliceCmp");
+                llvm::Value* sb = load_slice_or_buf_value(bv, eb, "SliceCmp");
+                if (sa == nullptr || sb == nullptr) return {};
+                llvm::Type* i32_ty = llvm::Type::getInt32Ty(ctx_);
+                llvm::Type* i64_ty = llvm::Type::getInt64Ty(ctx_);
+                llvm::Value* ap = tag(builder_.CreateExtractValue(sa, {0}, "scmp.ap"));
+                llvm::Value* al = tag(builder_.CreateExtractValue(sa, {1}, "scmp.al"));
+                llvm::Value* bp = tag(builder_.CreateExtractValue(sb, {0}, "scmp.bp"));
+                llvm::Value* bl = tag(builder_.CreateExtractValue(sb, {1}, "scmp.bl"));
+                llvm::Value* a_lt_b = tag(builder_.CreateICmpSLT(al, bl, "scmp.altb"));
+                llvm::Value* min_len = tag(builder_.CreateSelect(a_lt_b, al, bl, "scmp.min"));
+                llvm::Value* has_bytes = tag(builder_.CreateICmpSGT(
+                    min_len, llvm::ConstantInt::getSigned(i64_ty, 0), "scmp.nonempty"));
+                llvm::BasicBlock* cmp_bb = llvm::BasicBlock::Create(ctx_, "scmp.memcmp", cur_fn);
+                llvm::BasicBlock* len_bb = llvm::BasicBlock::Create(ctx_, "scmp.len", cur_fn);
+                llvm::BasicBlock* done_bb = llvm::BasicBlock::Create(ctx_, "scmp.done", cur_fn);
+                llvm::AllocaInst* res_slot = create_entry_alloca(cur_fn, i32_ty, "scmp.res");
+                tag(builder_.CreateCondBr(has_bytes, cmp_bb, len_bb));
+
+                builder_.SetInsertPoint(cmp_bb);
+                llvm::Value* mc = tag(builder_.CreateCall(
+                    get_or_declare_memcmp(), {ap, bp, min_len}, "scmp.mc"));
+                llvm::Value* mc_zero = tag(builder_.CreateICmpEQ(
+                    mc, llvm::ConstantInt::getSigned(i32_ty, 0), "scmp.eq0"));
+                llvm::BasicBlock* diff_bb = llvm::BasicBlock::Create(ctx_, "scmp.diff", cur_fn);
+                tag(builder_.CreateCondBr(mc_zero, len_bb, diff_bb));
+
+                builder_.SetInsertPoint(diff_bb);
+                llvm::Value* mc_neg = tag(builder_.CreateICmpSLT(
+                    mc, llvm::ConstantInt::getSigned(i32_ty, 0), "scmp.neg"));
+                llvm::Value* norm_mc = tag(builder_.CreateSelect(
+                    mc_neg, llvm::ConstantInt::getSigned(i32_ty, -1),
+                    llvm::ConstantInt::getSigned(i32_ty, 1), "scmp.norm"));
+                tag(builder_.CreateStore(norm_mc, res_slot));
+                tag(builder_.CreateBr(done_bb));
+
+                builder_.SetInsertPoint(len_bb);
+                llvm::Value* a_gt_b = tag(builder_.CreateICmpSGT(al, bl, "scmp.agtb"));
+                llvm::Value* gt_or_eq = tag(builder_.CreateSelect(
+                    a_gt_b, llvm::ConstantInt::getSigned(i32_ty, 1),
+                    llvm::ConstantInt::getSigned(i32_ty, 0), "scmp.gteq"));
+                llvm::Value* len_res = tag(builder_.CreateSelect(
+                    a_lt_b, llvm::ConstantInt::getSigned(i32_ty, -1), gt_or_eq, "scmp.lres"));
+                tag(builder_.CreateStore(len_res, res_slot));
+                tag(builder_.CreateBr(done_bb));
+
+                builder_.SetInsertPoint(done_bb);
+                return TypedValue{tag(builder_.CreateLoad(i32_ty, res_slot, "slice_cmp")),
+                                  TelosType{TypeKind::I32}};
+            } else if constexpr (std::is_same_v<T, Expr::SliceEq>) {
+                if (!node.a || !node.b) { set_error("Null operand in SliceEq"); return {}; }
+                TypedValue av = lower_expr(*node.a, cur_fn, scopes, depth + 1, /*allow_move=*/false);
+                if (av.val == nullptr) return {};
+                TypedValue bv = lower_expr(*node.b, cur_fn, scopes, depth + 1, /*allow_move=*/false);
+                if (bv.val == nullptr) return {};
+                const TelosType* ea = nullptr;
+                const TelosType* eb = nullptr;
+                llvm::Value* sa = load_slice_or_buf_value(av, ea, "SliceEq");
+                llvm::Value* sb = load_slice_or_buf_value(bv, eb, "SliceEq");
+                if (sa == nullptr || sb == nullptr) return {};
+                llvm::Type* i1_ty = llvm::Type::getInt1Ty(ctx_);
+                llvm::Type* i32_ty = llvm::Type::getInt32Ty(ctx_);
+                llvm::Type* i64_ty = llvm::Type::getInt64Ty(ctx_);
+                llvm::Value* ap = tag(builder_.CreateExtractValue(sa, {0}, "seq.ap"));
+                llvm::Value* al = tag(builder_.CreateExtractValue(sa, {1}, "seq.al"));
+                llvm::Value* bp = tag(builder_.CreateExtractValue(sb, {0}, "seq.bp"));
+                llvm::Value* bl = tag(builder_.CreateExtractValue(sb, {1}, "seq.bl"));
+                llvm::AllocaInst* res_slot = create_entry_alloca(cur_fn, i1_ty, "seq.res");
+                tag(builder_.CreateStore(llvm::ConstantInt::getFalse(ctx_), res_slot));
+                llvm::Value* same_len = tag(builder_.CreateICmpEQ(al, bl, "seq.samelen"));
+                llvm::BasicBlock* chk_empty = llvm::BasicBlock::Create(ctx_, "seq.empty", cur_fn);
+                llvm::BasicBlock* set_true = llvm::BasicBlock::Create(ctx_, "seq.true", cur_fn);
+                llvm::BasicBlock* cmp_bb = llvm::BasicBlock::Create(ctx_, "seq.memcmp", cur_fn);
+                llvm::BasicBlock* done_bb = llvm::BasicBlock::Create(ctx_, "seq.done", cur_fn);
+                tag(builder_.CreateCondBr(same_len, chk_empty, done_bb));
+
+                builder_.SetInsertPoint(chk_empty);
+                llvm::Value* is_zero = tag(builder_.CreateICmpEQ(
+                    al, llvm::ConstantInt::getSigned(i64_ty, 0), "seq.zero"));
+                tag(builder_.CreateCondBr(is_zero, set_true, cmp_bb));
+
+                builder_.SetInsertPoint(set_true);
+                tag(builder_.CreateStore(llvm::ConstantInt::getTrue(ctx_), res_slot));
+                tag(builder_.CreateBr(done_bb));
+
+                builder_.SetInsertPoint(cmp_bb);
+                llvm::Value* mc = tag(builder_.CreateCall(
+                    get_or_declare_memcmp(), {ap, bp, al}, "seq.mc"));
+                llvm::Value* is_eq = tag(builder_.CreateICmpEQ(
+                    mc, llvm::ConstantInt::getSigned(i32_ty, 0), "seq.eq"));
+                tag(builder_.CreateStore(is_eq, res_slot));
+                tag(builder_.CreateBr(done_bb));
+
+                builder_.SetInsertPoint(done_bb);
+                return TypedValue{tag(builder_.CreateLoad(i1_ty, res_slot, "slice_eq")),
+                                  TelosType{TypeKind::Bool}};
+            } else if constexpr (std::is_same_v<T, Expr::SliceFindByte>) {
+                if (!node.slice || !node.needle) { set_error("Null operand in SliceFindByte"); return {}; }
+                TypedValue sv = lower_expr(*node.slice, cur_fn, scopes, depth + 1, /*allow_move=*/false);
+                if (sv.val == nullptr) return {};
+                TypedValue nv = lower_expr(*node.needle, cur_fn, scopes, depth + 1, /*allow_move=*/true);
+                if (nv.val == nullptr) return {};
+                const TelosType* elem_ty = nullptr;
+                llvm::Value* sb = load_slice_or_buf_value(sv, elem_ty, "SliceFindByte");
+                if (sb == nullptr) return {};
+                llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(ctx_);
+                llvm::Type* i32_ty = llvm::Type::getInt32Ty(ctx_);
+                llvm::Type* i64_ty = llvm::Type::getInt64Ty(ctx_);
+                llvm::Value* data_ptr = tag(builder_.CreateExtractValue(sb, {0}, "sfind.ptr"));
+                llvm::Value* slen = tag(builder_.CreateExtractValue(sb, {1}, "sfind.len"));
+                llvm::AllocaInst* res_slot = create_entry_alloca(cur_fn, i64_ty, "sfind.res");
+                tag(builder_.CreateStore(llvm::ConstantInt::getSigned(i64_ty, -1), res_slot));
+                llvm::Value* nonempty = tag(builder_.CreateICmpSGT(
+                    slen, llvm::ConstantInt::getSigned(i64_ty, 0), "sfind.nonempty"));
+                llvm::BasicBlock* search_bb = llvm::BasicBlock::Create(ctx_, "sfind.search", cur_fn);
+                llvm::BasicBlock* found_bb = llvm::BasicBlock::Create(ctx_, "sfind.found", cur_fn);
+                llvm::BasicBlock* done_bb = llvm::BasicBlock::Create(ctx_, "sfind.done", cur_fn);
+                tag(builder_.CreateCondBr(nonempty, search_bb, done_bb));
+
+                builder_.SetInsertPoint(search_bb);
+                llvm::Value* needle_i32 = tag(builder_.CreateZExt(nv.val, i32_ty, "sfind.needle"));
+                llvm::Value* hit = tag(builder_.CreateCall(
+                    get_or_declare_memchr(), {data_ptr, needle_i32, slen}, "sfind.hit"));
+                llvm::Value* is_hit = tag(builder_.CreateICmpNE(
+                    hit, llvm::ConstantPointerNull::get(ptr_ty), "sfind.ishit"));
+                tag(builder_.CreateCondBr(is_hit, found_bb, done_bb));
+
+                builder_.SetInsertPoint(found_bb);
+                llvm::Value* hit_i = tag(builder_.CreatePtrToInt(hit, i64_ty, "sfind.hiti"));
+                llvm::Value* base_i = tag(builder_.CreatePtrToInt(data_ptr, i64_ty, "sfind.basei"));
+                llvm::Value* diff = tag(builder_.CreateSub(hit_i, base_i, "sfind.idx"));
+                tag(builder_.CreateStore(diff, res_slot));
+                tag(builder_.CreateBr(done_bb));
+
+                builder_.SetInsertPoint(done_bb);
+                return TypedValue{tag(builder_.CreateLoad(i64_ty, res_slot, "slice_find_byte")),
+                                  TelosType{TypeKind::I64}};
+            } else if constexpr (std::is_same_v<T, Expr::VecReserve>) {
+                if (!node.vec || !node.additional) { set_error("Null operand in VecReserve"); return {}; }
+                PlacePtr vp = lower_place_ptr(*node.vec, cur_fn, scopes, depth + 1);
+                if (vp.ptr == nullptr) return {};
+                llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(ctx_);
+                while ((vp.pointee_type.kind == TypeKind::Own ||
+                        vp.pointee_type.kind == TypeKind::Ref ||
+                        vp.pointee_type.kind == TypeKind::MutRef ||
+                        vp.pointee_type.kind == TypeKind::Box ||
+                        vp.pointee_type.kind == TypeKind::Arc) &&
+                       vp.pointee_type.elem) {
+                    if (vp.pointee_type.kind == TypeKind::Arc) {
+                        llvm::Value* c = tag(builder_.CreateLoad(ptr_ty, vp.ptr, "vec.arc"));
+                        ArcCtrlLayout layout = lower_arc_ctrl_type(*vp.pointee_type.elem);
+                        if (layout.ctrl_ty == nullptr) return {};
+                        vp.ptr = tag(builder_.CreateStructGEP(layout.ctrl_ty, c, layout.payload_idx, "vec.arc.pay"));
+                    } else if (vp.pointee_type.kind != TypeKind::Own) {
+                        vp.ptr = tag(builder_.CreateLoad(ptr_ty, vp.ptr, "vec.deref"));
+                    }
+                    vp.pointee_type = *vp.pointee_type.elem;
+                }
+                if (vp.pointee_type.kind != TypeKind::Vec || !vp.pointee_type.elem) {
+                    set_error("VecReserve on non-Vec type");
+                    return {};
+                }
+                const TelosType elem_ty = *vp.pointee_type.elem;
+                TypedValue addv = lower_expr(*node.additional, cur_fn, scopes, depth + 1, /*allow_move=*/true);
+                if (addv.val == nullptr) return {};
+                llvm::StructType* vty = lower_vec_type(elem_ty);
+                llvm::Type* elem_mem_ty = lower_mem_type(elem_ty);
+                const TelosType res_ty = TelosType::make_result(TelosType{TypeKind::I64}, TelosType{TypeKind::I32});
+                llvm::StructType* rty = lower_result_type(TelosType{TypeKind::I64}, TelosType{TypeKind::I32});
+                if (vty == nullptr || elem_mem_ty == nullptr || rty == nullptr) return {};
+                llvm::Type* i64_ty = llvm::Type::getInt64Ty(ctx_);
+                llvm::Type* i32_ty = llvm::Type::getInt32Ty(ctx_);
+                const uint64_t elem_size = std::max<uint64_t>(
+                    1u, llvm_mod_->getDataLayout().getTypeAllocSize(elem_mem_ty));
+
+                llvm::AllocaInst* res_alloca = create_entry_alloca(cur_fn, rty, "vec_reserve.res");
+                tag(builder_.CreateStore(llvm::ConstantAggregateZero::get(rty), res_alloca));
+                llvm::Value* data_fld = tag(builder_.CreateStructGEP(vty, vp.ptr, 0, "vr.data.ptr"));
+                llvm::Value* len_fld = tag(builder_.CreateStructGEP(vty, vp.ptr, 1, "vr.len.ptr"));
+                llvm::Value* cap_fld = tag(builder_.CreateStructGEP(vty, vp.ptr, 2, "vr.cap.ptr"));
+                llvm::Value* cur_len = tag(builder_.CreateLoad(i64_ty, len_fld, "vr.len"));
+                llvm::Value* cur_cap = tag(builder_.CreateLoad(i64_ty, cap_fld, "vr.cap"));
+                llvm::Value* avail = tag(builder_.CreateSub(cur_cap, cur_len, "vr.avail"));
+                llvm::Value* enough = tag(builder_.CreateICmpSGE(avail, addv.val, "vr.enough"));
+
+                llvm::BasicBlock* ok_bb = llvm::BasicBlock::Create(ctx_, "vr.ok", cur_fn);
+                llvm::BasicBlock* grow_bb = llvm::BasicBlock::Create(ctx_, "vr.grow", cur_fn);
+                llvm::BasicBlock* alloc_bb = llvm::BasicBlock::Create(ctx_, "vr.alloc", cur_fn);
+                llvm::BasicBlock* oom_bb = llvm::BasicBlock::Create(ctx_, "vr.oom", cur_fn);
+                llvm::BasicBlock* done_bb = llvm::BasicBlock::Create(ctx_, "vr.done", cur_fn);
+                tag(builder_.CreateCondBr(enough, ok_bb, grow_bb));
+
+                builder_.SetInsertPoint(grow_bb);
+                llvm::Value* needed = tag(builder_.CreateAdd(cur_len, addv.val, "vr.needed"));
+                llvm::Value* ovf = tag(builder_.CreateICmpSLT(needed, cur_len, "vr.ovf"));
+                tag(builder_.CreateCondBr(ovf, oom_bb, alloc_bb));
+
+                builder_.SetInsertPoint(alloc_bb);
+                llvm::Value* doubled = tag(builder_.CreateMul(
+                    cur_cap, llvm::ConstantInt::getSigned(i64_ty, 2), "vr.2x"));
+                llvm::Value* min4 = tag(builder_.CreateSelect(
+                    tag(builder_.CreateICmpSLT(doubled, llvm::ConstantInt::getSigned(i64_ty, 4))),
+                    llvm::ConstantInt::getSigned(i64_ty, 4), doubled, "vr.min4"));
+                llvm::Value* new_cap = tag(builder_.CreateSelect(
+                    tag(builder_.CreateICmpSGT(needed, min4)), needed, min4, "vr.new_cap"));
+                llvm::Value* new_bytes = tag(builder_.CreateMul(
+                    new_cap, llvm::ConstantInt::get(i64_ty, elem_size), "vr.new_bytes"));
+                llvm::Value* old_data = tag(builder_.CreateLoad(ptr_ty, data_fld, "vr.old_data"));
+                llvm::Value* new_data = tag(builder_.CreateCall(
+                    get_or_declare_realloc(), {old_data, new_bytes}, "vr.realloc"));
+                llvm::Value* is_null = tag(builder_.CreateICmpEQ(
+                    new_data, llvm::ConstantPointerNull::get(ptr_ty), "vr.null"));
+                llvm::BasicBlock* store_cap_bb = llvm::BasicBlock::Create(ctx_, "vr.store_cap", cur_fn);
+                tag(builder_.CreateCondBr(is_null, oom_bb, store_cap_bb));
+
+                builder_.SetInsertPoint(store_cap_bb);
+                tag(builder_.CreateStore(new_data, data_fld));
+                tag(builder_.CreateStore(new_cap, cap_fld));
+                tag(builder_.CreateBr(ok_bb));
+
+                builder_.SetInsertPoint(ok_bb);
+                llvm::Value* final_cap = tag(builder_.CreateLoad(i64_ty, cap_fld, "vr.final_cap"));
+                tag(builder_.CreateStore(llvm::ConstantInt::getSigned(i32_ty, 0),
+                                         tag(builder_.CreateStructGEP(rty, res_alloca, 0))));
+                tag(builder_.CreateStore(final_cap,
+                                         tag(builder_.CreateStructGEP(rty, res_alloca, 1))));
+                tag(builder_.CreateBr(done_bb));
+
+                builder_.SetInsertPoint(oom_bb);
+                tag(builder_.CreateStore(llvm::ConstantInt::getSigned(i32_ty, 1),
+                                         tag(builder_.CreateStructGEP(rty, res_alloca, 0))));
+                tag(builder_.CreateStore(llvm::ConstantInt::getSigned(i32_ty, -12),
+                                         tag(builder_.CreateStructGEP(rty, res_alloca, 1))));
+                tag(builder_.CreateBr(done_bb));
+
+                builder_.SetInsertPoint(done_bb);
+                return TypedValue{tag(builder_.CreateLoad(rty, res_alloca, "vec_reserve")), res_ty};
+            } else if constexpr (std::is_same_v<T, Expr::VecExtendSlice>) {
+                if (!node.vec || !node.src) { set_error("Null operand in VecExtendSlice"); return {}; }
+                PlacePtr vp = lower_place_ptr(*node.vec, cur_fn, scopes, depth + 1);
+                if (vp.ptr == nullptr) return {};
+                llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(ctx_);
+                while ((vp.pointee_type.kind == TypeKind::Own ||
+                        vp.pointee_type.kind == TypeKind::Ref ||
+                        vp.pointee_type.kind == TypeKind::MutRef ||
+                        vp.pointee_type.kind == TypeKind::Box ||
+                        vp.pointee_type.kind == TypeKind::Arc) &&
+                       vp.pointee_type.elem) {
+                    if (vp.pointee_type.kind == TypeKind::Arc) {
+                        llvm::Value* c = tag(builder_.CreateLoad(ptr_ty, vp.ptr, "vec.arc"));
+                        ArcCtrlLayout layout = lower_arc_ctrl_type(*vp.pointee_type.elem);
+                        if (layout.ctrl_ty == nullptr) return {};
+                        vp.ptr = tag(builder_.CreateStructGEP(layout.ctrl_ty, c, layout.payload_idx, "vec.arc.pay"));
+                    } else if (vp.pointee_type.kind != TypeKind::Own) {
+                        vp.ptr = tag(builder_.CreateLoad(ptr_ty, vp.ptr, "vec.deref"));
+                    }
+                    vp.pointee_type = *vp.pointee_type.elem;
+                }
+                if (vp.pointee_type.kind != TypeKind::Vec || !vp.pointee_type.elem) {
+                    set_error("VecExtendSlice on non-Vec type");
+                    return {};
+                }
+                const TelosType elem_ty = *vp.pointee_type.elem;
+                TypedValue sv = lower_expr(*node.src, cur_fn, scopes, depth + 1, /*allow_move=*/false);
+                if (sv.val == nullptr) return {};
+                const TelosType* src_elem_ty = nullptr;
+                llvm::Value* sb = load_slice_or_buf_value(sv, src_elem_ty, "VecExtendSlice");
+                if (sb == nullptr) return {};
+                llvm::StructType* vty = lower_vec_type(elem_ty);
+                llvm::Type* elem_mem_ty = lower_mem_type(elem_ty);
+                const TelosType res_ty = TelosType::make_result(TelosType{TypeKind::I64}, TelosType{TypeKind::I32});
+                llvm::StructType* rty = lower_result_type(TelosType{TypeKind::I64}, TelosType{TypeKind::I32});
+                if (vty == nullptr || elem_mem_ty == nullptr || rty == nullptr) return {};
+                llvm::Type* i64_ty = llvm::Type::getInt64Ty(ctx_);
+                llvm::Type* i32_ty = llvm::Type::getInt32Ty(ctx_);
+                const uint64_t elem_size = std::max<uint64_t>(
+                    1u, llvm_mod_->getDataLayout().getTypeAllocSize(elem_mem_ty));
+
+                llvm::AllocaInst* res_alloca = create_entry_alloca(cur_fn, rty, "vec_ext.res");
+                tag(builder_.CreateStore(llvm::ConstantAggregateZero::get(rty), res_alloca));
+                llvm::Value* data_fld = tag(builder_.CreateStructGEP(vty, vp.ptr, 0, "ve.data.ptr"));
+                llvm::Value* len_fld = tag(builder_.CreateStructGEP(vty, vp.ptr, 1, "ve.len.ptr"));
+                llvm::Value* cap_fld = tag(builder_.CreateStructGEP(vty, vp.ptr, 2, "ve.cap.ptr"));
+                llvm::Value* cur_len = tag(builder_.CreateLoad(i64_ty, len_fld, "ve.len"));
+                llvm::Value* cur_cap = tag(builder_.CreateLoad(i64_ty, cap_fld, "ve.cap"));
+                llvm::Value* src_ptr = tag(builder_.CreateExtractValue(sb, {0}, "ve.src.ptr"));
+                llvm::Value* src_len = tag(builder_.CreateExtractValue(sb, {1}, "ve.src.len"));
+
+                llvm::Value* src_empty = tag(builder_.CreateICmpSLE(
+                    src_len, llvm::ConstantInt::getSigned(i64_ty, 0), "ve.empty"));
+                llvm::BasicBlock* nonempty_bb = llvm::BasicBlock::Create(ctx_, "ve.nonempty", cur_fn);
+                llvm::BasicBlock* grow_bb = llvm::BasicBlock::Create(ctx_, "ve.grow", cur_fn);
+                llvm::BasicBlock* copy_bb = llvm::BasicBlock::Create(ctx_, "ve.copy", cur_fn);
+                llvm::BasicBlock* ok_bb = llvm::BasicBlock::Create(ctx_, "ve.ok", cur_fn);
+                llvm::BasicBlock* oom_bb = llvm::BasicBlock::Create(ctx_, "ve.oom", cur_fn);
+                llvm::BasicBlock* done_bb = llvm::BasicBlock::Create(ctx_, "ve.done", cur_fn);
+                tag(builder_.CreateCondBr(src_empty, ok_bb, nonempty_bb));
+
+                builder_.SetInsertPoint(nonempty_bb);
+                llvm::Value* needed = tag(builder_.CreateAdd(cur_len, src_len, "ve.needed"));
+                llvm::Value* ovf = tag(builder_.CreateICmpSLT(needed, cur_len, "ve.ovf"));
+                llvm::BasicBlock* chk_cap_bb = llvm::BasicBlock::Create(ctx_, "ve.chk_cap", cur_fn);
+                tag(builder_.CreateCondBr(ovf, oom_bb, chk_cap_bb));
+
+                builder_.SetInsertPoint(chk_cap_bb);
+                llvm::Value* need_grow = tag(builder_.CreateICmpSGT(needed, cur_cap, "ve.need_grow"));
+                tag(builder_.CreateCondBr(need_grow, grow_bb, copy_bb));
+
+                builder_.SetInsertPoint(grow_bb);
+                llvm::Value* doubled = tag(builder_.CreateMul(
+                    cur_cap, llvm::ConstantInt::getSigned(i64_ty, 2), "ve.2x"));
+                llvm::Value* min4 = tag(builder_.CreateSelect(
+                    tag(builder_.CreateICmpSLT(doubled, llvm::ConstantInt::getSigned(i64_ty, 4))),
+                    llvm::ConstantInt::getSigned(i64_ty, 4), doubled, "ve.min4"));
+                llvm::Value* new_cap = tag(builder_.CreateSelect(
+                    tag(builder_.CreateICmpSGT(needed, min4)), needed, min4, "ve.new_cap"));
+                llvm::Value* new_bytes = tag(builder_.CreateMul(
+                    new_cap, llvm::ConstantInt::get(i64_ty, elem_size), "ve.new_bytes"));
+                llvm::Value* old_data = tag(builder_.CreateLoad(ptr_ty, data_fld, "ve.old_data"));
+                llvm::Value* new_data = tag(builder_.CreateCall(
+                    get_or_declare_realloc(), {old_data, new_bytes}, "ve.realloc"));
+                llvm::Value* is_null = tag(builder_.CreateICmpEQ(
+                    new_data, llvm::ConstantPointerNull::get(ptr_ty), "ve.null"));
+                llvm::BasicBlock* grow_ok_bb = llvm::BasicBlock::Create(ctx_, "ve.grow_ok", cur_fn);
+                tag(builder_.CreateCondBr(is_null, oom_bb, grow_ok_bb));
+
+                builder_.SetInsertPoint(grow_ok_bb);
+                tag(builder_.CreateStore(new_data, data_fld));
+                tag(builder_.CreateStore(new_cap, cap_fld));
+                tag(builder_.CreateBr(copy_bb));
+
+                builder_.SetInsertPoint(copy_bb);
+                llvm::Value* live_data = tag(builder_.CreateLoad(ptr_ty, data_fld, "ve.live_data"));
+                llvm::Value* dst_slot = tag(builder_.CreateInBoundsGEP(
+                    elem_mem_ty, live_data, cur_len, "ve.dst"));
+                llvm::Value* copy_bytes = tag(builder_.CreateMul(
+                    src_len, llvm::ConstantInt::get(i64_ty, elem_size), "ve.copy_bytes"));
+                tag(builder_.CreateCall(get_or_declare_memmove(), {dst_slot, src_ptr, copy_bytes}));
+                tag(builder_.CreateStore(needed, len_fld));
+                tag(builder_.CreateBr(ok_bb));
+
+                builder_.SetInsertPoint(ok_bb);
+                llvm::Value* final_len = tag(builder_.CreateLoad(i64_ty, len_fld, "ve.final_len"));
+                tag(builder_.CreateStore(llvm::ConstantInt::getSigned(i32_ty, 0),
+                                         tag(builder_.CreateStructGEP(rty, res_alloca, 0))));
+                tag(builder_.CreateStore(final_len,
+                                         tag(builder_.CreateStructGEP(rty, res_alloca, 1))));
+                tag(builder_.CreateBr(done_bb));
+
+                builder_.SetInsertPoint(oom_bb);
+                tag(builder_.CreateStore(llvm::ConstantInt::getSigned(i32_ty, 1),
+                                         tag(builder_.CreateStructGEP(rty, res_alloca, 0))));
+                tag(builder_.CreateStore(llvm::ConstantInt::getSigned(i32_ty, -12),
+                                         tag(builder_.CreateStructGEP(rty, res_alloca, 1))));
+                tag(builder_.CreateBr(done_bb));
+
+                builder_.SetInsertPoint(done_bb);
+                return TypedValue{tag(builder_.CreateLoad(rty, res_alloca, "vec_extend_slice")), res_ty};
+            } else if constexpr (std::is_same_v<T, Expr::SliceLoadBe> || std::is_same_v<T, Expr::SliceLoadU16>) {
+                constexpr bool is_u16 = std::is_same_v<T, Expr::SliceLoadU16>;
+                if (!node.slice || !node.offset) { set_error("Null operand in slice load"); return {}; }
+                TypedValue sv = lower_expr(*node.slice, cur_fn, scopes, depth + 1, /*allow_move=*/false);
+                if (sv.val == nullptr) return {};
+                TypedValue ov = lower_expr(*node.offset, cur_fn, scopes, depth + 1, /*allow_move=*/true);
+                if (ov.val == nullptr) return {};
+                const TelosType* elem_ty = nullptr;
+                llvm::Value* sb_val = load_slice_or_buf_value(sv, elem_ty, "SliceLoad");
+                if (sb_val == nullptr || elem_ty == nullptr || elem_ty->kind != TypeKind::U8) {
+                    set_error("SliceLoad requires u8 element type");
+                    return {};
+                }
+                llvm::Value* data_ptr = tag(builder_.CreateExtractValue(sb_val, {0}, "sload.data"));
+                llvm::Value* ofs64 = ov.val;
+                if (unwrap_own(ov.type).kind == TypeKind::I32) {
+                    ofs64 = tag(builder_.CreateSExt(ov.val, llvm::Type::getInt64Ty(ctx_), "ofs.sext"));
+                }
+                llvm::Value* byte_ptr = tag(builder_.CreateInBoundsGEP(
+                    llvm::Type::getInt8Ty(ctx_), data_ptr, ofs64, "sload.ptr"));
+                const bool host_be = llvm_mod_->getDataLayout().isBigEndian();
+                if constexpr (is_u16) {
+                    llvm::Type* i16_ty = llvm::Type::getInt16Ty(ctx_);
+                    llvm::Value* val = tag(builder_.CreateAlignedLoad(
+                        i16_ty, byte_ptr, llvm::Align(1), "sload16.val"));
+                    if (node.big_endian != host_be) {
+                        llvm::Function* bswap = llvm::Intrinsic::getDeclaration(
+                            llvm_mod_.get(), llvm::Intrinsic::bswap, {i16_ty});
+                        val = tag(builder_.CreateCall(bswap, {val}, "sload16.bswap"));
+                    }
+                    llvm::Value* zval = tag(builder_.CreateZExt(
+                        val, llvm::Type::getInt32Ty(ctx_), "sload16.u32"));
+                    return TypedValue{zval, TelosType{TypeKind::U32}};
+                } else {
+                    llvm::Type* int_ty = (node.target_type.kind == TypeKind::U64)
+                                             ? llvm::Type::getInt64Ty(ctx_)
+                                             : llvm::Type::getInt32Ty(ctx_);
+                    llvm::Value* val = tag(builder_.CreateAlignedLoad(
+                        int_ty, byte_ptr, llvm::Align(1), "sload_be.val"));
+                    if (!host_be) {
+                        llvm::Function* bswap = llvm::Intrinsic::getDeclaration(
+                            llvm_mod_.get(), llvm::Intrinsic::bswap, {int_ty});
+                        val = tag(builder_.CreateCall(bswap, {val}, "sload_be.bswap"));
+                    }
+                    return TypedValue{val, node.target_type};
+                }
             } else {
                 set_error("Unsupported v0.4 expression in LLVM lowering");
                 return {};
@@ -7151,6 +7725,202 @@ bool ModuleLowerer::lower_stmt_list(const std::vector<Stmt>& stmts,
                     builder_.SetInsertPoint(free_bb);
                     tag(builder_.CreateCall(get_or_declare_free(), {pv.val}));
                     tag(builder_.CreateBr(done_bb));
+                    builder_.SetInsertPoint(done_bb);
+                    flush_temp_drops(temp_mark, cur_fn);
+                    return true;
+                } else if constexpr (std::is_same_v<T, Stmt::SliceFill>) {
+                    const size_t temp_mark = temp_drops_.size();
+                    TypedValue dv = lower_expr(node.dst, cur_fn, scopes, depth + 1, /*allow_move=*/false);
+                    if (dv.val == nullptr) { temp_drops_.resize(temp_mark); return false; }
+                    TypedValue vv = lower_expr(node.value, cur_fn, scopes, depth + 1, /*allow_move=*/true);
+                    if (vv.val == nullptr) { temp_drops_.resize(temp_mark); return false; }
+                    const TelosType* elem_ty = nullptr;
+                    llvm::Value* sb = load_slice_or_buf_value(dv, elem_ty, "SliceFill");
+                    if (sb == nullptr) { temp_drops_.resize(temp_mark); return false; }
+                    llvm::Type* i64_ty = llvm::Type::getInt64Ty(ctx_);
+                    llvm::Value* ptr = tag(builder_.CreateExtractValue(sb, {0}, "sfill.ptr"));
+                    llvm::Value* len = tag(builder_.CreateExtractValue(sb, {1}, "sfill.len"));
+                    llvm::Value* nonempty = tag(builder_.CreateICmpSGT(
+                        len, llvm::ConstantInt::getSigned(i64_ty, 0), "sfill.nonempty"));
+                    llvm::BasicBlock* do_bb = llvm::BasicBlock::Create(ctx_, "sfill.do", cur_fn);
+                    llvm::BasicBlock* done_bb = llvm::BasicBlock::Create(ctx_, "sfill.done", cur_fn);
+                    tag(builder_.CreateCondBr(nonempty, do_bb, done_bb));
+                    builder_.SetInsertPoint(do_bb);
+                    tag(builder_.CreateMemSet(ptr, vv.val, len, llvm::MaybeAlign(1)));
+                    tag(builder_.CreateBr(done_bb));
+                    builder_.SetInsertPoint(done_bb);
+                    flush_temp_drops(temp_mark, cur_fn);
+                    return true;
+                } else if constexpr (std::is_same_v<T, Stmt::VecTruncate>) {
+                    const size_t temp_mark = temp_drops_.size();
+                    PlacePtr vp = lower_place_ptr(node.vec, cur_fn, scopes, depth + 1);
+                    if (vp.ptr == nullptr) { temp_drops_.resize(temp_mark); return false; }
+                    llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(ctx_);
+                    while ((vp.pointee_type.kind == TypeKind::Own ||
+                            vp.pointee_type.kind == TypeKind::Ref ||
+                            vp.pointee_type.kind == TypeKind::MutRef ||
+                            vp.pointee_type.kind == TypeKind::Box ||
+                            vp.pointee_type.kind == TypeKind::Arc) &&
+                           vp.pointee_type.elem) {
+                        if (vp.pointee_type.kind == TypeKind::Arc) {
+                            llvm::Value* c = tag(builder_.CreateLoad(ptr_ty, vp.ptr, "vt.arc"));
+                            ArcCtrlLayout layout = lower_arc_ctrl_type(*vp.pointee_type.elem);
+                            if (layout.ctrl_ty == nullptr) { temp_drops_.resize(temp_mark); return false; }
+                            vp.ptr = tag(builder_.CreateStructGEP(layout.ctrl_ty, c, layout.payload_idx, "vt.arc.pay"));
+                        } else if (vp.pointee_type.kind != TypeKind::Own) {
+                            vp.ptr = tag(builder_.CreateLoad(ptr_ty, vp.ptr, "vt.deref"));
+                        }
+                        vp.pointee_type = *vp.pointee_type.elem;
+                    }
+                    if (vp.pointee_type.kind != TypeKind::Vec || !vp.pointee_type.elem) {
+                        temp_drops_.resize(temp_mark);
+                        set_error("VecTruncate on non-Vec type");
+                        return false;
+                    }
+                    const TelosType elem_ty = *vp.pointee_type.elem;
+                    TypedValue nv = lower_expr(node.new_len, cur_fn, scopes, depth + 1, /*allow_move=*/true);
+                    if (nv.val == nullptr) { temp_drops_.resize(temp_mark); return false; }
+                    llvm::StructType* vty = lower_vec_type(elem_ty);
+                    llvm::Type* i64_ty = llvm::Type::getInt64Ty(ctx_);
+                    llvm::Value* data_fld = tag(builder_.CreateStructGEP(vty, vp.ptr, 0, "vt.data.ptr"));
+                    llvm::Value* len_fld = tag(builder_.CreateStructGEP(vty, vp.ptr, 1, "vt.len.ptr"));
+                    llvm::Value* old_len = tag(builder_.CreateLoad(i64_ty, len_fld, "vt.old_len"));
+                    llvm::Value* shrink = tag(builder_.CreateICmpSLT(nv.val, old_len, "vt.shrink"));
+                    llvm::BasicBlock* shrink_bb = llvm::BasicBlock::Create(ctx_, "vt.shrink", cur_fn);
+                    llvm::BasicBlock* done_bb = llvm::BasicBlock::Create(ctx_, "vt.done", cur_fn);
+                    tag(builder_.CreateCondBr(shrink, shrink_bb, done_bb));
+
+                    builder_.SetInsertPoint(shrink_bb);
+                    if (type_needs_drop(elem_ty)) {
+                        llvm::Type* elem_mem_ty = lower_mem_type(elem_ty);
+                        if (elem_mem_ty != nullptr) {
+                            llvm::Value* data_ptr = tag(builder_.CreateLoad(ptr_ty, data_fld, "vt.data"));
+                            llvm::AllocaInst* idx_alloca = create_entry_alloca(cur_fn, i64_ty, "vt.idx");
+                            tag(builder_.CreateStore(nv.val, idx_alloca));
+                            llvm::BasicBlock* loop_cond = llvm::BasicBlock::Create(ctx_, "vt.cond", cur_fn);
+                            llvm::BasicBlock* loop_body = llvm::BasicBlock::Create(ctx_, "vt.body", cur_fn);
+                            llvm::BasicBlock* loop_end = llvm::BasicBlock::Create(ctx_, "vt.end", cur_fn);
+                            tag(builder_.CreateBr(loop_cond));
+
+                            builder_.SetInsertPoint(loop_cond);
+                            llvm::Value* cur_i = tag(builder_.CreateLoad(i64_ty, idx_alloca, "vt.i"));
+                            llvm::Value* cmp = tag(builder_.CreateICmpSLT(cur_i, old_len, "vt.cmp"));
+                            tag(builder_.CreateCondBr(cmp, loop_body, loop_end));
+
+                            builder_.SetInsertPoint(loop_body);
+                            llvm::Value* elem_ptr = tag(builder_.CreateInBoundsGEP(
+                                elem_mem_ty, data_ptr, cur_i, "vt.elem.ptr"));
+                            emit_drop_value(elem_ptr, elem_ty, cur_fn, 0);
+                            llvm::Value* next_i = tag(builder_.CreateAdd(
+                                cur_i, llvm::ConstantInt::get(i64_ty, 1), "vt.next"));
+                            tag(builder_.CreateStore(next_i, idx_alloca));
+                            tag(builder_.CreateBr(loop_cond));
+
+                            builder_.SetInsertPoint(loop_end);
+                        }
+                    }
+                    tag(builder_.CreateStore(nv.val, len_fld));
+                    tag(builder_.CreateBr(done_bb));
+
+                    builder_.SetInsertPoint(done_bb);
+                    flush_temp_drops(temp_mark, cur_fn);
+                    return true;
+                } else if constexpr (std::is_same_v<T, Stmt::SliceStoreBe> ||
+                                     std::is_same_v<T, Stmt::SliceStoreU16>) {
+                    constexpr bool is_u16 = std::is_same_v<T, Stmt::SliceStoreU16>;
+                    const size_t temp_mark = temp_drops_.size();
+                    TypedValue ov = lower_expr(node.offset, cur_fn, scopes, depth + 1, /*allow_move=*/true);
+                    if (ov.val == nullptr) { temp_drops_.resize(temp_mark); return false; }
+                    TypedValue vv = lower_expr(node.value, cur_fn, scopes, depth + 1, /*allow_move=*/true);
+                    if (vv.val == nullptr) { temp_drops_.resize(temp_mark); return false; }
+                    const VarSlot* slot = lookup_var(scopes, node.var_name);
+                    if (slot == nullptr) {
+                        temp_drops_.resize(temp_mark);
+                        set_error("SliceStore on undeclared variable: " + node.var_name);
+                        return false;
+                    }
+                    const TelosType* cur = &slot->telos_type;
+                    bool is_mut_ref = false;
+                    while ((cur->kind == TypeKind::Own || cur->kind == TypeKind::MutRef) && cur->elem) {
+                        if (cur->kind == TypeKind::MutRef) is_mut_ref = true;
+                        cur = cur->elem.get();
+                    }
+                    if ((cur->kind != TypeKind::MutSlice && cur->kind != TypeKind::Buf &&
+                         cur->kind != TypeKind::StackBuf) || !cur->elem || cur->elem->kind != TypeKind::U8) {
+                        temp_drops_.resize(temp_mark);
+                        set_error("SliceStore requires mut_slice<u8>/buf<u8>/stack_buf<u8,N>: " + node.var_name);
+                        return false;
+                    }
+                    llvm::Value* data_ptr = nullptr;
+                    if (cur->kind == TypeKind::StackBuf) {
+                        data_ptr = is_mut_ref
+                                       ? tag(builder_.CreateLoad(llvm::PointerType::getUnqual(ctx_),
+                                                                 slot->alloca, node.var_name + ".ptr"))
+                                       : static_cast<llvm::Value*>(slot->alloca);
+                    } else {
+                        llvm::Value* slice_val = nullptr;
+                        if (is_mut_ref) {
+                            llvm::StructType* bty = lower_buf_type(*cur->elem);
+                            llvm::Value* buf_ptr = tag(builder_.CreateLoad(
+                                llvm::PointerType::getUnqual(ctx_), slot->alloca, node.var_name + ".ptr"));
+                            slice_val = tag(builder_.CreateLoad(bty, buf_ptr, node.var_name + ".buf"));
+                        } else {
+                            slice_val = tag(builder_.CreateLoad(slot->llvm_type, slot->alloca, node.var_name + ".load"));
+                        }
+                        data_ptr = tag(builder_.CreateExtractValue(slice_val, {0}, "sstore.data"));
+                    }
+                    llvm::Value* ofs64 = ov.val;
+                    if (unwrap_own(ov.type).kind == TypeKind::I32) {
+                        ofs64 = tag(builder_.CreateSExt(ov.val, llvm::Type::getInt64Ty(ctx_), "ofs.sext"));
+                    }
+                    llvm::Value* byte_ptr = tag(builder_.CreateInBoundsGEP(
+                        llvm::Type::getInt8Ty(ctx_), data_ptr, ofs64, "sstore.ptr"));
+                    const bool host_be = llvm_mod_->getDataLayout().isBigEndian();
+                    if constexpr (is_u16) {
+                        llvm::Type* i16_ty = llvm::Type::getInt16Ty(ctx_);
+                        llvm::Value* v16 = tag(builder_.CreateTrunc(vv.val, i16_ty, "sstore16.trunc"));
+                        if (node.big_endian != host_be) {
+                            llvm::Function* bswap = llvm::Intrinsic::getDeclaration(
+                                llvm_mod_.get(), llvm::Intrinsic::bswap, {i16_ty});
+                            v16 = tag(builder_.CreateCall(bswap, {v16}, "sstore16.bswap"));
+                        }
+                        tag(builder_.CreateAlignedStore(v16, byte_ptr, llvm::Align(1)));
+                    } else {
+                        llvm::Value* store_val = vv.val;
+                        if (!host_be) {
+                            llvm::Function* bswap = llvm::Intrinsic::getDeclaration(
+                                llvm_mod_.get(), llvm::Intrinsic::bswap, {store_val->getType()});
+                            store_val = tag(builder_.CreateCall(bswap, {store_val}, "sstore_be.bswap"));
+                        }
+                        tag(builder_.CreateAlignedStore(store_val, byte_ptr, llvm::Align(1)));
+                    }
+                    flush_temp_drops(temp_mark, cur_fn);
+                    return true;
+                } else if constexpr (std::is_same_v<T, Stmt::ThreadSleepNs>) {
+                    if (!require_x86_64_linux("ThreadSleepNs")) return false;
+                    const size_t temp_mark = temp_drops_.size();
+                    TypedValue nsv = lower_expr(node.ns, cur_fn, scopes, depth + 1, /*allow_move=*/true);
+                    if (nsv.val == nullptr) { temp_drops_.resize(temp_mark); return false; }
+                    llvm::Type* i64_ty = llvm::Type::getInt64Ty(ctx_);
+                    llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(ctx_);
+                    llvm::Value* pos = tag(builder_.CreateICmpSGT(
+                        nsv.val, llvm::ConstantInt::getSigned(i64_ty, 0), "sleep.pos"));
+                    llvm::BasicBlock* do_bb = llvm::BasicBlock::Create(ctx_, "sleep.do", cur_fn);
+                    llvm::BasicBlock* done_bb = llvm::BasicBlock::Create(ctx_, "sleep.done", cur_fn);
+                    tag(builder_.CreateCondBr(pos, do_bb, done_bb));
+
+                    builder_.SetInsertPoint(do_bb);
+                    llvm::StructType* ts_ty = llvm::StructType::get(ctx_, {i64_ty, i64_ty});
+                    llvm::AllocaInst* ts_alloca = create_entry_alloca(cur_fn, ts_ty, "sleep.ts");
+                    llvm::Value* billion = llvm::ConstantInt::getSigned(i64_ty, 1000000000LL);
+                    llvm::Value* secs = tag(builder_.CreateSDiv(nsv.val, billion, "sleep.sec"));
+                    llvm::Value* nsec = tag(builder_.CreateSRem(nsv.val, billion, "sleep.nsec"));
+                    tag(builder_.CreateStore(secs, tag(builder_.CreateStructGEP(ts_ty, ts_alloca, 0))));
+                    tag(builder_.CreateStore(nsec, tag(builder_.CreateStructGEP(ts_ty, ts_alloca, 1))));
+                    tag(builder_.CreateCall(get_or_declare_nanosleep(),
+                                            {ts_alloca, llvm::ConstantPointerNull::get(ptr_ty)}));
+                    tag(builder_.CreateBr(done_bb));
+
                     builder_.SetInsertPoint(done_bb);
                     flush_temp_drops(temp_mark, cur_fn);
                     return true;

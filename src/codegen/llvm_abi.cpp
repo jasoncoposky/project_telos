@@ -1577,6 +1577,28 @@ ModuleLowerer::ConstTypedVal ModuleLowerer::lower_const_init_ssa(const Expr& exp
                     if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(op.val)) {
                         return {llvm::ConstantInt::get(ctx_, ~ci->getValue()), op.type};
                     }
+                } else if (node.op == UnaryOp::BitCtz) {
+                    if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(op.val)) {
+                        return {llvm::ConstantInt::get(
+                                    op.val->getType(), ci->getValue().countTrailingZeros()),
+                                op.type};
+                    }
+                } else if (node.op == UnaryOp::BitClz) {
+                    if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(op.val)) {
+                        return {llvm::ConstantInt::get(
+                                    op.val->getType(), ci->getValue().countLeadingZeros()),
+                                op.type};
+                    }
+                } else if (node.op == UnaryOp::BitPopcnt) {
+                    if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(op.val)) {
+                        return {llvm::ConstantInt::get(
+                                    op.val->getType(), ci->getValue().popcount()),
+                                op.type};
+                    }
+                } else if (node.op == UnaryOp::BitBswap) {
+                    if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(op.val)) {
+                        return {llvm::ConstantInt::get(ctx_, ci->getValue().byteSwap()), op.type};
+                    }
                 }
                 set_error("Unsupported unary operation in global constant initializer");
                 return {};

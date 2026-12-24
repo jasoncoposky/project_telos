@@ -391,6 +391,10 @@ private:
     llvm::Function* get_or_declare_posix_memalign();
     llvm::Function* get_or_declare_free();
     llvm::Function* get_or_declare_memmove();
+    llvm::Function* get_or_declare_strlen();
+    llvm::Function* get_or_declare_memcmp();
+    llvm::Function* get_or_declare_memchr();
+    llvm::Function* get_or_declare_nanosleep();
     llvm::Function* get_or_declare_errno_location();
     llvm::Function* get_or_declare_sched_yield();
     llvm::Function* get_or_declare_sysconf();

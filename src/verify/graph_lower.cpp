@@ -134,6 +134,20 @@ std::optional<TelosType> infer_smt_expr_type(const Expr& expr,
                 return TelosType::make_mut_slice(TelosType{TypeKind::U8});
             } else if constexpr (std::is_same_v<T, Expr::SliceAsRawPtr> || std::is_same_v<T, Expr::AlignedAllocBytes>) {
                 return TelosType::make_handle("RawBuf");
+            } else if constexpr (std::is_same_v<T, Expr::StrzAsSlice>) {
+                return TelosType::make_slice(TelosType{TypeKind::U8});
+            } else if constexpr (std::is_same_v<T, Expr::SliceCmp>) {
+                return TelosType{TypeKind::I32};
+            } else if constexpr (std::is_same_v<T, Expr::SliceEq>) {
+                return TelosType{TypeKind::Bool};
+            } else if constexpr (std::is_same_v<T, Expr::SliceFindByte>) {
+                return TelosType{TypeKind::I64};
+            } else if constexpr (std::is_same_v<T, Expr::VecReserve> || std::is_same_v<T, Expr::VecExtendSlice>) {
+                return TelosType::make_result(TelosType{TypeKind::I64}, TelosType{TypeKind::I32});
+            } else if constexpr (std::is_same_v<T, Expr::SliceLoadBe>) {
+                return node.target_type;
+            } else if constexpr (std::is_same_v<T, Expr::SliceLoadU16>) {
+                return TelosType{TypeKind::U32};
             } else if constexpr (std::is_same_v<T, Expr::CondVarNew>) {
                 return TelosType::make_condvar();
             } else if constexpr (std::is_same_v<T, Expr::RwLockNew>) {
@@ -1664,6 +1678,35 @@ private:
                     insight::NodeId cur_bb = pred_bb;
                     if (node.align) cur_bb = lower_expr_anf(*node.align, cur_bb, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
                     if (node.size) cur_bb = lower_expr_anf(*node.size, cur_bb, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                    return LoweredExpr{cur_bb, 0, {}, false, false, false};
+                } else if constexpr (std::is_same_v<T, Expr::StrzAsSlice>) {
+                    if (!node.operand) return LoweredExpr{pred_bb, 0, {}, false, false, false};
+                    LoweredExpr sub = lower_expr_anf(*node.operand, pred_bb, fn_sym, stmt_path, scopes, depth + 1);
+                    return LoweredExpr{sub.tail_bb, sub.value_node, std::move(sub.deps), false, false, false};
+                } else if constexpr (std::is_same_v<T, Expr::SliceCmp> || std::is_same_v<T, Expr::SliceEq>) {
+                    insight::NodeId cur_bb = pred_bb;
+                    if (node.a) cur_bb = lower_expr_anf(*node.a, cur_bb, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                    if (node.b) cur_bb = lower_expr_anf(*node.b, cur_bb, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                    return LoweredExpr{cur_bb, 0, {}, false, false, false};
+                } else if constexpr (std::is_same_v<T, Expr::SliceFindByte>) {
+                    insight::NodeId cur_bb = pred_bb;
+                    if (node.slice) cur_bb = lower_expr_anf(*node.slice, cur_bb, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                    if (node.needle) cur_bb = lower_expr_anf(*node.needle, cur_bb, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                    return LoweredExpr{cur_bb, 0, {}, false, false, false};
+                } else if constexpr (std::is_same_v<T, Expr::VecReserve>) {
+                    insight::NodeId cur_bb = pred_bb;
+                    if (node.vec) cur_bb = lower_expr_anf(*node.vec, cur_bb, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                    if (node.additional) cur_bb = lower_expr_anf(*node.additional, cur_bb, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                    return LoweredExpr{cur_bb, 0, {}, false, false, false};
+                } else if constexpr (std::is_same_v<T, Expr::VecExtendSlice>) {
+                    insight::NodeId cur_bb = pred_bb;
+                    if (node.vec) cur_bb = lower_expr_anf(*node.vec, cur_bb, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                    if (node.src) cur_bb = lower_expr_anf(*node.src, cur_bb, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                    return LoweredExpr{cur_bb, 0, {}, false, false, false};
+                } else if constexpr (std::is_same_v<T, Expr::SliceLoadBe> || std::is_same_v<T, Expr::SliceLoadU16>) {
+                    insight::NodeId cur_bb = pred_bb;
+                    if (node.slice) cur_bb = lower_expr_anf(*node.slice, cur_bb, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                    if (node.offset) cur_bb = lower_expr_anf(*node.offset, cur_bb, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
                     return LoweredExpr{cur_bb, 0, {}, false, false, false};
                 } else if constexpr (std::is_same_v<T, Expr::AtomicLoad>) {
                     if (!node.target) {
@@ -3239,6 +3282,17 @@ private:
                         // no subexpressions
                     } else if constexpr (std::is_same_v<T, Stmt::AlignedFreeBytes>) {
                         curr_tail = lower_expr_anf(node.ptr, *curr_tail, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                    } else if constexpr (std::is_same_v<T, Stmt::SliceFill>) {
+                        insight::NodeId cur = lower_expr_anf(node.dst, *curr_tail, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                        curr_tail = lower_expr_anf(node.value, cur, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                    } else if constexpr (std::is_same_v<T, Stmt::VecTruncate>) {
+                        insight::NodeId cur = lower_expr_anf(node.vec, *curr_tail, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                        curr_tail = lower_expr_anf(node.new_len, cur, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                    } else if constexpr (std::is_same_v<T, Stmt::SliceStoreBe> || std::is_same_v<T, Stmt::SliceStoreU16>) {
+                        insight::NodeId cur = lower_expr_anf(node.offset, *curr_tail, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                        curr_tail = lower_expr_anf(node.value, cur, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                    } else if constexpr (std::is_same_v<T, Stmt::ThreadSleepNs>) {
+                        curr_tail = lower_expr_anf(node.ns, *curr_tail, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
                     } else if constexpr (std::is_same_v<T, Stmt::WithReadLock> ||
                                          std::is_same_v<T, Stmt::WithWriteLock>) {
                         constexpr bool is_write = std::is_same_v<T, Stmt::WithWriteLock>;

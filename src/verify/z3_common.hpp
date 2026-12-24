@@ -99,6 +99,7 @@ struct CalleeContract {
     TelosType ret_type{};
     const std::vector<Expr>* requires_exprs = nullptr;
     const std::vector<Expr>* ensures_exprs = nullptr;
+    const Expr* decreases_expr = nullptr;
     std::string owner_module;
     std::string import_alias;
     const ImportedModuleView* owner_view = nullptr;
@@ -125,6 +126,7 @@ inline std::unordered_map<std::string, CalleeContract> build_callee_table(
                 ext.ret_type,
                 &ext.requires_exprs,
                 &ext.ensures_exprs,
+                nullptr,
                 {},
                 {},
                 nullptr,
@@ -140,6 +142,7 @@ inline std::unordered_map<std::string, CalleeContract> build_callee_table(
                 fn.ret_type,
                 &fn.requires_exprs,
                 &fn.ensures_exprs,
+                fn.decreases_expr.has_value() ? &(*fn.decreases_expr) : nullptr,
                 {},
                 {},
                 nullptr,
@@ -158,6 +161,7 @@ inline std::unordered_map<std::string, CalleeContract> build_callee_table(
                         ifn.ret_type,
                         &ifn.requires_exprs,
                         &ifn.ensures_exprs,
+                        nullptr,
                         ifn.owner_module,
                         alias,
                         &view,
@@ -327,6 +331,33 @@ inline void collect_mut_borrowed_outer_vars_expr(
                 for (const auto& arg : node.args) {
                     collect_mut_borrowed_outer_vars_expr(arg, outer_names, local_scopes, modified);
                 }
+            } else if constexpr (std::is_same_v<T, Expr::VecReserve>) {
+                if (node.vec) {
+                    if (const auto* vv = std::get_if<Expr::Var>(&node.vec->node)) {
+                        if (!is_shadowed(vv->name) && outer_names.contains(vv->name)) modified.insert(vv->name);
+                    }
+                    collect_mut_borrowed_outer_vars_expr(*node.vec, outer_names, local_scopes, modified);
+                }
+                if (node.additional) collect_mut_borrowed_outer_vars_expr(*node.additional, outer_names, local_scopes, modified);
+            } else if constexpr (std::is_same_v<T, Expr::VecExtendSlice>) {
+                if (node.vec) {
+                    if (const auto* vv = std::get_if<Expr::Var>(&node.vec->node)) {
+                        if (!is_shadowed(vv->name) && outer_names.contains(vv->name)) modified.insert(vv->name);
+                    }
+                    collect_mut_borrowed_outer_vars_expr(*node.vec, outer_names, local_scopes, modified);
+                }
+                if (node.src) collect_mut_borrowed_outer_vars_expr(*node.src, outer_names, local_scopes, modified);
+            } else if constexpr (std::is_same_v<T, Expr::SliceLoadBe> || std::is_same_v<T, Expr::SliceLoadU16>) {
+                if (node.slice) collect_mut_borrowed_outer_vars_expr(*node.slice, outer_names, local_scopes, modified);
+                if (node.offset) collect_mut_borrowed_outer_vars_expr(*node.offset, outer_names, local_scopes, modified);
+            } else if constexpr (std::is_same_v<T, Expr::StrzAsSlice>) {
+                if (node.operand) collect_mut_borrowed_outer_vars_expr(*node.operand, outer_names, local_scopes, modified);
+            } else if constexpr (std::is_same_v<T, Expr::SliceCmp> || std::is_same_v<T, Expr::SliceEq>) {
+                if (node.a) collect_mut_borrowed_outer_vars_expr(*node.a, outer_names, local_scopes, modified);
+                if (node.b) collect_mut_borrowed_outer_vars_expr(*node.b, outer_names, local_scopes, modified);
+            } else if constexpr (std::is_same_v<T, Expr::SliceFindByte>) {
+                if (node.slice) collect_mut_borrowed_outer_vars_expr(*node.slice, outer_names, local_scopes, modified);
+                if (node.needle) collect_mut_borrowed_outer_vars_expr(*node.needle, outer_names, local_scopes, modified);
             }
         },
         expr.node);
@@ -410,7 +441,9 @@ inline void collect_modified_outer_vars_block(
                     if (!is_shadowed(node.var_name) && outer_names.contains(node.var_name)) {
                         modified.insert(node.var_name);
                     }
-                } else if constexpr (std::is_same_v<T, Stmt::SliceStoreLe>) {
+                } else if constexpr (std::is_same_v<T, Stmt::SliceStoreLe> ||
+                                     std::is_same_v<T, Stmt::SliceStoreBe> ||
+                                     std::is_same_v<T, Stmt::SliceStoreU16>) {
                     collect_mut_borrowed_outer_vars_expr(
                         node.offset, outer_names, local_scopes, modified);
                     collect_mut_borrowed_outer_vars_expr(
@@ -418,6 +451,20 @@ inline void collect_modified_outer_vars_block(
                     if (!is_shadowed(node.var_name) && outer_names.contains(node.var_name)) {
                         modified.insert(node.var_name);
                     }
+                } else if constexpr (std::is_same_v<T, Stmt::SliceFill>) {
+                    if (const auto* dv = std::get_if<Expr::Var>(&node.dst.node)) {
+                        if (!is_shadowed(dv->name) && outer_names.contains(dv->name)) modified.insert(dv->name);
+                    }
+                    collect_mut_borrowed_outer_vars_expr(node.dst, outer_names, local_scopes, modified);
+                    collect_mut_borrowed_outer_vars_expr(node.value, outer_names, local_scopes, modified);
+                } else if constexpr (std::is_same_v<T, Stmt::VecTruncate>) {
+                    if (const auto* vv = std::get_if<Expr::Var>(&node.vec.node)) {
+                        if (!is_shadowed(vv->name) && outer_names.contains(vv->name)) modified.insert(vv->name);
+                    }
+                    collect_mut_borrowed_outer_vars_expr(node.vec, outer_names, local_scopes, modified);
+                    collect_mut_borrowed_outer_vars_expr(node.new_len, outer_names, local_scopes, modified);
+                } else if constexpr (std::is_same_v<T, Stmt::ThreadSleepNs>) {
+                    collect_mut_borrowed_outer_vars_expr(node.ns, outer_names, local_scopes, modified);
                 } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
                     collect_mut_borrowed_outer_vars_expr(
                         node.dst, outer_names, local_scopes, modified);
@@ -804,6 +851,11 @@ inline Z3ScalarEvalResult z3_eval_unary_scalar(z3::context& ctx,
                 return {};
             }
             return {operand_kind, ~operand};
+        case UnaryOp::BitCtz:
+        case UnaryOp::BitClz:
+        case UnaryOp::BitPopcnt:
+        case UnaryOp::BitBswap:
+            return {};
     }
     return {};
 }

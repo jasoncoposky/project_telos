@@ -741,6 +741,39 @@ OrderedJson encode_expr_json(const Expr& expr) {
                 obj["kind"] = "aligned_alloc_bytes";
                 obj["align"] = node.align ? encode_expr_json(*node.align) : OrderedJson(nullptr);
                 obj["size"] = node.size ? encode_expr_json(*node.size) : OrderedJson(nullptr);
+            } else if constexpr (std::is_same_v<T, Expr::StrzAsSlice>) {
+                obj["kind"] = "strz_as_slice";
+                obj["operand"] = node.operand ? encode_expr_json(*node.operand) : OrderedJson(nullptr);
+            } else if constexpr (std::is_same_v<T, Expr::SliceCmp>) {
+                obj["kind"] = "slice_cmp";
+                obj["a"] = node.a ? encode_expr_json(*node.a) : OrderedJson(nullptr);
+                obj["b"] = node.b ? encode_expr_json(*node.b) : OrderedJson(nullptr);
+            } else if constexpr (std::is_same_v<T, Expr::SliceEq>) {
+                obj["kind"] = "slice_eq";
+                obj["a"] = node.a ? encode_expr_json(*node.a) : OrderedJson(nullptr);
+                obj["b"] = node.b ? encode_expr_json(*node.b) : OrderedJson(nullptr);
+            } else if constexpr (std::is_same_v<T, Expr::SliceFindByte>) {
+                obj["kind"] = "slice_find_byte";
+                obj["slice"] = node.slice ? encode_expr_json(*node.slice) : OrderedJson(nullptr);
+                obj["needle"] = node.needle ? encode_expr_json(*node.needle) : OrderedJson(nullptr);
+            } else if constexpr (std::is_same_v<T, Expr::VecReserve>) {
+                obj["kind"] = "vec_reserve";
+                obj["vec"] = node.vec ? encode_expr_json(*node.vec) : OrderedJson(nullptr);
+                obj["additional"] = node.additional ? encode_expr_json(*node.additional) : OrderedJson(nullptr);
+            } else if constexpr (std::is_same_v<T, Expr::VecExtendSlice>) {
+                obj["kind"] = "vec_extend_slice";
+                obj["vec"] = node.vec ? encode_expr_json(*node.vec) : OrderedJson(nullptr);
+                obj["src"] = node.src ? encode_expr_json(*node.src) : OrderedJson(nullptr);
+            } else if constexpr (std::is_same_v<T, Expr::SliceLoadBe>) {
+                obj["kind"] = "slice_load_be";
+                obj["target_type"] = encode_type_json(node.target_type);
+                obj["slice"] = node.slice ? encode_expr_json(*node.slice) : OrderedJson(nullptr);
+                obj["offset"] = node.offset ? encode_expr_json(*node.offset) : OrderedJson(nullptr);
+            } else if constexpr (std::is_same_v<T, Expr::SliceLoadU16>) {
+                obj["kind"] = "slice_load_u16";
+                obj["big_endian"] = node.big_endian;
+                obj["slice"] = node.slice ? encode_expr_json(*node.slice) : OrderedJson(nullptr);
+                obj["offset"] = node.offset ? encode_expr_json(*node.offset) : OrderedJson(nullptr);
             }
             return obj;
         },
@@ -903,6 +936,29 @@ OrderedJson encode_stmt_json(const Stmt& stmt) {
             } else if constexpr (std::is_same_v<T, Stmt::AlignedFreeBytes>) {
                 obj["kind"] = "aligned_free_bytes";
                 obj["ptr"] = encode_expr_json(node.ptr);
+            } else if constexpr (std::is_same_v<T, Stmt::SliceFill>) {
+                obj["kind"] = "slice_fill";
+                obj["dst"] = encode_expr_json(node.dst);
+                obj["value"] = encode_expr_json(node.value);
+            } else if constexpr (std::is_same_v<T, Stmt::VecTruncate>) {
+                obj["kind"] = "vec_truncate";
+                obj["vec"] = encode_expr_json(node.vec);
+                obj["new_len"] = encode_expr_json(node.new_len);
+            } else if constexpr (std::is_same_v<T, Stmt::SliceStoreBe>) {
+                obj["kind"] = "slice_store_be";
+                obj["value_type"] = encode_type_json(node.value_type);
+                obj["var_name"] = node.var_name;
+                obj["offset"] = encode_expr_json(node.offset);
+                obj["value"] = encode_expr_json(node.value);
+            } else if constexpr (std::is_same_v<T, Stmt::SliceStoreU16>) {
+                obj["kind"] = "slice_store_u16";
+                obj["big_endian"] = node.big_endian;
+                obj["var_name"] = node.var_name;
+                obj["offset"] = encode_expr_json(node.offset);
+                obj["value"] = encode_expr_json(node.value);
+            } else if constexpr (std::is_same_v<T, Stmt::ThreadSleepNs>) {
+                obj["kind"] = "thread_sleep_ns";
+                obj["ns"] = encode_expr_json(node.ns);
             }
             return obj;
         },
@@ -1032,6 +1088,9 @@ OrderedJson encode_func_json(const FuncDecl& fn, bool emit_vis = false) {
         ens.push_back(encode_expr_json(e));
     }
     obj["ensures"] = std::move(ens);
+    if (fn.decreases_expr.has_value()) {
+        obj["decreases"] = encode_expr_json(*fn.decreases_expr);
+    }
     OrderedJson body = OrderedJson::array();
     for (const auto& s : fn.body) {
         body.push_back(encode_stmt_json(s));
@@ -3365,6 +3424,109 @@ bool decode_expr_json(const Json& j,
         return true;
     }
 
+    if (kind == "strz_as_slice") {
+        static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "operand"}};
+        bool ok = reject_unknown_keys(j, kKeys, path, diags);
+        auto oit = j.find("operand");
+        if (oit == j.end()) return false;
+        Expr op;
+        ok = decode_expr_json(*oit, path + ".operand", depth + 1, op, diags) && ok;
+        if (!ok) return false;
+        out = Expr::make_strz_as_slice(std::move(op));
+        return true;
+    }
+
+    if (kind == "slice_cmp" || kind == "slice_eq") {
+        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "a", "b"}};
+        bool ok = reject_unknown_keys(j, kKeys, path, diags);
+        auto ait = j.find("a");
+        auto bit = j.find("b");
+        if (ait == j.end() || bit == j.end()) return false;
+        Expr a, b;
+        ok = decode_expr_json(*ait, path + ".a", depth + 1, a, diags) && ok;
+        ok = decode_expr_json(*bit, path + ".b", depth + 1, b, diags) && ok;
+        if (!ok) return false;
+        out = (kind == "slice_cmp") ? Expr::make_slice_cmp(std::move(a), std::move(b))
+                                    : Expr::make_slice_eq(std::move(a), std::move(b));
+        return true;
+    }
+
+    if (kind == "slice_find_byte") {
+        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "slice", "needle"}};
+        bool ok = reject_unknown_keys(j, kKeys, path, diags);
+        auto sit = j.find("slice");
+        auto nit = j.find("needle");
+        if (sit == j.end() || nit == j.end()) return false;
+        Expr s, n;
+        ok = decode_expr_json(*sit, path + ".slice", depth + 1, s, diags) && ok;
+        ok = decode_expr_json(*nit, path + ".needle", depth + 1, n, diags) && ok;
+        if (!ok) return false;
+        out = Expr::make_slice_find_byte(std::move(s), std::move(n));
+        return true;
+    }
+
+    if (kind == "vec_reserve") {
+        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "vec", "additional"}};
+        bool ok = reject_unknown_keys(j, kKeys, path, diags);
+        auto vit = j.find("vec");
+        auto ait = j.find("additional");
+        if (vit == j.end() || ait == j.end()) return false;
+        Expr v, a;
+        ok = decode_expr_json(*vit, path + ".vec", depth + 1, v, diags) && ok;
+        ok = decode_expr_json(*ait, path + ".additional", depth + 1, a, diags) && ok;
+        if (!ok) return false;
+        out = Expr::make_vec_reserve(std::move(v), std::move(a));
+        return true;
+    }
+
+    if (kind == "vec_extend_slice") {
+        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "vec", "src"}};
+        bool ok = reject_unknown_keys(j, kKeys, path, diags);
+        auto vit = j.find("vec");
+        auto sit = j.find("src");
+        if (vit == j.end() || sit == j.end()) return false;
+        Expr v, s;
+        ok = decode_expr_json(*vit, path + ".vec", depth + 1, v, diags) && ok;
+        ok = decode_expr_json(*sit, path + ".src", depth + 1, s, diags) && ok;
+        if (!ok) return false;
+        out = Expr::make_vec_extend_slice(std::move(v), std::move(s));
+        return true;
+    }
+
+    if (kind == "slice_load_be") {
+        static constexpr std::array<std::string_view, 4> kKeys = {
+            {"kind", "target_type", "slice", "offset"}};
+        bool ok = reject_unknown_keys(j, kKeys, path, diags);
+        auto tit = j.find("target_type");
+        auto sit = j.find("slice");
+        auto oit = j.find("offset");
+        if (tit == j.end() || sit == j.end() || oit == j.end()) return false;
+        TelosType tt;
+        Expr s, ofs;
+        ok = decode_type_value(*tit, path + ".target_type", tt, diags) && ok;
+        ok = decode_expr_json(*sit, path + ".slice", depth + 1, s, diags) && ok;
+        ok = decode_expr_json(*oit, path + ".offset", depth + 1, ofs, diags) && ok;
+        if (!ok) return false;
+        out = Expr::make_slice_load_be(std::move(tt), std::move(s), std::move(ofs));
+        return true;
+    }
+
+    if (kind == "slice_load_u16") {
+        static constexpr std::array<std::string_view, 4> kKeys = {
+            {"kind", "big_endian", "slice", "offset"}};
+        bool ok = reject_unknown_keys(j, kKeys, path, diags);
+        auto bit = j.find("big_endian");
+        auto sit = j.find("slice");
+        auto oit = j.find("offset");
+        if (bit == j.end() || !bit->is_boolean() || sit == j.end() || oit == j.end()) return false;
+        Expr s, ofs;
+        ok = decode_expr_json(*sit, path + ".slice", depth + 1, s, diags) && ok;
+        ok = decode_expr_json(*oit, path + ".offset", depth + 1, ofs, diags) && ok;
+        if (!ok) return false;
+        out = Expr::make_slice_load_u16(bit->get<bool>(), std::move(s), std::move(ofs));
+        return true;
+    }
+
     diags.push_back(make_diag(
         ErrorCode::UnknownOp,
         "UnknownExprKind",
@@ -4033,6 +4195,84 @@ bool decode_stmt_json(const Json& j,
         return true;
     }
 
+    if (kind == "slice_fill") {
+        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "dst", "value"}};
+        bool ok = reject_unknown_keys(j, kKeys, path, diags);
+        auto dit = j.find("dst");
+        auto vit = j.find("value");
+        if (dit == j.end() || vit == j.end()) return false;
+        Expr d, v;
+        ok = decode_expr_json(*dit, path + ".dst", depth + 1, d, diags) && ok;
+        ok = decode_expr_json(*vit, path + ".value", depth + 1, v, diags) && ok;
+        if (!ok) return false;
+        out = Stmt::make_slice_fill(std::move(d), std::move(v));
+        return true;
+    }
+
+    if (kind == "vec_truncate") {
+        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "vec", "new_len"}};
+        bool ok = reject_unknown_keys(j, kKeys, path, diags);
+        auto vit = j.find("vec");
+        auto nit = j.find("new_len");
+        if (vit == j.end() || nit == j.end()) return false;
+        Expr v, n;
+        ok = decode_expr_json(*vit, path + ".vec", depth + 1, v, diags) && ok;
+        ok = decode_expr_json(*nit, path + ".new_len", depth + 1, n, diags) && ok;
+        if (!ok) return false;
+        out = Stmt::make_vec_truncate(std::move(v), std::move(n));
+        return true;
+    }
+
+    if (kind == "slice_store_be") {
+        static constexpr std::array<std::string_view, 5> kKeys = {
+            {"kind", "value_type", "var_name", "offset", "value"}};
+        bool ok = reject_unknown_keys(j, kKeys, path, diags);
+        auto tit = j.find("value_type");
+        auto oit = j.find("offset");
+        auto vit = j.find("value");
+        if (tit == j.end() || oit == j.end() || vit == j.end()) return false;
+        TelosType vt;
+        std::string vname;
+        Expr ofs, val;
+        ok = decode_type_value(*tit, path + ".value_type", vt, diags) && ok;
+        ok = decode_required_string(j, "var_name", path, vname, diags) && ok;
+        ok = decode_expr_json(*oit, path + ".offset", depth + 1, ofs, diags) && ok;
+        ok = decode_expr_json(*vit, path + ".value", depth + 1, val, diags) && ok;
+        if (!ok) return false;
+        out = Stmt::make_slice_store_be(std::move(vt), std::move(vname), std::move(ofs), std::move(val));
+        return true;
+    }
+
+    if (kind == "slice_store_u16") {
+        static constexpr std::array<std::string_view, 5> kKeys = {
+            {"kind", "big_endian", "var_name", "offset", "value"}};
+        bool ok = reject_unknown_keys(j, kKeys, path, diags);
+        auto bit = j.find("big_endian");
+        auto oit = j.find("offset");
+        auto vit = j.find("value");
+        if (bit == j.end() || !bit->is_boolean() || oit == j.end() || vit == j.end()) return false;
+        std::string vname;
+        Expr ofs, val;
+        ok = decode_required_string(j, "var_name", path, vname, diags) && ok;
+        ok = decode_expr_json(*oit, path + ".offset", depth + 1, ofs, diags) && ok;
+        ok = decode_expr_json(*vit, path + ".value", depth + 1, val, diags) && ok;
+        if (!ok) return false;
+        out = Stmt::make_slice_store_u16(bit->get<bool>(), std::move(vname), std::move(ofs), std::move(val));
+        return true;
+    }
+
+    if (kind == "thread_sleep_ns") {
+        static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "ns"}};
+        bool ok = reject_unknown_keys(j, kKeys, path, diags);
+        auto nit = j.find("ns");
+        if (nit == j.end()) return false;
+        Expr ns;
+        ok = decode_expr_json(*nit, path + ".ns", depth + 1, ns, diags) && ok;
+        if (!ok) return false;
+        out = Stmt::make_thread_sleep_ns(std::move(ns));
+        return true;
+    }
+
     if (kind == "with_lock") {
         static constexpr std::array<std::string_view, 4> kKeys = {
             {"kind", "mutex_expr", "guard_name", "body"}};
@@ -4320,9 +4560,9 @@ bool decode_func_json(const Json& j,
             j.type_name()));
         return false;
     }
-    static constexpr std::array<std::string_view, 14> kKeys = {{
+    static constexpr std::array<std::string_view, 15> kKeys = {{
         "id", "name", "export_c", "visibility", "type_params", "params", "ret_type",
-        "effects", "origin", "requires", "ensures", "body",
+        "effects", "origin", "requires", "ensures", "decreases", "body",
         "taint_role", "typestate_op",
     }};
     bool ok = reject_unknown_keys(j, kKeys, path, diags);
@@ -4395,6 +4635,14 @@ bool decode_func_json(const Json& j,
 
     ok = decode_expr_list_json(j, "requires", path, out.requires_exprs, 1, diags) && ok;
     ok = decode_expr_list_json(j, "ensures", path, out.ensures_exprs, 1, diags) && ok;
+    if (auto dec_it = j.find("decreases"); dec_it != j.end() && !dec_it->is_null()) {
+        Expr dec;
+        if (decode_expr_json(*dec_it, path + ".decreases", 1, dec, diags)) {
+            out.decreases_expr = std::move(dec);
+        } else {
+            ok = false;
+        }
+    }
 
     auto body_it = j.find("body");
     if (body_it == j.end() || !body_it->is_array()) {
@@ -4534,6 +4782,13 @@ inline constexpr lite3cpp::HashedKey kL3Tag("tag");
 inline constexpr lite3cpp::HashedKey kL3Raw("raw");
 inline constexpr lite3cpp::HashedKey kL3Ptr("ptr");
 inline constexpr lite3cpp::HashedKey kL3Size("size");
+inline constexpr lite3cpp::HashedKey kL3A("a");
+inline constexpr lite3cpp::HashedKey kL3B("b");
+inline constexpr lite3cpp::HashedKey kL3Needle("needle");
+inline constexpr lite3cpp::HashedKey kL3Additional("additional");
+inline constexpr lite3cpp::HashedKey kL3NewLen("new_len");
+inline constexpr lite3cpp::HashedKey kL3BigEndian("big_endian");
+inline constexpr lite3cpp::HashedKey kL3Ns("ns");
 
 std::string_view l3_type_name(lite3cpp::Type t) noexcept {
     switch (t) {
@@ -5549,6 +5804,62 @@ bool encode_expr_l3(lite3cpp::Buffer& buf,
                 if (!encode_expr_l3(buf, a_ofs, *node.align, path + ".align", depth + 1, diags)) return false;
                 const size_t s_ofs = buf.set_obj(obj_ofs, kL3Size);
                 return encode_expr_l3(buf, s_ofs, *node.size, path + ".size", depth + 1, diags);
+            } else if constexpr (std::is_same_v<T, Expr::StrzAsSlice>) {
+                if (!node.operand) return false;
+                buf.set_str(obj_ofs, kL3Kind, "strz_as_slice");
+                const size_t o_ofs = buf.set_obj(obj_ofs, kL3Operand);
+                return encode_expr_l3(buf, o_ofs, *node.operand, path + ".operand", depth + 1, diags);
+            } else if constexpr (std::is_same_v<T, Expr::SliceCmp>) {
+                if (!node.a || !node.b) return false;
+                buf.set_str(obj_ofs, kL3Kind, "slice_cmp");
+                const size_t a_ofs = buf.set_obj(obj_ofs, kL3A);
+                if (!encode_expr_l3(buf, a_ofs, *node.a, path + ".a", depth + 1, diags)) return false;
+                const size_t b_ofs = buf.set_obj(obj_ofs, kL3B);
+                return encode_expr_l3(buf, b_ofs, *node.b, path + ".b", depth + 1, diags);
+            } else if constexpr (std::is_same_v<T, Expr::SliceEq>) {
+                if (!node.a || !node.b) return false;
+                buf.set_str(obj_ofs, kL3Kind, "slice_eq");
+                const size_t a_ofs = buf.set_obj(obj_ofs, kL3A);
+                if (!encode_expr_l3(buf, a_ofs, *node.a, path + ".a", depth + 1, diags)) return false;
+                const size_t b_ofs = buf.set_obj(obj_ofs, kL3B);
+                return encode_expr_l3(buf, b_ofs, *node.b, path + ".b", depth + 1, diags);
+            } else if constexpr (std::is_same_v<T, Expr::SliceFindByte>) {
+                if (!node.slice || !node.needle) return false;
+                buf.set_str(obj_ofs, kL3Kind, "slice_find_byte");
+                const size_t s_ofs = buf.set_obj(obj_ofs, kL3Slice);
+                if (!encode_expr_l3(buf, s_ofs, *node.slice, path + ".slice", depth + 1, diags)) return false;
+                const size_t n_ofs = buf.set_obj(obj_ofs, kL3Needle);
+                return encode_expr_l3(buf, n_ofs, *node.needle, path + ".needle", depth + 1, diags);
+            } else if constexpr (std::is_same_v<T, Expr::VecReserve>) {
+                if (!node.vec || !node.additional) return false;
+                buf.set_str(obj_ofs, kL3Kind, "vec_reserve");
+                const size_t v_ofs = buf.set_obj(obj_ofs, kL3Vec);
+                if (!encode_expr_l3(buf, v_ofs, *node.vec, path + ".vec", depth + 1, diags)) return false;
+                const size_t a_ofs = buf.set_obj(obj_ofs, kL3Additional);
+                return encode_expr_l3(buf, a_ofs, *node.additional, path + ".additional", depth + 1, diags);
+            } else if constexpr (std::is_same_v<T, Expr::VecExtendSlice>) {
+                if (!node.vec || !node.src) return false;
+                buf.set_str(obj_ofs, kL3Kind, "vec_extend_slice");
+                const size_t v_ofs = buf.set_obj(obj_ofs, kL3Vec);
+                if (!encode_expr_l3(buf, v_ofs, *node.vec, path + ".vec", depth + 1, diags)) return false;
+                const size_t s_ofs = buf.set_obj(obj_ofs, kL3Src);
+                return encode_expr_l3(buf, s_ofs, *node.src, path + ".src", depth + 1, diags);
+            } else if constexpr (std::is_same_v<T, Expr::SliceLoadBe>) {
+                if (!node.slice || !node.offset) return false;
+                buf.set_str(obj_ofs, kL3Kind, "slice_load_be");
+                if (!encode_type_l3(buf, obj_ofs, kL3TargetType, node.target_type, path + ".target_type", 0, diags)) return false;
+                const size_t s_ofs = buf.set_obj(obj_ofs, kL3Slice);
+                if (!encode_expr_l3(buf, s_ofs, *node.slice, path + ".slice", depth + 1, diags)) return false;
+                const size_t o_ofs = buf.set_obj(obj_ofs, kL3Offset);
+                return encode_expr_l3(buf, o_ofs, *node.offset, path + ".offset", depth + 1, diags);
+            } else if constexpr (std::is_same_v<T, Expr::SliceLoadU16>) {
+                if (!node.slice || !node.offset) return false;
+                buf.set_str(obj_ofs, kL3Kind, "slice_load_u16");
+                buf.set_bool(obj_ofs, kL3BigEndian, node.big_endian);
+                const size_t s_ofs = buf.set_obj(obj_ofs, kL3Slice);
+                if (!encode_expr_l3(buf, s_ofs, *node.slice, path + ".slice", depth + 1, diags)) return false;
+                const size_t o_ofs = buf.set_obj(obj_ofs, kL3Offset);
+                return encode_expr_l3(buf, o_ofs, *node.offset, path + ".offset", depth + 1, diags);
             }
         },
         expr.node);
@@ -5865,6 +6176,38 @@ bool encode_stmt_l3(lite3cpp::Buffer& buf,
                 buf.set_str(obj_ofs, kL3Kind, "aligned_free_bytes");
                 const size_t p_ofs = buf.set_obj(obj_ofs, kL3Ptr);
                 return encode_expr_l3(buf, p_ofs, node.ptr, path + ".ptr", depth + 1, diags);
+            } else if constexpr (std::is_same_v<T, Stmt::SliceFill>) {
+                buf.set_str(obj_ofs, kL3Kind, "slice_fill");
+                const size_t d_ofs = buf.set_obj(obj_ofs, kL3Dst);
+                if (!encode_expr_l3(buf, d_ofs, node.dst, path + ".dst", depth + 1, diags)) return false;
+                const size_t v_ofs = buf.set_obj(obj_ofs, kL3Value);
+                return encode_expr_l3(buf, v_ofs, node.value, path + ".value", depth + 1, diags);
+            } else if constexpr (std::is_same_v<T, Stmt::VecTruncate>) {
+                buf.set_str(obj_ofs, kL3Kind, "vec_truncate");
+                const size_t v_ofs = buf.set_obj(obj_ofs, kL3Vec);
+                if (!encode_expr_l3(buf, v_ofs, node.vec, path + ".vec", depth + 1, diags)) return false;
+                const size_t n_ofs = buf.set_obj(obj_ofs, kL3NewLen);
+                return encode_expr_l3(buf, n_ofs, node.new_len, path + ".new_len", depth + 1, diags);
+            } else if constexpr (std::is_same_v<T, Stmt::SliceStoreBe>) {
+                buf.set_str(obj_ofs, kL3Kind, "slice_store_be");
+                if (!encode_type_l3(buf, obj_ofs, kL3ValueType, node.value_type, path + ".value_type", 0, diags)) return false;
+                buf.set_str(obj_ofs, kL3VarName, node.var_name);
+                const size_t o_ofs = buf.set_obj(obj_ofs, kL3Offset);
+                if (!encode_expr_l3(buf, o_ofs, node.offset, path + ".offset", depth + 1, diags)) return false;
+                const size_t v_ofs = buf.set_obj(obj_ofs, kL3Value);
+                return encode_expr_l3(buf, v_ofs, node.value, path + ".value", depth + 1, diags);
+            } else if constexpr (std::is_same_v<T, Stmt::SliceStoreU16>) {
+                buf.set_str(obj_ofs, kL3Kind, "slice_store_u16");
+                buf.set_bool(obj_ofs, kL3BigEndian, node.big_endian);
+                buf.set_str(obj_ofs, kL3VarName, node.var_name);
+                const size_t o_ofs = buf.set_obj(obj_ofs, kL3Offset);
+                if (!encode_expr_l3(buf, o_ofs, node.offset, path + ".offset", depth + 1, diags)) return false;
+                const size_t v_ofs = buf.set_obj(obj_ofs, kL3Value);
+                return encode_expr_l3(buf, v_ofs, node.value, path + ".value", depth + 1, diags);
+            } else if constexpr (std::is_same_v<T, Stmt::ThreadSleepNs>) {
+                buf.set_str(obj_ofs, kL3Kind, "thread_sleep_ns");
+                const size_t n_ofs = buf.set_obj(obj_ofs, kL3Ns);
+                return encode_expr_l3(buf, n_ofs, node.ns, path + ".ns", depth + 1, diags);
             }
         },
         stmt.node);
@@ -6057,6 +6400,12 @@ bool encode_func_l3(lite3cpp::Buffer& buf,
                             path + ".ensures[" + std::to_string(i) + "]",
                             1,
                             diags)) {
+            return false;
+        }
+    }
+    if (fn.decreases_expr.has_value()) {
+        const size_t dec_ofs = buf.set_obj(obj_ofs, kL3Decreases);
+        if (!encode_expr_l3(buf, dec_ofs, *fn.decreases_expr, path + ".decreases", 1, diags)) {
             return false;
         }
     }
@@ -8388,6 +8737,108 @@ bool decode_expr_l3(Lite3DecodeCtx& ctx,
         return true;
     }
 
+    if (kind == "strz_as_slice") {
+        static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "operand"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        const auto o_ofs = view.try_get_obj(obj_ofs, kL3Operand);
+        if (!o_ofs.has_value()) return false;
+        Expr op;
+        ok = decode_expr_l3(ctx, *o_ofs, path + ".operand", depth + 1, op) && ok;
+        if (!ok) return false;
+        out = Expr::make_strz_as_slice(std::move(op));
+        return true;
+    }
+
+    if (kind == "slice_cmp" || kind == "slice_eq") {
+        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "a", "b"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        const auto a_ofs = view.try_get_obj(obj_ofs, kL3A);
+        const auto b_ofs = view.try_get_obj(obj_ofs, kL3B);
+        if (!a_ofs.has_value() || !b_ofs.has_value()) return false;
+        Expr a, b;
+        ok = decode_expr_l3(ctx, *a_ofs, path + ".a", depth + 1, a) && ok;
+        ok = decode_expr_l3(ctx, *b_ofs, path + ".b", depth + 1, b) && ok;
+        if (!ok) return false;
+        out = (kind == "slice_cmp") ? Expr::make_slice_cmp(std::move(a), std::move(b))
+                                    : Expr::make_slice_eq(std::move(a), std::move(b));
+        return true;
+    }
+
+    if (kind == "slice_find_byte") {
+        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "slice", "needle"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        const auto s_ofs = view.try_get_obj(obj_ofs, kL3Slice);
+        const auto n_ofs = view.try_get_obj(obj_ofs, kL3Needle);
+        if (!s_ofs.has_value() || !n_ofs.has_value()) return false;
+        Expr s, n;
+        ok = decode_expr_l3(ctx, *s_ofs, path + ".slice", depth + 1, s) && ok;
+        ok = decode_expr_l3(ctx, *n_ofs, path + ".needle", depth + 1, n) && ok;
+        if (!ok) return false;
+        out = Expr::make_slice_find_byte(std::move(s), std::move(n));
+        return true;
+    }
+
+    if (kind == "vec_reserve") {
+        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "vec", "additional"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        const auto v_ofs = view.try_get_obj(obj_ofs, kL3Vec);
+        const auto a_ofs = view.try_get_obj(obj_ofs, kL3Additional);
+        if (!v_ofs.has_value() || !a_ofs.has_value()) return false;
+        Expr v, a;
+        ok = decode_expr_l3(ctx, *v_ofs, path + ".vec", depth + 1, v) && ok;
+        ok = decode_expr_l3(ctx, *a_ofs, path + ".additional", depth + 1, a) && ok;
+        if (!ok) return false;
+        out = Expr::make_vec_reserve(std::move(v), std::move(a));
+        return true;
+    }
+
+    if (kind == "vec_extend_slice") {
+        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "vec", "src"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        const auto v_ofs = view.try_get_obj(obj_ofs, kL3Vec);
+        const auto s_ofs = view.try_get_obj(obj_ofs, kL3Src);
+        if (!v_ofs.has_value() || !s_ofs.has_value()) return false;
+        Expr v, s;
+        ok = decode_expr_l3(ctx, *v_ofs, path + ".vec", depth + 1, v) && ok;
+        ok = decode_expr_l3(ctx, *s_ofs, path + ".src", depth + 1, s) && ok;
+        if (!ok) return false;
+        out = Expr::make_vec_extend_slice(std::move(v), std::move(s));
+        return true;
+    }
+
+    if (kind == "slice_load_be") {
+        static constexpr std::array<std::string_view, 4> kKeys = {
+            {"kind", "target_type", "slice", "offset"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        TelosType tt;
+        ok = decode_type_field_l3(ctx, obj_ofs, kL3TargetType, path, tt) && ok;
+        const auto s_ofs = view.try_get_obj(obj_ofs, kL3Slice);
+        const auto o_ofs = view.try_get_obj(obj_ofs, kL3Offset);
+        if (!s_ofs.has_value() || !o_ofs.has_value()) return false;
+        Expr s, ofs;
+        ok = decode_expr_l3(ctx, *s_ofs, path + ".slice", depth + 1, s) && ok;
+        ok = decode_expr_l3(ctx, *o_ofs, path + ".offset", depth + 1, ofs) && ok;
+        if (!ok) return false;
+        out = Expr::make_slice_load_be(std::move(tt), std::move(s), std::move(ofs));
+        return true;
+    }
+
+    if (kind == "slice_load_u16") {
+        static constexpr std::array<std::string_view, 4> kKeys = {
+            {"kind", "big_endian", "slice", "offset"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        const auto be = view.try_get_bool(obj_ofs, kL3BigEndian);
+        const auto s_ofs = view.try_get_obj(obj_ofs, kL3Slice);
+        const auto o_ofs = view.try_get_obj(obj_ofs, kL3Offset);
+        if (!be.has_value() || !s_ofs.has_value() || !o_ofs.has_value()) return false;
+        Expr s, ofs;
+        ok = decode_expr_l3(ctx, *s_ofs, path + ".slice", depth + 1, s) && ok;
+        ok = decode_expr_l3(ctx, *o_ofs, path + ".offset", depth + 1, ofs) && ok;
+        if (!ok) return false;
+        out = Expr::make_slice_load_u16(*be, std::move(s), std::move(ofs));
+        return true;
+    }
+
     diags.push_back(make_diag(
         ErrorCode::UnknownOp, "UnknownExprKind", path + ".kind",
         "Unknown expression kind '" + kind + "'", "valid Expr kind", kind, kExprKindVocab));
@@ -9133,6 +9584,83 @@ bool decode_stmt_l3(Lite3DecodeCtx& ctx,
         return true;
     }
 
+    if (kind == "slice_fill") {
+        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "dst", "value"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        const auto d_ofs = view.try_get_obj(obj_ofs, kL3Dst);
+        const auto v_ofs = view.try_get_obj(obj_ofs, kL3Value);
+        if (!d_ofs.has_value() || !v_ofs.has_value()) return false;
+        Expr d, v;
+        ok = decode_expr_l3(ctx, *d_ofs, path + ".dst", depth + 1, d) && ok;
+        ok = decode_expr_l3(ctx, *v_ofs, path + ".value", depth + 1, v) && ok;
+        if (!ok) return false;
+        out = Stmt::make_slice_fill(std::move(d), std::move(v));
+        return true;
+    }
+
+    if (kind == "vec_truncate") {
+        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "vec", "new_len"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        const auto v_ofs = view.try_get_obj(obj_ofs, kL3Vec);
+        const auto n_ofs = view.try_get_obj(obj_ofs, kL3NewLen);
+        if (!v_ofs.has_value() || !n_ofs.has_value()) return false;
+        Expr v, n;
+        ok = decode_expr_l3(ctx, *v_ofs, path + ".vec", depth + 1, v) && ok;
+        ok = decode_expr_l3(ctx, *n_ofs, path + ".new_len", depth + 1, n) && ok;
+        if (!ok) return false;
+        out = Stmt::make_vec_truncate(std::move(v), std::move(n));
+        return true;
+    }
+
+    if (kind == "slice_store_be") {
+        static constexpr std::array<std::string_view, 5> kKeys = {
+            {"kind", "value_type", "var_name", "offset", "value"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        TelosType vt;
+        std::string vname;
+        ok = decode_type_field_l3(ctx, obj_ofs, kL3ValueType, path, vt) && ok;
+        ok = decode_required_string_l3(view, obj_ofs, kL3VarName, path, vname, diags) && ok;
+        const auto o_ofs = view.try_get_obj(obj_ofs, kL3Offset);
+        const auto v_ofs = view.try_get_obj(obj_ofs, kL3Value);
+        if (!o_ofs.has_value() || !v_ofs.has_value()) return false;
+        Expr ofs, val;
+        ok = decode_expr_l3(ctx, *o_ofs, path + ".offset", depth + 1, ofs) && ok;
+        ok = decode_expr_l3(ctx, *v_ofs, path + ".value", depth + 1, val) && ok;
+        if (!ok) return false;
+        out = Stmt::make_slice_store_be(std::move(vt), std::move(vname), std::move(ofs), std::move(val));
+        return true;
+    }
+
+    if (kind == "slice_store_u16") {
+        static constexpr std::array<std::string_view, 5> kKeys = {
+            {"kind", "big_endian", "var_name", "offset", "value"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        const auto be = view.try_get_bool(obj_ofs, kL3BigEndian);
+        std::string vname;
+        ok = decode_required_string_l3(view, obj_ofs, kL3VarName, path, vname, diags) && ok;
+        const auto o_ofs = view.try_get_obj(obj_ofs, kL3Offset);
+        const auto v_ofs = view.try_get_obj(obj_ofs, kL3Value);
+        if (!be.has_value() || !o_ofs.has_value() || !v_ofs.has_value()) return false;
+        Expr ofs, val;
+        ok = decode_expr_l3(ctx, *o_ofs, path + ".offset", depth + 1, ofs) && ok;
+        ok = decode_expr_l3(ctx, *v_ofs, path + ".value", depth + 1, val) && ok;
+        if (!ok) return false;
+        out = Stmt::make_slice_store_u16(*be, std::move(vname), std::move(ofs), std::move(val));
+        return true;
+    }
+
+    if (kind == "thread_sleep_ns") {
+        static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "ns"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        const auto n_ofs = view.try_get_obj(obj_ofs, kL3Ns);
+        if (!n_ofs.has_value()) return false;
+        Expr ns;
+        ok = decode_expr_l3(ctx, *n_ofs, path + ".ns", depth + 1, ns) && ok;
+        if (!ok) return false;
+        out = Stmt::make_thread_sleep_ns(std::move(ns));
+        return true;
+    }
+
     if (kind == "with_lock") {
         static constexpr std::array<std::string_view, 4> kKeys = {
             {"kind", "mutex_expr", "guard_name", "body"}};
@@ -9359,9 +9887,9 @@ bool decode_func_l3(Lite3DecodeCtx& ctx,
     if (!ctx.consume_node(path)) {
         return false;
     }
-    static constexpr std::array<std::string_view, 14> kKeys = {{
+    static constexpr std::array<std::string_view, 15> kKeys = {{
         "id", "name", "export_c", "visibility", "type_params", "params", "ret_type",
-        "effects", "origin", "requires", "ensures", "body",
+        "effects", "origin", "requires", "ensures", "decreases", "body",
         "taint_role", "typestate_op",
     }};
     bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
@@ -9422,6 +9950,24 @@ bool decode_func_l3(Lite3DecodeCtx& ctx,
 
     ok = decode_expr_list_l3(ctx, obj_ofs, kL3Requires, path, out.requires_exprs) && ok;
     ok = decode_expr_list_l3(ctx, obj_ofs, kL3Ensures, path, out.ensures_exprs) && ok;
+    const lite3cpp::Type dec_t = view.get_type_noexcept(obj_ofs, kL3Decreases);
+    if (dec_t != lite3cpp::Type::Invalid && dec_t != lite3cpp::Type::Null) {
+        const auto dec_ofs = view.try_get_obj(obj_ofs, kL3Decreases);
+        if (!dec_ofs.has_value()) {
+            diags.push_back(make_diag(
+                ErrorCode::AttrTypeMismatch, "TypeMismatch", path + ".decreases",
+                "Field 'decreases' must be an Expr object", "Expr",
+                std::string(l3_type_name(dec_t))));
+            ok = false;
+        } else {
+            Expr dec;
+            if (decode_expr_l3(ctx, *dec_ofs, path + ".decreases", 1, dec)) {
+                out.decreases_expr = std::move(dec);
+            } else {
+                ok = false;
+            }
+        }
+    }
 
     const auto body_ofs = view.try_get_arr(obj_ofs, kL3Body);
     if (!body_ofs.has_value()) {
@@ -9945,13 +10491,15 @@ CodecResult<TelosModule> decode_json(std::string_view json) {
             res.value.ir_version = 8U;
         } else if (check_ver(9)) {
             res.value.ir_version = 9U;
+        } else if (check_ver(10)) {
+            res.value.ir_version = 10U;
         } else {
             res.diagnostics.push_back(make_diag(
                 ErrorCode::EnumConstraintViolation,
                 "UnsupportedIrVersion",
                 "$.ir_version",
-                "Unsupported TelosIR version; expected 1..9",
-                "1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9",
+                "Unsupported TelosIR version; expected 1..10",
+                "1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10",
                 ver_it->dump()));
         }
     }

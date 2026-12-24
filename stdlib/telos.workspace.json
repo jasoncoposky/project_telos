@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "workspace_name": "telos_stdlib",
+  "modules": [
+    {
+      "name": "telos_bytes",
+      "path": "telos_bytes.telos"
+    },
+    {
+      "name": "telos_hashmap",
+      "path": "telos_hashmap.telos"
+    },
+    {
+      "name": "telos_btree",
+      "path": "telos_btree.telos"
+    }
+  ]
+}

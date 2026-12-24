@@ -281,6 +281,14 @@ target_link_libraries(test_telos_m10_runtime PRIVATE telos_llvm Threads::Threads
 target_compile_options(test_telos_m10_runtime PRIVATE -Wall -Wextra)
 add_test(NAME test_telos_m10_runtime COMMAND test_telos_m10_runtime)
 
+add_executable(test_telos_m11_runtime tests/test_telos_m11_runtime.cpp)
+target_link_libraries(test_telos_m11_runtime PRIVATE telos_llvm Threads::Threads)
+target_compile_options(test_telos_m11_runtime PRIVATE -Wall -Wextra)
+target_compile_definitions(test_telos_m11_runtime PRIVATE
+    TELOS_STDLIB_DIR="${CMAKE_CURRENT_SOURCE_DIR}/stdlib"
+)
+add_test(NAME test_telos_m11_runtime COMMAND test_telos_m11_runtime)
+
 add_executable(test_telos_tests tests/test_telos_tests.cpp)
 target_link_libraries(test_telos_tests PRIVATE telos_llvm)
 target_compile_options(test_telos_tests PRIVATE -Wall -Wextra)

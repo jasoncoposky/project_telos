@@ -607,6 +607,23 @@ void collect_cdc_callees_expr(const Expr& expr, std::vector<std::string>& out, u
             } else if constexpr (std::is_same_v<T, Expr::AlignedAllocBytes>) {
                 if (node.align) collect_cdc_callees_expr(*node.align, out, depth + 1);
                 if (node.size) collect_cdc_callees_expr(*node.size, out, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::StrzAsSlice>) {
+                if (node.operand) collect_cdc_callees_expr(*node.operand, out, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::SliceCmp> || std::is_same_v<T, Expr::SliceEq>) {
+                if (node.a) collect_cdc_callees_expr(*node.a, out, depth + 1);
+                if (node.b) collect_cdc_callees_expr(*node.b, out, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::SliceFindByte>) {
+                if (node.slice) collect_cdc_callees_expr(*node.slice, out, depth + 1);
+                if (node.needle) collect_cdc_callees_expr(*node.needle, out, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::VecReserve>) {
+                if (node.vec) collect_cdc_callees_expr(*node.vec, out, depth + 1);
+                if (node.additional) collect_cdc_callees_expr(*node.additional, out, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::VecExtendSlice>) {
+                if (node.vec) collect_cdc_callees_expr(*node.vec, out, depth + 1);
+                if (node.src) collect_cdc_callees_expr(*node.src, out, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::SliceLoadBe> || std::is_same_v<T, Expr::SliceLoadU16>) {
+                if (node.slice) collect_cdc_callees_expr(*node.slice, out, depth + 1);
+                if (node.offset) collect_cdc_callees_expr(*node.offset, out, depth + 1);
             }
         },
         expr.node);
@@ -677,6 +694,17 @@ void collect_cdc_callees_stmts(const std::vector<Stmt>& stmts, std::vector<std::
                     collect_cdc_callees_expr(node.value, out, depth + 1);
                 } else if constexpr (std::is_same_v<T, Stmt::AlignedFreeBytes>) {
                     collect_cdc_callees_expr(node.ptr, out, depth + 1);
+                } else if constexpr (std::is_same_v<T, Stmt::SliceFill>) {
+                    collect_cdc_callees_expr(node.dst, out, depth + 1);
+                    collect_cdc_callees_expr(node.value, out, depth + 1);
+                } else if constexpr (std::is_same_v<T, Stmt::VecTruncate>) {
+                    collect_cdc_callees_expr(node.vec, out, depth + 1);
+                    collect_cdc_callees_expr(node.new_len, out, depth + 1);
+                } else if constexpr (std::is_same_v<T, Stmt::SliceStoreBe> || std::is_same_v<T, Stmt::SliceStoreU16>) {
+                    collect_cdc_callees_expr(node.offset, out, depth + 1);
+                    collect_cdc_callees_expr(node.value, out, depth + 1);
+                } else if constexpr (std::is_same_v<T, Stmt::ThreadSleepNs>) {
+                    collect_cdc_callees_expr(node.ns, out, depth + 1);
                 }
             },
             s.node);
@@ -749,10 +777,17 @@ std::string format_cdc_expr(const Expr& expr, uint32_t depth = 0) {
             } else if constexpr (std::is_same_v<T, Expr::Var>) {
                 return node.name;
             } else if constexpr (std::is_same_v<T, Expr::Unary>) {
-                const char* op = (node.op == UnaryOp::Neg) ? "-"
-                               : (node.op == UnaryOp::Not) ? "!"
-                                                           : "~";
-                return std::string(op) + (node.operand ? format_cdc_expr(*node.operand, depth + 1) : "?");
+                const std::string inner = node.operand ? format_cdc_expr(*node.operand, depth + 1) : "?";
+                switch (node.op) {
+                    case UnaryOp::Neg:       return "-" + inner;
+                    case UnaryOp::Not:       return "!" + inner;
+                    case UnaryOp::BitNot:    return "~" + inner;
+                    case UnaryOp::BitCtz:    return "bit_ctz(" + inner + ")";
+                    case UnaryOp::BitClz:    return "bit_clz(" + inner + ")";
+                    case UnaryOp::BitPopcnt: return "bit_popcnt(" + inner + ")";
+                    case UnaryOp::BitBswap:  return "bit_bswap(" + inner + ")";
+                }
+                return "~" + inner;
             } else if constexpr (std::is_same_v<T, Expr::Binary>) {
                 const std::string l = node.lhs ? format_cdc_expr(*node.lhs, depth + 1) : "?";
                 const std::string r = node.rhs ? format_cdc_expr(*node.rhs, depth + 1) : "?";
@@ -943,6 +978,31 @@ std::string format_cdc_expr(const Expr& expr, uint32_t depth = 0) {
             } else if constexpr (std::is_same_v<T, Expr::AlignedAllocBytes>) {
                 return "aligned_alloc_bytes(" + (node.align ? format_cdc_expr(*node.align, depth + 1) : "?") +
                        ", " + (node.size ? format_cdc_expr(*node.size, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::StrzAsSlice>) {
+                return "strz_as_slice(" + (node.operand ? format_cdc_expr(*node.operand, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::SliceCmp>) {
+                return "slice_cmp(" + (node.a ? format_cdc_expr(*node.a, depth + 1) : "?") + ", " +
+                       (node.b ? format_cdc_expr(*node.b, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::SliceEq>) {
+                return "slice_eq(" + (node.a ? format_cdc_expr(*node.a, depth + 1) : "?") + ", " +
+                       (node.b ? format_cdc_expr(*node.b, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::SliceFindByte>) {
+                return "slice_find_byte(" + (node.slice ? format_cdc_expr(*node.slice, depth + 1) : "?") + ", " +
+                       (node.needle ? format_cdc_expr(*node.needle, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::VecReserve>) {
+                return "vec_reserve(" + (node.vec ? format_cdc_expr(*node.vec, depth + 1) : "?") + ", " +
+                       (node.additional ? format_cdc_expr(*node.additional, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::VecExtendSlice>) {
+                return "vec_extend_slice(" + (node.vec ? format_cdc_expr(*node.vec, depth + 1) : "?") + ", " +
+                       (node.src ? format_cdc_expr(*node.src, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::SliceLoadBe>) {
+                return "load_be<" + type_to_string(node.target_type) + ">(" +
+                       (node.slice ? format_cdc_expr(*node.slice, depth + 1) : "?") + ", " +
+                       (node.offset ? format_cdc_expr(*node.offset, depth + 1) : "0") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::SliceLoadU16>) {
+                return std::string(node.big_endian ? "load_u16_be(" : "load_u16_le(") +
+                       (node.slice ? format_cdc_expr(*node.slice, depth + 1) : "?") + ", " +
+                       (node.offset ? format_cdc_expr(*node.offset, depth + 1) : "0") + ")";
             }
         },
         expr.node);
@@ -1110,6 +1170,20 @@ void emit_cdc_stmt_blocks(const std::vector<Stmt>& stmts,
                     out.push_back(WorkspaceCdcBlock{"THREAD_YIELD", "#ec4899", {}, indent});
                 } else if constexpr (std::is_same_v<T, Stmt::AlignedFreeBytes>) {
                     out.push_back(WorkspaceCdcBlock{"ALIGNED_FREE", "#06b6d4", {format_cdc_expr(node.ptr)}, indent});
+                } else if constexpr (std::is_same_v<T, Stmt::SliceFill>) {
+                    out.push_back(WorkspaceCdcBlock{"SLICE_FILL", "#06b6d4",
+                        {format_cdc_expr(node.dst), format_cdc_expr(node.value)}, indent});
+                } else if constexpr (std::is_same_v<T, Stmt::VecTruncate>) {
+                    out.push_back(WorkspaceCdcBlock{"VEC_TRUNCATE", "#06b6d4",
+                        {format_cdc_expr(node.vec), format_cdc_expr(node.new_len)}, indent});
+                } else if constexpr (std::is_same_v<T, Stmt::SliceStoreBe>) {
+                    out.push_back(WorkspaceCdcBlock{"SLICE_STORE_BE_" + type_to_string(node.value_type), "#06b6d4",
+                        {node.var_name + "@" + format_cdc_expr(node.offset), format_cdc_expr(node.value)}, indent});
+                } else if constexpr (std::is_same_v<T, Stmt::SliceStoreU16>) {
+                    out.push_back(WorkspaceCdcBlock{node.big_endian ? "SLICE_STORE_U16_BE" : "SLICE_STORE_U16_LE", "#06b6d4",
+                        {node.var_name + "@" + format_cdc_expr(node.offset), format_cdc_expr(node.value)}, indent});
+                } else if constexpr (std::is_same_v<T, Stmt::ThreadSleepNs>) {
+                    out.push_back(WorkspaceCdcBlock{"THREAD_SLEEP_NS", "#ec4899", {format_cdc_expr(node.ns)}, indent});
                 }
             },
             s.node);

@@ -2427,6 +2427,25 @@ private:
                 }
             }
 
+            // Validate optional function decreases termination measure (pure, i32|i64, param scope)
+            if (fn.decreases_expr.has_value()) {
+                const std::string d_path = fn_path + ".decreases";
+                const auto d_ty = check_expr(*fn.decreases_expr, d_path, 1, EffectBits::Pure);
+                if (d_ty.has_value() && !is_signed_int(d_ty->kind)) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::TypeMismatch,
+                        "TypeMismatch",
+                        d_path,
+                        "Function 'decreases' measure must have type 'i32' or 'i64'",
+                        "i32 | i64",
+                        std::string(type_to_string(*d_ty))));
+                }
+                if (fn.visibility == Visibility::Public) {
+                    check_public_contract_visibility(
+                        *fn.decreases_expr, d_path, "function '" + fn.name + "'", param_names);
+                }
+            }
+
             // Validate body statements
             const uint32_t allowed_effects = fn.effects & EffectBits::AllKnown;
             for (size_t k = 0; k < fn.body.size(); ++k) {
@@ -3405,6 +3424,120 @@ private:
                         diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".ptr",
                             "aligned_free_bytes requires handle<Tag>", "handle<Tag>", type_to_string(*ptr_ty)));
                     }
+                } else if constexpr (std::is_same_v<T, Stmt::SliceFill>) {
+                    if ((allowed_effects & EffectBits::WriteMem) == 0) {
+                        diags_.push_back(make_diag(ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "slice_fill requires effect 'write_mem'", "write_mem", format_effects(allowed_effects)));
+                    }
+                    const auto dst_ty = check_expr(node.dst, path + ".dst", depth + 1, allowed_effects,
+                                                   /*allow_buf_as_slice=*/true);
+                    const auto val_ty = check_expr(node.value, path + ".value", depth + 1, allowed_effects);
+                    if (dst_ty.has_value() &&
+                        !(dst_ty->kind == TypeKind::MutSlice && dst_ty->elem && dst_ty->elem->kind == TypeKind::U8)) {
+                        diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".dst",
+                            "slice_fill dst must have type 'mut_slice<u8>'", "mut_slice<u8>", type_to_string(*dst_ty)));
+                    }
+                    if (val_ty.has_value() && val_ty->kind != TypeKind::U8) {
+                        diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".value",
+                            "slice_fill value must have type 'u8'", "u8", type_to_string(*val_ty)));
+                    }
+                } else if constexpr (std::is_same_v<T, Stmt::VecTruncate>) {
+                    if ((allowed_effects & EffectBits::WriteMem) == 0) {
+                        diags_.push_back(make_diag(ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "vec_truncate requires effect 'write_mem'", "write_mem", format_effects(allowed_effects)));
+                    }
+                    const auto v_ty = check_expr(node.vec, path + ".vec", depth + 1, allowed_effects);
+                    const auto n_ty = check_expr(node.new_len, path + ".new_len", depth + 1, allowed_effects);
+                    if (v_ty.has_value()) {
+                        const TelosType* u = &(*v_ty);
+                        if ((u->kind == TypeKind::MutRef || u->kind == TypeKind::Own) && u->elem) u = u->elem.get();
+                        if (u->kind != TypeKind::Vec || !u->elem) {
+                            diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".vec",
+                                "vec_truncate target must be 'vec<T>' or 'mut_ref<vec<T>>'", "vec<T>", type_to_string(*v_ty)));
+                        }
+                    }
+                    if (n_ty.has_value() && n_ty->kind != TypeKind::I64) {
+                        diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".new_len",
+                            "vec_truncate new_len must be 'i64'", "i64", type_to_string(*n_ty)));
+                    }
+                } else if constexpr (std::is_same_v<T, Stmt::SliceStoreBe> ||
+                                     std::is_same_v<T, Stmt::SliceStoreU16>) {
+                    constexpr bool is_u16 = std::is_same_v<T, Stmt::SliceStoreU16>;
+                    const TelosType expected_val_ty = is_u16 ? TelosType{TypeKind::U32} : [&]() {
+                        if constexpr (!is_u16) return node.value_type;
+                        else return TelosType{TypeKind::U32};
+                    }();
+                    if constexpr (!is_u16) {
+                        if (node.value_type.kind != TypeKind::U32 && node.value_type.kind != TypeKind::U64) {
+                            diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".value_type",
+                                "slice_store_be value_type must be 'u32' or 'u64'", "u32 | u64",
+                                type_to_string(node.value_type)));
+                        }
+                    }
+                    const auto var_ty = lookup_var(node.var_name);
+                    const auto ofs_ty = check_expr(node.offset, path + ".offset", depth + 1, allowed_effects);
+                    const auto val_ty = check_expr(node.value, path + ".value", depth + 1, allowed_effects);
+                    if (!var_ty.has_value()) {
+                        diags_.push_back(make_diag(ErrorCode::UnboundVariable, "UnknownVariable", path + ".var_name",
+                            "Undeclared variable '" + node.var_name + "' in slice_store", "declared variable",
+                            node.var_name, rank_visible_var_candidates(node.var_name)));
+                    } else {
+                        const TelosType* elem_ty = nullptr;
+                        bool requires_write_mem = false;
+                        if (var_ty->kind == TypeKind::MutSlice && var_ty->elem) {
+                            elem_ty = var_ty->elem.get();
+                            requires_write_mem = true;
+                        } else if ((var_ty->kind == TypeKind::Buf || var_ty->kind == TypeKind::StackBuf) && var_ty->elem) {
+                            elem_ty = var_ty->elem.get();
+                        } else if (var_ty->kind == TypeKind::Own && var_ty->elem &&
+                                   (var_ty->elem->kind == TypeKind::Buf || var_ty->elem->kind == TypeKind::StackBuf) &&
+                                   var_ty->elem->elem) {
+                            elem_ty = var_ty->elem->elem.get();
+                        } else if (var_ty->kind == TypeKind::MutRef && var_ty->elem &&
+                                   (var_ty->elem->kind == TypeKind::Buf || var_ty->elem->kind == TypeKind::StackBuf) &&
+                                   var_ty->elem->elem) {
+                            elem_ty = var_ty->elem->elem.get();
+                            requires_write_mem = true;
+                        } else {
+                            diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".var_name",
+                                "slice_store requires 'mut_slice<u8>', 'buf<u8>', or 'stack_buf<u8,N>' variable",
+                                "mut_slice<u8> | buf<u8> | stack_buf<u8,N>", type_to_string(*var_ty)));
+                        }
+                        if (elem_ty != nullptr && elem_ty->kind != TypeKind::U8) {
+                            diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".var_name",
+                                "slice_store requires u8 element type", "mut_slice<u8> | buf<u8>",
+                                type_to_string(*var_ty)));
+                        }
+                        const bool guard_authorized =
+                            is_lock_guard_var(node.var_name) && ((allowed_effects & EffectBits::Lock) != 0);
+                        if (requires_write_mem && !guard_authorized &&
+                            (allowed_effects & EffectBits::WriteMem) == 0) {
+                            diags_.push_back(make_diag(ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                                "slice_store through mut_slice/mut_ref '" + node.var_name +
+                                    "' requires effect 'write_mem'",
+                                "write_mem", format_effects(allowed_effects)));
+                        }
+                        if (val_ty.has_value() && *val_ty != expected_val_ty) {
+                            diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".value",
+                                "slice_store value type does not match expected type",
+                                type_to_string(expected_val_ty), type_to_string(*val_ty)));
+                        }
+                    }
+                    if (ofs_ty.has_value() && !is_signed_int(ofs_ty->kind)) {
+                        diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".offset",
+                            "slice_store offset must have type 'i32' or 'i64'", "i32 | i64",
+                            type_to_string(*ofs_ty)));
+                    }
+                } else if constexpr (std::is_same_v<T, Stmt::ThreadSleepNs>) {
+                    if ((allowed_effects & EffectBits::Thread) == 0) {
+                        diags_.push_back(make_diag(ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "thread_sleep_ns requires effect 'thread'", "thread", format_effects(allowed_effects)));
+                    }
+                    const auto ns_ty = check_expr(node.ns, path + ".ns", depth + 1, allowed_effects);
+                    if (ns_ty.has_value() && ns_ty->kind != TypeKind::I64) {
+                        diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".ns",
+                            "thread_sleep_ns duration must have type 'i64'", "i64", type_to_string(*ns_ty)));
+                    }
                 }
             },
             stmt.node);
@@ -3511,6 +3644,22 @@ private:
                                     path + ".operand",
                                     "Unary 'bit_not' (~) requires integer operand (i32, i64, u32, u64)",
                                     "i32 | i64 | u32 | u64",
+                                    std::string(type_to_string(*op_ty))));
+                                return std::nullopt;
+                            }
+                            return *op_ty;
+                        case UnaryOp::BitCtz:
+                        case UnaryOp::BitClz:
+                        case UnaryOp::BitPopcnt:
+                        case UnaryOp::BitBswap:
+                            if (op_ty->kind != TypeKind::U32 && op_ty->kind != TypeKind::U64) {
+                                diags_.push_back(make_diag(
+                                    ErrorCode::TypeMismatch,
+                                    "TypeMismatch",
+                                    path + ".operand",
+                                    "Bit intrinsic '" + std::string(unary_op_to_string(node.op)) +
+                                        "' requires unsigned integer operand (u32, u64)",
+                                    "u32 | u64",
                                     std::string(type_to_string(*op_ty))));
                                 return std::nullopt;
                             }
@@ -5644,6 +5793,198 @@ private:
                         }
                     }
                     return TelosType::make_handle("RawBuf");
+                } else if constexpr (std::is_same_v<T, Expr::StrzAsSlice>) {
+                    if (!node.operand) {
+                        diags_.push_back(make_diag(ErrorCode::DomainValidationFailed, "NullOperand",
+                            path + ".operand", "strz_as_slice has null operand", "non-null Expr", "null"));
+                        return std::nullopt;
+                    }
+                    const auto op_ty = check_expr(*node.operand, path + ".operand", depth + 1, allowed_effects);
+                    if (op_ty.has_value() && op_ty->kind != TypeKind::StrZ) {
+                        diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".operand",
+                            "strz_as_slice operand must be 'str_z'", "str_z", type_to_string(*op_ty)));
+                    }
+                    return TelosType::make_slice(TelosType{TypeKind::U8});
+                } else if constexpr (std::is_same_v<T, Expr::SliceCmp> || std::is_same_v<T, Expr::SliceEq>) {
+                    const char* op_name = std::is_same_v<T, Expr::SliceCmp> ? "slice_cmp" : "slice_eq";
+                    auto check_u8_view = [&](const std::unique_ptr<Expr>& ep, const std::string& p) {
+                        if (!ep) {
+                            diags_.push_back(make_diag(ErrorCode::DomainValidationFailed, "NullOperand",
+                                p, std::string(op_name) + " has null operand", "non-null Expr", "null"));
+                            return;
+                        }
+                        const auto sty = check_expr(*ep, p, depth + 1, allowed_effects,
+                                                    /*allow_buf_as_slice=*/true);
+                        if (!sty.has_value()) return;
+                        const TelosType* u = &(*sty);
+                        if ((u->kind == TypeKind::Ref || u->kind == TypeKind::MutRef || u->kind == TypeKind::Own) &&
+                            u->elem && (u->elem->kind == TypeKind::Buf || u->elem->kind == TypeKind::StackBuf)) {
+                            u = u->elem.get();
+                        }
+                        if (!((u->kind == TypeKind::Slice || u->kind == TypeKind::MutSlice ||
+                               u->kind == TypeKind::Buf || u->kind == TypeKind::StackBuf) &&
+                              u->elem && u->elem->kind == TypeKind::U8)) {
+                            diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", p,
+                                std::string(op_name) + " requires 'slice<u8>', 'mut_slice<u8>', 'buf<u8>', or 'stack_buf<u8,N>'",
+                                "slice<u8> | mut_slice<u8> | buf<u8>", type_to_string(*sty)));
+                        }
+                    };
+                    check_u8_view(node.a, path + ".a");
+                    check_u8_view(node.b, path + ".b");
+                    return TelosType{std::is_same_v<T, Expr::SliceCmp> ? TypeKind::I32 : TypeKind::Bool};
+                } else if constexpr (std::is_same_v<T, Expr::SliceFindByte>) {
+                    if (node.slice) {
+                        const auto sty = check_expr(*node.slice, path + ".slice", depth + 1, allowed_effects,
+                                                    /*allow_buf_as_slice=*/true);
+                        if (sty.has_value()) {
+                            const TelosType* u = &(*sty);
+                            if ((u->kind == TypeKind::Ref || u->kind == TypeKind::MutRef || u->kind == TypeKind::Own) &&
+                                u->elem && (u->elem->kind == TypeKind::Buf || u->elem->kind == TypeKind::StackBuf)) {
+                                u = u->elem.get();
+                            }
+                            if (!((u->kind == TypeKind::Slice || u->kind == TypeKind::MutSlice ||
+                                   u->kind == TypeKind::Buf || u->kind == TypeKind::StackBuf) &&
+                                  u->elem && u->elem->kind == TypeKind::U8)) {
+                                diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".slice",
+                                    "slice_find_byte requires byte slice/buf operand",
+                                    "slice<u8> | mut_slice<u8> | buf<u8>", type_to_string(*sty)));
+                            }
+                        }
+                    }
+                    if (node.needle) {
+                        const auto nty = check_expr(*node.needle, path + ".needle", depth + 1, allowed_effects);
+                        if (nty.has_value() && nty->kind != TypeKind::U8) {
+                            diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".needle",
+                                "slice_find_byte needle must have type 'u8'", "u8", type_to_string(*nty)));
+                        }
+                    }
+                    return TelosType{TypeKind::I64};
+                } else if constexpr (std::is_same_v<T, Expr::VecReserve>) {
+                    if ((allowed_effects & (EffectBits::Alloc | EffectBits::WriteMem)) !=
+                        (EffectBits::Alloc | EffectBits::WriteMem)) {
+                        diags_.push_back(make_diag(ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "vec_reserve requires effects 'alloc' and 'write_mem'", "alloc, write_mem",
+                            format_effects(allowed_effects)));
+                    }
+                    if (node.vec) {
+                        const auto v_ty = check_expr(*node.vec, path + ".vec", depth + 1, allowed_effects);
+                        if (v_ty.has_value()) {
+                            const TelosType* u = &(*v_ty);
+                            if ((u->kind == TypeKind::MutRef || u->kind == TypeKind::Own) && u->elem) u = u->elem.get();
+                            if (u->kind != TypeKind::Vec || !u->elem) {
+                                diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".vec",
+                                    "vec_reserve target must be 'vec<T>' or 'mut_ref<vec<T>>'", "vec<T>",
+                                    type_to_string(*v_ty)));
+                            }
+                        }
+                    }
+                    if (node.additional) {
+                        const auto a_ty = check_expr(*node.additional, path + ".additional", depth + 1, allowed_effects);
+                        if (a_ty.has_value() && a_ty->kind != TypeKind::I64) {
+                            diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".additional",
+                                "vec_reserve additional must have type 'i64'", "i64", type_to_string(*a_ty)));
+                        }
+                    }
+                    return TelosType::make_result(TelosType{TypeKind::I64}, TelosType{TypeKind::I32});
+                } else if constexpr (std::is_same_v<T, Expr::VecExtendSlice>) {
+                    if ((allowed_effects & (EffectBits::Alloc | EffectBits::WriteMem)) !=
+                        (EffectBits::Alloc | EffectBits::WriteMem)) {
+                        diags_.push_back(make_diag(ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "vec_extend_slice requires effects 'alloc' and 'write_mem'", "alloc, write_mem",
+                            format_effects(allowed_effects)));
+                    }
+                    std::optional<TelosType> elem_ty;
+                    if (node.vec) {
+                        const auto v_ty = check_expr(*node.vec, path + ".vec", depth + 1, allowed_effects);
+                        if (v_ty.has_value()) {
+                            const TelosType* u = &(*v_ty);
+                            if ((u->kind == TypeKind::MutRef || u->kind == TypeKind::Own) && u->elem) u = u->elem.get();
+                            if (u->kind != TypeKind::Vec || !u->elem) {
+                                diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".vec",
+                                    "vec_extend_slice target must be 'vec<T>' or 'mut_ref<vec<T>>'", "vec<T>",
+                                    type_to_string(*v_ty)));
+                            } else {
+                                elem_ty = *u->elem;
+                                if (!is_copy_type(*elem_ty, mod_, imports_)) {
+                                    diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".vec",
+                                        "vec_extend_slice requires Copy element type", "Copy type",
+                                        type_to_string(*elem_ty)));
+                                }
+                            }
+                        }
+                    }
+                    if (node.src) {
+                        const auto s_ty = check_expr(*node.src, path + ".src", depth + 1, allowed_effects,
+                                                     /*allow_buf_as_slice=*/true);
+                        if (s_ty.has_value()) {
+                            const TelosType* u = &(*s_ty);
+                            if ((u->kind == TypeKind::Ref || u->kind == TypeKind::MutRef || u->kind == TypeKind::Own) &&
+                                u->elem && (u->elem->kind == TypeKind::Buf || u->elem->kind == TypeKind::StackBuf)) {
+                                u = u->elem.get();
+                            }
+                            if (!((u->kind == TypeKind::Slice || u->kind == TypeKind::MutSlice ||
+                                   u->kind == TypeKind::Buf || u->kind == TypeKind::StackBuf) && u->elem)) {
+                                diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".src",
+                                    "vec_extend_slice src must be slice/mut_slice/buf/stack_buf",
+                                    "slice<T>", type_to_string(*s_ty)));
+                            } else if (elem_ty.has_value() && *u->elem != *elem_ty) {
+                                diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".src",
+                                    "vec_extend_slice src element type does not match vec element type",
+                                    type_to_string(*elem_ty), type_to_string(*u->elem)));
+                            }
+                        }
+                    }
+                    return TelosType::make_result(TelosType{TypeKind::I64}, TelosType{TypeKind::I32});
+                } else if constexpr (std::is_same_v<T, Expr::SliceLoadBe> || std::is_same_v<T, Expr::SliceLoadU16>) {
+                    constexpr bool is_u16 = std::is_same_v<T, Expr::SliceLoadU16>;
+                    bool ok = true;
+                    if constexpr (!is_u16) {
+                        if (node.target_type.kind != TypeKind::U32 && node.target_type.kind != TypeKind::U64) {
+                            diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".target_type",
+                                "slice_load_be target_type must be 'u32' or 'u64'", "u32 | u64",
+                                type_to_string(node.target_type)));
+                            ok = false;
+                        }
+                    }
+                    if (!node.slice) {
+                        diags_.push_back(make_diag(ErrorCode::DomainValidationFailed, "NullOperand",
+                            path + ".slice", "slice_load expression has null slice", "non-null Expr", "null"));
+                        ok = false;
+                    } else {
+                        const auto sty = check_expr(*node.slice, path + ".slice", depth + 1, allowed_effects,
+                                                    /*allow_buf_as_slice=*/true);
+                        if (sty.has_value()) {
+                            const TelosType* u = &(*sty);
+                            if ((u->kind == TypeKind::Ref || u->kind == TypeKind::MutRef || u->kind == TypeKind::Own) &&
+                                u->elem && (u->elem->kind == TypeKind::Buf || u->elem->kind == TypeKind::StackBuf)) {
+                                u = u->elem.get();
+                            }
+                            if (!((u->kind == TypeKind::Slice || u->kind == TypeKind::MutSlice ||
+                                   u->kind == TypeKind::Buf || u->kind == TypeKind::StackBuf) &&
+                                  u->elem && u->elem->kind == TypeKind::U8)) {
+                                diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".slice",
+                                    "slice_load requires 'slice<u8>', 'mut_slice<u8>', 'buf<u8>', or 'stack_buf<u8,N>'",
+                                    "slice<u8> | mut_slice<u8> | buf<u8>", type_to_string(*sty)));
+                                ok = false;
+                            }
+                        }
+                    }
+                    if (!node.offset) {
+                        diags_.push_back(make_diag(ErrorCode::DomainValidationFailed, "NullOperand",
+                            path + ".offset", "slice_load expression has null offset", "non-null Expr", "null"));
+                        ok = false;
+                    } else {
+                        const auto oty = check_expr(*node.offset, path + ".offset", depth + 1, allowed_effects);
+                        if (oty.has_value() && !is_signed_int(oty->kind)) {
+                            diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".offset",
+                                "slice_load offset must have type 'i32' or 'i64'", "i32 | i64",
+                                type_to_string(*oty)));
+                            ok = false;
+                        }
+                    }
+                    if (!ok) return std::nullopt;
+                    if constexpr (is_u16) return TelosType{TypeKind::U32};
+                    else return node.target_type;
                 }
             },
             expr.node);

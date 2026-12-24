@@ -943,6 +943,27 @@ private:
                 } else if constexpr (std::is_same_v<T, Expr::AlignedAllocBytes>) {
                     if (node.align) validate_expr_refs(*node.align, scope, ctx, path + ".align", depth + 1);
                     if (node.size) validate_expr_refs(*node.size, scope, ctx, path + ".size", depth + 1);
+                } else if constexpr (std::is_same_v<T, Expr::StrzAsSlice>) {
+                    if (node.operand) validate_expr_refs(*node.operand, scope, ctx, path + ".operand", depth + 1);
+                } else if constexpr (std::is_same_v<T, Expr::SliceCmp> || std::is_same_v<T, Expr::SliceEq>) {
+                    if (node.a) validate_expr_refs(*node.a, scope, ctx, path + ".a", depth + 1);
+                    if (node.b) validate_expr_refs(*node.b, scope, ctx, path + ".b", depth + 1);
+                } else if constexpr (std::is_same_v<T, Expr::SliceFindByte>) {
+                    if (node.slice) validate_expr_refs(*node.slice, scope, ctx, path + ".slice", depth + 1);
+                    if (node.needle) validate_expr_refs(*node.needle, scope, ctx, path + ".needle", depth + 1);
+                } else if constexpr (std::is_same_v<T, Expr::VecReserve>) {
+                    if (node.vec) validate_expr_refs(*node.vec, scope, ctx, path + ".vec", depth + 1);
+                    if (node.additional) validate_expr_refs(*node.additional, scope, ctx, path + ".additional", depth + 1);
+                } else if constexpr (std::is_same_v<T, Expr::VecExtendSlice>) {
+                    if (node.vec) validate_expr_refs(*node.vec, scope, ctx, path + ".vec", depth + 1);
+                    if (node.src) validate_expr_refs(*node.src, scope, ctx, path + ".src", depth + 1);
+                } else if constexpr (std::is_same_v<T, Expr::SliceLoadBe>) {
+                    validate_type_refs(node.target_type, scope, ctx, path + ".target_type");
+                    if (node.slice) validate_expr_refs(*node.slice, scope, ctx, path + ".slice", depth + 1);
+                    if (node.offset) validate_expr_refs(*node.offset, scope, ctx, path + ".offset", depth + 1);
+                } else if constexpr (std::is_same_v<T, Expr::SliceLoadU16>) {
+                    if (node.slice) validate_expr_refs(*node.slice, scope, ctx, path + ".slice", depth + 1);
+                    if (node.offset) validate_expr_refs(*node.offset, scope, ctx, path + ".offset", depth + 1);
                 }
             },
             expr.node);
@@ -1037,6 +1058,21 @@ private:
                         validate_expr_refs(node.value, scope, ctx, spath + ".value");
                     } else if constexpr (std::is_same_v<T, Stmt::AlignedFreeBytes>) {
                         validate_expr_refs(node.ptr, scope, ctx, spath + ".ptr");
+                    } else if constexpr (std::is_same_v<T, Stmt::SliceFill>) {
+                        validate_expr_refs(node.dst, scope, ctx, spath + ".dst");
+                        validate_expr_refs(node.value, scope, ctx, spath + ".value");
+                    } else if constexpr (std::is_same_v<T, Stmt::VecTruncate>) {
+                        validate_expr_refs(node.vec, scope, ctx, spath + ".vec");
+                        validate_expr_refs(node.new_len, scope, ctx, spath + ".new_len");
+                    } else if constexpr (std::is_same_v<T, Stmt::SliceStoreBe>) {
+                        validate_type_refs(node.value_type, scope, ctx, spath + ".value_type");
+                        validate_expr_refs(node.offset, scope, ctx, spath + ".offset");
+                        validate_expr_refs(node.value, scope, ctx, spath + ".value");
+                    } else if constexpr (std::is_same_v<T, Stmt::SliceStoreU16>) {
+                        validate_expr_refs(node.offset, scope, ctx, spath + ".offset");
+                        validate_expr_refs(node.value, scope, ctx, spath + ".value");
+                    } else if constexpr (std::is_same_v<T, Stmt::ThreadSleepNs>) {
+                        validate_expr_refs(node.ns, scope, ctx, spath + ".ns");
                     }
                 },
                 stmts[i].node);
@@ -1124,6 +1160,9 @@ private:
             for (size_t j = 0; j < fn.ensures_exprs.size(); ++j) {
                 validate_expr_refs(fn.ensures_exprs[j], scope, root_ctx_,
                                    fpath + ".ensures[" + std::to_string(j) + "]");
+            }
+            if (fn.decreases_expr.has_value()) {
+                validate_expr_refs(*fn.decreases_expr, scope, root_ctx_, fpath + ".decreases");
             }
             validate_stmts_refs(fn.body, scope, root_ctx_, fpath + ".body");
         }
@@ -1737,6 +1776,12 @@ private:
             specialized.ensures_exprs.push_back(substitute_expr(
                 resolved.decl->ensures_exprs[i], subst, child_ctx,
                 path + ".ensures[" + std::to_string(i) + "]", 0, mono_depth + 1));
+        }
+
+        if (resolved.decl->decreases_expr.has_value()) {
+            specialized.decreases_expr = substitute_expr(
+                *resolved.decl->decreases_expr, subst, child_ctx,
+                path + ".decreases", 0, mono_depth + 1);
         }
 
         specialized.body = substitute_stmts(
@@ -2369,6 +2414,39 @@ private:
                     return Expr::make_aligned_alloc_bytes(
                         node.align ? substitute_expr(*node.align, subst, ctx, path + ".align", expr_depth + 1, mono_depth) : Expr::make_u64(8),
                         node.size ? substitute_expr(*node.size, subst, ctx, path + ".size", expr_depth + 1, mono_depth) : Expr::make_u64(1));
+                } else if constexpr (std::is_same_v<T, Expr::StrzAsSlice>) {
+                    return Expr::make_strz_as_slice(
+                        node.operand ? substitute_expr(*node.operand, subst, ctx, path + ".operand", expr_depth + 1, mono_depth) : Expr::make_str_z(""));
+                } else if constexpr (std::is_same_v<T, Expr::SliceCmp>) {
+                    return Expr::make_slice_cmp(
+                        node.a ? substitute_expr(*node.a, subst, ctx, path + ".a", expr_depth + 1, mono_depth) : Expr::make_i32(0),
+                        node.b ? substitute_expr(*node.b, subst, ctx, path + ".b", expr_depth + 1, mono_depth) : Expr::make_i32(0));
+                } else if constexpr (std::is_same_v<T, Expr::SliceEq>) {
+                    return Expr::make_slice_eq(
+                        node.a ? substitute_expr(*node.a, subst, ctx, path + ".a", expr_depth + 1, mono_depth) : Expr::make_i32(0),
+                        node.b ? substitute_expr(*node.b, subst, ctx, path + ".b", expr_depth + 1, mono_depth) : Expr::make_i32(0));
+                } else if constexpr (std::is_same_v<T, Expr::SliceFindByte>) {
+                    return Expr::make_slice_find_byte(
+                        node.slice ? substitute_expr(*node.slice, subst, ctx, path + ".slice", expr_depth + 1, mono_depth) : Expr::make_i32(0),
+                        node.needle ? substitute_expr(*node.needle, subst, ctx, path + ".needle", expr_depth + 1, mono_depth) : Expr::make_i32(0));
+                } else if constexpr (std::is_same_v<T, Expr::VecReserve>) {
+                    return Expr::make_vec_reserve(
+                        node.vec ? substitute_expr(*node.vec, subst, ctx, path + ".vec", expr_depth + 1, mono_depth) : Expr::make_i32(0),
+                        node.additional ? substitute_expr(*node.additional, subst, ctx, path + ".additional", expr_depth + 1, mono_depth) : Expr::make_i64(0));
+                } else if constexpr (std::is_same_v<T, Expr::VecExtendSlice>) {
+                    return Expr::make_vec_extend_slice(
+                        node.vec ? substitute_expr(*node.vec, subst, ctx, path + ".vec", expr_depth + 1, mono_depth) : Expr::make_i32(0),
+                        node.src ? substitute_expr(*node.src, subst, ctx, path + ".src", expr_depth + 1, mono_depth) : Expr::make_i32(0));
+                } else if constexpr (std::is_same_v<T, Expr::SliceLoadBe>) {
+                    return Expr::make_slice_load_be(
+                        substitute_type(node.target_type, subst, ctx, path + ".target_type", 0, mono_depth),
+                        node.slice ? substitute_expr(*node.slice, subst, ctx, path + ".slice", expr_depth + 1, mono_depth) : Expr::make_i32(0),
+                        node.offset ? substitute_expr(*node.offset, subst, ctx, path + ".offset", expr_depth + 1, mono_depth) : Expr::make_i64(0));
+                } else if constexpr (std::is_same_v<T, Expr::SliceLoadU16>) {
+                    return Expr::make_slice_load_u16(
+                        node.big_endian,
+                        node.slice ? substitute_expr(*node.slice, subst, ctx, path + ".slice", expr_depth + 1, mono_depth) : Expr::make_i32(0),
+                        node.offset ? substitute_expr(*node.offset, subst, ctx, path + ".offset", expr_depth + 1, mono_depth) : Expr::make_i64(0));
                 } else {
                     return Expr(node);
                 }
@@ -2537,6 +2615,29 @@ private:
                     } else if constexpr (std::is_same_v<T, Stmt::AlignedFreeBytes>) {
                         return Stmt::make_aligned_free_bytes(
                             substitute_expr(node.ptr, subst, ctx, spath + ".ptr", 0, mono_depth));
+                    } else if constexpr (std::is_same_v<T, Stmt::SliceFill>) {
+                        return Stmt::make_slice_fill(
+                            substitute_expr(node.dst, subst, ctx, spath + ".dst", 0, mono_depth),
+                            substitute_expr(node.value, subst, ctx, spath + ".value", 0, mono_depth));
+                    } else if constexpr (std::is_same_v<T, Stmt::VecTruncate>) {
+                        return Stmt::make_vec_truncate(
+                            substitute_expr(node.vec, subst, ctx, spath + ".vec", 0, mono_depth),
+                            substitute_expr(node.new_len, subst, ctx, spath + ".new_len", 0, mono_depth));
+                    } else if constexpr (std::is_same_v<T, Stmt::SliceStoreBe>) {
+                        return Stmt::make_slice_store_be(
+                            substitute_type(node.value_type, subst, ctx, spath + ".value_type", 0, mono_depth),
+                            resolve_var_name(node.var_name, ctx, spath + ".var_name"),
+                            substitute_expr(node.offset, subst, ctx, spath + ".offset", 0, mono_depth),
+                            substitute_expr(node.value, subst, ctx, spath + ".value", 0, mono_depth));
+                    } else if constexpr (std::is_same_v<T, Stmt::SliceStoreU16>) {
+                        return Stmt::make_slice_store_u16(
+                            node.big_endian,
+                            resolve_var_name(node.var_name, ctx, spath + ".var_name"),
+                            substitute_expr(node.offset, subst, ctx, spath + ".offset", 0, mono_depth),
+                            substitute_expr(node.value, subst, ctx, spath + ".value", 0, mono_depth));
+                    } else if constexpr (std::is_same_v<T, Stmt::ThreadSleepNs>) {
+                        return Stmt::make_thread_sleep_ns(
+                            substitute_expr(node.ns, subst, ctx, spath + ".ns", 0, mono_depth));
                     } else {
                         // Stmt::WithLock
                         Expr mutex_expr = substitute_expr(

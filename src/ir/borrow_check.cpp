@@ -1031,11 +1031,29 @@ private:
                         }
                     }
                     return {std::nullopt, true, std::nullopt, {}};
-                } else if constexpr (std::is_same_v<T, Expr::SliceLoadLe>) {
+                } else if constexpr (std::is_same_v<T, Expr::SliceLoadLe> ||
+                                     std::is_same_v<T, Expr::SliceLoadBe>) {
                     if (node.slice) {
                         (void)infer_expr_readonly(*node.slice, scopes, depth + 1);
                     }
                     return {node.target_type, false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::SliceLoadU16>) {
+                    if (node.slice) {
+                        (void)infer_expr_readonly(*node.slice, scopes, depth + 1);
+                    }
+                    return {TelosType{TypeKind::U32}, false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::StrzAsSlice>) {
+                    return {TelosType::make_slice(TelosType{TypeKind::U8}), false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::SliceCmp>) {
+                    return {TelosType{TypeKind::I32}, false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::SliceEq>) {
+                    return {TelosType{TypeKind::Bool}, false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::SliceFindByte>) {
+                    return {TelosType{TypeKind::I64}, false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::VecReserve> ||
+                                     std::is_same_v<T, Expr::VecExtendSlice>) {
+                    return {TelosType::make_result(TelosType{TypeKind::I64}, TelosType{TypeKind::I32}),
+                            false, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
                     if (!node.slice) return {};
                     const ExprCheckInfo st = infer_expr_readonly(*node.slice, scopes, depth + 1);
@@ -1237,13 +1255,31 @@ private:
                     if (node.index) {
                         collect_call_arg_uses(*node.index, scopes, /*allow_move=*/true, counts, depth + 1);
                     }
-                } else if constexpr (std::is_same_v<T, Expr::SliceLoadLe>) {
+                } else if constexpr (std::is_same_v<T, Expr::SliceLoadLe> ||
+                                     std::is_same_v<T, Expr::SliceLoadBe> ||
+                                     std::is_same_v<T, Expr::SliceLoadU16>) {
                     if (node.slice) {
                         collect_call_arg_uses(*node.slice, scopes, /*allow_move=*/false, counts, depth + 1);
                     }
                     if (node.offset) {
                         collect_call_arg_uses(*node.offset, scopes, /*allow_move=*/true, counts, depth + 1);
                     }
+                } else if constexpr (std::is_same_v<T, Expr::StrzAsSlice>) {
+                    if (node.operand) {
+                        collect_call_arg_uses(*node.operand, scopes, /*allow_move=*/false, counts, depth + 1);
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::SliceCmp> || std::is_same_v<T, Expr::SliceEq>) {
+                    if (node.a) collect_call_arg_uses(*node.a, scopes, /*allow_move=*/false, counts, depth + 1);
+                    if (node.b) collect_call_arg_uses(*node.b, scopes, /*allow_move=*/false, counts, depth + 1);
+                } else if constexpr (std::is_same_v<T, Expr::SliceFindByte>) {
+                    if (node.slice) collect_call_arg_uses(*node.slice, scopes, /*allow_move=*/false, counts, depth + 1);
+                    if (node.needle) collect_call_arg_uses(*node.needle, scopes, /*allow_move=*/true, counts, depth + 1);
+                } else if constexpr (std::is_same_v<T, Expr::VecReserve>) {
+                    if (node.vec) collect_call_arg_uses(*node.vec, scopes, /*allow_move=*/false, counts, depth + 1);
+                    if (node.additional) collect_call_arg_uses(*node.additional, scopes, /*allow_move=*/true, counts, depth + 1);
+                } else if constexpr (std::is_same_v<T, Expr::VecExtendSlice>) {
+                    if (node.vec) collect_call_arg_uses(*node.vec, scopes, /*allow_move=*/false, counts, depth + 1);
+                    if (node.src) collect_call_arg_uses(*node.src, scopes, /*allow_move=*/false, counts, depth + 1);
                 } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
                     if (node.slice) {
                         collect_call_arg_uses(*node.slice, scopes, allow_move, counts, depth + 1);
@@ -1626,7 +1662,9 @@ private:
                         }
                     }
                     return false;
-                } else if constexpr (std::is_same_v<T, Stmt::SliceStoreLe>) {
+                } else if constexpr (std::is_same_v<T, Stmt::SliceStoreLe> ||
+                                     std::is_same_v<T, Stmt::SliceStoreBe> ||
+                                     std::is_same_v<T, Stmt::SliceStoreU16>) {
                     (void)check_expr(node.offset, path + ".offset", scopes, /*allow_move=*/true, depth + 1);
                     (void)check_expr(node.value, path + ".value", scopes, /*allow_move=*/true, depth + 1);
                     if (auto found = lookup_var_scoped(scopes, node.var_name)) {
@@ -1754,6 +1792,17 @@ private:
                 } else if constexpr (std::is_same_v<T, Stmt::AlignedFreeBytes>) {
                     (void)check_expr(node.ptr, path + ".ptr", scopes, /*allow_move=*/false, depth + 1);
                     return false;
+                } else if constexpr (std::is_same_v<T, Stmt::SliceFill>) {
+                    (void)check_expr(node.dst, path + ".dst", scopes, /*allow_move=*/false, depth + 1, /*allow_buf_as_slice=*/true);
+                    (void)check_expr(node.value, path + ".value", scopes, /*allow_move=*/true, depth + 1);
+                    return false;
+                } else if constexpr (std::is_same_v<T, Stmt::VecTruncate>) {
+                    (void)check_expr(node.vec, path + ".vec", scopes, /*allow_move=*/false, depth + 1);
+                    (void)check_expr(node.new_len, path + ".new_len", scopes, /*allow_move=*/true, depth + 1);
+                    return false;
+                } else if constexpr (std::is_same_v<T, Stmt::ThreadSleepNs>) {
+                    (void)check_expr(node.ns, path + ".ns", scopes, /*allow_move=*/true, depth + 1);
+                    return false;
                 } else if constexpr (std::is_same_v<T, Stmt::CondVarWait>) {
                     (void)check_expr(node.condvar, path + ".condvar", scopes, /*allow_move=*/false, depth + 1);
                     (void)check_expr(node.mutex, path + ".mutex", scopes, /*allow_move=*/false, depth + 1);
@@ -1827,6 +1876,17 @@ private:
                     return false;
                 } else if constexpr (std::is_same_v<T, Stmt::AlignedFreeBytes>) {
                     (void)check_expr(node.ptr, path + ".ptr", scopes, /*allow_move=*/false, depth + 1);
+                    return false;
+                } else if constexpr (std::is_same_v<T, Stmt::SliceFill>) {
+                    (void)check_expr(node.dst, path + ".dst", scopes, /*allow_move=*/false, depth + 1, /*allow_buf_as_slice=*/true);
+                    (void)check_expr(node.value, path + ".value", scopes, /*allow_move=*/true, depth + 1);
+                    return false;
+                } else if constexpr (std::is_same_v<T, Stmt::VecTruncate>) {
+                    (void)check_expr(node.vec, path + ".vec", scopes, /*allow_move=*/false, depth + 1);
+                    (void)check_expr(node.new_len, path + ".new_len", scopes, /*allow_move=*/true, depth + 1);
+                    return false;
+                } else if constexpr (std::is_same_v<T, Stmt::ThreadSleepNs>) {
+                    (void)check_expr(node.ns, path + ".ns", scopes, /*allow_move=*/true, depth + 1);
                     return false;
                 } else if constexpr (std::is_same_v<T, Stmt::ExprStmt>) {
                     const ExprCheckInfo info =
@@ -3090,6 +3150,36 @@ private:
                     if (node.align) (void)check_expr(*node.align, path + ".align", scopes, /*allow_move=*/false, depth + 1);
                     if (node.size) (void)check_expr(*node.size, path + ".size", scopes, /*allow_move=*/false, depth + 1);
                     return {TelosType::make_handle("RawBuf"), false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::StrzAsSlice>) {
+                    if (node.operand) (void)check_expr(*node.operand, path + ".operand", scopes, /*allow_move=*/false, depth + 1);
+                    return {TelosType::make_slice(TelosType{TypeKind::U8}), false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::SliceCmp> || std::is_same_v<T, Expr::SliceEq>) {
+                    if (node.a) (void)check_expr(*node.a, path + ".a", scopes, /*allow_move=*/false, depth + 1, /*allow_buf_as_slice=*/true);
+                    if (node.b) (void)check_expr(*node.b, path + ".b", scopes, /*allow_move=*/false, depth + 1, /*allow_buf_as_slice=*/true);
+                    return {TelosType{std::is_same_v<T, Expr::SliceCmp> ? TypeKind::I32 : TypeKind::Bool},
+                            false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::SliceFindByte>) {
+                    if (node.slice) (void)check_expr(*node.slice, path + ".slice", scopes, /*allow_move=*/false, depth + 1, /*allow_buf_as_slice=*/true);
+                    if (node.needle) (void)check_expr(*node.needle, path + ".needle", scopes, /*allow_move=*/true, depth + 1);
+                    return {TelosType{TypeKind::I64}, false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::VecReserve>) {
+                    if (node.vec) (void)check_expr(*node.vec, path + ".vec", scopes, /*allow_move=*/false, depth + 1);
+                    if (node.additional) (void)check_expr(*node.additional, path + ".additional", scopes, /*allow_move=*/true, depth + 1);
+                    return {TelosType::make_result(TelosType{TypeKind::I64}, TelosType{TypeKind::I32}),
+                            false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::VecExtendSlice>) {
+                    if (node.vec) (void)check_expr(*node.vec, path + ".vec", scopes, /*allow_move=*/false, depth + 1);
+                    if (node.src) (void)check_expr(*node.src, path + ".src", scopes, /*allow_move=*/false, depth + 1, /*allow_buf_as_slice=*/true);
+                    return {TelosType::make_result(TelosType{TypeKind::I64}, TelosType{TypeKind::I32}),
+                            false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::SliceLoadBe>) {
+                    if (node.slice) (void)check_expr(*node.slice, path + ".slice", scopes, /*allow_move=*/false, depth + 1, /*allow_buf_as_slice=*/true);
+                    if (node.offset) (void)check_expr(*node.offset, path + ".offset", scopes, /*allow_move=*/true, depth + 1);
+                    return {node.target_type, false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::SliceLoadU16>) {
+                    if (node.slice) (void)check_expr(*node.slice, path + ".slice", scopes, /*allow_move=*/false, depth + 1, /*allow_buf_as_slice=*/true);
+                    if (node.offset) (void)check_expr(*node.offset, path + ".offset", scopes, /*allow_move=*/true, depth + 1);
+                    return {TelosType{TypeKind::U32}, false, std::nullopt, {}};
                 }
             },
             expr.node);

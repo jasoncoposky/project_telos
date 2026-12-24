@@ -1,0 +1,133 @@
+(module "telos_bytes"
+  (ir_version 10)
+
+  ;; FNV-1a 64-bit hash over an arbitrary byte slice
+  (fn "fn:bytes_hash_fnv64" (name "bytes_hash_fnv64") (export_c true) (vis public)
+    (params (s (slice u8)))
+    (ret u64)
+    (effects read_mem)
+    (body
+      (let h u64 (u64 14695981039346656037))
+      (let prime u64 (u64 1099511628211))
+      (let n i64 (slice_len (var s)))
+      (let i i64 (i64 0))
+      (while (lt (var i) (var n))
+        (invariant (gte (var i) (i64 0)) (lte (var i) (var n)))
+        (decreases (sub (var n) (var i)))
+        (body
+          (let b u64 (cast u64 (slice_index (var s) (var i))))
+          (set h (mul (^ (var h) (var b)) (var prime)))
+          (set i (add (var i) (i64 1)))))
+      (ret (var h))))
+
+  ;; Zero-copy prefix test
+  (fn "fn:bytes_starts_with" (name "bytes_starts_with") (export_c true) (vis public)
+    (params (haystack (slice u8)) (prefix (slice u8)))
+    (ret bool)
+    (effects read_mem)
+    (body
+      (let plen i64 (slice_len (var prefix)))
+      (if (lt (slice_len (var haystack)) (var plen))
+        (then (ret (bool false)))
+        (else
+          (ret (slice_eq (subslice (var haystack) (i64 0) (var plen)) (var prefix)))))))
+
+  ;; Zero-copy suffix test
+  (fn "fn:bytes_ends_with" (name "bytes_ends_with") (export_c true) (vis public)
+    (params (haystack (slice u8)) (suffix (slice u8)))
+    (ret bool)
+    (effects read_mem)
+    (body
+      (let hlen i64 (slice_len (var haystack)))
+      (let slen i64 (slice_len (var suffix)))
+      (if (lt (var hlen) (var slen))
+        (then (ret (bool false)))
+        (else
+          (ret (slice_eq
+            (subslice (var haystack) (sub (var hlen) (var slen)) (var slen))
+            (var suffix)))))))
+
+  ;; Append big-endian u16 (low 16 bits of u32) to a byte vector
+  (fn "fn:bytes_append_u16_be" (name "bytes_append_u16_be") (export_c false) (vis public)
+    (params (buf (mut_ref (vec u8))) (val u32))
+    (ret (result i64 i32))
+    (effects read_mem write_mem alloc)
+    (body
+      (let tmp (stack_buf u8 2) (stack_buf_zero u8 2))
+      (slice_store_u16_be tmp (i64 0) (var val))
+      (ret (vec_extend_slice (var buf) (var tmp)))))
+
+  ;; Append big-endian u32 to a byte vector
+  (fn "fn:bytes_append_u32_be" (name "bytes_append_u32_be") (export_c false) (vis public)
+    (params (buf (mut_ref (vec u8))) (val u32))
+    (ret (result i64 i32))
+    (effects read_mem write_mem alloc)
+    (body
+      (let tmp (stack_buf u8 4) (stack_buf_zero u8 4))
+      (slice_store_u32_be tmp (i64 0) (var val))
+      (ret (vec_extend_slice (var buf) (var tmp)))))
+
+  ;; Append big-endian u64 to a byte vector (lexicographically sortable key encoding)
+  (fn "fn:bytes_append_u64_be" (name "bytes_append_u64_be") (export_c false) (vis public)
+    (params (buf (mut_ref (vec u8))) (val u64))
+    (ret (result i64 i32))
+    (effects read_mem write_mem alloc)
+    (body
+      (let tmp (stack_buf u8 8) (stack_buf_zero u8 8))
+      (slice_store_u64_be tmp (i64 0) (var val))
+      (ret (vec_extend_slice (var buf) (var tmp)))))
+
+  ;; Zero-heap-temp decimal u64 formatting appended to vec<u8>
+  (fn "fn:bytes_append_u64_dec" (name "bytes_append_u64_dec") (export_c false) (vis public)
+    (params (buf (mut_ref (vec u8))) (val u64))
+    (ret (result i64 i32))
+    (effects read_mem write_mem alloc)
+    (body
+      (let digits (stack_buf u8 24) (stack_buf_zero u8 24))
+      (if (eq (var val) (u64 0))
+        (then
+          (slice_set digits (i64 0) (cast u8 (i32 48)))
+          (ret (vec_extend_slice (var buf) (subslice (buf_as_slice digits) (i64 0) (i64 1)))))
+        (else
+          (let cur u64 (var val))
+          (let pos i64 (i64 24))
+          (while (and (gt (var cur) (u64 0)) (gt (var pos) (i64 0)))
+            (invariant (gte (var pos) (i64 0)) (lte (var pos) (i64 24)))
+            (decreases (var pos))
+            (body
+              (set pos (sub (var pos) (i64 1)))
+              (let rem u64 (% (var cur) (u64 10)))
+              (slice_set digits (var pos) (cast u8 (add (cast i32 (var rem)) (i32 48))))
+              (set cur (div (var cur) (u64 10)))))
+          (let len i64 (sub (i64 24) (var pos)))
+          (ret (vec_extend_slice (var buf) (subslice (buf_as_slice digits) (var pos) (var len))))))))
+
+  ;; Overflow-checked decimal u64 parser from byte slice (Err(-22) EINVAL, Err(-34) ERANGE)
+  (fn "fn:bytes_parse_u64_dec" (name "bytes_parse_u64_dec") (export_c false) (vis public)
+    (params (s (slice u8)))
+    (ret (result u64 i32))
+    (effects read_mem)
+    (body
+      (let n i64 (slice_len (var s)))
+      (if (eq (var n) (i64 0))
+        (then (ret (err u64 i32 (i32 -22))))
+        (else))
+      (let acc u64 (u64 0))
+      (let i i64 (i64 0))
+      (while (lt (var i) (var n))
+        (invariant (gte (var i) (i64 0)) (lte (var i) (var n)))
+        (decreases (sub (var n) (var i)))
+        (body
+          (let c u8 (slice_index (var s) (var i)))
+          (if (or (lt (cast i32 (var c)) (i32 48)) (gt (cast i32 (var c)) (i32 57)))
+            (then (ret (err u64 i32 (i32 -22))))
+            (else))
+          (let digit u64 (cast u64 (sub (cast i32 (var c)) (i32 48))))
+          (if (or (gt (var acc) (u64 1844674407370955161))
+                  (and (eq (var acc) (u64 1844674407370955161)) (gt (var digit) (u64 5))))
+            (then (ret (err u64 i32 (i32 -34))))
+            (else))
+          (set acc (add (mul (var acc) (u64 10)) (var digit)))
+          (set i (add (var i) (i64 1)))))
+      (ret (ok u64 i32 (var acc)))))
+)

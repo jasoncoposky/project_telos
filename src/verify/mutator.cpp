@@ -851,13 +851,29 @@ private:
                     if (node.index) {
                         walk_expr(*node.index, path + ".index", pass, depth + 1);
                     }
-                } else if constexpr (std::is_same_v<T, Expr::SliceLoadLe>) {
+                } else if constexpr (std::is_same_v<T, Expr::SliceLoadLe> ||
+                                     std::is_same_v<T, Expr::SliceLoadBe> ||
+                                     std::is_same_v<T, Expr::SliceLoadU16>) {
                     if (node.slice) {
                         walk_expr(*node.slice, path + ".slice", pass, depth + 1);
                     }
                     if (node.offset) {
                         walk_expr(*node.offset, path + ".offset", pass, depth + 1);
                     }
+                } else if constexpr (std::is_same_v<T, Expr::StrzAsSlice>) {
+                    if (node.operand) walk_expr(*node.operand, path + ".operand", pass, depth + 1);
+                } else if constexpr (std::is_same_v<T, Expr::SliceCmp> || std::is_same_v<T, Expr::SliceEq>) {
+                    if (node.a) walk_expr(*node.a, path + ".a", pass, depth + 1);
+                    if (node.b) walk_expr(*node.b, path + ".b", pass, depth + 1);
+                } else if constexpr (std::is_same_v<T, Expr::SliceFindByte>) {
+                    if (node.slice) walk_expr(*node.slice, path + ".slice", pass, depth + 1);
+                    if (node.needle) walk_expr(*node.needle, path + ".needle", pass, depth + 1);
+                } else if constexpr (std::is_same_v<T, Expr::VecReserve>) {
+                    if (node.vec) walk_expr(*node.vec, path + ".vec", pass, depth + 1);
+                    if (node.additional) walk_expr(*node.additional, path + ".additional", pass, depth + 1);
+                } else if constexpr (std::is_same_v<T, Expr::VecExtendSlice>) {
+                    if (node.vec) walk_expr(*node.vec, path + ".vec", pass, depth + 1);
+                    if (node.src) walk_expr(*node.src, path + ".src", pass, depth + 1);
                 } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
                     if (node.slice) {
                         walk_expr(*node.slice, path + ".slice", pass, depth + 1);
@@ -957,10 +973,26 @@ private:
                             walk_expr(node.src_ofs, p + ".src_ofs", pass, depth + 1);
                             walk_expr(node.len, p + ".len", pass, depth + 1);
                         }
-                    } else if constexpr (std::is_same_v<T, Stmt::SliceStoreLe>) {
+                    } else if constexpr (std::is_same_v<T, Stmt::SliceStoreLe> ||
+                                         std::is_same_v<T, Stmt::SliceStoreBe> ||
+                                         std::is_same_v<T, Stmt::SliceStoreU16>) {
                         if (pass != MutPass::RetZero) {
                             walk_expr(node.offset, p + ".offset", pass, depth + 1);
                             walk_expr(node.value, p + ".value", pass, depth + 1);
+                        }
+                    } else if constexpr (std::is_same_v<T, Stmt::SliceFill>) {
+                        if (pass != MutPass::RetZero) {
+                            walk_expr(node.dst, p + ".dst", pass, depth + 1);
+                            walk_expr(node.value, p + ".value", pass, depth + 1);
+                        }
+                    } else if constexpr (std::is_same_v<T, Stmt::VecTruncate>) {
+                        if (pass != MutPass::RetZero) {
+                            walk_expr(node.vec, p + ".vec", pass, depth + 1);
+                            walk_expr(node.new_len, p + ".new_len", pass, depth + 1);
+                        }
+                    } else if constexpr (std::is_same_v<T, Stmt::ThreadSleepNs>) {
+                        if (pass != MutPass::RetZero) {
+                            walk_expr(node.ns, p + ".ns", pass, depth + 1);
                         }
                     }
                 },

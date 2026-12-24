@@ -273,6 +273,23 @@ void collect_expr_aliases(const Expr& expr,
             } else if constexpr (std::is_same_v<T, Expr::AlignedAllocBytes>) {
                 if (node.align) collect_expr_aliases(*node.align, aliases, depth + 1);
                 if (node.size) collect_expr_aliases(*node.size, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::StrzAsSlice>) {
+                if (node.operand) collect_expr_aliases(*node.operand, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::SliceCmp> || std::is_same_v<T, Expr::SliceEq>) {
+                if (node.a) collect_expr_aliases(*node.a, aliases, depth + 1);
+                if (node.b) collect_expr_aliases(*node.b, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::SliceFindByte>) {
+                if (node.slice) collect_expr_aliases(*node.slice, aliases, depth + 1);
+                if (node.needle) collect_expr_aliases(*node.needle, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::VecReserve>) {
+                if (node.vec) collect_expr_aliases(*node.vec, aliases, depth + 1);
+                if (node.additional) collect_expr_aliases(*node.additional, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::VecExtendSlice>) {
+                if (node.vec) collect_expr_aliases(*node.vec, aliases, depth + 1);
+                if (node.src) collect_expr_aliases(*node.src, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::SliceLoadBe> || std::is_same_v<T, Expr::SliceLoadU16>) {
+                if (node.slice) collect_expr_aliases(*node.slice, aliases, depth + 1);
+                if (node.offset) collect_expr_aliases(*node.offset, aliases, depth + 1);
             }
         },
         expr.node);
@@ -362,6 +379,18 @@ void collect_stmts_aliases(const std::vector<Stmt>& stmts,
                     collect_expr_aliases(node.value, aliases);
                 } else if constexpr (std::is_same_v<T, Stmt::AlignedFreeBytes>) {
                     collect_expr_aliases(node.ptr, aliases);
+                } else if constexpr (std::is_same_v<T, Stmt::SliceFill>) {
+                    collect_expr_aliases(node.dst, aliases);
+                    collect_expr_aliases(node.value, aliases);
+                } else if constexpr (std::is_same_v<T, Stmt::VecTruncate>) {
+                    collect_expr_aliases(node.vec, aliases);
+                    collect_expr_aliases(node.new_len, aliases);
+                } else if constexpr (std::is_same_v<T, Stmt::SliceStoreBe> || std::is_same_v<T, Stmt::SliceStoreU16>) {
+                    maybe_record(node.var_name);
+                    collect_expr_aliases(node.offset, aliases);
+                    collect_expr_aliases(node.value, aliases);
+                } else if constexpr (std::is_same_v<T, Stmt::ThreadSleepNs>) {
+                    collect_expr_aliases(node.ns, aliases);
                 }
             },
             s.node);

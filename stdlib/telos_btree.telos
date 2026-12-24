@@ -1,0 +1,247 @@
+(module "telos_btree"
+  (ir_version 10)
+  (import "telos_bytes" (as "bytes"))
+
+  ;; Lexicographically ordered byte-keyed map (B-tree leaf / sorted table with O(log N) binary search
+  ;; and prefix range scanning for MorpheKV / MorpheKVG key-range queries)
+  (struct "BTreeEntry" (vis public)
+    (field key (vec u8))
+    (field val i64))
+
+  (struct "BytesBTree" (vis public)
+    (field entries (vec (struct "BTreeEntry"))))
+
+  (fn "fn:btree_new" (name "btree_new") (export_c false) (vis public)
+    (params)
+    (ret (struct "BytesBTree"))
+    (effects)
+    (body
+      (ret (struct_init "BytesBTree" (vec_new (struct "BTreeEntry"))))))
+
+  (fn "fn:btree_len" (name "btree_len") (export_c false) (vis public)
+    (params (t (ref (struct "BytesBTree"))))
+    (ret i64)
+    (effects read_mem)
+    (body
+      (ret (vec_len (field (deref (var t)) entries)))))
+
+  ;; O(log N) lower_bound: returns smallest index i in [0, len] with entries[i].key >= key
+  (fn "fn:btree_lower_bound" (name "btree_lower_bound") (export_c false) (vis public)
+    (params (t (ref (struct "BytesBTree"))) (key (slice u8)))
+    (ret i64)
+    (effects read_mem)
+    (ensures (gte (var result) (i64 0)) (lte (var result) (vec_len (field (deref (var t)) entries))))
+    (body
+      (let lo i64 (i64 0))
+      (let hi i64 (vec_len (field (deref (var t)) entries)))
+      (let steps i64 (i64 64))
+      (while (and (lt (var lo) (var hi)) (gt (var steps) (i64 0)))
+        (invariant
+          (gte (var lo) (i64 0))
+          (lte (var lo) (var hi))
+          (lte (var hi) (vec_len (field (deref (var t)) entries)))
+          (gte (var steps) (i64 0)))
+        (decreases (var steps))
+        (body
+          (let mid i64 (add (var lo) (>> (sub (var hi) (var lo)) (i64 1))))
+          (if (or (lt (var mid) (var lo)) (gte (var mid) (var hi)))
+            (then (set hi (var lo)))
+            (else
+              (let c i32
+                (slice_cmp
+                  (vec_as_slice (field (deref (vec_borrow (field (deref (var t)) entries) (var mid))) key))
+                  (var key)))
+              (if (lt (var c) (i32 0))
+                (then (set lo (add (var mid) (i64 1))))
+                (else (set hi (var mid))))))
+          (set steps (sub (var steps) (i64 1)))))
+      (ret (var lo))))
+
+  ;; Lookup exact key in O(log N)
+  (fn "fn:btree_get" (name "btree_get") (export_c false) (vis public)
+    (params (t (ref (struct "BytesBTree"))) (key (slice u8)))
+    (ret (result i64 i32))
+    (effects read_mem)
+    (body
+      (let idx i64 (call "fn:btree_lower_bound" (var t) (var key)))
+      (let n i64 (vec_len (field (deref (var t)) entries)))
+      (if (and (gte (var idx) (i64 0)) (lt (var idx) (var n)))
+        (then
+          (if (slice_eq
+                (vec_as_slice (field (deref (vec_borrow (field (deref (var t)) entries) (var idx))) key))
+                (var key))
+            (then (ret (ok i64 i32 (field (deref (vec_borrow (field (deref (var t)) entries) (var idx))) val))))
+            (else)))
+        (else))
+      (ret (err i64 i32 (i32 -2)))))
+
+  ;; Insert or update key -> val maintaining strict lexicographic order.
+  ;; Returns Ok(true) if newly inserted, Ok(false) if updated existing.
+  (fn "fn:btree_put" (name "btree_put") (export_c false) (vis public)
+    (params (t (mut_ref (struct "BytesBTree"))) (key (slice u8)) (val i64))
+    (ret (result bool i32))
+    (effects read_mem write_mem alloc)
+    (body
+      ;; Binary search directly on mut_ref
+      (let n i64 (vec_len (field (deref (var t)) entries)))
+      (let lo i64 (i64 0))
+      (let hi i64 (var n))
+      (let steps i64 (i64 64))
+      (while (and (lt (var lo) (var hi)) (gt (var steps) (i64 0)))
+        (invariant
+          (gte (var lo) (i64 0))
+          (lte (var lo) (var hi))
+          (lte (var hi) (var n))
+          (gte (var steps) (i64 0))
+          (eq (vec_len (field (deref (var t)) entries)) (var n)))
+        (decreases (var steps))
+        (body
+          (let mid i64 (add (var lo) (>> (sub (var hi) (var lo)) (i64 1))))
+          (if (or (lt (var mid) (var lo)) (gte (var mid) (var hi)))
+            (then (set hi (var lo)))
+            (else
+              (let c i32
+                (slice_cmp
+                  (vec_as_slice (field (deref (vec_borrow (field (deref (var t)) entries) (var mid))) key))
+                  (var key)))
+              (if (lt (var c) (i32 0))
+                (then (set lo (add (var mid) (i64 1))))
+                (else (set hi (var mid))))))
+          (set steps (sub (var steps) (i64 1)))))
+      ;; Update in place if exact match
+      (if (lt (var lo) (var n))
+        (then
+          (if (slice_eq
+                (vec_as_slice (field (deref (vec_borrow (field (deref (var t)) entries) (var lo))) key))
+                (var key))
+            (then
+              (let kb (vec u8) (vec_new u8))
+              (let er (result i64 i32) (vec_extend_slice (var kb) (var key)))
+              (match (var er)
+                (arm "Err" ec (ret (err bool i32 (var ec))))
+                (arm "Ok" _
+                  (let upd (struct "BTreeEntry") (struct_init "BTreeEntry" (var kb) (var val)))
+                  (vec_set (field (var t) entries) (var lo) (var upd))
+                  (ret (ok bool i32 (bool false))))))
+            (else)))
+        (else))
+      ;; Append new entry at tail, then bubble down to index `lo` using swap-free shifts
+      (let kb_new (vec u8) (vec_new u8))
+      (let er_new (result i64 i32) (vec_extend_slice (var kb_new) (var key)))
+      (match (var er_new)
+        (arm "Err" ec (ret (err bool i32 (var ec))))
+        (arm "Ok" _))
+      (let new_entry (struct "BTreeEntry") (struct_init "BTreeEntry" (var kb_new) (var val)))
+      (let pr (result i64 i32) (vec_push (field (var t) entries) (var new_entry)))
+      (match (var pr)
+        (arm "Err" ec (ret (err bool i32 (var ec))))
+        (arm "Ok" new_len
+          (if (lte (var new_len) (i64 0))
+            (then (ret (ok bool i32 (bool true))))
+            (else))
+          (let pos i64 (sub (var new_len) (i64 1)))
+          (if (or (or (lt (var lo) (i64 0)) (gt (var lo) (var pos)))
+                  (neq (vec_len (field (deref (var t)) entries)) (var new_len)))
+            (then (ret (ok bool i32 (bool true))))
+            (else))
+          (while (gt (var pos) (var lo))
+            (invariant
+              (gte (var pos) (var lo))
+              (lt (var pos) (var new_len))
+              (eq (vec_len (field (deref (var t)) entries)) (var new_len)))
+            (decreases (sub (var pos) (var lo)))
+            (body
+              (let prev i64 (sub (var pos) (i64 1)))
+              ;; Move prev entry up to pos and copy new entry into prev
+              (let prev_val i64 (field (deref (vec_borrow (field (deref (var t)) entries) (var prev))) val))
+              (let cur_val i64 (field (deref (vec_borrow (field (deref (var t)) entries) (var pos))) val))
+              (let pk (vec u8) (vec_new u8))
+              (let ck (vec u8) (vec_new u8))
+              (let r1 (result i64 i32)
+                (vec_extend_slice (var pk)
+                  (vec_as_slice (field (deref (vec_borrow (field (deref (var t)) entries) (var prev))) key))))
+              (let r2 (result i64 i32)
+                (vec_extend_slice (var ck)
+                  (vec_as_slice (field (deref (vec_borrow (field (deref (var t)) entries) (var pos))) key))))
+              (match (var r1) (arm "Err" ec (ret (err bool i32 (var ec)))) (arm "Ok" _))
+              (match (var r2) (arm "Err" ec (ret (err bool i32 (var ec)))) (arm "Ok" _))
+              (vec_set (field (var t) entries) (var pos) (struct_init "BTreeEntry" (var pk) (var prev_val)))
+              (vec_set (field (var t) entries) (var prev) (struct_init "BTreeEntry" (var ck) (var cur_val)))
+              (set pos (var prev))))
+          (ret (ok bool i32 (bool true)))))))
+
+  ;; Remove exact key in O(log N + N)
+  (fn "fn:btree_remove" (name "btree_remove") (export_c false) (vis public)
+    (params (t (mut_ref (struct "BytesBTree"))) (key (slice u8)))
+    (ret bool)
+    (effects read_mem write_mem)
+    (body
+      (let n i64 (vec_len (field (deref (var t)) entries)))
+      (let lo i64 (i64 0))
+      (let hi i64 (var n))
+      (let steps i64 (i64 64))
+      (while (and (lt (var lo) (var hi)) (gt (var steps) (i64 0)))
+        (invariant
+          (gte (var lo) (i64 0))
+          (lte (var lo) (var hi))
+          (lte (var hi) (var n))
+          (gte (var steps) (i64 0))
+          (eq (vec_len (field (deref (var t)) entries)) (var n)))
+        (decreases (var steps))
+        (body
+          (let mid i64 (add (var lo) (>> (sub (var hi) (var lo)) (i64 1))))
+          (if (or (lt (var mid) (var lo)) (gte (var mid) (var hi)))
+            (then (set hi (var lo)))
+            (else
+              (let c i32
+                (slice_cmp
+                  (vec_as_slice (field (deref (vec_borrow (field (deref (var t)) entries) (var mid))) key))
+                  (var key)))
+              (if (lt (var c) (i32 0))
+                (then (set lo (add (var mid) (i64 1))))
+                (else (set hi (var mid))))))
+          (set steps (sub (var steps) (i64 1)))))
+      (if (lt (var lo) (var n))
+        (then
+          (if (slice_eq
+                (vec_as_slice (field (deref (vec_borrow (field (deref (var t)) entries) (var lo))) key))
+                (var key))
+            (then
+              (let rem (result (struct "BTreeEntry") i32) (vec_remove (field (var t) entries) (var lo)))
+              (match (var rem)
+                (arm "Ok" _ (ret (bool true)))
+                (arm "Err" _ (ret (bool false)))))
+            (else)))
+        (else))
+      (ret (bool false))))
+
+  ;; Count all entries whose key begins with `prefix` using O(log N) lower_bound + linear prefix scan
+  (fn "fn:btree_count_prefix" (name "btree_count_prefix") (export_c false) (vis public)
+    (params (t (ref (struct "BytesBTree"))) (prefix (slice u8)))
+    (ret i64)
+    (effects read_mem)
+    (body
+      (let n i64 (vec_len (field (deref (var t)) entries)))
+      (let i i64 (call "fn:btree_lower_bound" (var t) (var prefix)))
+      (let count i64 (i64 0))
+      (while (lt (var i) (var n))
+        (invariant
+          (gte (var i) (i64 0))
+          (lte (var i) (var n))
+          (gte (var count) (i64 0))
+          (lte (var count) (var n))
+          (eq (vec_len (field (deref (var t)) entries)) (var n)))
+        (decreases (sub (var n) (var i)))
+        (body
+          (if (call "bytes::fn:bytes_starts_with"
+                (vec_as_slice (field (deref (vec_borrow (field (deref (var t)) entries) (var i))) key))
+                (var prefix))
+            (then
+              (if (lt (var count) (var n))
+                (then (set count (add (var count) (i64 1))))
+                (else))
+              (set i (add (var i) (i64 1))))
+            (else
+              (ret (var count))))))
+      (ret (var count))))
+)

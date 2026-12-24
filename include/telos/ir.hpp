@@ -12,8 +12,8 @@
 
 namespace telos {
 
-inline constexpr std::string_view kTelosVersion = "0.10.0";
-inline constexpr uint32_t kMaxIrVersion = 9;
+inline constexpr std::string_view kTelosVersion = "0.11.0";
+inline constexpr uint32_t kMaxIrVersion = 10;
 inline constexpr uint32_t kMaxTypeDepth = 16;
 
 enum class TypeKind : uint8_t {
@@ -205,6 +205,10 @@ enum class UnaryOp : uint8_t {
     Neg,
     Not,
     BitNot,
+    BitCtz,
+    BitClz,
+    BitPopcnt,
+    BitBswap,
 };
 
 enum class BinaryOp : uint8_t {
@@ -745,6 +749,56 @@ struct Expr {
         bool operator==(const AlignedAllocBytes& other) const;
     };
 
+    // IR v10: Byte strings/slices, bulk Vec ops, BE & 16-bit slice load/store
+    struct StrzAsSlice {
+        std::unique_ptr<Expr> operand;
+        bool operator==(const StrzAsSlice& other) const;
+    };
+
+    struct SliceCmp {
+        std::unique_ptr<Expr> a;
+        std::unique_ptr<Expr> b;
+        bool operator==(const SliceCmp& other) const;
+    };
+
+    struct SliceEq {
+        std::unique_ptr<Expr> a;
+        std::unique_ptr<Expr> b;
+        bool operator==(const SliceEq& other) const;
+    };
+
+    struct SliceFindByte {
+        std::unique_ptr<Expr> slice;
+        std::unique_ptr<Expr> needle;
+        bool operator==(const SliceFindByte& other) const;
+    };
+
+    struct VecReserve {
+        std::unique_ptr<Expr> vec;
+        std::unique_ptr<Expr> additional;
+        bool operator==(const VecReserve& other) const;
+    };
+
+    struct VecExtendSlice {
+        std::unique_ptr<Expr> vec;
+        std::unique_ptr<Expr> src;
+        bool operator==(const VecExtendSlice& other) const;
+    };
+
+    struct SliceLoadBe {
+        TelosType target_type{};
+        std::unique_ptr<Expr> slice;
+        std::unique_ptr<Expr> offset;
+        bool operator==(const SliceLoadBe& other) const;
+    };
+
+    struct SliceLoadU16 {
+        bool big_endian = false;
+        std::unique_ptr<Expr> slice;
+        std::unique_ptr<Expr> offset;
+        bool operator==(const SliceLoadU16& other) const;
+    };
+
     using Variant = std::variant<
         LitBool,
         LitI32,
@@ -827,7 +881,15 @@ struct Expr {
         SliceAsRawPtr,
         OsErrnoGet,
         CpuCount,
-        AlignedAllocBytes>;
+        AlignedAllocBytes,
+        StrzAsSlice,
+        SliceCmp,
+        SliceEq,
+        SliceFindByte,
+        VecReserve,
+        VecExtendSlice,
+        SliceLoadBe,
+        SliceLoadU16>;
 
     Variant node = LitI32{0};
 
@@ -914,6 +976,14 @@ struct Expr {
     Expr(OsErrnoGet v);
     Expr(CpuCount v);
     Expr(AlignedAllocBytes v);
+    Expr(StrzAsSlice v);
+    Expr(SliceCmp v);
+    Expr(SliceEq v);
+    Expr(SliceFindByte v);
+    Expr(VecReserve v);
+    Expr(VecExtendSlice v);
+    Expr(SliceLoadBe v);
+    Expr(SliceLoadU16 v);
     explicit Expr(Variant v);
 
     Expr(const Expr& other);
@@ -1020,6 +1090,14 @@ struct Expr {
     static Expr make_os_errno_get();
     static Expr make_cpu_count();
     static Expr make_aligned_alloc_bytes(Expr align, Expr size);
+    static Expr make_strz_as_slice(Expr operand);
+    static Expr make_slice_cmp(Expr a, Expr b);
+    static Expr make_slice_eq(Expr a, Expr b);
+    static Expr make_slice_find_byte(Expr slice, Expr needle);
+    static Expr make_vec_reserve(Expr vec, Expr additional);
+    static Expr make_vec_extend_slice(Expr vec, Expr src);
+    static Expr make_slice_load_be(TelosType target_type, Expr slice, Expr offset);
+    static Expr make_slice_load_u16(bool big_endian, Expr slice, Expr offset);
 };
 
 struct Stmt;
@@ -1218,6 +1296,45 @@ struct Stmt {
         bool operator==(const AlignedFreeBytes& other) const;
     };
 
+    // IR v10 statements
+    struct SliceFill {
+        Expr dst;
+        Expr value;
+
+        bool operator==(const SliceFill& other) const;
+    };
+
+    struct VecTruncate {
+        Expr vec;
+        Expr new_len;
+
+        bool operator==(const VecTruncate& other) const;
+    };
+
+    struct SliceStoreBe {
+        TelosType value_type{};
+        std::string var_name;
+        Expr offset;
+        Expr value;
+
+        bool operator==(const SliceStoreBe& other) const;
+    };
+
+    struct SliceStoreU16 {
+        bool big_endian = false;
+        std::string var_name;
+        Expr offset;
+        Expr value;
+
+        bool operator==(const SliceStoreU16& other) const;
+    };
+
+    struct ThreadSleepNs {
+        Expr ns;
+
+        bool operator==(const ThreadSleepNs& other) const;
+    };
+
     using Variant = std::variant<
         Let,
         Assign,
@@ -1242,7 +1359,12 @@ struct Stmt {
         VecClear,
         OsErrnoSet,
         ThreadYield,
-        AlignedFreeBytes>;
+        AlignedFreeBytes,
+        SliceFill,
+        VecTruncate,
+        SliceStoreBe,
+        SliceStoreU16,
+        ThreadSleepNs>;
 
     Variant node = Return{std::nullopt};
 
@@ -1271,6 +1393,11 @@ struct Stmt {
     Stmt(OsErrnoSet v);
     Stmt(ThreadYield v);
     Stmt(AlignedFreeBytes v);
+    Stmt(SliceFill v);
+    Stmt(VecTruncate v);
+    Stmt(SliceStoreBe v);
+    Stmt(SliceStoreU16 v);
+    Stmt(ThreadSleepNs v);
     explicit Stmt(Variant v);
 
     Stmt(const Stmt& other);
@@ -1313,6 +1440,17 @@ struct Stmt {
     static Stmt make_os_errno_set(Expr value);
     static Stmt make_thread_yield();
     static Stmt make_aligned_free_bytes(Expr ptr);
+    static Stmt make_slice_fill(Expr dst, Expr value);
+    static Stmt make_vec_truncate(Expr vec, Expr new_len);
+    static Stmt make_slice_store_be(TelosType value_type,
+                                    std::string var_name,
+                                    Expr offset,
+                                    Expr value);
+    static Stmt make_slice_store_u16(bool big_endian,
+                                     std::string var_name,
+                                     Expr offset,
+                                     Expr value);
+    static Stmt make_thread_sleep_ns(Expr ns);
 };
 
 struct GlobalDecl {
@@ -1362,14 +1500,16 @@ struct FuncDecl {
     Visibility visibility = Visibility::Private;
     bool visibility_explicit = false;
     std::vector<std::string> type_params{};
+    std::optional<Expr> decreases_expr{};
 
     bool operator==(const FuncDecl& other) const {
         return id == other.id && name == other.name && export_c == other.export_c &&
                params == other.params && ret_type == other.ret_type && effects == other.effects &&
                origin == other.origin && requires_exprs == other.requires_exprs &&
-               ensures_exprs == other.ensures_exprs && body == other.body &&
-               taint_role == other.taint_role && typestate_op == other.typestate_op &&
-               visibility == other.visibility && type_params == other.type_params;
+               ensures_exprs == other.ensures_exprs && decreases_expr == other.decreases_expr &&
+               body == other.body && taint_role == other.taint_role &&
+               typestate_op == other.typestate_op && visibility == other.visibility &&
+               type_params == other.type_params;
     }
 };
 
@@ -1460,6 +1600,7 @@ struct TelosPatch {
 [[nodiscard]] bool uses_v7_features(const TelosModule& mod) noexcept;
 [[nodiscard]] bool uses_v8_features(const TelosModule& mod) noexcept;
 [[nodiscard]] bool uses_v9_features(const TelosModule& mod) noexcept;
+[[nodiscard]] bool uses_v10_features(const TelosModule& mod) noexcept;
 
 [[nodiscard]] TelosModule make_hello_world_module();
 
