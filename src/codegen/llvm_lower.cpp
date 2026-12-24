@@ -145,10 +145,50 @@ void collect_callees_in_expr(const Expr& expr, std::unordered_set<std::string>& 
                 if (node.init) collect_callees_in_expr(*node.init, out);
             } else if constexpr (std::is_same_v<T, Expr::ArcNew>) {
                 if (node.value) collect_callees_in_expr(*node.value, out);
+            } else if constexpr (std::is_same_v<T, Expr::ArcNewWithDrop>) {
+                if (node.value) collect_callees_in_expr(*node.value, out);
+                if (node.drop_fn) collect_callees_in_expr(*node.drop_fn, out);
             } else if constexpr (std::is_same_v<T, Expr::ArcClone> ||
                                  std::is_same_v<T, Expr::ArcDeref> ||
-                                 std::is_same_v<T, Expr::ArcStrongCount>) {
+                                 std::is_same_v<T, Expr::ArcStrongCount> ||
+                                 std::is_same_v<T, Expr::ArcIntoRaw>) {
                 if (node.arc) collect_callees_in_expr(*node.arc, out);
+            } else if constexpr (std::is_same_v<T, Expr::ArcFromRaw> ||
+                                 std::is_same_v<T, Expr::ArcBorrowRaw> ||
+                                 std::is_same_v<T, Expr::ArcCloneRaw>) {
+                if (node.raw) collect_callees_in_expr(*node.raw, out);
+            } else if constexpr (std::is_same_v<T, Expr::VecLen> ||
+                                 std::is_same_v<T, Expr::VecCap> ||
+                                 std::is_same_v<T, Expr::VecPop> ||
+                                 std::is_same_v<T, Expr::VecAsSlice> ||
+                                 std::is_same_v<T, Expr::VecAsMutSlice>) {
+                if (node.vec) collect_callees_in_expr(*node.vec, out);
+            } else if constexpr (std::is_same_v<T, Expr::VecPush>) {
+                if (node.vec) collect_callees_in_expr(*node.vec, out);
+                if (node.value) collect_callees_in_expr(*node.value, out);
+            } else if constexpr (std::is_same_v<T, Expr::VecGet> ||
+                                 std::is_same_v<T, Expr::VecBorrow> ||
+                                 std::is_same_v<T, Expr::VecBorrowMut> ||
+                                 std::is_same_v<T, Expr::VecRemove>) {
+                if (node.vec) collect_callees_in_expr(*node.vec, out);
+                if (node.index) collect_callees_in_expr(*node.index, out);
+            } else if constexpr (std::is_same_v<T, Expr::AtomicFetchSub>) {
+                if (node.target) collect_callees_in_expr(*node.target, out);
+                if (node.delta) collect_callees_in_expr(*node.delta, out);
+            } else if constexpr (std::is_same_v<T, Expr::AtomicSwap>) {
+                if (node.target) collect_callees_in_expr(*node.target, out);
+                if (node.value) collect_callees_in_expr(*node.value, out);
+            } else if constexpr (std::is_same_v<T, Expr::HandleIsNull>) {
+                if (node.operand) collect_callees_in_expr(*node.operand, out);
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrAsSlice> ||
+                                 std::is_same_v<T, Expr::RawPtrAsMutSlice>) {
+                if (node.ptr) collect_callees_in_expr(*node.ptr, out);
+                if (node.len) collect_callees_in_expr(*node.len, out);
+            } else if constexpr (std::is_same_v<T, Expr::SliceAsRawPtr>) {
+                if (node.slice) collect_callees_in_expr(*node.slice, out);
+            } else if constexpr (std::is_same_v<T, Expr::AlignedAllocBytes>) {
+                if (node.align) collect_callees_in_expr(*node.align, out);
+                if (node.size) collect_callees_in_expr(*node.size, out);
             }
         },
         expr.node);
@@ -210,6 +250,16 @@ void collect_callees_in_stmts(const std::vector<Stmt>& stmts,
                     for (const auto& arm : node.arms) {
                         collect_callees_in_stmts(arm.body, out);
                     }
+                } else if constexpr (std::is_same_v<T, Stmt::VecSet>) {
+                    collect_callees_in_expr(node.vec, out);
+                    collect_callees_in_expr(node.index, out);
+                    collect_callees_in_expr(node.value, out);
+                } else if constexpr (std::is_same_v<T, Stmt::VecClear>) {
+                    collect_callees_in_expr(node.vec, out);
+                } else if constexpr (std::is_same_v<T, Stmt::OsErrnoSet>) {
+                    collect_callees_in_expr(node.value, out);
+                } else if constexpr (std::is_same_v<T, Stmt::AlignedFreeBytes>) {
+                    collect_callees_in_expr(node.ptr, out);
                 }
             },
             s.node);
@@ -229,6 +279,7 @@ bool type_contains_mutex_impl(const TelosType& t,
         case TypeKind::Own:
         case TypeKind::Box:
         case TypeKind::Buf:
+        case TypeKind::Vec:
             return t.elem != nullptr &&
                    type_contains_mutex_impl(*t.elem, structs, enums, visited);
         case TypeKind::Result:
@@ -294,12 +345,20 @@ bool expr_touches_mutex(const Expr& expr,
                           std::is_same_v<T, Expr::CondVarWaitTimeout> ||
                           std::is_same_v<T, Expr::RwLockNew> ||
                           std::is_same_v<T, Expr::ArcNew> ||
+                          std::is_same_v<T, Expr::ArcNewWithDrop> ||
                           std::is_same_v<T, Expr::ArcClone> ||
                           std::is_same_v<T, Expr::ArcDeref> ||
                           std::is_same_v<T, Expr::ArcStrongCount> ||
+                          std::is_same_v<T, Expr::ArcIntoRaw> ||
+                          std::is_same_v<T, Expr::ArcFromRaw> ||
+                          std::is_same_v<T, Expr::ArcBorrowRaw> ||
+                          std::is_same_v<T, Expr::ArcCloneRaw> ||
                           std::is_same_v<T, Expr::CallIndirect> ||
                           std::is_same_v<T, Expr::ClockMonotonicNs> ||
-                          std::is_same_v<T, Expr::ClockRealtimeNs>) {
+                          std::is_same_v<T, Expr::ClockRealtimeNs> ||
+                          std::is_same_v<T, Expr::OsErrnoGet> ||
+                          std::is_same_v<T, Expr::CpuCount> ||
+                          std::is_same_v<T, Expr::AlignedAllocBytes>) {
                 return true;
             } else if constexpr (std::is_same_v<T, Expr::Unary> ||
                                  std::is_same_v<T, Expr::Deref> ||
@@ -360,6 +419,37 @@ bool expr_touches_mutex(const Expr& expr,
                 return (node.target && expr_touches_mutex(*node.target, structs, enums)) ||
                        (node.expected && expr_touches_mutex(*node.expected, structs, enums)) ||
                        (node.desired && expr_touches_mutex(*node.desired, structs, enums));
+            } else if constexpr (std::is_same_v<T, Expr::AtomicFetchSub>) {
+                return (node.target && expr_touches_mutex(*node.target, structs, enums)) ||
+                       (node.delta && expr_touches_mutex(*node.delta, structs, enums));
+            } else if constexpr (std::is_same_v<T, Expr::AtomicSwap>) {
+                return (node.target && expr_touches_mutex(*node.target, structs, enums)) ||
+                       (node.value && expr_touches_mutex(*node.value, structs, enums));
+            } else if constexpr (std::is_same_v<T, Expr::VecNew>) {
+                return type_contains_mutex(node.elem_type, structs, enums);
+            } else if constexpr (std::is_same_v<T, Expr::VecLen> ||
+                                 std::is_same_v<T, Expr::VecCap> ||
+                                 std::is_same_v<T, Expr::VecPop> ||
+                                 std::is_same_v<T, Expr::VecAsSlice> ||
+                                 std::is_same_v<T, Expr::VecAsMutSlice>) {
+                return node.vec && expr_touches_mutex(*node.vec, structs, enums);
+            } else if constexpr (std::is_same_v<T, Expr::VecPush>) {
+                return (node.vec && expr_touches_mutex(*node.vec, structs, enums)) ||
+                       (node.value && expr_touches_mutex(*node.value, structs, enums));
+            } else if constexpr (std::is_same_v<T, Expr::VecGet> ||
+                                 std::is_same_v<T, Expr::VecBorrow> ||
+                                 std::is_same_v<T, Expr::VecBorrowMut> ||
+                                 std::is_same_v<T, Expr::VecRemove>) {
+                return (node.vec && expr_touches_mutex(*node.vec, structs, enums)) ||
+                       (node.index && expr_touches_mutex(*node.index, structs, enums));
+            } else if constexpr (std::is_same_v<T, Expr::HandleIsNull>) {
+                return node.operand && expr_touches_mutex(*node.operand, structs, enums);
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrAsSlice> ||
+                                 std::is_same_v<T, Expr::RawPtrAsMutSlice>) {
+                return (node.ptr && expr_touches_mutex(*node.ptr, structs, enums)) ||
+                       (node.len && expr_touches_mutex(*node.len, structs, enums));
+            } else if constexpr (std::is_same_v<T, Expr::SliceAsRawPtr>) {
+                return node.slice && expr_touches_mutex(*node.slice, structs, enums);
             }
             return false;
         },
@@ -418,6 +508,16 @@ bool stmts_touch_mutex(const std::vector<Stmt>& stmts,
                     return node.value.has_value() && expr_touches_mutex(*node.value, structs, enums);
                 } else if constexpr (std::is_same_v<T, Stmt::ExprStmt>) {
                     return expr_touches_mutex(node.expr, structs, enums);
+                } else if constexpr (std::is_same_v<T, Stmt::VecSet>) {
+                    return expr_touches_mutex(node.vec, structs, enums) ||
+                           expr_touches_mutex(node.index, structs, enums) ||
+                           expr_touches_mutex(node.value, structs, enums);
+                } else if constexpr (std::is_same_v<T, Stmt::VecClear>) {
+                    return expr_touches_mutex(node.vec, structs, enums);
+                } else if constexpr (std::is_same_v<T, Stmt::OsErrnoSet> ||
+                                     std::is_same_v<T, Stmt::ThreadYield> ||
+                                     std::is_same_v<T, Stmt::AlignedFreeBytes>) {
+                    return true;
                 }
                 return false;
             },
@@ -1319,6 +1419,73 @@ llvm::Function* ModuleLowerer::get_or_declare_free() {
     return fn;
 }
 
+llvm::Function* ModuleLowerer::get_or_declare_realloc() {
+    if (auto* existing = llvm_mod_->getFunction("realloc")) {
+        return existing;
+    }
+    llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(ctx_);
+    llvm::Type* i64_ty = llvm::Type::getInt64Ty(ctx_);
+    auto* fty = llvm::FunctionType::get(ptr_ty, {ptr_ty, i64_ty}, /*isVarArg=*/false);
+    auto* fn = llvm::Function::Create(
+        fty, llvm::Function::ExternalLinkage, "realloc", llvm_mod_.get());
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr("target-cpu", cpu_);
+    return fn;
+}
+
+llvm::Function* ModuleLowerer::get_or_declare_memmove() {
+    if (auto* existing = llvm_mod_->getFunction("memmove")) {
+        return existing;
+    }
+    llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(ctx_);
+    llvm::Type* i64_ty = llvm::Type::getInt64Ty(ctx_);
+    auto* fty = llvm::FunctionType::get(ptr_ty, {ptr_ty, ptr_ty, i64_ty}, /*isVarArg=*/false);
+    auto* fn = llvm::Function::Create(
+        fty, llvm::Function::ExternalLinkage, "memmove", llvm_mod_.get());
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr("target-cpu", cpu_);
+    return fn;
+}
+
+llvm::Function* ModuleLowerer::get_or_declare_errno_location() {
+    if (auto* existing = llvm_mod_->getFunction("__errno_location")) {
+        return existing;
+    }
+    auto* fty = llvm::FunctionType::get(
+        llvm::PointerType::getUnqual(ctx_), {}, /*isVarArg=*/false);
+    auto* fn = llvm::Function::Create(
+        fty, llvm::Function::ExternalLinkage, "__errno_location", llvm_mod_.get());
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr("target-cpu", cpu_);
+    return fn;
+}
+
+llvm::Function* ModuleLowerer::get_or_declare_sched_yield() {
+    if (auto* existing = llvm_mod_->getFunction("sched_yield")) {
+        return existing;
+    }
+    auto* fty = llvm::FunctionType::get(
+        llvm::Type::getInt32Ty(ctx_), {}, /*isVarArg=*/false);
+    auto* fn = llvm::Function::Create(
+        fty, llvm::Function::ExternalLinkage, "sched_yield", llvm_mod_.get());
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr("target-cpu", cpu_);
+    return fn;
+}
+
+llvm::Function* ModuleLowerer::get_or_declare_sysconf() {
+    if (auto* existing = llvm_mod_->getFunction("sysconf")) {
+        return existing;
+    }
+    auto* fty = llvm::FunctionType::get(
+        llvm::Type::getInt64Ty(ctx_), {llvm::Type::getInt32Ty(ctx_)}, /*isVarArg=*/false);
+    auto* fn = llvm::Function::Create(
+        fty, llvm::Function::ExternalLinkage, "sysconf", llvm_mod_.get());
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr("target-cpu", cpu_);
+    return fn;
+}
+
 llvm::Function* ModuleLowerer::get_or_declare_pthread_mutex_op(const char* name) {
     if (auto* existing = llvm_mod_->getFunction(name)) {
         return existing;
@@ -1557,6 +1724,68 @@ void ModuleLowerer::emit_drop_value_inline(llvm::Value* val_ptr,
             builder_.SetInsertPoint(done_bb);
             return;
         }
+        case TypeKind::Vec: {
+            if (!u.elem) {
+                return;
+            }
+            llvm::StructType* vty = lower_vec_type(*u.elem);
+            llvm::Value* data_field =
+                tag(builder_.CreateStructGEP(vty, val_ptr, 0, "drop.vec.data.ptr"));
+            llvm::Value* data_ptr =
+                tag(builder_.CreateLoad(ptr_ty, data_field, "drop.vec.data"));
+            llvm::Value* nonnull = tag(builder_.CreateICmpNE(
+                data_ptr, llvm::ConstantPointerNull::get(ptr_ty), "drop.vec.nonnull"));
+            llvm::BasicBlock* free_bb =
+                llvm::BasicBlock::Create(ctx_, "drop.vec.free", cur_fn);
+            llvm::BasicBlock* done_bb =
+                llvm::BasicBlock::Create(ctx_, "drop.vec.done", cur_fn);
+            tag(builder_.CreateCondBr(nonnull, free_bb, done_bb));
+
+            builder_.SetInsertPoint(free_bb);
+            if (type_needs_drop(*u.elem)) {
+                llvm::Type* elem_mem_ty = lower_mem_type(*u.elem);
+                if (elem_mem_ty != nullptr) {
+                    llvm::Value* len_field =
+                        tag(builder_.CreateStructGEP(vty, val_ptr, 1, "drop.vec.len.ptr"));
+                    llvm::Value* len_val =
+                        tag(builder_.CreateLoad(i64_ty, len_field, "drop.vec.len"));
+                    llvm::AllocaInst* idx_alloca =
+                        create_entry_alloca(cur_fn, i64_ty, "drop.vec.idx");
+                    tag(builder_.CreateStore(llvm::ConstantInt::get(i64_ty, 0), idx_alloca));
+
+                    llvm::BasicBlock* loop_cond =
+                        llvm::BasicBlock::Create(ctx_, "drop.vec.cond", cur_fn);
+                    llvm::BasicBlock* loop_body =
+                        llvm::BasicBlock::Create(ctx_, "drop.vec.body", cur_fn);
+                    llvm::BasicBlock* loop_end =
+                        llvm::BasicBlock::Create(ctx_, "drop.vec.end", cur_fn);
+                    tag(builder_.CreateBr(loop_cond));
+
+                    builder_.SetInsertPoint(loop_cond);
+                    llvm::Value* cur_i =
+                        tag(builder_.CreateLoad(i64_ty, idx_alloca, "drop.vec.i"));
+                    llvm::Value* cmp =
+                        tag(builder_.CreateICmpSLT(cur_i, len_val, "drop.vec.cmp"));
+                    tag(builder_.CreateCondBr(cmp, loop_body, loop_end));
+
+                    builder_.SetInsertPoint(loop_body);
+                    llvm::Value* elem_ptr = tag(builder_.CreateInBoundsGEP(
+                        elem_mem_ty, data_ptr, cur_i, "drop.vec.elem.ptr"));
+                    emit_drop_value(elem_ptr, *u.elem, cur_fn, depth + 1);
+                    llvm::Value* next_i = tag(builder_.CreateAdd(
+                        cur_i, llvm::ConstantInt::get(i64_ty, 1), "drop.vec.next"));
+                    tag(builder_.CreateStore(next_i, idx_alloca));
+                    tag(builder_.CreateBr(loop_cond));
+
+                    builder_.SetInsertPoint(loop_end);
+                }
+            }
+            tag(builder_.CreateCall(get_or_declare_free(), {data_ptr}));
+            tag(builder_.CreateBr(done_bb));
+
+            builder_.SetInsertPoint(done_bb);
+            return;
+        }
         case TypeKind::Arena: {
             llvm::StructType* aty = lower_arena_type();
             llvm::Value* base_field =
@@ -1737,12 +1966,37 @@ void ModuleLowerer::emit_drop_value_inline(llvm::Value* val_ptr,
 
             builder_.SetInsertPoint(free_bb);
             tag(builder_.CreateFence(llvm::AtomicOrdering::Acquire));
-            if (u.elem && type_needs_drop(*u.elem)) {
+            if (u.elem) {
                 ArcCtrlLayout layout = lower_arc_ctrl_type(*u.elem);
                 if (layout.ctrl_ty != nullptr) {
-                    llvm::Value* payload_ptr = tag(builder_.CreateStructGEP(
-                        layout.ctrl_ty, ctrl_ptr, layout.payload_idx, "drop.arc.payload"));
-                    emit_drop_value(payload_ptr, *u.elem, cur_fn, depth + 1);
+                    llvm::Value* drop_fn_field = tag(builder_.CreateStructGEP(
+                        layout.ctrl_ty, ctrl_ptr, 1, "drop.arc.hook.ptr"));
+                    llvm::Value* drop_fn_val =
+                        tag(builder_.CreateLoad(ptr_ty, drop_fn_field, "drop.arc.hook"));
+                    llvm::Value* has_hook = tag(builder_.CreateICmpNE(
+                        drop_fn_val,
+                        llvm::ConstantPointerNull::get(ptr_ty),
+                        "drop.arc.has_hook"));
+                    llvm::BasicBlock* hook_bb =
+                        llvm::BasicBlock::Create(ctx_, "drop.arc.hook.call", cur_fn);
+                    llvm::BasicBlock* after_hook_bb =
+                        llvm::BasicBlock::Create(ctx_, "drop.arc.after_hook", cur_fn);
+                    tag(builder_.CreateCondBr(has_hook, hook_bb, after_hook_bb));
+
+                    builder_.SetInsertPoint(hook_bb);
+                    llvm::Value* hook_payload_ptr = tag(builder_.CreateStructGEP(
+                        layout.ctrl_ty, ctrl_ptr, layout.payload_idx, "drop.arc.hook.payload"));
+                    auto* hook_fty = llvm::FunctionType::get(
+                        llvm::Type::getVoidTy(ctx_), {ptr_ty}, /*isVarArg=*/false);
+                    tag(builder_.CreateCall(hook_fty, drop_fn_val, {hook_payload_ptr}));
+                    tag(builder_.CreateBr(after_hook_bb));
+
+                    builder_.SetInsertPoint(after_hook_bb);
+                    if (type_needs_drop(*u.elem)) {
+                        llvm::Value* payload_ptr = tag(builder_.CreateStructGEP(
+                            layout.ctrl_ty, ctrl_ptr, layout.payload_idx, "drop.arc.payload"));
+                        emit_drop_value(payload_ptr, *u.elem, cur_fn, depth + 1);
+                    }
                 }
             }
             tag(builder_.CreateCall(get_or_declare_free(), {ctrl_ptr}));
@@ -2269,6 +2523,83 @@ ModuleLowerer::PlacePtr ModuleLowerer::lower_place_ptr(const Expr& expr,
             layout.ctrl_ty, ctrl_ptr, layout.payload_idx, "place.arc_deref.payload"));
         return PlacePtr{
             payload_ptr, *cur_ty->elem, nullptr, nullptr, TelosType{}, /*rooted_in_borrow=*/true};
+    }
+    if (const auto* abr = std::get_if<Expr::ArcBorrowRaw>(&expr.node)) {
+        if (!abr->raw) {
+            set_error("Null raw handle in ArcBorrowRaw place expression");
+            return {};
+        }
+        TypedValue rv = lower_expr(*abr->raw, cur_fn, scopes, depth + 1, /*allow_move=*/false);
+        if (rv.val == nullptr) {
+            return {};
+        }
+        ArcCtrlLayout layout = lower_arc_ctrl_type(abr->elem_type);
+        if (layout.ctrl_ty == nullptr) {
+            return {};
+        }
+        llvm::Value* payload_ptr = tag(builder_.CreateStructGEP(
+            layout.ctrl_ty, rv.val, layout.payload_idx, "place.arc_borrow_raw.payload"));
+        return PlacePtr{
+            payload_ptr, abr->elem_type, nullptr, nullptr, TelosType{}, /*rooted_in_borrow=*/true};
+    }
+    if (std::holds_alternative<Expr::VecBorrow>(expr.node) ||
+        std::holds_alternative<Expr::VecBorrowMut>(expr.node)) {
+        const Expr* vec_expr = nullptr;
+        const Expr* idx_expr = nullptr;
+        if (const auto* vb = std::get_if<Expr::VecBorrow>(&expr.node)) {
+            vec_expr = vb->vec.get();
+            idx_expr = vb->index.get();
+        } else if (const auto* vbm = std::get_if<Expr::VecBorrowMut>(&expr.node)) {
+            vec_expr = vbm->vec.get();
+            idx_expr = vbm->index.get();
+        }
+        if (!vec_expr || !idx_expr) {
+            set_error("Null operand in VecBorrow place expression");
+            return {};
+        }
+        PlacePtr vp = lower_place_ptr(*vec_expr, cur_fn, scopes, depth + 1);
+        if (vp.ptr == nullptr) {
+            return {};
+        }
+        while ((vp.pointee_type.kind == TypeKind::Own ||
+                vp.pointee_type.kind == TypeKind::Ref ||
+                vp.pointee_type.kind == TypeKind::MutRef ||
+                vp.pointee_type.kind == TypeKind::Box ||
+                vp.pointee_type.kind == TypeKind::Arc) &&
+               vp.pointee_type.elem) {
+            if (vp.pointee_type.kind == TypeKind::Arc) {
+                llvm::Value* ctrl_ptr = tag(builder_.CreateLoad(ptr_ty, vp.ptr, "place.vec.arc"));
+                ArcCtrlLayout layout = lower_arc_ctrl_type(*vp.pointee_type.elem);
+                if (layout.ctrl_ty == nullptr) return {};
+                vp.ptr = tag(builder_.CreateStructGEP(
+                    layout.ctrl_ty, ctrl_ptr, layout.payload_idx, "place.vec.arc.payload"));
+            } else if (vp.pointee_type.kind != TypeKind::Own) {
+                vp.ptr = tag(builder_.CreateLoad(ptr_ty, vp.ptr, "place.vec.deref"));
+            }
+            vp.pointee_type = *vp.pointee_type.elem;
+        }
+        if (vp.pointee_type.kind != TypeKind::Vec || !vp.pointee_type.elem) {
+            set_error("VecBorrow place expression on non-Vec type: " +
+                      type_to_string(vp.pointee_type));
+            return {};
+        }
+        TypedValue iv = lower_expr(*idx_expr, cur_fn, scopes, depth + 1, /*allow_move=*/true);
+        if (iv.val == nullptr) {
+            return {};
+        }
+        const TelosType elem_ty = *vp.pointee_type.elem;
+        llvm::StructType* vty = lower_vec_type(elem_ty);
+        llvm::Type* elem_mem_ty = lower_mem_type(elem_ty);
+        if (vty == nullptr || elem_mem_ty == nullptr) {
+            return {};
+        }
+        llvm::Value* data_field =
+            tag(builder_.CreateStructGEP(vty, vp.ptr, 0, "place.vec.data.ptr"));
+        llvm::Value* data_ptr = tag(builder_.CreateLoad(ptr_ty, data_field, "place.vec.data"));
+        llvm::Value* elem_ptr = tag(builder_.CreateInBoundsGEP(
+            elem_mem_ty, data_ptr, iv.val, "place.vec.elem.ptr"));
+        return PlacePtr{
+            elem_ptr, elem_ty, nullptr, nullptr, TelosType{}, /*rooted_in_borrow=*/true};
     }
     // Fallback for rvalue expressions: check `tv.place_ptr` FIRST so temp-backed rvalues
     // (such as Box<T> materialized by finalize_rvalue) preserve `pointee_type == typeof(expr)`.
@@ -4632,6 +4963,9 @@ ModuleLowerer::TypedValue ModuleLowerer::lower_expr(const Expr& expr,
                 llvm::Value* cnt_ptr =
                     tag(builder_.CreateStructGEP(layout.ctrl_ty, ctrl_ptr, 0, "arc.cnt.ptr"));
                 tag(builder_.CreateStore(llvm::ConstantInt::get(i64_ty, 1), cnt_ptr));
+                llvm::Value* hook_ptr =
+                    tag(builder_.CreateStructGEP(layout.ctrl_ty, ctrl_ptr, 1, "arc.hook.ptr"));
+                tag(builder_.CreateStore(llvm::ConstantPointerNull::get(ptr_ty), hook_ptr));
                 llvm::Value* pay_ptr = tag(builder_.CreateStructGEP(
                     layout.ctrl_ty, ctrl_ptr, layout.payload_idx, "arc.payload.ptr"));
                 tag(builder_.CreateStore(mem_val, pay_ptr));
@@ -4757,6 +5091,776 @@ ModuleLowerer::TypedValue ModuleLowerer::lower_expr(const Expr& expr,
                     sec, llvm::ConstantInt::getSigned(i64_ty, 1000000000LL), "clk.sec_ns"));
                 llvm::Value* total_ns = tag(builder_.CreateAdd(sec_ns, nsec, "clk.ns"));
                 return TypedValue{total_ns, TelosType{TypeKind::I64}};
+            } else if constexpr (std::is_same_v<T, Expr::VecNew>) {
+                llvm::StructType* vty = lower_vec_type(node.elem_type);
+                if (vty == nullptr) {
+                    return {};
+                }
+                return finalize_rvalue(
+                    llvm::ConstantAggregateZero::get(vty),
+                    TelosType::make_vec(node.elem_type),
+                    cur_fn,
+                    allow_move,
+                    "vec_new",
+                    scopes.size() - 1);
+            } else if constexpr (std::is_same_v<T, Expr::VecLen> ||
+                                 std::is_same_v<T, Expr::VecCap>) {
+                constexpr bool is_cap = std::is_same_v<T, Expr::VecCap>;
+                if (!node.vec) {
+                    set_error("Null vec operand in VecLen/VecCap");
+                    return {};
+                }
+                PlacePtr vp = lower_place_ptr(*node.vec, cur_fn, scopes, depth + 1);
+                if (vp.ptr == nullptr) return {};
+                llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(ctx_);
+                while ((vp.pointee_type.kind == TypeKind::Own ||
+                        vp.pointee_type.kind == TypeKind::Ref ||
+                        vp.pointee_type.kind == TypeKind::MutRef ||
+                        vp.pointee_type.kind == TypeKind::Box ||
+                        vp.pointee_type.kind == TypeKind::Arc) &&
+                       vp.pointee_type.elem) {
+                    if (vp.pointee_type.kind == TypeKind::Arc) {
+                        llvm::Value* c = tag(builder_.CreateLoad(ptr_ty, vp.ptr, "vec.arc"));
+                        ArcCtrlLayout layout = lower_arc_ctrl_type(*vp.pointee_type.elem);
+                        if (layout.ctrl_ty == nullptr) return {};
+                        vp.ptr = tag(builder_.CreateStructGEP(
+                            layout.ctrl_ty, c, layout.payload_idx, "vec.arc.pay"));
+                    } else if (vp.pointee_type.kind != TypeKind::Own) {
+                        vp.ptr = tag(builder_.CreateLoad(ptr_ty, vp.ptr, "vec.deref"));
+                    }
+                    vp.pointee_type = *vp.pointee_type.elem;
+                }
+                if (vp.pointee_type.kind != TypeKind::Vec || !vp.pointee_type.elem) {
+                    set_error("VecLen/VecCap on non-Vec type: " + type_to_string(vp.pointee_type));
+                    return {};
+                }
+                llvm::StructType* vty = lower_vec_type(*vp.pointee_type.elem);
+                llvm::Type* i64_ty = llvm::Type::getInt64Ty(ctx_);
+                llvm::Value* fld_ptr = tag(builder_.CreateStructGEP(
+                    vty, vp.ptr, is_cap ? 2u : 1u, is_cap ? "vec.cap.ptr" : "vec.len.ptr"));
+                llvm::Value* fld_val = tag(builder_.CreateLoad(
+                    i64_ty, fld_ptr, is_cap ? "vec.cap" : "vec.len"));
+                return TypedValue{fld_val, TelosType{TypeKind::I64}};
+            } else if constexpr (std::is_same_v<T, Expr::VecPush>) {
+                if (!node.vec || !node.value) {
+                    set_error("Null operand in VecPush");
+                    return {};
+                }
+                PlacePtr vp = lower_place_ptr(*node.vec, cur_fn, scopes, depth + 1);
+                if (vp.ptr == nullptr) return {};
+                llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(ctx_);
+                while ((vp.pointee_type.kind == TypeKind::Own ||
+                        vp.pointee_type.kind == TypeKind::Ref ||
+                        vp.pointee_type.kind == TypeKind::MutRef ||
+                        vp.pointee_type.kind == TypeKind::Box ||
+                        vp.pointee_type.kind == TypeKind::Arc) &&
+                       vp.pointee_type.elem) {
+                    if (vp.pointee_type.kind == TypeKind::Arc) {
+                        llvm::Value* c = tag(builder_.CreateLoad(ptr_ty, vp.ptr, "vec.arc"));
+                        ArcCtrlLayout layout = lower_arc_ctrl_type(*vp.pointee_type.elem);
+                        if (layout.ctrl_ty == nullptr) return {};
+                        vp.ptr = tag(builder_.CreateStructGEP(
+                            layout.ctrl_ty, c, layout.payload_idx, "vec.arc.pay"));
+                    } else if (vp.pointee_type.kind != TypeKind::Own) {
+                        vp.ptr = tag(builder_.CreateLoad(ptr_ty, vp.ptr, "vec.deref"));
+                    }
+                    vp.pointee_type = *vp.pointee_type.elem;
+                }
+                if (vp.pointee_type.kind != TypeKind::Vec || !vp.pointee_type.elem) {
+                    set_error("VecPush on non-Vec type: " + type_to_string(vp.pointee_type));
+                    return {};
+                }
+                const TelosType elem_ty = *vp.pointee_type.elem;
+                TypedValue vv = lower_expr(*node.value, cur_fn, scopes, depth + 1, /*allow_move=*/true);
+                if (vv.val == nullptr) return {};
+                llvm::StructType* vty = lower_vec_type(elem_ty);
+                llvm::Type* elem_mem_ty = lower_mem_type(elem_ty);
+                const TelosType res_ty =
+                    TelosType::make_result(TelosType{TypeKind::I64}, TelosType{TypeKind::I32});
+                llvm::StructType* rty =
+                    lower_result_type(TelosType{TypeKind::I64}, TelosType{TypeKind::I32});
+                if (vty == nullptr || elem_mem_ty == nullptr || rty == nullptr) return {};
+
+                llvm::Type* i64_ty = llvm::Type::getInt64Ty(ctx_);
+                llvm::Type* i32_ty = llvm::Type::getInt32Ty(ctx_);
+                const uint64_t elem_size = std::max<uint64_t>(
+                    1u, llvm_mod_->getDataLayout().getTypeAllocSize(elem_mem_ty));
+                llvm::Value* mem_val = to_mem_value(vv.val, elem_ty);
+
+                llvm::AllocaInst* res_alloca = create_entry_alloca(cur_fn, rty, "vec_push.res");
+                tag(builder_.CreateStore(llvm::ConstantAggregateZero::get(rty), res_alloca));
+
+                llvm::Value* data_fld = tag(builder_.CreateStructGEP(vty, vp.ptr, 0, "vec.data.ptr"));
+                llvm::Value* len_fld = tag(builder_.CreateStructGEP(vty, vp.ptr, 1, "vec.len.ptr"));
+                llvm::Value* cap_fld = tag(builder_.CreateStructGEP(vty, vp.ptr, 2, "vec.cap.ptr"));
+                llvm::Value* cur_len = tag(builder_.CreateLoad(i64_ty, len_fld, "vec.len"));
+                llvm::Value* cur_cap = tag(builder_.CreateLoad(i64_ty, cap_fld, "vec.cap"));
+
+                llvm::Value* need_grow = tag(builder_.CreateICmpSGE(cur_len, cur_cap, "vec.need_grow"));
+                llvm::BasicBlock* grow_bb = llvm::BasicBlock::Create(ctx_, "vec.push.grow", cur_fn);
+                llvm::BasicBlock* store_bb = llvm::BasicBlock::Create(ctx_, "vec.push.store", cur_fn);
+                llvm::BasicBlock* oom_bb = llvm::BasicBlock::Create(ctx_, "vec.push.oom", cur_fn);
+                llvm::BasicBlock* done_bb = llvm::BasicBlock::Create(ctx_, "vec.push.done", cur_fn);
+                tag(builder_.CreateCondBr(need_grow, grow_bb, store_bb));
+
+                builder_.SetInsertPoint(grow_bb);
+                llvm::Value* is_zero = tag(builder_.CreateICmpEQ(
+                    cur_cap, llvm::ConstantInt::getSigned(i64_ty, 0), "vec.cap.zero"));
+                llvm::Value* doubled = tag(builder_.CreateMul(
+                    cur_cap, llvm::ConstantInt::getSigned(i64_ty, 2), "vec.cap.2x"));
+                llvm::Value* new_cap = tag(builder_.CreateSelect(
+                    is_zero, llvm::ConstantInt::getSigned(i64_ty, 4), doubled, "vec.new_cap"));
+                llvm::Value* new_bytes = tag(builder_.CreateMul(
+                    new_cap, llvm::ConstantInt::get(i64_ty, elem_size), "vec.new_bytes"));
+                llvm::Value* old_data = tag(builder_.CreateLoad(ptr_ty, data_fld, "vec.old_data"));
+                llvm::Value* new_data = tag(builder_.CreateCall(
+                    get_or_declare_realloc(), {old_data, new_bytes}, "vec.realloc"));
+                llvm::Value* realloc_null = tag(builder_.CreateICmpEQ(
+                    new_data, llvm::ConstantPointerNull::get(ptr_ty), "vec.realloc.null"));
+                llvm::BasicBlock* grow_ok_bb =
+                    llvm::BasicBlock::Create(ctx_, "vec.push.grow_ok", cur_fn);
+                tag(builder_.CreateCondBr(realloc_null, oom_bb, grow_ok_bb));
+
+                builder_.SetInsertPoint(grow_ok_bb);
+                tag(builder_.CreateStore(new_data, data_fld));
+                tag(builder_.CreateStore(new_cap, cap_fld));
+                tag(builder_.CreateBr(store_bb));
+
+                builder_.SetInsertPoint(store_bb);
+                llvm::Value* live_data = tag(builder_.CreateLoad(ptr_ty, data_fld, "vec.live_data"));
+                llvm::Value* slot_ptr = tag(builder_.CreateInBoundsGEP(
+                    elem_mem_ty, live_data, cur_len, "vec.push.slot"));
+                tag(builder_.CreateStore(mem_val, slot_ptr));
+                llvm::Value* new_len = tag(builder_.CreateAdd(
+                    cur_len, llvm::ConstantInt::getSigned(i64_ty, 1), "vec.new_len"));
+                tag(builder_.CreateStore(new_len, len_fld));
+                llvm::Value* ok_tag = tag(builder_.CreateStructGEP(rty, res_alloca, 0, "vec.ok.tag"));
+                tag(builder_.CreateStore(llvm::ConstantInt::getSigned(i32_ty, 0), ok_tag));
+                llvm::Value* ok_pay = tag(builder_.CreateStructGEP(rty, res_alloca, 1, "vec.ok.pay"));
+                tag(builder_.CreateStore(new_len, ok_pay));
+                tag(builder_.CreateBr(done_bb));
+
+                builder_.SetInsertPoint(oom_bb);
+                if (type_needs_drop(elem_ty)) {
+                    llvm::AllocaInst* drop_tmp =
+                        create_entry_alloca(cur_fn, elem_mem_ty, "vec.push.oom.drop");
+                    tag(builder_.CreateStore(mem_val, drop_tmp));
+                    emit_drop_value(drop_tmp, elem_ty, cur_fn, 0);
+                }
+                llvm::Value* err_tag = tag(builder_.CreateStructGEP(rty, res_alloca, 0, "vec.err.tag"));
+                tag(builder_.CreateStore(llvm::ConstantInt::getSigned(i32_ty, 1), err_tag));
+                llvm::Value* err_pay = tag(builder_.CreateStructGEP(rty, res_alloca, 1, "vec.err.pay"));
+                tag(builder_.CreateStore(llvm::ConstantInt::getSigned(i32_ty, -12), err_pay));
+                tag(builder_.CreateBr(done_bb));
+
+                builder_.SetInsertPoint(done_bb);
+                return TypedValue{
+                    tag(builder_.CreateLoad(rty, res_alloca, "vec_push")), res_ty};
+            } else if constexpr (std::is_same_v<T, Expr::VecPop>) {
+                if (!node.vec) {
+                    set_error("Null vec operand in VecPop");
+                    return {};
+                }
+                PlacePtr vp = lower_place_ptr(*node.vec, cur_fn, scopes, depth + 1);
+                if (vp.ptr == nullptr) return {};
+                llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(ctx_);
+                while ((vp.pointee_type.kind == TypeKind::Own ||
+                        vp.pointee_type.kind == TypeKind::Ref ||
+                        vp.pointee_type.kind == TypeKind::MutRef ||
+                        vp.pointee_type.kind == TypeKind::Box ||
+                        vp.pointee_type.kind == TypeKind::Arc) &&
+                       vp.pointee_type.elem) {
+                    if (vp.pointee_type.kind == TypeKind::Arc) {
+                        llvm::Value* c = tag(builder_.CreateLoad(ptr_ty, vp.ptr, "vec.arc"));
+                        ArcCtrlLayout layout = lower_arc_ctrl_type(*vp.pointee_type.elem);
+                        if (layout.ctrl_ty == nullptr) return {};
+                        vp.ptr = tag(builder_.CreateStructGEP(
+                            layout.ctrl_ty, c, layout.payload_idx, "vec.arc.pay"));
+                    } else if (vp.pointee_type.kind != TypeKind::Own) {
+                        vp.ptr = tag(builder_.CreateLoad(ptr_ty, vp.ptr, "vec.deref"));
+                    }
+                    vp.pointee_type = *vp.pointee_type.elem;
+                }
+                if (vp.pointee_type.kind != TypeKind::Vec || !vp.pointee_type.elem) {
+                    set_error("VecPop on non-Vec type: " + type_to_string(vp.pointee_type));
+                    return {};
+                }
+                const TelosType elem_ty = *vp.pointee_type.elem;
+                const TelosType err_ty{TypeKind::I32};
+                const TelosType res_ty = TelosType::make_result(elem_ty, err_ty);
+                llvm::StructType* vty = lower_vec_type(elem_ty);
+                llvm::Type* elem_mem_ty = lower_mem_type(elem_ty);
+                llvm::StructType* rty = lower_result_type(elem_ty, err_ty);
+                if (vty == nullptr || elem_mem_ty == nullptr || rty == nullptr) return {};
+
+                llvm::Type* i64_ty = llvm::Type::getInt64Ty(ctx_);
+                llvm::Type* i32_ty = llvm::Type::getInt32Ty(ctx_);
+                llvm::AllocaInst* res_alloca = create_entry_alloca(cur_fn, rty, "vec_pop.res");
+                tag(builder_.CreateStore(llvm::ConstantAggregateZero::get(rty), res_alloca));
+
+                llvm::Value* data_fld = tag(builder_.CreateStructGEP(vty, vp.ptr, 0, "vec.data.ptr"));
+                llvm::Value* len_fld = tag(builder_.CreateStructGEP(vty, vp.ptr, 1, "vec.len.ptr"));
+                llvm::Value* cur_len = tag(builder_.CreateLoad(i64_ty, len_fld, "vec.len"));
+                llvm::Value* is_empty = tag(builder_.CreateICmpSLE(
+                    cur_len, llvm::ConstantInt::getSigned(i64_ty, 0), "vec.empty"));
+
+                llvm::BasicBlock* empty_bb = llvm::BasicBlock::Create(ctx_, "vec.pop.empty", cur_fn);
+                llvm::BasicBlock* ok_bb = llvm::BasicBlock::Create(ctx_, "vec.pop.ok", cur_fn);
+                llvm::BasicBlock* done_bb = llvm::BasicBlock::Create(ctx_, "vec.pop.done", cur_fn);
+                tag(builder_.CreateCondBr(is_empty, empty_bb, ok_bb));
+
+                builder_.SetInsertPoint(empty_bb);
+                llvm::Value* err_tag = tag(builder_.CreateStructGEP(rty, res_alloca, 0, "vec.err.tag"));
+                tag(builder_.CreateStore(llvm::ConstantInt::getSigned(i32_ty, 1), err_tag));
+                llvm::Value* err_pay = tag(builder_.CreateStructGEP(rty, res_alloca, 1, "vec.err.pay"));
+                tag(builder_.CreateStore(llvm::ConstantInt::getSigned(i32_ty, -1), err_pay));
+                tag(builder_.CreateBr(done_bb));
+
+                builder_.SetInsertPoint(ok_bb);
+                llvm::Value* new_len = tag(builder_.CreateSub(
+                    cur_len, llvm::ConstantInt::getSigned(i64_ty, 1), "vec.pop.idx"));
+                tag(builder_.CreateStore(new_len, len_fld));
+                llvm::Value* data_ptr = tag(builder_.CreateLoad(ptr_ty, data_fld, "vec.data"));
+                llvm::Value* elem_ptr = tag(builder_.CreateInBoundsGEP(
+                    elem_mem_ty, data_ptr, new_len, "vec.pop.elem.ptr"));
+                llvm::Value* elem_val = tag(builder_.CreateLoad(elem_mem_ty, elem_ptr, "vec.pop.elem"));
+                llvm::Value* ok_tag = tag(builder_.CreateStructGEP(rty, res_alloca, 0, "vec.ok.tag"));
+                tag(builder_.CreateStore(llvm::ConstantInt::getSigned(i32_ty, 0), ok_tag));
+                llvm::Value* ok_pay = tag(builder_.CreateStructGEP(rty, res_alloca, 1, "vec.ok.pay"));
+                tag(builder_.CreateStore(elem_val, ok_pay));
+                tag(builder_.CreateBr(done_bb));
+
+                builder_.SetInsertPoint(done_bb);
+                return finalize_rvalue(
+                    tag(builder_.CreateLoad(rty, res_alloca, "vec_pop")),
+                    res_ty,
+                    cur_fn,
+                    allow_move,
+                    "vec_pop",
+                    scopes.size() - 1);
+            } else if constexpr (std::is_same_v<T, Expr::VecGet> ||
+                                 std::is_same_v<T, Expr::VecBorrow> ||
+                                 std::is_same_v<T, Expr::VecBorrowMut>) {
+                if (!node.vec || !node.index) {
+                    set_error("Null operand in VecGet/VecBorrow/VecBorrowMut");
+                    return {};
+                }
+                PlacePtr vp = lower_place_ptr(*node.vec, cur_fn, scopes, depth + 1);
+                if (vp.ptr == nullptr) return {};
+                llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(ctx_);
+                while ((vp.pointee_type.kind == TypeKind::Own ||
+                        vp.pointee_type.kind == TypeKind::Ref ||
+                        vp.pointee_type.kind == TypeKind::MutRef ||
+                        vp.pointee_type.kind == TypeKind::Box ||
+                        vp.pointee_type.kind == TypeKind::Arc) &&
+                       vp.pointee_type.elem) {
+                    if (vp.pointee_type.kind == TypeKind::Arc) {
+                        llvm::Value* c = tag(builder_.CreateLoad(ptr_ty, vp.ptr, "vec.arc"));
+                        ArcCtrlLayout layout = lower_arc_ctrl_type(*vp.pointee_type.elem);
+                        if (layout.ctrl_ty == nullptr) return {};
+                        vp.ptr = tag(builder_.CreateStructGEP(
+                            layout.ctrl_ty, c, layout.payload_idx, "vec.arc.pay"));
+                    } else if (vp.pointee_type.kind != TypeKind::Own) {
+                        vp.ptr = tag(builder_.CreateLoad(ptr_ty, vp.ptr, "vec.deref"));
+                    }
+                    vp.pointee_type = *vp.pointee_type.elem;
+                }
+                if (vp.pointee_type.kind != TypeKind::Vec || !vp.pointee_type.elem) {
+                    set_error("VecGet/Borrow on non-Vec type: " + type_to_string(vp.pointee_type));
+                    return {};
+                }
+                TypedValue iv = lower_expr(*node.index, cur_fn, scopes, depth + 1, /*allow_move=*/true);
+                if (iv.val == nullptr) return {};
+                const TelosType elem_ty = *vp.pointee_type.elem;
+                llvm::StructType* vty = lower_vec_type(elem_ty);
+                llvm::Type* elem_mem_ty = lower_mem_type(elem_ty);
+                if (vty == nullptr || elem_mem_ty == nullptr) return {};
+                llvm::Value* data_fld = tag(builder_.CreateStructGEP(vty, vp.ptr, 0, "vec.data.ptr"));
+                llvm::Value* data_ptr = tag(builder_.CreateLoad(ptr_ty, data_fld, "vec.data"));
+                llvm::Value* elem_ptr = tag(builder_.CreateInBoundsGEP(
+                    elem_mem_ty, data_ptr, iv.val, "vec.elem.ptr"));
+                if constexpr (std::is_same_v<T, Expr::VecGet>) {
+                    llvm::Value* raw_val = tag(builder_.CreateLoad(elem_mem_ty, elem_ptr, "vec.get"));
+                    return TypedValue{from_mem_value(raw_val, elem_ty), elem_ty};
+                } else {
+                    TypedValue tv;
+                    tv.val = elem_ptr;
+                    tv.type = std::is_same_v<T, Expr::VecBorrowMut>
+                                  ? TelosType::make_mut_ref(elem_ty)
+                                  : TelosType::make_ref(elem_ty);
+                    tv.place_ptr = elem_ptr;
+                    tv.rooted_in_borrow = true;
+                    return tv;
+                }
+            } else if constexpr (std::is_same_v<T, Expr::VecRemove>) {
+                if (!node.vec || !node.index) {
+                    set_error("Null operand in VecRemove");
+                    return {};
+                }
+                PlacePtr vp = lower_place_ptr(*node.vec, cur_fn, scopes, depth + 1);
+                if (vp.ptr == nullptr) return {};
+                llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(ctx_);
+                while ((vp.pointee_type.kind == TypeKind::Own ||
+                        vp.pointee_type.kind == TypeKind::Ref ||
+                        vp.pointee_type.kind == TypeKind::MutRef ||
+                        vp.pointee_type.kind == TypeKind::Box ||
+                        vp.pointee_type.kind == TypeKind::Arc) &&
+                       vp.pointee_type.elem) {
+                    if (vp.pointee_type.kind == TypeKind::Arc) {
+                        llvm::Value* c = tag(builder_.CreateLoad(ptr_ty, vp.ptr, "vec.arc"));
+                        ArcCtrlLayout layout = lower_arc_ctrl_type(*vp.pointee_type.elem);
+                        if (layout.ctrl_ty == nullptr) return {};
+                        vp.ptr = tag(builder_.CreateStructGEP(
+                            layout.ctrl_ty, c, layout.payload_idx, "vec.arc.pay"));
+                    } else if (vp.pointee_type.kind != TypeKind::Own) {
+                        vp.ptr = tag(builder_.CreateLoad(ptr_ty, vp.ptr, "vec.deref"));
+                    }
+                    vp.pointee_type = *vp.pointee_type.elem;
+                }
+                if (vp.pointee_type.kind != TypeKind::Vec || !vp.pointee_type.elem) {
+                    set_error("VecRemove on non-Vec type: " + type_to_string(vp.pointee_type));
+                    return {};
+                }
+                TypedValue iv = lower_expr(*node.index, cur_fn, scopes, depth + 1, /*allow_move=*/true);
+                if (iv.val == nullptr) return {};
+                const TelosType elem_ty = *vp.pointee_type.elem;
+                const TelosType err_ty{TypeKind::I32};
+                const TelosType res_ty = TelosType::make_result(elem_ty, err_ty);
+                llvm::StructType* vty = lower_vec_type(elem_ty);
+                llvm::Type* elem_mem_ty = lower_mem_type(elem_ty);
+                llvm::StructType* rty = lower_result_type(elem_ty, err_ty);
+                if (vty == nullptr || elem_mem_ty == nullptr || rty == nullptr) return {};
+
+                llvm::Type* i64_ty = llvm::Type::getInt64Ty(ctx_);
+                llvm::Type* i32_ty = llvm::Type::getInt32Ty(ctx_);
+                const uint64_t elem_size = std::max<uint64_t>(
+                    1u, llvm_mod_->getDataLayout().getTypeAllocSize(elem_mem_ty));
+                llvm::AllocaInst* res_alloca = create_entry_alloca(cur_fn, rty, "vec_rem.res");
+                tag(builder_.CreateStore(llvm::ConstantAggregateZero::get(rty), res_alloca));
+
+                llvm::Value* data_fld = tag(builder_.CreateStructGEP(vty, vp.ptr, 0, "vec.data.ptr"));
+                llvm::Value* len_fld = tag(builder_.CreateStructGEP(vty, vp.ptr, 1, "vec.len.ptr"));
+                llvm::Value* cur_len = tag(builder_.CreateLoad(i64_ty, len_fld, "vec.len"));
+                llvm::Value* idx_neg = tag(builder_.CreateICmpSLT(
+                    iv.val, llvm::ConstantInt::getSigned(i64_ty, 0), "vec.rem.neg"));
+                llvm::Value* idx_oob = tag(builder_.CreateICmpSGE(iv.val, cur_len, "vec.rem.oob"));
+                llvm::Value* bad_idx = tag(builder_.CreateOr(idx_neg, idx_oob, "vec.rem.bad"));
+
+                llvm::BasicBlock* oob_bb = llvm::BasicBlock::Create(ctx_, "vec.rem.oob", cur_fn);
+                llvm::BasicBlock* ok_bb = llvm::BasicBlock::Create(ctx_, "vec.rem.ok", cur_fn);
+                llvm::BasicBlock* shift_bb = llvm::BasicBlock::Create(ctx_, "vec.rem.shift", cur_fn);
+                llvm::BasicBlock* done_bb = llvm::BasicBlock::Create(ctx_, "vec.rem.done", cur_fn);
+                tag(builder_.CreateCondBr(bad_idx, oob_bb, ok_bb));
+
+                builder_.SetInsertPoint(oob_bb);
+                llvm::Value* err_tag = tag(builder_.CreateStructGEP(rty, res_alloca, 0, "vec.err.tag"));
+                tag(builder_.CreateStore(llvm::ConstantInt::getSigned(i32_ty, 1), err_tag));
+                llvm::Value* err_pay = tag(builder_.CreateStructGEP(rty, res_alloca, 1, "vec.err.pay"));
+                tag(builder_.CreateStore(llvm::ConstantInt::getSigned(i32_ty, -1), err_pay));
+                tag(builder_.CreateBr(done_bb));
+
+                builder_.SetInsertPoint(ok_bb);
+                llvm::Value* data_ptr = tag(builder_.CreateLoad(ptr_ty, data_fld, "vec.data"));
+                llvm::Value* elem_ptr = tag(builder_.CreateInBoundsGEP(
+                    elem_mem_ty, data_ptr, iv.val, "vec.rem.elem.ptr"));
+                llvm::Value* elem_val = tag(builder_.CreateLoad(elem_mem_ty, elem_ptr, "vec.rem.elem"));
+                llvm::Value* ok_tag = tag(builder_.CreateStructGEP(rty, res_alloca, 0, "vec.ok.tag"));
+                tag(builder_.CreateStore(llvm::ConstantInt::getSigned(i32_ty, 0), ok_tag));
+                llvm::Value* ok_pay = tag(builder_.CreateStructGEP(rty, res_alloca, 1, "vec.ok.pay"));
+                tag(builder_.CreateStore(elem_val, ok_pay));
+                llvm::Value* new_len = tag(builder_.CreateSub(
+                    cur_len, llvm::ConstantInt::getSigned(i64_ty, 1), "vec.rem.new_len"));
+                tag(builder_.CreateStore(new_len, len_fld));
+                llvm::Value* tail_cnt = tag(builder_.CreateSub(new_len, iv.val, "vec.rem.tail"));
+                llvm::Value* has_tail = tag(builder_.CreateICmpSGT(
+                    tail_cnt, llvm::ConstantInt::getSigned(i64_ty, 0), "vec.rem.has_tail"));
+                tag(builder_.CreateCondBr(has_tail, shift_bb, done_bb));
+
+                builder_.SetInsertPoint(shift_bb);
+                llvm::Value* next_idx = tag(builder_.CreateAdd(
+                    iv.val, llvm::ConstantInt::getSigned(i64_ty, 1), "vec.rem.next_idx"));
+                llvm::Value* src_ptr = tag(builder_.CreateInBoundsGEP(
+                    elem_mem_ty, data_ptr, next_idx, "vec.rem.src"));
+                llvm::Value* move_bytes = tag(builder_.CreateMul(
+                    tail_cnt, llvm::ConstantInt::get(i64_ty, elem_size), "vec.rem.bytes"));
+                tag(builder_.CreateCall(
+                    get_or_declare_memmove(), {elem_ptr, src_ptr, move_bytes}));
+                tag(builder_.CreateBr(done_bb));
+
+                builder_.SetInsertPoint(done_bb);
+                return finalize_rvalue(
+                    tag(builder_.CreateLoad(rty, res_alloca, "vec_remove")),
+                    res_ty,
+                    cur_fn,
+                    allow_move,
+                    "vec_remove",
+                    scopes.size() - 1);
+            } else if constexpr (std::is_same_v<T, Expr::VecAsSlice> ||
+                                 std::is_same_v<T, Expr::VecAsMutSlice>) {
+                constexpr bool is_mut = std::is_same_v<T, Expr::VecAsMutSlice>;
+                if (!node.vec) {
+                    set_error("Null vec operand in VecAsSlice/VecAsMutSlice");
+                    return {};
+                }
+                PlacePtr vp = lower_place_ptr(*node.vec, cur_fn, scopes, depth + 1);
+                if (vp.ptr == nullptr) return {};
+                llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(ctx_);
+                while ((vp.pointee_type.kind == TypeKind::Own ||
+                        vp.pointee_type.kind == TypeKind::Ref ||
+                        vp.pointee_type.kind == TypeKind::MutRef ||
+                        vp.pointee_type.kind == TypeKind::Box ||
+                        vp.pointee_type.kind == TypeKind::Arc) &&
+                       vp.pointee_type.elem) {
+                    if (vp.pointee_type.kind == TypeKind::Arc) {
+                        llvm::Value* c = tag(builder_.CreateLoad(ptr_ty, vp.ptr, "vec.arc"));
+                        ArcCtrlLayout layout = lower_arc_ctrl_type(*vp.pointee_type.elem);
+                        if (layout.ctrl_ty == nullptr) return {};
+                        vp.ptr = tag(builder_.CreateStructGEP(
+                            layout.ctrl_ty, c, layout.payload_idx, "vec.arc.pay"));
+                    } else if (vp.pointee_type.kind != TypeKind::Own) {
+                        vp.ptr = tag(builder_.CreateLoad(ptr_ty, vp.ptr, "vec.deref"));
+                    }
+                    vp.pointee_type = *vp.pointee_type.elem;
+                }
+                if (vp.pointee_type.kind != TypeKind::Vec || !vp.pointee_type.elem) {
+                    set_error("VecAsSlice on non-Vec type: " + type_to_string(vp.pointee_type));
+                    return {};
+                }
+                const TelosType elem_ty = *vp.pointee_type.elem;
+                llvm::StructType* vty = lower_vec_type(elem_ty);
+                llvm::StructType* sty = is_mut ? lower_mut_slice_type(elem_ty) : lower_slice_type(elem_ty);
+                llvm::Type* i64_ty = llvm::Type::getInt64Ty(ctx_);
+                llvm::Value* data_fld = tag(builder_.CreateStructGEP(vty, vp.ptr, 0, "vec.data.ptr"));
+                llvm::Value* len_fld = tag(builder_.CreateStructGEP(vty, vp.ptr, 1, "vec.len.ptr"));
+                llvm::Value* data_ptr = tag(builder_.CreateLoad(ptr_ty, data_fld, "vec.data"));
+                llvm::Value* len_val = tag(builder_.CreateLoad(i64_ty, len_fld, "vec.len"));
+                llvm::Value* s = llvm::PoisonValue::get(sty);
+                s = tag(builder_.CreateInsertValue(s, data_ptr, {0}, "vec.slice.data"));
+                s = tag(builder_.CreateInsertValue(s, len_val, {1}, "vec.slice.len"));
+                return TypedValue{
+                    s, is_mut ? TelosType::make_mut_slice(elem_ty) : TelosType::make_slice(elem_ty)};
+            } else if constexpr (std::is_same_v<T, Expr::ArcNewWithDrop>) {
+                if (!node.value || !node.drop_fn) {
+                    set_error("Null operand in ArcNewWithDrop during LLVM lowering");
+                    return {};
+                }
+                TypedValue vv =
+                    lower_expr(*node.value, cur_fn, scopes, depth + 1, /*allow_move=*/true);
+                if (vv.val == nullptr) return {};
+                TypedValue dfv =
+                    lower_expr(*node.drop_fn, cur_fn, scopes, depth + 1, /*allow_move=*/false);
+                if (dfv.val == nullptr) return {};
+                ArcCtrlLayout layout = lower_arc_ctrl_type(node.elem_type);
+                if (layout.ctrl_ty == nullptr) return {};
+                const TelosType arc_ty = TelosType::make_arc(node.elem_type);
+                const TelosType err_ty{TypeKind::I32};
+                llvm::StructType* rty = lower_result_type(arc_ty, err_ty);
+                if (rty == nullptr) return {};
+                const llvm::DataLayout& dl = llvm_mod_->getDataLayout();
+                const uint64_t alloc_bytes =
+                    std::max<uint64_t>(16u, dl.getTypeAllocSize(layout.ctrl_ty));
+                llvm::Type* i64_ty = llvm::Type::getInt64Ty(ctx_);
+                llvm::Type* i32_ty = llvm::Type::getInt32Ty(ctx_);
+                llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(ctx_);
+                llvm::Value* mem_val = to_mem_value(vv.val, node.elem_type);
+
+                llvm::Value* ctrl_ptr = nullptr;
+                llvm::Value* alloc_failed = nullptr;
+                if (layout.align > 16u) {
+                    llvm::AllocaInst* out_slot =
+                        create_entry_alloca(cur_fn, ptr_ty, "arcd.aligned_out");
+                    tag(builder_.CreateStore(llvm::ConstantPointerNull::get(ptr_ty), out_slot));
+                    llvm::Value* rc = tag(builder_.CreateCall(
+                        get_or_declare_posix_memalign(),
+                        {out_slot,
+                         llvm::ConstantInt::get(i64_ty, layout.align),
+                         llvm::ConstantInt::get(i64_ty, alloc_bytes)},
+                        "arcd.memalign"));
+                    ctrl_ptr = tag(builder_.CreateLoad(ptr_ty, out_slot, "arcd.ctrl"));
+                    llvm::Value* bad_rc = tag(builder_.CreateICmpNE(
+                        rc, llvm::ConstantInt::getSigned(i32_ty, 0), "arcd.rc.err"));
+                    llvm::Value* is_null = tag(builder_.CreateICmpEQ(
+                        ctrl_ptr, llvm::ConstantPointerNull::get(ptr_ty), "arcd.isnull"));
+                    alloc_failed = tag(builder_.CreateOr(bad_rc, is_null, "arcd.fail"));
+                } else {
+                    ctrl_ptr = tag(builder_.CreateCall(
+                        get_or_declare_malloc(),
+                        {llvm::ConstantInt::get(i64_ty, alloc_bytes)},
+                        "arcd.ctrl"));
+                    alloc_failed = tag(builder_.CreateICmpEQ(
+                        ctrl_ptr, llvm::ConstantPointerNull::get(ptr_ty), "arcd.isnull"));
+                }
+
+                llvm::AllocaInst* res_alloca =
+                    create_entry_alloca(cur_fn, rty, "arc_new_drop.res");
+                tag(builder_.CreateStore(llvm::ConstantAggregateZero::get(rty), res_alloca));
+
+                llvm::BasicBlock* ok_bb = llvm::BasicBlock::Create(ctx_, "arcd.ok", cur_fn);
+                llvm::BasicBlock* err_bb = llvm::BasicBlock::Create(ctx_, "arcd.err", cur_fn);
+                llvm::BasicBlock* done_bb = llvm::BasicBlock::Create(ctx_, "arcd.done", cur_fn);
+                tag(builder_.CreateCondBr(alloc_failed, err_bb, ok_bb));
+
+                builder_.SetInsertPoint(ok_bb);
+                llvm::Value* cnt_ptr =
+                    tag(builder_.CreateStructGEP(layout.ctrl_ty, ctrl_ptr, 0, "arcd.cnt.ptr"));
+                tag(builder_.CreateStore(llvm::ConstantInt::get(i64_ty, 1), cnt_ptr));
+                llvm::Value* hook_ptr =
+                    tag(builder_.CreateStructGEP(layout.ctrl_ty, ctrl_ptr, 1, "arcd.hook.ptr"));
+                tag(builder_.CreateStore(dfv.val, hook_ptr));
+                llvm::Value* pay_ptr = tag(builder_.CreateStructGEP(
+                    layout.ctrl_ty, ctrl_ptr, layout.payload_idx, "arcd.payload.ptr"));
+                tag(builder_.CreateStore(mem_val, pay_ptr));
+                llvm::Value* ok_tag_ptr =
+                    tag(builder_.CreateStructGEP(rty, res_alloca, 0, "arcd.ok.tag"));
+                tag(builder_.CreateStore(llvm::ConstantInt::getSigned(i32_ty, 0), ok_tag_ptr));
+                llvm::Value* ok_pay_ptr =
+                    tag(builder_.CreateStructGEP(rty, res_alloca, 1, "arcd.ok.payload"));
+                tag(builder_.CreateStore(ctrl_ptr, ok_pay_ptr));
+                tag(builder_.CreateBr(done_bb));
+
+                builder_.SetInsertPoint(err_bb);
+                if (type_needs_drop(node.elem_type)) {
+                    llvm::AllocaInst* drop_tmp = create_entry_alloca(
+                        cur_fn, lower_mem_type(node.elem_type), "arcd.oom.drop");
+                    tag(builder_.CreateStore(mem_val, drop_tmp));
+                    emit_drop_value(drop_tmp, node.elem_type, cur_fn, 0);
+                }
+                llvm::Value* err_tag_ptr =
+                    tag(builder_.CreateStructGEP(rty, res_alloca, 0, "arcd.err.tag"));
+                tag(builder_.CreateStore(llvm::ConstantInt::getSigned(i32_ty, 1), err_tag_ptr));
+                llvm::Value* err_pay_ptr =
+                    tag(builder_.CreateStructGEP(rty, res_alloca, 1, "arcd.err.payload"));
+                tag(builder_.CreateStore(llvm::ConstantInt::getSigned(i32_ty, -12), err_pay_ptr));
+                tag(builder_.CreateBr(done_bb));
+
+                builder_.SetInsertPoint(done_bb);
+                return finalize_rvalue(
+                    tag(builder_.CreateLoad(rty, res_alloca, "arc_new_with_drop")),
+                    TelosType::make_result(arc_ty, err_ty),
+                    cur_fn,
+                    allow_move,
+                    "arc_new_with_drop",
+                    scopes.size() - 1);
+            } else if constexpr (std::is_same_v<T, Expr::ArcIntoRaw>) {
+                if (!node.arc) {
+                    set_error("Null arc operand in ArcIntoRaw");
+                    return {};
+                }
+                TypedValue av =
+                    lower_expr(*node.arc, cur_fn, scopes, depth + 1, /*allow_move=*/true);
+                if (av.val == nullptr) return {};
+                return TypedValue{av.val, TelosType::make_handle(node.tag)};
+            } else if constexpr (std::is_same_v<T, Expr::ArcFromRaw>) {
+                if (!node.raw) {
+                    set_error("Null raw handle in ArcFromRaw");
+                    return {};
+                }
+                TypedValue rv =
+                    lower_expr(*node.raw, cur_fn, scopes, depth + 1, /*allow_move=*/true);
+                if (rv.val == nullptr) return {};
+                return finalize_rvalue(
+                    rv.val,
+                    TelosType::make_arc(node.elem_type),
+                    cur_fn,
+                    allow_move,
+                    "arc_from_raw",
+                    scopes.size() - 1);
+            } else if constexpr (std::is_same_v<T, Expr::ArcBorrowRaw>) {
+                if (!node.raw) {
+                    set_error("Null raw handle in ArcBorrowRaw");
+                    return {};
+                }
+                TypedValue rv =
+                    lower_expr(*node.raw, cur_fn, scopes, depth + 1, /*allow_move=*/false);
+                if (rv.val == nullptr) return {};
+                ArcCtrlLayout layout = lower_arc_ctrl_type(node.elem_type);
+                if (layout.ctrl_ty == nullptr) return {};
+                llvm::Value* pay_ptr = tag(builder_.CreateStructGEP(
+                    layout.ctrl_ty, rv.val, layout.payload_idx, "arc_borrow_raw.ptr"));
+                TypedValue tv;
+                tv.val = pay_ptr;
+                tv.type = TelosType::make_ref(node.elem_type);
+                tv.place_ptr = pay_ptr;
+                tv.rooted_in_borrow = true;
+                return tv;
+            } else if constexpr (std::is_same_v<T, Expr::ArcCloneRaw>) {
+                if (!node.raw) {
+                    set_error("Null raw handle in ArcCloneRaw");
+                    return {};
+                }
+                TypedValue rv =
+                    lower_expr(*node.raw, cur_fn, scopes, depth + 1, /*allow_move=*/false);
+                if (rv.val == nullptr) return {};
+                llvm::Type* i64_ty = llvm::Type::getInt64Ty(ctx_);
+                llvm::AtomicRMWInst* rmw = builder_.CreateAtomicRMW(
+                    llvm::AtomicRMWInst::Add,
+                    rv.val,
+                    llvm::ConstantInt::get(i64_ty, 1),
+                    llvm::Align(8),
+                    llvm::AtomicOrdering::Monotonic);
+                rmw->setName("arc.clone_raw.prev");
+                tag(rmw);
+                return finalize_rvalue(
+                    rv.val,
+                    TelosType::make_arc(node.elem_type),
+                    cur_fn,
+                    allow_move,
+                    "arc_clone_raw",
+                    scopes.size() - 1);
+            } else if constexpr (std::is_same_v<T, Expr::AtomicFetchSub>) {
+                if (!node.target || !node.delta) {
+                    set_error("Null operand in AtomicFetchSub during LLVM lowering");
+                    return {};
+                }
+                SyncTarget tgt = lower_atomic_ptr(*node.target, cur_fn, scopes, depth + 1);
+                if (tgt.ptr == nullptr) return {};
+                TypedValue dv =
+                    lower_expr(*node.delta, cur_fn, scopes, depth + 1, /*allow_move=*/true);
+                if (dv.val == nullptr) return {};
+                llvm::Type* mem_ty = lower_mem_type(tgt.elem_type);
+                if (mem_ty == nullptr) return {};
+                const uint64_t sz =
+                    std::max<uint64_t>(1u, llvm_mod_->getDataLayout().getTypeAllocSize(mem_ty));
+                llvm::AtomicRMWInst* rmw = builder_.CreateAtomicRMW(
+                    llvm::AtomicRMWInst::Sub,
+                    tgt.ptr,
+                    dv.val,
+                    llvm::Align(sz),
+                    to_llvm_ordering(node.order));
+                rmw->setName("atomic_fsub");
+                tag(rmw);
+                return TypedValue{rmw, std::move(tgt.elem_type)};
+            } else if constexpr (std::is_same_v<T, Expr::AtomicSwap>) {
+                if (!node.target || !node.value) {
+                    set_error("Null operand in AtomicSwap during LLVM lowering");
+                    return {};
+                }
+                SyncTarget tgt = lower_atomic_ptr(*node.target, cur_fn, scopes, depth + 1);
+                if (tgt.ptr == nullptr) return {};
+                TypedValue vv =
+                    lower_expr(*node.value, cur_fn, scopes, depth + 1, /*allow_move=*/true);
+                if (vv.val == nullptr) return {};
+                llvm::Type* mem_ty = lower_mem_type(tgt.elem_type);
+                if (mem_ty == nullptr) return {};
+                const uint64_t sz =
+                    std::max<uint64_t>(1u, llvm_mod_->getDataLayout().getTypeAllocSize(mem_ty));
+                llvm::AtomicRMWInst* rmw = builder_.CreateAtomicRMW(
+                    llvm::AtomicRMWInst::Xchg,
+                    tgt.ptr,
+                    to_mem_value(vv.val, tgt.elem_type),
+                    llvm::Align(sz),
+                    to_llvm_ordering(node.order));
+                rmw->setName("atomic_swap");
+                tag(rmw);
+                return TypedValue{from_mem_value(rmw, tgt.elem_type), std::move(tgt.elem_type)};
+            } else if constexpr (std::is_same_v<T, Expr::HandleNull>) {
+                llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(ctx_);
+                return TypedValue{
+                    llvm::ConstantPointerNull::get(ptr_ty), TelosType::make_handle(node.tag)};
+            } else if constexpr (std::is_same_v<T, Expr::HandleIsNull>) {
+                if (!node.operand) {
+                    set_error("Null operand in HandleIsNull");
+                    return {};
+                }
+                TypedValue ov =
+                    lower_expr(*node.operand, cur_fn, scopes, depth + 1, /*allow_move=*/false);
+                if (ov.val == nullptr) return {};
+                llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(ctx_);
+                llvm::Value* is_null = tag(builder_.CreateICmpEQ(
+                    ov.val, llvm::ConstantPointerNull::get(ptr_ty), "handle.is_null"));
+                return TypedValue{is_null, TelosType{TypeKind::Bool}};
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrAsSlice> ||
+                                 std::is_same_v<T, Expr::RawPtrAsMutSlice>) {
+                constexpr bool is_mut = std::is_same_v<T, Expr::RawPtrAsMutSlice>;
+                if (!node.ptr || !node.len) {
+                    set_error("Null operand in RawPtrAsSlice/RawPtrAsMutSlice");
+                    return {};
+                }
+                TypedValue pv =
+                    lower_expr(*node.ptr, cur_fn, scopes, depth + 1, /*allow_move=*/false);
+                if (pv.val == nullptr) return {};
+                TypedValue lv =
+                    lower_expr(*node.len, cur_fn, scopes, depth + 1, /*allow_move=*/true);
+                if (lv.val == nullptr) return {};
+                const TelosType u8_ty{TypeKind::U8};
+                llvm::StructType* sty = is_mut ? lower_mut_slice_type(u8_ty) : lower_slice_type(u8_ty);
+                llvm::Value* s = llvm::PoisonValue::get(sty);
+                s = tag(builder_.CreateInsertValue(s, pv.val, {0}, "raw.slice.ptr"));
+                s = tag(builder_.CreateInsertValue(s, lv.val, {1}, "raw.slice.len"));
+                return TypedValue{
+                    s, is_mut ? TelosType::make_mut_slice(u8_ty) : TelosType::make_slice(u8_ty)};
+            } else if constexpr (std::is_same_v<T, Expr::SliceAsRawPtr>) {
+                if (!node.slice) {
+                    set_error("Null slice operand in SliceAsRawPtr");
+                    return {};
+                }
+                TypedValue sv =
+                    lower_expr(*node.slice, cur_fn, scopes, depth + 1, /*allow_move=*/false);
+                if (sv.val == nullptr) return {};
+                const TelosType* elem_ty = nullptr;
+                llvm::Value* sb_val = load_slice_or_buf_value(sv, elem_ty, "SliceAsRawPtr");
+                if (sb_val == nullptr) return {};
+                llvm::Value* data_ptr =
+                    tag(builder_.CreateExtractValue(sb_val, {0}, "slice.raw_ptr"));
+                return TypedValue{data_ptr, TelosType::make_handle("RawBuf")};
+            } else if constexpr (std::is_same_v<T, Expr::OsErrnoGet>) {
+                if (!require_x86_64_linux("OsErrnoGet")) return {};
+                llvm::Type* i32_ty = llvm::Type::getInt32Ty(ctx_);
+                llvm::Value* eptr = tag(builder_.CreateCall(
+                    get_or_declare_errno_location(), {}, "errno.ptr"));
+                llvm::Value* eval = tag(builder_.CreateLoad(i32_ty, eptr, "errno.val"));
+                return TypedValue{eval, TelosType{TypeKind::I32}};
+            } else if constexpr (std::is_same_v<T, Expr::CpuCount>) {
+                if (!require_x86_64_linux("CpuCount")) return {};
+                llvm::Type* i32_ty = llvm::Type::getInt32Ty(ctx_);
+                llvm::Type* i64_ty = llvm::Type::getInt64Ty(ctx_);
+                // Linux glibc _SC_NPROCESSORS_ONLN = 84
+                llvm::Value* raw = tag(builder_.CreateCall(
+                    get_or_declare_sysconf(),
+                    {llvm::ConstantInt::getSigned(i32_ty, 84)},
+                    "cpu.raw"));
+                llvm::Value* valid = tag(builder_.CreateICmpSGT(
+                    raw, llvm::ConstantInt::getSigned(i64_ty, 0), "cpu.valid"));
+                llvm::Value* clamped = tag(builder_.CreateSelect(
+                    valid, raw, llvm::ConstantInt::getSigned(i64_ty, 1), "cpu.clamped"));
+                llvm::Value* res = tag(builder_.CreateTrunc(clamped, i32_ty, "cpu.u32"));
+                return TypedValue{res, TelosType{TypeKind::U32}};
+            } else if constexpr (std::is_same_v<T, Expr::AlignedAllocBytes>) {
+                if (!node.align || !node.size) {
+                    set_error("Null operand in AlignedAllocBytes");
+                    return {};
+                }
+                TypedValue av =
+                    lower_expr(*node.align, cur_fn, scopes, depth + 1, /*allow_move=*/true);
+                if (av.val == nullptr) return {};
+                TypedValue sv =
+                    lower_expr(*node.size, cur_fn, scopes, depth + 1, /*allow_move=*/true);
+                if (sv.val == nullptr) return {};
+                llvm::Type* i32_ty = llvm::Type::getInt32Ty(ctx_);
+                llvm::Type* i64_ty = llvm::Type::getInt64Ty(ctx_);
+                llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(ctx_);
+                // posix_memalign requires alignment >= sizeof(void*) (8) and power of 2.
+                llvm::Value* min_align = llvm::ConstantInt::get(i64_ty, 8);
+                llvm::Value* align_lt = tag(builder_.CreateICmpULT(av.val, min_align, "al.lt8"));
+                llvm::Value* eff_align =
+                    tag(builder_.CreateSelect(align_lt, min_align, av.val, "al.eff"));
+                llvm::Value* zero_sz = tag(builder_.CreateICmpEQ(
+                    sv.val, llvm::ConstantInt::get(i64_ty, 0), "al.sz0"));
+                llvm::Value* eff_sz = tag(builder_.CreateSelect(
+                    zero_sz, llvm::ConstantInt::get(i64_ty, 1), sv.val, "al.eff_sz"));
+                llvm::AllocaInst* out_slot =
+                    create_entry_alloca(cur_fn, ptr_ty, "aligned_alloc.out");
+                tag(builder_.CreateStore(llvm::ConstantPointerNull::get(ptr_ty), out_slot));
+                llvm::Value* rc = tag(builder_.CreateCall(
+                    get_or_declare_posix_memalign(),
+                    {out_slot, eff_align, eff_sz},
+                    "aligned_alloc.rc"));
+                llvm::Value* out_ptr = tag(builder_.CreateLoad(ptr_ty, out_slot, "aligned_alloc.ptr"));
+                llvm::Value* ok = tag(builder_.CreateICmpEQ(
+                    rc, llvm::ConstantInt::getSigned(i32_ty, 0), "aligned_alloc.ok"));
+                llvm::Value* final_ptr = tag(builder_.CreateSelect(
+                    ok, out_ptr, llvm::ConstantPointerNull::get(ptr_ty), "aligned_alloc.res"));
+                return TypedValue{final_ptr, TelosType::make_handle("RawBuf")};
             } else {
                 set_error("Unsupported v0.4 expression in LLVM lowering");
                 return {};
@@ -5858,6 +6962,191 @@ bool ModuleLowerer::lower_stmt_list(const std::vector<Stmt>& stmts,
                     }
                     flush_temp_drops(temp_mark, cur_fn);
                     return true;
+                } else if constexpr (std::is_same_v<T, Stmt::VecSet>) {
+                    const size_t temp_mark = temp_drops_.size();
+                    PlacePtr vp = lower_place_ptr(node.vec, cur_fn, scopes, depth + 1);
+                    if (vp.ptr == nullptr) {
+                        temp_drops_.resize(temp_mark);
+                        return false;
+                    }
+                    llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(ctx_);
+                    while ((vp.pointee_type.kind == TypeKind::Own ||
+                            vp.pointee_type.kind == TypeKind::Ref ||
+                            vp.pointee_type.kind == TypeKind::MutRef ||
+                            vp.pointee_type.kind == TypeKind::Box ||
+                            vp.pointee_type.kind == TypeKind::Arc) &&
+                           vp.pointee_type.elem) {
+                        if (vp.pointee_type.kind == TypeKind::Arc) {
+                            llvm::Value* c = tag(builder_.CreateLoad(ptr_ty, vp.ptr, "vec.arc"));
+                            ArcCtrlLayout layout = lower_arc_ctrl_type(*vp.pointee_type.elem);
+                            if (layout.ctrl_ty == nullptr) {
+                                temp_drops_.resize(temp_mark);
+                                return false;
+                            }
+                            vp.ptr = tag(builder_.CreateStructGEP(
+                                layout.ctrl_ty, c, layout.payload_idx, "vec.arc.pay"));
+                        } else if (vp.pointee_type.kind != TypeKind::Own) {
+                            vp.ptr = tag(builder_.CreateLoad(ptr_ty, vp.ptr, "vec.deref"));
+                        }
+                        vp.pointee_type = *vp.pointee_type.elem;
+                    }
+                    if (vp.pointee_type.kind != TypeKind::Vec || !vp.pointee_type.elem) {
+                        set_error("VecSet on non-Vec type: " + type_to_string(vp.pointee_type));
+                        temp_drops_.resize(temp_mark);
+                        return false;
+                    }
+                    TypedValue iv =
+                        lower_expr(node.index, cur_fn, scopes, depth + 1, /*allow_move=*/true);
+                    if (iv.val == nullptr) {
+                        temp_drops_.resize(temp_mark);
+                        return false;
+                    }
+                    TypedValue vv =
+                        lower_expr(node.value, cur_fn, scopes, depth + 1, /*allow_move=*/true);
+                    if (vv.val == nullptr) {
+                        temp_drops_.resize(temp_mark);
+                        return false;
+                    }
+                    const TelosType elem_ty = *vp.pointee_type.elem;
+                    llvm::StructType* vty = lower_vec_type(elem_ty);
+                    llvm::Type* elem_mem_ty = lower_mem_type(elem_ty);
+                    if (vty == nullptr || elem_mem_ty == nullptr) {
+                        temp_drops_.resize(temp_mark);
+                        return false;
+                    }
+                    llvm::Value* data_fld =
+                        tag(builder_.CreateStructGEP(vty, vp.ptr, 0, "vec.set.data.ptr"));
+                    llvm::Value* data_ptr =
+                        tag(builder_.CreateLoad(ptr_ty, data_fld, "vec.set.data"));
+                    llvm::Value* elem_ptr = tag(builder_.CreateInBoundsGEP(
+                        elem_mem_ty, data_ptr, iv.val, "vec.set.elem.ptr"));
+                    if (type_needs_drop(elem_ty)) {
+                        emit_drop_value(elem_ptr, elem_ty, cur_fn, 0);
+                    }
+                    tag(builder_.CreateStore(to_mem_value(vv.val, elem_ty), elem_ptr));
+                    flush_temp_drops(temp_mark, cur_fn);
+                    return true;
+                } else if constexpr (std::is_same_v<T, Stmt::VecClear>) {
+                    const size_t temp_mark = temp_drops_.size();
+                    PlacePtr vp = lower_place_ptr(node.vec, cur_fn, scopes, depth + 1);
+                    if (vp.ptr == nullptr) {
+                        temp_drops_.resize(temp_mark);
+                        return false;
+                    }
+                    llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(ctx_);
+                    llvm::Type* i64_ty = llvm::Type::getInt64Ty(ctx_);
+                    while ((vp.pointee_type.kind == TypeKind::Own ||
+                            vp.pointee_type.kind == TypeKind::Ref ||
+                            vp.pointee_type.kind == TypeKind::MutRef ||
+                            vp.pointee_type.kind == TypeKind::Box ||
+                            vp.pointee_type.kind == TypeKind::Arc) &&
+                           vp.pointee_type.elem) {
+                        if (vp.pointee_type.kind == TypeKind::Arc) {
+                            llvm::Value* c = tag(builder_.CreateLoad(ptr_ty, vp.ptr, "vec.arc"));
+                            ArcCtrlLayout layout = lower_arc_ctrl_type(*vp.pointee_type.elem);
+                            if (layout.ctrl_ty == nullptr) {
+                                temp_drops_.resize(temp_mark);
+                                return false;
+                            }
+                            vp.ptr = tag(builder_.CreateStructGEP(
+                                layout.ctrl_ty, c, layout.payload_idx, "vec.arc.pay"));
+                        } else if (vp.pointee_type.kind != TypeKind::Own) {
+                            vp.ptr = tag(builder_.CreateLoad(ptr_ty, vp.ptr, "vec.deref"));
+                        }
+                        vp.pointee_type = *vp.pointee_type.elem;
+                    }
+                    if (vp.pointee_type.kind != TypeKind::Vec || !vp.pointee_type.elem) {
+                        set_error("VecClear on non-Vec type: " + type_to_string(vp.pointee_type));
+                        temp_drops_.resize(temp_mark);
+                        return false;
+                    }
+                    const TelosType elem_ty = *vp.pointee_type.elem;
+                    llvm::StructType* vty = lower_vec_type(elem_ty);
+                    llvm::Value* len_fld =
+                        tag(builder_.CreateStructGEP(vty, vp.ptr, 1, "vec.clear.len.ptr"));
+                    if (type_needs_drop(elem_ty)) {
+                        llvm::Type* elem_mem_ty = lower_mem_type(elem_ty);
+                        if (elem_mem_ty != nullptr) {
+                            llvm::Value* data_fld = tag(builder_.CreateStructGEP(
+                                vty, vp.ptr, 0, "vec.clear.data.ptr"));
+                            llvm::Value* data_ptr = tag(builder_.CreateLoad(
+                                ptr_ty, data_fld, "vec.clear.data"));
+                            llvm::Value* cur_len =
+                                tag(builder_.CreateLoad(i64_ty, len_fld, "vec.clear.len"));
+                            llvm::AllocaInst* idx_alloca =
+                                create_entry_alloca(cur_fn, i64_ty, "vec.clear.idx");
+                            tag(builder_.CreateStore(
+                                llvm::ConstantInt::get(i64_ty, 0), idx_alloca));
+                            llvm::BasicBlock* loop_cond =
+                                llvm::BasicBlock::Create(ctx_, "vec.clear.cond", cur_fn);
+                            llvm::BasicBlock* loop_body =
+                                llvm::BasicBlock::Create(ctx_, "vec.clear.body", cur_fn);
+                            llvm::BasicBlock* loop_end =
+                                llvm::BasicBlock::Create(ctx_, "vec.clear.end", cur_fn);
+                            tag(builder_.CreateBr(loop_cond));
+
+                            builder_.SetInsertPoint(loop_cond);
+                            llvm::Value* cur_i =
+                                tag(builder_.CreateLoad(i64_ty, idx_alloca, "vec.clear.i"));
+                            llvm::Value* cmp = tag(builder_.CreateICmpSLT(
+                                cur_i, cur_len, "vec.clear.cmp"));
+                            tag(builder_.CreateCondBr(cmp, loop_body, loop_end));
+
+                            builder_.SetInsertPoint(loop_body);
+                            llvm::Value* elem_ptr = tag(builder_.CreateInBoundsGEP(
+                                elem_mem_ty, data_ptr, cur_i, "vec.clear.elem.ptr"));
+                            emit_drop_value(elem_ptr, elem_ty, cur_fn, 0);
+                            llvm::Value* next_i = tag(builder_.CreateAdd(
+                                cur_i, llvm::ConstantInt::get(i64_ty, 1), "vec.clear.next"));
+                            tag(builder_.CreateStore(next_i, idx_alloca));
+                            tag(builder_.CreateBr(loop_cond));
+
+                            builder_.SetInsertPoint(loop_end);
+                        }
+                    }
+                    tag(builder_.CreateStore(llvm::ConstantInt::get(i64_ty, 0), len_fld));
+                    flush_temp_drops(temp_mark, cur_fn);
+                    return true;
+                } else if constexpr (std::is_same_v<T, Stmt::OsErrnoSet>) {
+                    if (!require_x86_64_linux("OsErrnoSet")) return false;
+                    const size_t temp_mark = temp_drops_.size();
+                    TypedValue vv =
+                        lower_expr(node.value, cur_fn, scopes, depth + 1, /*allow_move=*/true);
+                    if (vv.val == nullptr) {
+                        temp_drops_.resize(temp_mark);
+                        return false;
+                    }
+                    llvm::Value* eptr = tag(builder_.CreateCall(
+                        get_or_declare_errno_location(), {}, "errno.set.ptr"));
+                    tag(builder_.CreateStore(vv.val, eptr));
+                    flush_temp_drops(temp_mark, cur_fn);
+                    return true;
+                } else if constexpr (std::is_same_v<T, Stmt::ThreadYield>) {
+                    if (!require_x86_64_linux("ThreadYield")) return false;
+                    tag(builder_.CreateCall(get_or_declare_sched_yield(), {}));
+                    return true;
+                } else if constexpr (std::is_same_v<T, Stmt::AlignedFreeBytes>) {
+                    const size_t temp_mark = temp_drops_.size();
+                    TypedValue pv =
+                        lower_expr(node.ptr, cur_fn, scopes, depth + 1, /*allow_move=*/true);
+                    if (pv.val == nullptr) {
+                        temp_drops_.resize(temp_mark);
+                        return false;
+                    }
+                    llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(ctx_);
+                    llvm::Value* nonnull = tag(builder_.CreateICmpNE(
+                        pv.val, llvm::ConstantPointerNull::get(ptr_ty), "afree.nonnull"));
+                    llvm::BasicBlock* free_bb =
+                        llvm::BasicBlock::Create(ctx_, "afree.do", cur_fn);
+                    llvm::BasicBlock* done_bb =
+                        llvm::BasicBlock::Create(ctx_, "afree.done", cur_fn);
+                    tag(builder_.CreateCondBr(nonnull, free_bb, done_bb));
+                    builder_.SetInsertPoint(free_bb);
+                    tag(builder_.CreateCall(get_or_declare_free(), {pv.val}));
+                    tag(builder_.CreateBr(done_bb));
+                    builder_.SetInsertPoint(done_bb);
+                    flush_temp_drops(temp_mark, cur_fn);
+                    return true;
                 } else {
                     set_error("Unsupported v0.4 statement in LLVM lowering");
                     return false;
@@ -5912,6 +7201,9 @@ bool ModuleLowerer::is_pure_assume_expr(const Expr& expr,
                        is_pure_assume_expr(*node.slice, scopes, depth + 1);
             } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
                 return node.buf != nullptr && is_pure_assume_expr(*node.buf, scopes, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::VecLen> ||
+                                 std::is_same_v<T, Expr::VecCap>) {
+                return node.vec != nullptr && is_pure_assume_expr(*node.vec, scopes, depth + 1);
             } else if constexpr (std::is_same_v<T, Expr::FieldGet>) {
                 return node.base != nullptr && is_pure_assume_expr(*node.base, scopes, depth + 1);
             } else if constexpr (std::is_same_v<T, Expr::Cast>) {

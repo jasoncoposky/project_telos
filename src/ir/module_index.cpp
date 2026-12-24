@@ -234,6 +234,45 @@ void collect_expr_aliases(const Expr& expr,
                                  std::is_same_v<T, Expr::ArcDeref> ||
                                  std::is_same_v<T, Expr::ArcStrongCount>) {
                 if (node.arc) collect_expr_aliases(*node.arc, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::VecNew>) {
+                collect_type_aliases(node.elem_type, aliases);
+            } else if constexpr (std::is_same_v<T, Expr::VecLen> || std::is_same_v<T, Expr::VecCap> ||
+                                 std::is_same_v<T, Expr::VecPop> || std::is_same_v<T, Expr::VecAsSlice> ||
+                                 std::is_same_v<T, Expr::VecAsMutSlice>) {
+                if (node.vec) collect_expr_aliases(*node.vec, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::VecPush>) {
+                if (node.vec) collect_expr_aliases(*node.vec, aliases, depth + 1);
+                if (node.value) collect_expr_aliases(*node.value, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::VecGet> || std::is_same_v<T, Expr::VecBorrow> ||
+                                 std::is_same_v<T, Expr::VecBorrowMut> || std::is_same_v<T, Expr::VecRemove>) {
+                if (node.vec) collect_expr_aliases(*node.vec, aliases, depth + 1);
+                if (node.index) collect_expr_aliases(*node.index, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::ArcNewWithDrop>) {
+                collect_type_aliases(node.elem_type, aliases);
+                if (node.value) collect_expr_aliases(*node.value, aliases, depth + 1);
+                if (node.drop_fn) collect_expr_aliases(*node.drop_fn, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::ArcIntoRaw>) {
+                if (node.arc) collect_expr_aliases(*node.arc, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::ArcFromRaw> || std::is_same_v<T, Expr::ArcBorrowRaw> ||
+                                 std::is_same_v<T, Expr::ArcCloneRaw>) {
+                collect_type_aliases(node.elem_type, aliases);
+                if (node.raw) collect_expr_aliases(*node.raw, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::AtomicFetchSub>) {
+                if (node.target) collect_expr_aliases(*node.target, aliases, depth + 1);
+                if (node.delta) collect_expr_aliases(*node.delta, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::AtomicSwap>) {
+                if (node.target) collect_expr_aliases(*node.target, aliases, depth + 1);
+                if (node.value) collect_expr_aliases(*node.value, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::HandleIsNull>) {
+                if (node.operand) collect_expr_aliases(*node.operand, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrAsSlice> || std::is_same_v<T, Expr::RawPtrAsMutSlice>) {
+                if (node.ptr) collect_expr_aliases(*node.ptr, aliases, depth + 1);
+                if (node.len) collect_expr_aliases(*node.len, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::SliceAsRawPtr>) {
+                if (node.slice) collect_expr_aliases(*node.slice, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::AlignedAllocBytes>) {
+                if (node.align) collect_expr_aliases(*node.align, aliases, depth + 1);
+                if (node.size) collect_expr_aliases(*node.size, aliases, depth + 1);
             }
         },
         expr.node);
@@ -313,6 +352,16 @@ void collect_stmts_aliases(const std::vector<Stmt>& stmts,
                                      std::is_same_v<T, Stmt::WithWriteLock>) {
                     collect_expr_aliases(node.rwlock_expr, aliases);
                     collect_stmts_aliases(node.body, aliases, depth + 1);
+                } else if constexpr (std::is_same_v<T, Stmt::VecSet>) {
+                    collect_expr_aliases(node.vec, aliases);
+                    collect_expr_aliases(node.index, aliases);
+                    collect_expr_aliases(node.value, aliases);
+                } else if constexpr (std::is_same_v<T, Stmt::VecClear>) {
+                    collect_expr_aliases(node.vec, aliases);
+                } else if constexpr (std::is_same_v<T, Stmt::OsErrnoSet>) {
+                    collect_expr_aliases(node.value, aliases);
+                } else if constexpr (std::is_same_v<T, Stmt::AlignedFreeBytes>) {
+                    collect_expr_aliases(node.ptr, aliases);
                 }
             },
             s.node);

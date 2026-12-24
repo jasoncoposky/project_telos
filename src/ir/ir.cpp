@@ -318,6 +318,112 @@ Expr::Variant clone_expr_variant(const Expr::Variant& v) {
                     copy.arc = std::make_unique<Expr>(node.arc->clone());
                 }
                 return copy;
+            } else if constexpr (std::is_same_v<T, Expr::VecLen>) {
+                Expr::VecLen copy;
+                if (node.vec) copy.vec = std::make_unique<Expr>(node.vec->clone());
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::VecCap>) {
+                Expr::VecCap copy;
+                if (node.vec) copy.vec = std::make_unique<Expr>(node.vec->clone());
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::VecPush>) {
+                Expr::VecPush copy;
+                if (node.vec) copy.vec = std::make_unique<Expr>(node.vec->clone());
+                if (node.value) copy.value = std::make_unique<Expr>(node.value->clone());
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::VecPop>) {
+                Expr::VecPop copy;
+                if (node.vec) copy.vec = std::make_unique<Expr>(node.vec->clone());
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::VecGet>) {
+                Expr::VecGet copy;
+                if (node.vec) copy.vec = std::make_unique<Expr>(node.vec->clone());
+                if (node.index) copy.index = std::make_unique<Expr>(node.index->clone());
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::VecBorrow>) {
+                Expr::VecBorrow copy;
+                if (node.vec) copy.vec = std::make_unique<Expr>(node.vec->clone());
+                if (node.index) copy.index = std::make_unique<Expr>(node.index->clone());
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::VecBorrowMut>) {
+                Expr::VecBorrowMut copy;
+                if (node.vec) copy.vec = std::make_unique<Expr>(node.vec->clone());
+                if (node.index) copy.index = std::make_unique<Expr>(node.index->clone());
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::VecRemove>) {
+                Expr::VecRemove copy;
+                if (node.vec) copy.vec = std::make_unique<Expr>(node.vec->clone());
+                if (node.index) copy.index = std::make_unique<Expr>(node.index->clone());
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::VecAsSlice>) {
+                Expr::VecAsSlice copy;
+                if (node.vec) copy.vec = std::make_unique<Expr>(node.vec->clone());
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::VecAsMutSlice>) {
+                Expr::VecAsMutSlice copy;
+                if (node.vec) copy.vec = std::make_unique<Expr>(node.vec->clone());
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::ArcNewWithDrop>) {
+                Expr::ArcNewWithDrop copy;
+                copy.elem_type = node.elem_type;
+                if (node.value) copy.value = std::make_unique<Expr>(node.value->clone());
+                if (node.drop_fn) copy.drop_fn = std::make_unique<Expr>(node.drop_fn->clone());
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::ArcIntoRaw>) {
+                Expr::ArcIntoRaw copy;
+                copy.tag = node.tag;
+                if (node.arc) copy.arc = std::make_unique<Expr>(node.arc->clone());
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::ArcFromRaw>) {
+                Expr::ArcFromRaw copy;
+                copy.elem_type = node.elem_type;
+                if (node.raw) copy.raw = std::make_unique<Expr>(node.raw->clone());
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::ArcBorrowRaw>) {
+                Expr::ArcBorrowRaw copy;
+                copy.elem_type = node.elem_type;
+                if (node.raw) copy.raw = std::make_unique<Expr>(node.raw->clone());
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::ArcCloneRaw>) {
+                Expr::ArcCloneRaw copy;
+                copy.elem_type = node.elem_type;
+                if (node.raw) copy.raw = std::make_unique<Expr>(node.raw->clone());
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::AtomicFetchSub>) {
+                Expr::AtomicFetchSub copy;
+                copy.order = node.order;
+                if (node.target) copy.target = std::make_unique<Expr>(node.target->clone());
+                if (node.delta) copy.delta = std::make_unique<Expr>(node.delta->clone());
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::AtomicSwap>) {
+                Expr::AtomicSwap copy;
+                copy.order = node.order;
+                if (node.target) copy.target = std::make_unique<Expr>(node.target->clone());
+                if (node.value) copy.value = std::make_unique<Expr>(node.value->clone());
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::HandleIsNull>) {
+                Expr::HandleIsNull copy;
+                if (node.operand) copy.operand = std::make_unique<Expr>(node.operand->clone());
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrAsSlice>) {
+                Expr::RawPtrAsSlice copy;
+                if (node.ptr) copy.ptr = std::make_unique<Expr>(node.ptr->clone());
+                if (node.len) copy.len = std::make_unique<Expr>(node.len->clone());
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrAsMutSlice>) {
+                Expr::RawPtrAsMutSlice copy;
+                if (node.ptr) copy.ptr = std::make_unique<Expr>(node.ptr->clone());
+                if (node.len) copy.len = std::make_unique<Expr>(node.len->clone());
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::SliceAsRawPtr>) {
+                Expr::SliceAsRawPtr copy;
+                if (node.slice) copy.slice = std::make_unique<Expr>(node.slice->clone());
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::AlignedAllocBytes>) {
+                Expr::AlignedAllocBytes copy;
+                if (node.align) copy.align = std::make_unique<Expr>(node.align->clone());
+                if (node.size) copy.size = std::make_unique<Expr>(node.size->clone());
+                return copy;
             } else {
                 return node;
             }
@@ -429,6 +535,16 @@ Stmt::Variant clone_stmt_variant(const Stmt::Variant& v) {
                     copy.body.push_back(s.clone());
                 }
                 return copy;
+            } else if constexpr (std::is_same_v<T, Stmt::VecSet>) {
+                return Stmt::VecSet{node.vec.clone(), node.index.clone(), node.value.clone()};
+            } else if constexpr (std::is_same_v<T, Stmt::VecClear>) {
+                return Stmt::VecClear{node.vec.clone()};
+            } else if constexpr (std::is_same_v<T, Stmt::OsErrnoSet>) {
+                return Stmt::OsErrnoSet{node.value.clone()};
+            } else if constexpr (std::is_same_v<T, Stmt::ThreadYield>) {
+                return node;
+            } else if constexpr (std::is_same_v<T, Stmt::AlignedFreeBytes>) {
+                return Stmt::AlignedFreeBytes{node.ptr.clone()};
             } else {
                 // Stmt::WithLock
                 Stmt::WithLock copy;
@@ -480,6 +596,7 @@ bool is_v3_type(const TelosType& t) noexcept {
         case TypeKind::CondVar:
         case TypeKind::RwLock:
         case TypeKind::Arc:
+        case TypeKind::Vec:
             return false;
     }
     return false;
@@ -530,6 +647,7 @@ bool is_v4_type(const TelosType& t, uint32_t depth = 0) noexcept {
         case TypeKind::CondVar:
         case TypeKind::RwLock:
         case TypeKind::Arc:
+        case TypeKind::Vec:
             return false;
     }
     return false;
@@ -976,6 +1094,7 @@ std::optional<TelosType> parse_type_string_impl(std::string_view raw, uint32_t d
         if (head == "thread_handle") return TelosType::make_thread_handle(*elem);
         if (head == "rwlock")        return TelosType::make_rwlock(*elem);
         if (head == "arc")           return TelosType::make_arc(*elem);
+        if (head == "vec")           return TelosType::make_vec(*elem);
         return std::nullopt;
     }
 
@@ -1684,6 +1803,213 @@ bool stmts_use_v8(const std::vector<Stmt>& stmts, uint32_t depth = 0) noexcept {
     return false;
 }
 
+bool has_v9_type(const TelosType& t, uint32_t depth = 0) noexcept {
+    if (depth > kMaxTypeDepth) return false;
+    if (t.kind == TypeKind::Vec) return true;
+    if (t.elem && has_v9_type(*t.elem, depth + 1)) return true;
+    if (t.err_type && has_v9_type(*t.err_type, depth + 1)) return true;
+    for (const auto& arg : t.type_args) {
+        if (has_v9_type(arg, depth + 1)) return true;
+    }
+    for (const auto& fp : t.fn_params) {
+        if (has_v9_type(fp, depth + 1)) return true;
+    }
+    return false;
+}
+
+bool expr_uses_v9(const Expr& expr, uint32_t depth = 0) noexcept {
+    if (depth > 128) return false;
+    return std::visit(
+        [depth](const auto& node) -> bool {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, Expr::VecNew> ||
+                          std::is_same_v<T, Expr::VecLen> ||
+                          std::is_same_v<T, Expr::VecCap> ||
+                          std::is_same_v<T, Expr::VecPush> ||
+                          std::is_same_v<T, Expr::VecPop> ||
+                          std::is_same_v<T, Expr::VecGet> ||
+                          std::is_same_v<T, Expr::VecBorrow> ||
+                          std::is_same_v<T, Expr::VecBorrowMut> ||
+                          std::is_same_v<T, Expr::VecRemove> ||
+                          std::is_same_v<T, Expr::VecAsSlice> ||
+                          std::is_same_v<T, Expr::VecAsMutSlice> ||
+                          std::is_same_v<T, Expr::ArcNewWithDrop> ||
+                          std::is_same_v<T, Expr::ArcIntoRaw> ||
+                          std::is_same_v<T, Expr::ArcFromRaw> ||
+                          std::is_same_v<T, Expr::ArcBorrowRaw> ||
+                          std::is_same_v<T, Expr::ArcCloneRaw> ||
+                          std::is_same_v<T, Expr::AtomicFetchSub> ||
+                          std::is_same_v<T, Expr::AtomicSwap> ||
+                          std::is_same_v<T, Expr::HandleNull> ||
+                          std::is_same_v<T, Expr::HandleIsNull> ||
+                          std::is_same_v<T, Expr::RawPtrAsSlice> ||
+                          std::is_same_v<T, Expr::RawPtrAsMutSlice> ||
+                          std::is_same_v<T, Expr::SliceAsRawPtr> ||
+                          std::is_same_v<T, Expr::OsErrnoGet> ||
+                          std::is_same_v<T, Expr::CpuCount> ||
+                          std::is_same_v<T, Expr::AlignedAllocBytes>) {
+                return true;
+            } else if constexpr (std::is_same_v<T, Expr::Call> || std::is_same_v<T, Expr::Spawn>) {
+                for (const auto& a : node.args) {
+                    if (expr_uses_v9(a, depth + 1)) return true;
+                }
+                if constexpr (std::is_same_v<T, Expr::Call>) {
+                    for (const auto& ta : node.type_args) {
+                        if (has_v9_type(ta)) return true;
+                    }
+                }
+                return false;
+            } else if constexpr (std::is_same_v<T, Expr::CallIndirect>) {
+                if (node.callee && expr_uses_v9(*node.callee, depth + 1)) return true;
+                for (const auto& a : node.args) {
+                    if (expr_uses_v9(a, depth + 1)) return true;
+                }
+                return false;
+            } else if constexpr (std::is_same_v<T, Expr::StructInit>) {
+                for (const auto& ta : node.type_args) {
+                    if (has_v9_type(ta)) return true;
+                }
+                for (const auto& fv : node.field_values) {
+                    if (expr_uses_v9(fv, depth + 1)) return true;
+                }
+                return false;
+            } else if constexpr (std::is_same_v<T, Expr::EnumInit>) {
+                return node.payload && expr_uses_v9(*node.payload, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::Unary> || std::is_same_v<T, Expr::Deref> ||
+                                 std::is_same_v<T, Expr::FnPtrIsNull>) {
+                return node.operand && expr_uses_v9(*node.operand, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::Binary>) {
+                return (node.lhs && expr_uses_v9(*node.lhs, depth + 1)) ||
+                       (node.rhs && expr_uses_v9(*node.rhs, depth + 1));
+            } else if constexpr (std::is_same_v<T, Expr::FieldGet>) {
+                return node.base && expr_uses_v9(*node.base, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::OkExpr> || std::is_same_v<T, Expr::ErrExpr>) {
+                return has_v9_type(node.ok_type) || has_v9_type(node.err_type) ||
+                       (node.value && expr_uses_v9(*node.value, depth + 1));
+            } else if constexpr (std::is_same_v<T, Expr::SliceLen>) {
+                return node.slice && expr_uses_v9(*node.slice, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
+                return (node.slice && expr_uses_v9(*node.slice, depth + 1)) ||
+                       (node.index && expr_uses_v9(*node.index, depth + 1));
+            } else if constexpr (std::is_same_v<T, Expr::SliceLoadLe>) {
+                return has_v9_type(node.target_type) ||
+                       (node.slice && expr_uses_v9(*node.slice, depth + 1)) ||
+                       (node.offset && expr_uses_v9(*node.offset, depth + 1));
+            } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
+                return (node.slice && expr_uses_v9(*node.slice, depth + 1)) ||
+                       (node.start && expr_uses_v9(*node.start, depth + 1)) ||
+                       (node.len && expr_uses_v9(*node.len, depth + 1));
+            } else if constexpr (std::is_same_v<T, Expr::Cast> || std::is_same_v<T, Expr::BitCast>) {
+                return has_v9_type(node.target_type) ||
+                       (node.operand && expr_uses_v9(*node.operand, depth + 1));
+            } else if constexpr (std::is_same_v<T, Expr::BoxNew> || std::is_same_v<T, Expr::ArcNew>) {
+                return has_v9_type(node.elem_type) ||
+                       (node.value && expr_uses_v9(*node.value, depth + 1));
+            } else if constexpr (std::is_same_v<T, Expr::BufAlloc> || std::is_same_v<T, Expr::ArenaAlloc>) {
+                return has_v9_type(node.elem_type) ||
+                       (node.len && expr_uses_v9(*node.len, depth + 1));
+            } else if constexpr (std::is_same_v<T, Expr::ArenaCreate>) {
+                return node.cap && expr_uses_v9(*node.cap, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::ArenaUsed> || std::is_same_v<T, Expr::ArenaCap>) {
+                return node.arena && expr_uses_v9(*node.arena, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
+                return node.buf && expr_uses_v9(*node.buf, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::MutexNew> || std::is_same_v<T, Expr::RwLockNew> ||
+                                 std::is_same_v<T, Expr::AtomicNew>) {
+                return has_v9_type(node.elem_type) ||
+                       (node.init && expr_uses_v9(*node.init, depth + 1));
+            } else if constexpr (std::is_same_v<T, Expr::AtomicLoad>) {
+                return node.target && expr_uses_v9(*node.target, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::AtomicFetchAdd>) {
+                return (node.target && expr_uses_v9(*node.target, depth + 1)) ||
+                       (node.delta && expr_uses_v9(*node.delta, depth + 1));
+            } else if constexpr (std::is_same_v<T, Expr::AtomicCas>) {
+                return (node.target && expr_uses_v9(*node.target, depth + 1)) ||
+                       (node.expected && expr_uses_v9(*node.expected, depth + 1)) ||
+                       (node.desired && expr_uses_v9(*node.desired, depth + 1));
+            } else if constexpr (std::is_same_v<T, Expr::ArcClone> || std::is_same_v<T, Expr::ArcDeref> ||
+                                 std::is_same_v<T, Expr::ArcStrongCount>) {
+                return node.arc && expr_uses_v9(*node.arc, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::CondVarWaitTimeout>) {
+                return (node.condvar && expr_uses_v9(*node.condvar, depth + 1)) ||
+                       (node.mutex && expr_uses_v9(*node.mutex, depth + 1)) ||
+                       (node.timeout_ns && expr_uses_v9(*node.timeout_ns, depth + 1));
+            } else {
+                return false;
+            }
+        },
+        expr.node);
+}
+
+bool stmts_use_v9(const std::vector<Stmt>& stmts, uint32_t depth = 0) noexcept {
+    if (depth > 128) return false;
+    for (const auto& s : stmts) {
+        const bool found = std::visit(
+            [depth](const auto& node) -> bool {
+                using T = std::decay_t<decltype(node)>;
+                if constexpr (std::is_same_v<T, Stmt::VecSet> ||
+                              std::is_same_v<T, Stmt::VecClear> ||
+                              std::is_same_v<T, Stmt::OsErrnoSet> ||
+                              std::is_same_v<T, Stmt::ThreadYield> ||
+                              std::is_same_v<T, Stmt::AlignedFreeBytes>) {
+                    return true;
+                } else if constexpr (std::is_same_v<T, Stmt::Let>) {
+                    return has_v9_type(node.type) ||
+                           (node.init.has_value() && expr_uses_v9(*node.init));
+                } else if constexpr (std::is_same_v<T, Stmt::Assign> ||
+                                     std::is_same_v<T, Stmt::FieldSet> ||
+                                     std::is_same_v<T, Stmt::DerefAssign>) {
+                    return expr_uses_v9(node.value);
+                } else if constexpr (std::is_same_v<T, Stmt::If>) {
+                    return expr_uses_v9(node.cond) || stmts_use_v9(node.then_body, depth + 1) ||
+                           stmts_use_v9(node.else_body, depth + 1);
+                } else if constexpr (std::is_same_v<T, Stmt::While>) {
+                    if (expr_uses_v9(node.cond)) return true;
+                    for (const auto& inv : node.invariants) {
+                        if (expr_uses_v9(inv)) return true;
+                    }
+                    if (node.decreases.has_value() && expr_uses_v9(*node.decreases)) return true;
+                    return stmts_use_v9(node.body, depth + 1);
+                } else if constexpr (std::is_same_v<T, Stmt::Return>) {
+                    return node.value.has_value() && expr_uses_v9(*node.value);
+                } else if constexpr (std::is_same_v<T, Stmt::ExprStmt>) {
+                    return expr_uses_v9(node.expr);
+                } else if constexpr (std::is_same_v<T, Stmt::Match>) {
+                    if (expr_uses_v9(node.scrutinee)) return true;
+                    for (const auto& arm : node.arms) {
+                        if (stmts_use_v9(arm.body, depth + 1)) return true;
+                    }
+                    return false;
+                } else if constexpr (std::is_same_v<T, Stmt::SliceSet>) {
+                    return expr_uses_v9(node.index) || expr_uses_v9(node.value);
+                } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
+                    return expr_uses_v9(node.dst) || expr_uses_v9(node.dst_ofs) ||
+                           expr_uses_v9(node.src) || expr_uses_v9(node.src_ofs) ||
+                           expr_uses_v9(node.len);
+                } else if constexpr (std::is_same_v<T, Stmt::SliceStoreLe>) {
+                    return has_v9_type(node.value_type) ||
+                           expr_uses_v9(node.offset) || expr_uses_v9(node.value);
+                } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
+                    return expr_uses_v9(node.target) || expr_uses_v9(node.value);
+                } else if constexpr (std::is_same_v<T, Stmt::WithLock>) {
+                    return expr_uses_v9(node.mutex_expr) || stmts_use_v9(node.body, depth + 1);
+                } else if constexpr (std::is_same_v<T, Stmt::WithReadLock> ||
+                                     std::is_same_v<T, Stmt::WithWriteLock>) {
+                    return expr_uses_v9(node.rwlock_expr) || stmts_use_v9(node.body, depth + 1);
+                } else if constexpr (std::is_same_v<T, Stmt::CondVarWait>) {
+                    return expr_uses_v9(node.condvar) || expr_uses_v9(node.mutex);
+                } else if constexpr (std::is_same_v<T, Stmt::CondVarNotify>) {
+                    return expr_uses_v9(node.condvar);
+                } else {
+                    return false;
+                }
+            },
+            s.node);
+        if (found) return true;
+    }
+    return false;
+}
+
 }  // namespace
 
 // ============================================================================
@@ -1886,6 +2212,13 @@ TelosType TelosType::make_arc(TelosType elem_t) {
     return t;
 }
 
+TelosType TelosType::make_vec(TelosType elem_t) {
+    TelosType t;
+    t.kind = TypeKind::Vec;
+    t.elem = std::make_unique<TelosType>(std::move(elem_t));
+    return t;
+}
+
 // ============================================================================
 // Expr
 // ============================================================================
@@ -2046,6 +2379,70 @@ bool Expr::ArcStrongCount::operator==(const ArcStrongCount& other) const {
     return expr_ptr_equal(arc, other.arc);
 }
 
+bool Expr::VecLen::operator==(const VecLen& other) const { return expr_ptr_equal(vec, other.vec); }
+bool Expr::VecCap::operator==(const VecCap& other) const { return expr_ptr_equal(vec, other.vec); }
+bool Expr::VecPush::operator==(const VecPush& other) const {
+    return expr_ptr_equal(vec, other.vec) && expr_ptr_equal(value, other.value);
+}
+bool Expr::VecPop::operator==(const VecPop& other) const { return expr_ptr_equal(vec, other.vec); }
+bool Expr::VecGet::operator==(const VecGet& other) const {
+    return expr_ptr_equal(vec, other.vec) && expr_ptr_equal(index, other.index);
+}
+bool Expr::VecBorrow::operator==(const VecBorrow& other) const {
+    return expr_ptr_equal(vec, other.vec) && expr_ptr_equal(index, other.index);
+}
+bool Expr::VecBorrowMut::operator==(const VecBorrowMut& other) const {
+    return expr_ptr_equal(vec, other.vec) && expr_ptr_equal(index, other.index);
+}
+bool Expr::VecRemove::operator==(const VecRemove& other) const {
+    return expr_ptr_equal(vec, other.vec) && expr_ptr_equal(index, other.index);
+}
+bool Expr::VecAsSlice::operator==(const VecAsSlice& other) const {
+    return expr_ptr_equal(vec, other.vec);
+}
+bool Expr::VecAsMutSlice::operator==(const VecAsMutSlice& other) const {
+    return expr_ptr_equal(vec, other.vec);
+}
+bool Expr::ArcNewWithDrop::operator==(const ArcNewWithDrop& other) const {
+    return elem_type == other.elem_type && expr_ptr_equal(value, other.value) &&
+           expr_ptr_equal(drop_fn, other.drop_fn);
+}
+bool Expr::ArcIntoRaw::operator==(const ArcIntoRaw& other) const {
+    return tag == other.tag && expr_ptr_equal(arc, other.arc);
+}
+bool Expr::ArcFromRaw::operator==(const ArcFromRaw& other) const {
+    return elem_type == other.elem_type && expr_ptr_equal(raw, other.raw);
+}
+bool Expr::ArcBorrowRaw::operator==(const ArcBorrowRaw& other) const {
+    return elem_type == other.elem_type && expr_ptr_equal(raw, other.raw);
+}
+bool Expr::ArcCloneRaw::operator==(const ArcCloneRaw& other) const {
+    return elem_type == other.elem_type && expr_ptr_equal(raw, other.raw);
+}
+bool Expr::AtomicFetchSub::operator==(const AtomicFetchSub& other) const {
+    return order == other.order && expr_ptr_equal(target, other.target) &&
+           expr_ptr_equal(delta, other.delta);
+}
+bool Expr::AtomicSwap::operator==(const AtomicSwap& other) const {
+    return order == other.order && expr_ptr_equal(target, other.target) &&
+           expr_ptr_equal(value, other.value);
+}
+bool Expr::HandleIsNull::operator==(const HandleIsNull& other) const {
+    return expr_ptr_equal(operand, other.operand);
+}
+bool Expr::RawPtrAsSlice::operator==(const RawPtrAsSlice& other) const {
+    return expr_ptr_equal(ptr, other.ptr) && expr_ptr_equal(len, other.len);
+}
+bool Expr::RawPtrAsMutSlice::operator==(const RawPtrAsMutSlice& other) const {
+    return expr_ptr_equal(ptr, other.ptr) && expr_ptr_equal(len, other.len);
+}
+bool Expr::SliceAsRawPtr::operator==(const SliceAsRawPtr& other) const {
+    return expr_ptr_equal(slice, other.slice);
+}
+bool Expr::AlignedAllocBytes::operator==(const AlignedAllocBytes& other) const {
+    return expr_ptr_equal(align, other.align) && expr_ptr_equal(size, other.size);
+}
+
 Expr::Expr() = default;
 Expr::Expr(LitBool v) : node(std::move(v)) {}
 Expr::Expr(LitI32 v) : node(std::move(v)) {}
@@ -2103,6 +2500,32 @@ Expr::Expr(ArcDeref v) : node(std::move(v)) {}
 Expr::Expr(ArcStrongCount v) : node(std::move(v)) {}
 Expr::Expr(ClockMonotonicNs v) : node(std::move(v)) {}
 Expr::Expr(ClockRealtimeNs v) : node(std::move(v)) {}
+Expr::Expr(VecNew v) : node(std::move(v)) {}
+Expr::Expr(VecLen v) : node(std::move(v)) {}
+Expr::Expr(VecCap v) : node(std::move(v)) {}
+Expr::Expr(VecPush v) : node(std::move(v)) {}
+Expr::Expr(VecPop v) : node(std::move(v)) {}
+Expr::Expr(VecGet v) : node(std::move(v)) {}
+Expr::Expr(VecBorrow v) : node(std::move(v)) {}
+Expr::Expr(VecBorrowMut v) : node(std::move(v)) {}
+Expr::Expr(VecRemove v) : node(std::move(v)) {}
+Expr::Expr(VecAsSlice v) : node(std::move(v)) {}
+Expr::Expr(VecAsMutSlice v) : node(std::move(v)) {}
+Expr::Expr(ArcNewWithDrop v) : node(std::move(v)) {}
+Expr::Expr(ArcIntoRaw v) : node(std::move(v)) {}
+Expr::Expr(ArcFromRaw v) : node(std::move(v)) {}
+Expr::Expr(ArcBorrowRaw v) : node(std::move(v)) {}
+Expr::Expr(ArcCloneRaw v) : node(std::move(v)) {}
+Expr::Expr(AtomicFetchSub v) : node(std::move(v)) {}
+Expr::Expr(AtomicSwap v) : node(std::move(v)) {}
+Expr::Expr(HandleNull v) : node(std::move(v)) {}
+Expr::Expr(HandleIsNull v) : node(std::move(v)) {}
+Expr::Expr(RawPtrAsSlice v) : node(std::move(v)) {}
+Expr::Expr(RawPtrAsMutSlice v) : node(std::move(v)) {}
+Expr::Expr(SliceAsRawPtr v) : node(std::move(v)) {}
+Expr::Expr(OsErrnoGet v) : node(std::move(v)) {}
+Expr::Expr(CpuCount v) : node(std::move(v)) {}
+Expr::Expr(AlignedAllocBytes v) : node(std::move(v)) {}
 Expr::Expr(Variant v) : node(std::move(v)) {}
 
 Expr::Expr(const Expr& other) : node(clone_expr_variant(other.node)) {}
@@ -2381,6 +2804,76 @@ Expr Expr::make_clock_realtime_ns() {
     return Expr(ClockRealtimeNs{});
 }
 
+Expr Expr::make_vec_new(TelosType elem_type) { return Expr(VecNew{std::move(elem_type)}); }
+Expr Expr::make_vec_len(Expr vec) { return Expr(VecLen{std::make_unique<Expr>(std::move(vec))}); }
+Expr Expr::make_vec_cap(Expr vec) { return Expr(VecCap{std::make_unique<Expr>(std::move(vec))}); }
+Expr Expr::make_vec_push(Expr vec, Expr value) {
+    return Expr(VecPush{std::make_unique<Expr>(std::move(vec)), std::make_unique<Expr>(std::move(value))});
+}
+Expr Expr::make_vec_pop(Expr vec) { return Expr(VecPop{std::make_unique<Expr>(std::move(vec))}); }
+Expr Expr::make_vec_get(Expr vec, Expr index) {
+    return Expr(VecGet{std::make_unique<Expr>(std::move(vec)), std::make_unique<Expr>(std::move(index))});
+}
+Expr Expr::make_vec_borrow(Expr vec, Expr index) {
+    return Expr(VecBorrow{std::make_unique<Expr>(std::move(vec)), std::make_unique<Expr>(std::move(index))});
+}
+Expr Expr::make_vec_borrow_mut(Expr vec, Expr index) {
+    return Expr(VecBorrowMut{std::make_unique<Expr>(std::move(vec)), std::make_unique<Expr>(std::move(index))});
+}
+Expr Expr::make_vec_remove(Expr vec, Expr index) {
+    return Expr(VecRemove{std::make_unique<Expr>(std::move(vec)), std::make_unique<Expr>(std::move(index))});
+}
+Expr Expr::make_vec_as_slice(Expr vec) { return Expr(VecAsSlice{std::make_unique<Expr>(std::move(vec))}); }
+Expr Expr::make_vec_as_mut_slice(Expr vec) { return Expr(VecAsMutSlice{std::make_unique<Expr>(std::move(vec))}); }
+Expr Expr::make_arc_new_with_drop(TelosType elem_type, Expr value, Expr drop_fn) {
+    return Expr(ArcNewWithDrop{
+        std::move(elem_type),
+        std::make_unique<Expr>(std::move(value)),
+        std::make_unique<Expr>(std::move(drop_fn)),
+    });
+}
+Expr Expr::make_arc_into_raw(Expr arc, std::string tag) {
+    return Expr(ArcIntoRaw{std::make_unique<Expr>(std::move(arc)), std::move(tag)});
+}
+Expr Expr::make_arc_from_raw(TelosType elem_type, Expr raw) {
+    return Expr(ArcFromRaw{std::move(elem_type), std::make_unique<Expr>(std::move(raw))});
+}
+Expr Expr::make_arc_borrow_raw(TelosType elem_type, Expr raw) {
+    return Expr(ArcBorrowRaw{std::move(elem_type), std::make_unique<Expr>(std::move(raw))});
+}
+Expr Expr::make_arc_clone_raw(TelosType elem_type, Expr raw) {
+    return Expr(ArcCloneRaw{std::move(elem_type), std::make_unique<Expr>(std::move(raw))});
+}
+Expr Expr::make_atomic_fetch_sub(Expr target, Expr delta, MemoryOrder order) {
+    return Expr(AtomicFetchSub{std::make_unique<Expr>(std::move(target)),
+                               std::make_unique<Expr>(std::move(delta)), order});
+}
+Expr Expr::make_atomic_swap(Expr target, Expr value, MemoryOrder order) {
+    return Expr(AtomicSwap{std::make_unique<Expr>(std::move(target)),
+                           std::make_unique<Expr>(std::move(value)), order});
+}
+Expr Expr::make_handle_null(std::string tag) { return Expr(HandleNull{std::move(tag)}); }
+Expr Expr::make_handle_is_null(Expr operand) {
+    return Expr(HandleIsNull{std::make_unique<Expr>(std::move(operand))});
+}
+Expr Expr::make_raw_ptr_as_slice(Expr ptr, Expr len) {
+    return Expr(RawPtrAsSlice{std::make_unique<Expr>(std::move(ptr)),
+                              std::make_unique<Expr>(std::move(len))});
+}
+Expr Expr::make_raw_ptr_as_mut_slice(Expr ptr, Expr len) {
+    return Expr(RawPtrAsMutSlice{std::make_unique<Expr>(std::move(ptr)),
+                                 std::make_unique<Expr>(std::move(len))});
+}
+Expr Expr::make_slice_as_raw_ptr(Expr slice) {
+    return Expr(SliceAsRawPtr{std::make_unique<Expr>(std::move(slice))});
+}
+Expr Expr::make_os_errno_get() { return Expr(OsErrnoGet{}); }
+Expr Expr::make_cpu_count() { return Expr(CpuCount{}); }
+Expr Expr::make_aligned_alloc_bytes(Expr align, Expr size) {
+    return Expr(AlignedAllocBytes{std::make_unique<Expr>(std::move(align)),
+                                  std::make_unique<Expr>(std::move(size))});
+}
+
 // ============================================================================
 // MatchArm & Stmt
 // ============================================================================
@@ -2478,6 +2971,22 @@ bool Stmt::WithWriteLock::operator==(const WithWriteLock& other) const {
     return rwlock_expr == other.rwlock_expr && guard_name == other.guard_name && body == other.body;
 }
 
+bool Stmt::VecSet::operator==(const VecSet& other) const {
+    return vec == other.vec && index == other.index && value == other.value;
+}
+
+bool Stmt::VecClear::operator==(const VecClear& other) const {
+    return vec == other.vec;
+}
+
+bool Stmt::OsErrnoSet::operator==(const OsErrnoSet& other) const {
+    return value == other.value;
+}
+
+bool Stmt::AlignedFreeBytes::operator==(const AlignedFreeBytes& other) const {
+    return ptr == other.ptr;
+}
+
 Stmt::Stmt() = default;
 Stmt::Stmt(Let v) : node(std::move(v)) {}
 Stmt::Stmt(Assign v) : node(std::move(v)) {}
@@ -2498,6 +3007,11 @@ Stmt::Stmt(CondVarWait v) : node(std::move(v)) {}
 Stmt::Stmt(CondVarNotify v) : node(std::move(v)) {}
 Stmt::Stmt(WithReadLock v) : node(std::move(v)) {}
 Stmt::Stmt(WithWriteLock v) : node(std::move(v)) {}
+Stmt::Stmt(VecSet v) : node(std::move(v)) {}
+Stmt::Stmt(VecClear v) : node(std::move(v)) {}
+Stmt::Stmt(OsErrnoSet v) : node(std::move(v)) {}
+Stmt::Stmt(ThreadYield v) : node(std::move(v)) {}
+Stmt::Stmt(AlignedFreeBytes v) : node(std::move(v)) {}
 Stmt::Stmt(Variant v) : node(std::move(v)) {}
 
 Stmt::Stmt(const Stmt& other) : node(clone_stmt_variant(other.node)) {}
@@ -2599,6 +3113,26 @@ Stmt Stmt::make_with_write_lock(Expr rwlock_expr, std::string guard_name, std::v
     return Stmt(WithWriteLock{std::move(rwlock_expr), std::move(guard_name), std::move(body)});
 }
 
+Stmt Stmt::make_vec_set(Expr vec, Expr index, Expr value) {
+    return Stmt(VecSet{std::move(vec), std::move(index), std::move(value)});
+}
+
+Stmt Stmt::make_vec_clear(Expr vec) {
+    return Stmt(VecClear{std::move(vec)});
+}
+
+Stmt Stmt::make_os_errno_set(Expr value) {
+    return Stmt(OsErrnoSet{std::move(value)});
+}
+
+Stmt Stmt::make_thread_yield() {
+    return Stmt(ThreadYield{});
+}
+
+Stmt Stmt::make_aligned_free_bytes(Expr ptr) {
+    return Stmt(AlignedFreeBytes{std::move(ptr)});
+}
+
 // ============================================================================
 // Conversion Helpers
 // ============================================================================
@@ -2637,6 +3171,7 @@ std::string_view primitive_type_to_string(TypeKind k) noexcept {
         case TypeKind::CondVar:      return "condvar";
         case TypeKind::RwLock:       return "rwlock";
         case TypeKind::Arc:          return "arc";
+        case TypeKind::Vec:          return "vec";
     }
     return "void";
 }
@@ -2693,6 +3228,8 @@ std::string type_to_string(const TelosType& t) {
             return t.elem ? ("rwlock<" + type_to_string(*t.elem) + ">") : "rwlock";
         case TypeKind::Arc:
             return t.elem ? ("arc<" + type_to_string(*t.elem) + ">") : "arc";
+        case TypeKind::Vec:
+            return t.elem ? ("vec<" + type_to_string(*t.elem) + ">") : "vec";
         case TypeKind::FnPtr: {
             std::string out = "fn_ptr<(";
             for (size_t i = 0; i < t.fn_params.size(); ++i) {
@@ -3259,6 +3796,54 @@ bool uses_v8_features(const TelosModule& mod) noexcept {
             if (expr_uses_v8(a)) return true;
         }
         if (t.expected_ret.has_value() && expr_uses_v8(*t.expected_ret)) return true;
+    }
+    return false;
+}
+
+bool uses_v9_features(const TelosModule& mod) noexcept {
+    for (const auto& s : mod.structs) {
+        for (const auto& f : s.fields) {
+            if (has_v9_type(f.type)) return true;
+        }
+    }
+    for (const auto& e : mod.enums) {
+        for (const auto& v : e.variants) {
+            if (v.payload.has_value() && has_v9_type(*v.payload)) return true;
+        }
+    }
+    for (const auto& g : mod.globals) {
+        if (has_v9_type(g.type) || expr_uses_v9(g.init)) return true;
+    }
+    for (const auto& ext : mod.externs) {
+        if (has_v9_type(ext.ret_type)) return true;
+        for (const auto& p : ext.params) {
+            if (has_v9_type(p.type)) return true;
+        }
+        for (const auto& e : ext.requires_exprs) {
+            if (expr_uses_v9(e)) return true;
+        }
+        for (const auto& e : ext.ensures_exprs) {
+            if (expr_uses_v9(e)) return true;
+        }
+    }
+    for (const auto& fn : mod.functions) {
+        if (has_v9_type(fn.ret_type)) return true;
+        for (const auto& p : fn.params) {
+            if (has_v9_type(p.type)) return true;
+        }
+        for (const auto& e : fn.requires_exprs) {
+            if (expr_uses_v9(e)) return true;
+        }
+        for (const auto& e : fn.ensures_exprs) {
+            if (expr_uses_v9(e)) return true;
+        }
+        if (stmts_use_v9(fn.body)) return true;
+    }
+    for (const auto& t : mod.tests) {
+        for (const auto& a : t.args) {
+            if (expr_uses_v9(a)) return true;
+        }
+        if (t.expected_ret.has_value() && expr_uses_v9(*t.expected_ret)) return true;
     }
     return false;
 }

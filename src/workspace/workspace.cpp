@@ -457,6 +457,7 @@ std::optional<OrderedLoweredWorkspace> try_lower_workspace_for_slicing(
 }
 
 uint32_t min_ir_version_for_hash(const TelosModule& m) noexcept {
+    if (uses_v9_features(m)) return 9U;
     if (uses_v8_features(m)) return 8U;
     if (uses_v7_features(m)) return 7U;
     if (uses_v6_features(m)) return 6U;
@@ -571,6 +572,41 @@ void collect_cdc_callees_expr(const Expr& expr, std::vector<std::string>& out, u
             } else if constexpr (std::is_same_v<T, Expr::ArcClone> || std::is_same_v<T, Expr::ArcDeref> ||
                                  std::is_same_v<T, Expr::ArcStrongCount>) {
                 if (node.arc) collect_cdc_callees_expr(*node.arc, out, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::VecLen> || std::is_same_v<T, Expr::VecCap> ||
+                                 std::is_same_v<T, Expr::VecPop> || std::is_same_v<T, Expr::VecAsSlice> ||
+                                 std::is_same_v<T, Expr::VecAsMutSlice>) {
+                if (node.vec) collect_cdc_callees_expr(*node.vec, out, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::VecPush>) {
+                if (node.vec) collect_cdc_callees_expr(*node.vec, out, depth + 1);
+                if (node.value) collect_cdc_callees_expr(*node.value, out, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::VecGet> || std::is_same_v<T, Expr::VecBorrow> ||
+                                 std::is_same_v<T, Expr::VecBorrowMut> || std::is_same_v<T, Expr::VecRemove>) {
+                if (node.vec) collect_cdc_callees_expr(*node.vec, out, depth + 1);
+                if (node.index) collect_cdc_callees_expr(*node.index, out, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::ArcNewWithDrop>) {
+                if (node.value) collect_cdc_callees_expr(*node.value, out, depth + 1);
+                if (node.drop_fn) collect_cdc_callees_expr(*node.drop_fn, out, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::ArcIntoRaw>) {
+                if (node.arc) collect_cdc_callees_expr(*node.arc, out, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::ArcFromRaw> || std::is_same_v<T, Expr::ArcBorrowRaw> ||
+                                 std::is_same_v<T, Expr::ArcCloneRaw>) {
+                if (node.raw) collect_cdc_callees_expr(*node.raw, out, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::AtomicFetchSub>) {
+                if (node.target) collect_cdc_callees_expr(*node.target, out, depth + 1);
+                if (node.delta) collect_cdc_callees_expr(*node.delta, out, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::AtomicSwap>) {
+                if (node.target) collect_cdc_callees_expr(*node.target, out, depth + 1);
+                if (node.value) collect_cdc_callees_expr(*node.value, out, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::HandleIsNull>) {
+                if (node.operand) collect_cdc_callees_expr(*node.operand, out, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrAsSlice> || std::is_same_v<T, Expr::RawPtrAsMutSlice>) {
+                if (node.ptr) collect_cdc_callees_expr(*node.ptr, out, depth + 1);
+                if (node.len) collect_cdc_callees_expr(*node.len, out, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::SliceAsRawPtr>) {
+                if (node.slice) collect_cdc_callees_expr(*node.slice, out, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::AlignedAllocBytes>) {
+                if (node.align) collect_cdc_callees_expr(*node.align, out, depth + 1);
+                if (node.size) collect_cdc_callees_expr(*node.size, out, depth + 1);
             }
         },
         expr.node);
@@ -631,6 +667,16 @@ void collect_cdc_callees_stmts(const std::vector<Stmt>& stmts, std::vector<std::
                     if (node.value.has_value()) collect_cdc_callees_expr(*node.value, out, depth + 1);
                 } else if constexpr (std::is_same_v<T, Stmt::ExprStmt>) {
                     collect_cdc_callees_expr(node.expr, out, depth + 1);
+                } else if constexpr (std::is_same_v<T, Stmt::VecSet>) {
+                    collect_cdc_callees_expr(node.vec, out, depth + 1);
+                    collect_cdc_callees_expr(node.index, out, depth + 1);
+                    collect_cdc_callees_expr(node.value, out, depth + 1);
+                } else if constexpr (std::is_same_v<T, Stmt::VecClear>) {
+                    collect_cdc_callees_expr(node.vec, out, depth + 1);
+                } else if constexpr (std::is_same_v<T, Stmt::OsErrnoSet>) {
+                    collect_cdc_callees_expr(node.value, out, depth + 1);
+                } else if constexpr (std::is_same_v<T, Stmt::AlignedFreeBytes>) {
+                    collect_cdc_callees_expr(node.ptr, out, depth + 1);
                 }
             },
             s.node);
@@ -829,6 +875,74 @@ std::string format_cdc_expr(const Expr& expr, uint32_t depth = 0) {
                 return "clock_monotonic_ns()";
             } else if constexpr (std::is_same_v<T, Expr::ClockRealtimeNs>) {
                 return "clock_realtime_ns()";
+            } else if constexpr (std::is_same_v<T, Expr::VecNew>) {
+                return "vec_new<" + type_to_string(node.elem_type) + ">()";
+            } else if constexpr (std::is_same_v<T, Expr::VecLen>) {
+                return "vec_len(" + (node.vec ? format_cdc_expr(*node.vec, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::VecCap>) {
+                return "vec_cap(" + (node.vec ? format_cdc_expr(*node.vec, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::VecPush>) {
+                return "vec_push(" + (node.vec ? format_cdc_expr(*node.vec, depth + 1) : "?") + ", " +
+                       (node.value ? format_cdc_expr(*node.value, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::VecPop>) {
+                return "vec_pop(" + (node.vec ? format_cdc_expr(*node.vec, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::VecGet>) {
+                return (node.vec ? format_cdc_expr(*node.vec, depth + 1) : "?") + "[" +
+                       (node.index ? format_cdc_expr(*node.index, depth + 1) : "?") + "]";
+            } else if constexpr (std::is_same_v<T, Expr::VecBorrow>) {
+                return "&" + (node.vec ? format_cdc_expr(*node.vec, depth + 1) : "?") + "[" +
+                       (node.index ? format_cdc_expr(*node.index, depth + 1) : "?") + "]";
+            } else if constexpr (std::is_same_v<T, Expr::VecBorrowMut>) {
+                return "&mut " + (node.vec ? format_cdc_expr(*node.vec, depth + 1) : "?") + "[" +
+                       (node.index ? format_cdc_expr(*node.index, depth + 1) : "?") + "]";
+            } else if constexpr (std::is_same_v<T, Expr::VecRemove>) {
+                return "vec_remove(" + (node.vec ? format_cdc_expr(*node.vec, depth + 1) : "?") + ", " +
+                       (node.index ? format_cdc_expr(*node.index, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::VecAsSlice>) {
+                return "vec_as_slice(" + (node.vec ? format_cdc_expr(*node.vec, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::VecAsMutSlice>) {
+                return "vec_as_mut_slice(" + (node.vec ? format_cdc_expr(*node.vec, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::ArcNewWithDrop>) {
+                return "arc_new_with_drop(" + (node.value ? format_cdc_expr(*node.value, depth + 1) : "?") +
+                       ", " + (node.drop_fn ? format_cdc_expr(*node.drop_fn, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::ArcIntoRaw>) {
+                return "arc_into_raw(" + (node.arc ? format_cdc_expr(*node.arc, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::ArcFromRaw>) {
+                return "arc_from_raw<" + type_to_string(node.elem_type) + ">(" +
+                       (node.raw ? format_cdc_expr(*node.raw, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::ArcBorrowRaw>) {
+                return "arc_borrow_raw<" + type_to_string(node.elem_type) + ">(" +
+                       (node.raw ? format_cdc_expr(*node.raw, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::ArcCloneRaw>) {
+                return "arc_clone_raw<" + type_to_string(node.elem_type) + ">(" +
+                       (node.raw ? format_cdc_expr(*node.raw, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::AtomicFetchSub>) {
+                return "atomic_fetch_sub(" +
+                       (node.target ? format_cdc_expr(*node.target, depth + 1) : "?") + ", " +
+                       (node.delta ? format_cdc_expr(*node.delta, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::AtomicSwap>) {
+                return "atomic_swap(" +
+                       (node.target ? format_cdc_expr(*node.target, depth + 1) : "?") + ", " +
+                       (node.value ? format_cdc_expr(*node.value, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::HandleNull>) {
+                return "null<" + node.tag + ">";
+            } else if constexpr (std::is_same_v<T, Expr::HandleIsNull>) {
+                return "is_null(" + (node.operand ? format_cdc_expr(*node.operand, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrAsSlice>) {
+                return "raw_ptr_as_slice(" + (node.ptr ? format_cdc_expr(*node.ptr, depth + 1) : "?") +
+                       ", " + (node.len ? format_cdc_expr(*node.len, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrAsMutSlice>) {
+                return "raw_ptr_as_mut_slice(" + (node.ptr ? format_cdc_expr(*node.ptr, depth + 1) : "?") +
+                       ", " + (node.len ? format_cdc_expr(*node.len, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::SliceAsRawPtr>) {
+                return "slice_as_raw_ptr(" + (node.slice ? format_cdc_expr(*node.slice, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::OsErrnoGet>) {
+                return "os_errno_get()";
+            } else if constexpr (std::is_same_v<T, Expr::CpuCount>) {
+                return "cpu_count()";
+            } else if constexpr (std::is_same_v<T, Expr::AlignedAllocBytes>) {
+                return "aligned_alloc_bytes(" + (node.align ? format_cdc_expr(*node.align, depth + 1) : "?") +
+                       ", " + (node.size ? format_cdc_expr(*node.size, depth + 1) : "?") + ")";
             }
         },
         expr.node);
@@ -981,6 +1095,21 @@ void emit_cdc_stmt_blocks(const std::vector<Stmt>& stmts,
                         is_call ? "#6366f1" : "#64748b",
                         {format_cdc_expr(node.expr)},
                         indent});
+                } else if constexpr (std::is_same_v<T, Stmt::VecSet>) {
+                    out.push_back(WorkspaceCdcBlock{
+                        "VEC_SET",
+                        "#06b6d4",
+                        {format_cdc_expr(node.vec) + "[" + format_cdc_expr(node.index) + "]",
+                         "= " + format_cdc_expr(node.value)},
+                        indent});
+                } else if constexpr (std::is_same_v<T, Stmt::VecClear>) {
+                    out.push_back(WorkspaceCdcBlock{"VEC_CLEAR", "#06b6d4", {format_cdc_expr(node.vec)}, indent});
+                } else if constexpr (std::is_same_v<T, Stmt::OsErrnoSet>) {
+                    out.push_back(WorkspaceCdcBlock{"OS_ERRNO_SET", "#f59e0b", {format_cdc_expr(node.value)}, indent});
+                } else if constexpr (std::is_same_v<T, Stmt::ThreadYield>) {
+                    out.push_back(WorkspaceCdcBlock{"THREAD_YIELD", "#ec4899", {}, indent});
+                } else if constexpr (std::is_same_v<T, Stmt::AlignedFreeBytes>) {
+                    out.push_back(WorkspaceCdcBlock{"ALIGNED_FREE", "#06b6d4", {format_cdc_expr(node.ptr)}, indent});
                 }
             },
             s.node);

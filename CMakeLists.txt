@@ -276,6 +276,11 @@ target_link_libraries(test_telos_m9_runtime PRIVATE telos_llvm Threads::Threads)
 target_compile_options(test_telos_m9_runtime PRIVATE -Wall -Wextra)
 add_test(NAME test_telos_m9_runtime COMMAND test_telos_m9_runtime)
 
+add_executable(test_telos_m10_runtime tests/test_telos_m10_runtime.cpp)
+target_link_libraries(test_telos_m10_runtime PRIVATE telos_llvm Threads::Threads)
+target_compile_options(test_telos_m10_runtime PRIVATE -Wall -Wextra)
+add_test(NAME test_telos_m10_runtime COMMAND test_telos_m10_runtime)
+
 add_executable(test_telos_tests tests/test_telos_tests.cpp)
 target_link_libraries(test_telos_tests PRIVATE telos_llvm)
 target_compile_options(test_telos_tests PRIVATE -Wall -Wextra)

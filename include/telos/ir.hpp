@@ -12,8 +12,8 @@
 
 namespace telos {
 
-inline constexpr std::string_view kTelosVersion = "0.9.0";
-inline constexpr uint32_t kMaxIrVersion = 8;
+inline constexpr std::string_view kTelosVersion = "0.10.0";
+inline constexpr uint32_t kMaxIrVersion = 9;
 inline constexpr uint32_t kMaxTypeDepth = 16;
 
 enum class TypeKind : uint8_t {
@@ -49,6 +49,7 @@ enum class TypeKind : uint8_t {
     CondVar,
     RwLock,
     Arc,
+    Vec,
 };
 
 struct TelosType {
@@ -97,6 +98,7 @@ struct TelosType {
     static TelosType make_condvar();
     static TelosType make_rwlock(TelosType elem_t);
     static TelosType make_arc(TelosType elem_t);
+    static TelosType make_vec(TelosType elem_t);
 };
 
 enum class TaintRole : uint8_t {
@@ -596,6 +598,153 @@ struct Expr {
         bool operator==(const ClockRealtimeNs&) const = default;
     };
 
+    // IR v9: Growable Vec<T>, Arc custom drop + raw handle bridge, atomic swap/sub, C-ABI raw slice & OS intrinsics
+    struct VecNew {
+        TelosType elem_type{};
+        bool operator==(const VecNew&) const = default;
+    };
+
+    struct VecLen {
+        std::unique_ptr<Expr> vec;
+        bool operator==(const VecLen& other) const;
+    };
+
+    struct VecCap {
+        std::unique_ptr<Expr> vec;
+        bool operator==(const VecCap& other) const;
+    };
+
+    struct VecPush {
+        std::unique_ptr<Expr> vec;
+        std::unique_ptr<Expr> value;
+        bool operator==(const VecPush& other) const;
+    };
+
+    struct VecPop {
+        std::unique_ptr<Expr> vec;
+        bool operator==(const VecPop& other) const;
+    };
+
+    struct VecGet {
+        std::unique_ptr<Expr> vec;
+        std::unique_ptr<Expr> index;
+        bool operator==(const VecGet& other) const;
+    };
+
+    struct VecBorrow {
+        std::unique_ptr<Expr> vec;
+        std::unique_ptr<Expr> index;
+        bool operator==(const VecBorrow& other) const;
+    };
+
+    struct VecBorrowMut {
+        std::unique_ptr<Expr> vec;
+        std::unique_ptr<Expr> index;
+        bool operator==(const VecBorrowMut& other) const;
+    };
+
+    struct VecRemove {
+        std::unique_ptr<Expr> vec;
+        std::unique_ptr<Expr> index;
+        bool operator==(const VecRemove& other) const;
+    };
+
+    struct VecAsSlice {
+        std::unique_ptr<Expr> vec;
+        bool operator==(const VecAsSlice& other) const;
+    };
+
+    struct VecAsMutSlice {
+        std::unique_ptr<Expr> vec;
+        bool operator==(const VecAsMutSlice& other) const;
+    };
+
+    struct ArcNewWithDrop {
+        TelosType elem_type{};
+        std::unique_ptr<Expr> value;
+        std::unique_ptr<Expr> drop_fn;
+        bool operator==(const ArcNewWithDrop& other) const;
+    };
+
+    struct ArcIntoRaw {
+        std::unique_ptr<Expr> arc;
+        std::string tag;
+        bool operator==(const ArcIntoRaw& other) const;
+    };
+
+    struct ArcFromRaw {
+        TelosType elem_type{};
+        std::unique_ptr<Expr> raw;
+        bool operator==(const ArcFromRaw& other) const;
+    };
+
+    struct ArcBorrowRaw {
+        TelosType elem_type{};
+        std::unique_ptr<Expr> raw;
+        bool operator==(const ArcBorrowRaw& other) const;
+    };
+
+    struct ArcCloneRaw {
+        TelosType elem_type{};
+        std::unique_ptr<Expr> raw;
+        bool operator==(const ArcCloneRaw& other) const;
+    };
+
+    struct AtomicFetchSub {
+        std::unique_ptr<Expr> target;
+        std::unique_ptr<Expr> delta;
+        MemoryOrder order = MemoryOrder::SeqCst;
+        bool operator==(const AtomicFetchSub& other) const;
+    };
+
+    struct AtomicSwap {
+        std::unique_ptr<Expr> target;
+        std::unique_ptr<Expr> value;
+        MemoryOrder order = MemoryOrder::SeqCst;
+        bool operator==(const AtomicSwap& other) const;
+    };
+
+    struct HandleNull {
+        std::string tag;
+        bool operator==(const HandleNull&) const = default;
+    };
+
+    struct HandleIsNull {
+        std::unique_ptr<Expr> operand;
+        bool operator==(const HandleIsNull& other) const;
+    };
+
+    struct RawPtrAsSlice {
+        std::unique_ptr<Expr> ptr;
+        std::unique_ptr<Expr> len;
+        bool operator==(const RawPtrAsSlice& other) const;
+    };
+
+    struct RawPtrAsMutSlice {
+        std::unique_ptr<Expr> ptr;
+        std::unique_ptr<Expr> len;
+        bool operator==(const RawPtrAsMutSlice& other) const;
+    };
+
+    struct SliceAsRawPtr {
+        std::unique_ptr<Expr> slice;
+        bool operator==(const SliceAsRawPtr& other) const;
+    };
+
+    struct OsErrnoGet {
+        bool operator==(const OsErrnoGet&) const = default;
+    };
+
+    struct CpuCount {
+        bool operator==(const CpuCount&) const = default;
+    };
+
+    struct AlignedAllocBytes {
+        std::unique_ptr<Expr> align;
+        std::unique_ptr<Expr> size;
+        bool operator==(const AlignedAllocBytes& other) const;
+    };
+
     using Variant = std::variant<
         LitBool,
         LitI32,
@@ -652,7 +801,33 @@ struct Expr {
         ArcDeref,
         ArcStrongCount,
         ClockMonotonicNs,
-        ClockRealtimeNs>;
+        ClockRealtimeNs,
+        VecNew,
+        VecLen,
+        VecCap,
+        VecPush,
+        VecPop,
+        VecGet,
+        VecBorrow,
+        VecBorrowMut,
+        VecRemove,
+        VecAsSlice,
+        VecAsMutSlice,
+        ArcNewWithDrop,
+        ArcIntoRaw,
+        ArcFromRaw,
+        ArcBorrowRaw,
+        ArcCloneRaw,
+        AtomicFetchSub,
+        AtomicSwap,
+        HandleNull,
+        HandleIsNull,
+        RawPtrAsSlice,
+        RawPtrAsMutSlice,
+        SliceAsRawPtr,
+        OsErrnoGet,
+        CpuCount,
+        AlignedAllocBytes>;
 
     Variant node = LitI32{0};
 
@@ -713,6 +888,32 @@ struct Expr {
     Expr(ArcStrongCount v);
     Expr(ClockMonotonicNs v);
     Expr(ClockRealtimeNs v);
+    Expr(VecNew v);
+    Expr(VecLen v);
+    Expr(VecCap v);
+    Expr(VecPush v);
+    Expr(VecPop v);
+    Expr(VecGet v);
+    Expr(VecBorrow v);
+    Expr(VecBorrowMut v);
+    Expr(VecRemove v);
+    Expr(VecAsSlice v);
+    Expr(VecAsMutSlice v);
+    Expr(ArcNewWithDrop v);
+    Expr(ArcIntoRaw v);
+    Expr(ArcFromRaw v);
+    Expr(ArcBorrowRaw v);
+    Expr(ArcCloneRaw v);
+    Expr(AtomicFetchSub v);
+    Expr(AtomicSwap v);
+    Expr(HandleNull v);
+    Expr(HandleIsNull v);
+    Expr(RawPtrAsSlice v);
+    Expr(RawPtrAsMutSlice v);
+    Expr(SliceAsRawPtr v);
+    Expr(OsErrnoGet v);
+    Expr(CpuCount v);
+    Expr(AlignedAllocBytes v);
     explicit Expr(Variant v);
 
     Expr(const Expr& other);
@@ -793,6 +994,32 @@ struct Expr {
     static Expr make_arc_strong_count(Expr arc);
     static Expr make_clock_monotonic_ns();
     static Expr make_clock_realtime_ns();
+    static Expr make_vec_new(TelosType elem_type);
+    static Expr make_vec_len(Expr vec);
+    static Expr make_vec_cap(Expr vec);
+    static Expr make_vec_push(Expr vec, Expr value);
+    static Expr make_vec_pop(Expr vec);
+    static Expr make_vec_get(Expr vec, Expr index);
+    static Expr make_vec_borrow(Expr vec, Expr index);
+    static Expr make_vec_borrow_mut(Expr vec, Expr index);
+    static Expr make_vec_remove(Expr vec, Expr index);
+    static Expr make_vec_as_slice(Expr vec);
+    static Expr make_vec_as_mut_slice(Expr vec);
+    static Expr make_arc_new_with_drop(TelosType elem_type, Expr value, Expr drop_fn);
+    static Expr make_arc_into_raw(Expr arc, std::string tag);
+    static Expr make_arc_from_raw(TelosType elem_type, Expr raw);
+    static Expr make_arc_borrow_raw(TelosType elem_type, Expr raw);
+    static Expr make_arc_clone_raw(TelosType elem_type, Expr raw);
+    static Expr make_atomic_fetch_sub(Expr target, Expr delta, MemoryOrder order = MemoryOrder::SeqCst);
+    static Expr make_atomic_swap(Expr target, Expr value, MemoryOrder order = MemoryOrder::SeqCst);
+    static Expr make_handle_null(std::string tag);
+    static Expr make_handle_is_null(Expr operand);
+    static Expr make_raw_ptr_as_slice(Expr ptr, Expr len);
+    static Expr make_raw_ptr_as_mut_slice(Expr ptr, Expr len);
+    static Expr make_slice_as_raw_ptr(Expr slice);
+    static Expr make_os_errno_get();
+    static Expr make_cpu_count();
+    static Expr make_aligned_alloc_bytes(Expr align, Expr size);
 };
 
 struct Stmt;
@@ -961,6 +1188,36 @@ struct Stmt {
         bool operator==(const WithWriteLock& other) const;
     };
 
+    struct VecSet {
+        Expr vec;
+        Expr index;
+        Expr value;
+
+        bool operator==(const VecSet& other) const;
+    };
+
+    struct VecClear {
+        Expr vec;
+
+        bool operator==(const VecClear& other) const;
+    };
+
+    struct OsErrnoSet {
+        Expr value;
+
+        bool operator==(const OsErrnoSet& other) const;
+    };
+
+    struct ThreadYield {
+        bool operator==(const ThreadYield&) const = default;
+    };
+
+    struct AlignedFreeBytes {
+        Expr ptr;
+
+        bool operator==(const AlignedFreeBytes& other) const;
+    };
+
     using Variant = std::variant<
         Let,
         Assign,
@@ -980,7 +1237,12 @@ struct Stmt {
         CondVarWait,
         CondVarNotify,
         WithReadLock,
-        WithWriteLock>;
+        WithWriteLock,
+        VecSet,
+        VecClear,
+        OsErrnoSet,
+        ThreadYield,
+        AlignedFreeBytes>;
 
     Variant node = Return{std::nullopt};
 
@@ -1004,6 +1266,11 @@ struct Stmt {
     Stmt(CondVarNotify v);
     Stmt(WithReadLock v);
     Stmt(WithWriteLock v);
+    Stmt(VecSet v);
+    Stmt(VecClear v);
+    Stmt(OsErrnoSet v);
+    Stmt(ThreadYield v);
+    Stmt(AlignedFreeBytes v);
     explicit Stmt(Variant v);
 
     Stmt(const Stmt& other);
@@ -1041,6 +1308,11 @@ struct Stmt {
     static Stmt make_with_write_lock(Expr rwlock_expr,
                                      std::string guard_name,
                                      std::vector<Stmt> body = {});
+    static Stmt make_vec_set(Expr vec, Expr index, Expr value);
+    static Stmt make_vec_clear(Expr vec);
+    static Stmt make_os_errno_set(Expr value);
+    static Stmt make_thread_yield();
+    static Stmt make_aligned_free_bytes(Expr ptr);
 };
 
 struct GlobalDecl {
@@ -1187,6 +1459,7 @@ struct TelosPatch {
 [[nodiscard]] bool uses_v6_features(const TelosModule& mod) noexcept;
 [[nodiscard]] bool uses_v7_features(const TelosModule& mod) noexcept;
 [[nodiscard]] bool uses_v8_features(const TelosModule& mod) noexcept;
+[[nodiscard]] bool uses_v9_features(const TelosModule& mod) noexcept;
 
 [[nodiscard]] TelosModule make_hello_world_module();
 

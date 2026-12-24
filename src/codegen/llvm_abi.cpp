@@ -51,6 +51,7 @@ bool type_contains_pointer(const TelosType& t,
         case TypeKind::CondVar:
         case TypeKind::RwLock:
         case TypeKind::Arc:
+        case TypeKind::Vec:
         case TypeKind::FnPtr:
         case TypeKind::Atomic:
         case TypeKind::ThreadHandle:
@@ -130,6 +131,7 @@ bool type_needs_drop_impl(const TelosType& t,
         case TypeKind::Mutex:
         case TypeKind::RwLock:
         case TypeKind::Arc:
+        case TypeKind::Vec:
             return true;
         case TypeKind::Own:
             return t.elem != nullptr &&
@@ -211,6 +213,7 @@ bool type_contains_interior_mutability_impl(
         case TypeKind::MutRef:
         case TypeKind::Box:
         case TypeKind::Buf:
+        case TypeKind::Vec:
         case TypeKind::StackBuf:
         case TypeKind::Slice:
         case TypeKind::MutSlice:
@@ -617,6 +620,22 @@ llvm::StructType* ModuleLowerer::lower_buf_type(const TelosType& elem_t) {
     return sty;
 }
 
+llvm::StructType* ModuleLowerer::lower_vec_type(const TelosType& elem_t) {
+    const std::string key = "telos.vec." + mangle_type_injective(canonicalize_type(elem_t));
+    if (auto it = slice_types_.find(key); it != slice_types_.end()) {
+        return it->second;
+    }
+    // { ptr data, i64 len, i64 cap } (24 bytes, align 8)
+    auto* sty = llvm::StructType::create(
+        ctx_,
+        {llvm::PointerType::getUnqual(ctx_),
+         llvm::Type::getInt64Ty(ctx_),
+         llvm::Type::getInt64Ty(ctx_)},
+        key);
+    slice_types_.emplace(key, sty);
+    return sty;
+}
+
 llvm::StructType* ModuleLowerer::lower_arena_type() {
     if (arena_type_ != nullptr) {
         return arena_type_;
@@ -702,19 +721,21 @@ ModuleLowerer::ArcCtrlLayout ModuleLowerer::lower_arc_ctrl_type(const TelosType&
         return {};
     }
     llvm::Type* i64_ty = llvm::Type::getInt64Ty(ctx_);
+    llvm::Type* ptr_ty = llvm::PointerType::getUnqual(ctx_);
     llvm::Type* i8_ty = llvm::Type::getInt8Ty(ctx_);
     const uint64_t eff_al = std::max<uint64_t>(8u, effective_type_align(elem_t, depth + 1));
     ArcCtrlLayout layout;
     layout.align = eff_al;
-    if (eff_al > 8u) {
-        const uint64_t pad_bytes = eff_al - 8u;
+    // Header: { i64 strong_count, ptr drop_fn } = 16 bytes
+    if (eff_al > 16u) {
+        const uint64_t pad_bytes = eff_al - 16u;
         llvm::Type* pad_ty = llvm::ArrayType::get(i8_ty, pad_bytes);
         layout.ctrl_ty = llvm::StructType::create(
-            ctx_, {i64_ty, pad_ty, elem_mem_ty}, key, /*isPacked=*/true);
-        layout.payload_idx = 2;
+            ctx_, {i64_ty, ptr_ty, pad_ty, elem_mem_ty}, key, /*isPacked=*/true);
+        layout.payload_idx = 3;
     } else {
-        layout.ctrl_ty = llvm::StructType::create(ctx_, {i64_ty, elem_mem_ty}, key);
-        layout.payload_idx = 1;
+        layout.ctrl_ty = llvm::StructType::create(ctx_, {i64_ty, ptr_ty, elem_mem_ty}, key);
+        layout.payload_idx = 2;
     }
     arc_ctrl_types_.emplace(key, layout);
     return layout;
@@ -803,6 +824,12 @@ llvm::Type* ModuleLowerer::lower_mem_type(const TelosType& t, uint32_t depth) {
                 return nullptr;
             }
             return lower_buf_type(*t.elem);
+        case TypeKind::Vec:
+            if (!t.elem) {
+                set_error("Vec type missing elem type in LLVM lowering");
+                return nullptr;
+            }
+            return lower_vec_type(*t.elem);
         case TypeKind::StackBuf: {
             if (!t.elem) {
                 set_error("StackBuf type missing elem type in LLVM lowering");
@@ -1082,6 +1109,7 @@ bool ModuleLowerer::classify_eightbytes(const TelosType& t,
         }
         case TypeKind::Own:
         case TypeKind::Arena:
+        case TypeKind::Vec:
         case TypeKind::Mutex:
         case TypeKind::CondVar:
         case TypeKind::RwLock:

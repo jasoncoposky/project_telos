@@ -363,6 +363,7 @@ void encode_type_sexpr(const TelosType& t, std::string& out, uint32_t depth = 0)
         case TypeKind::ThreadHandle:
         case TypeKind::RwLock:
         case TypeKind::Arc:
+        case TypeKind::Vec:
             out.push_back('(');
             out.append(primitive_type_to_string(t.kind));
             out.push_back(' ');
@@ -888,6 +889,142 @@ void encode_expr_sexpr_into(const Expr& expr, std::string& out, uint32_t depth =
                 out.append("(clock_monotonic_ns)");
             } else if constexpr (std::is_same_v<T, Expr::ClockRealtimeNs>) {
                 out.append("(clock_realtime_ns)");
+            } else if constexpr (std::is_same_v<T, Expr::VecNew>) {
+                out.append("(vec_new ");
+                encode_type_sexpr(node.elem_type, out);
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::VecLen>) {
+                out.append("(vec_len ");
+                if (node.vec) recurse(*node.vec); else out.append("(i32 0)");
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::VecCap>) {
+                out.append("(vec_cap ");
+                if (node.vec) recurse(*node.vec); else out.append("(i32 0)");
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::VecPush>) {
+                out.append("(vec_push ");
+                if (node.vec) recurse(*node.vec); else out.append("(i32 0)");
+                out.push_back(' ');
+                if (node.value) recurse(*node.value); else out.append("(i32 0)");
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::VecPop>) {
+                out.append("(vec_pop ");
+                if (node.vec) recurse(*node.vec); else out.append("(i32 0)");
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::VecGet>) {
+                out.append("(vec_get ");
+                if (node.vec) recurse(*node.vec); else out.append("(i32 0)");
+                out.push_back(' ');
+                if (node.index) recurse(*node.index); else out.append("(i64 0)");
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::VecBorrow>) {
+                out.append("(vec_borrow ");
+                if (node.vec) recurse(*node.vec); else out.append("(i32 0)");
+                out.push_back(' ');
+                if (node.index) recurse(*node.index); else out.append("(i64 0)");
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::VecBorrowMut>) {
+                out.append("(vec_borrow_mut ");
+                if (node.vec) recurse(*node.vec); else out.append("(i32 0)");
+                out.push_back(' ');
+                if (node.index) recurse(*node.index); else out.append("(i64 0)");
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::VecRemove>) {
+                out.append("(vec_remove ");
+                if (node.vec) recurse(*node.vec); else out.append("(i32 0)");
+                out.push_back(' ');
+                if (node.index) recurse(*node.index); else out.append("(i64 0)");
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::VecAsSlice>) {
+                out.append("(vec_as_slice ");
+                if (node.vec) recurse(*node.vec); else out.append("(i32 0)");
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::VecAsMutSlice>) {
+                out.append("(vec_as_mut_slice ");
+                if (node.vec) recurse(*node.vec); else out.append("(i32 0)");
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::ArcNewWithDrop>) {
+                out.append("(arc_new_with_drop ");
+                encode_type_sexpr(node.elem_type, out);
+                out.push_back(' ');
+                if (node.value) recurse(*node.value); else out.append("(i32 0)");
+                out.push_back(' ');
+                if (node.drop_fn) recurse(*node.drop_fn); else out.append("(i32 0)");
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::ArcIntoRaw>) {
+                out.append("(arc_into_raw ");
+                if (node.arc) recurse(*node.arc); else out.append("(i32 0)");
+                out.push_back(' ');
+                append_escaped_string(out, node.tag);
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::ArcFromRaw>) {
+                out.append("(arc_from_raw ");
+                encode_type_sexpr(node.elem_type, out);
+                out.push_back(' ');
+                if (node.raw) recurse(*node.raw); else out.append("(i32 0)");
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::ArcBorrowRaw>) {
+                out.append("(arc_borrow_raw ");
+                encode_type_sexpr(node.elem_type, out);
+                out.push_back(' ');
+                if (node.raw) recurse(*node.raw); else out.append("(i32 0)");
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::ArcCloneRaw>) {
+                out.append("(arc_clone_raw ");
+                encode_type_sexpr(node.elem_type, out);
+                out.push_back(' ');
+                if (node.raw) recurse(*node.raw); else out.append("(i32 0)");
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::AtomicFetchSub>) {
+                out.append("(atomic_fetch_sub ");
+                out.append(memory_order_to_string(node.order));
+                out.push_back(' ');
+                if (node.target) recurse(*node.target); else out.append("(i32 0)");
+                out.push_back(' ');
+                if (node.delta) recurse(*node.delta); else out.append("(i32 0)");
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::AtomicSwap>) {
+                out.append("(atomic_swap ");
+                out.append(memory_order_to_string(node.order));
+                out.push_back(' ');
+                if (node.target) recurse(*node.target); else out.append("(i32 0)");
+                out.push_back(' ');
+                if (node.value) recurse(*node.value); else out.append("(i32 0)");
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::HandleNull>) {
+                out.append("(handle_null ");
+                append_escaped_string(out, node.tag);
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::HandleIsNull>) {
+                out.append("(handle_is_null ");
+                if (node.operand) recurse(*node.operand); else out.append("(i32 0)");
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrAsSlice>) {
+                out.append("(raw_ptr_as_slice ");
+                if (node.ptr) recurse(*node.ptr); else out.append("(i32 0)");
+                out.push_back(' ');
+                if (node.len) recurse(*node.len); else out.append("(i64 0)");
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrAsMutSlice>) {
+                out.append("(raw_ptr_as_mut_slice ");
+                if (node.ptr) recurse(*node.ptr); else out.append("(i32 0)");
+                out.push_back(' ');
+                if (node.len) recurse(*node.len); else out.append("(i64 0)");
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::SliceAsRawPtr>) {
+                out.append("(slice_as_raw_ptr ");
+                if (node.slice) recurse(*node.slice); else out.append("(i32 0)");
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::OsErrnoGet>) {
+                out.append("(os_errno_get)");
+            } else if constexpr (std::is_same_v<T, Expr::CpuCount>) {
+                out.append("(cpu_count)");
+            } else if constexpr (std::is_same_v<T, Expr::AlignedAllocBytes>) {
+                out.append("(aligned_alloc_bytes ");
+                if (node.align) recurse(*node.align); else out.append("(u64 8)");
+                out.push_back(' ');
+                if (node.size) recurse(*node.size); else out.append("(u64 1)");
+                out.push_back(')');
             }
         },
         expr.node);
@@ -1093,6 +1230,28 @@ void encode_stmt_sexpr(const Stmt& stmt, size_t indent, std::string& out) {
                     out.push_back('\n');
                     encode_stmt_sexpr(s, indent + 2, out);
                 }
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Stmt::VecSet>) {
+                out.append("(vec_set ");
+                encode_expr_sexpr(node.vec, out);
+                out.push_back(' ');
+                encode_expr_sexpr(node.index, out);
+                out.push_back(' ');
+                encode_expr_sexpr(node.value, out);
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Stmt::VecClear>) {
+                out.append("(vec_clear ");
+                encode_expr_sexpr(node.vec, out);
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Stmt::OsErrnoSet>) {
+                out.append("(os_errno_set ");
+                encode_expr_sexpr(node.value, out);
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Stmt::ThreadYield>) {
+                out.append("(thread_yield)");
+            } else if constexpr (std::is_same_v<T, Stmt::AlignedFreeBytes>) {
+                out.append("(aligned_free_bytes ");
+                encode_expr_sexpr(node.ptr, out);
                 out.push_back(')');
             }
         },
@@ -1572,7 +1731,8 @@ bool decode_type_sexpr(const SExpr& node,
     }
     if (head == "slice" || head == "own" || head == "ref" || head == "mut_ref" ||
         head == "mut_slice" || head == "box" || head == "buf" || head == "mutex" ||
-        head == "atomic" || head == "thread_handle" || head == "rwlock" || head == "arc") {
+        head == "atomic" || head == "thread_handle" || head == "rwlock" || head == "arc" ||
+        head == "vec") {
         if (node.items.size() != 2) {
             diags.push_back(make_diag(
                 ErrorCode::ArityMismatch, "ArityMismatch", path,
@@ -1606,6 +1766,8 @@ bool decode_type_sexpr(const SExpr& node,
             out = TelosType::make_rwlock(std::move(elem));
         } else if (head == "arc") {
             out = TelosType::make_arc(std::move(elem));
+        } else if (head == "vec") {
+            out = TelosType::make_vec(std::move(elem));
         } else {
             out = TelosType::make_thread_handle(std::move(elem));
         }
@@ -3174,6 +3336,207 @@ bool decode_expr_sexpr(const SExpr& node,
         return true;
     }
 
+    if (head == "vec_new") {
+        if (node.items.size() != 2) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(vec_new <type>) expects 1 argument", "1",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        TelosType elem_t;
+        if (!decode_type_sexpr(node.items[1], path + ".elem_type", elem_t, diags, 1)) return false;
+        out = Expr::make_vec_new(std::move(elem_t));
+        return true;
+    }
+
+    if (head == "vec_len" || head == "vec_cap" || head == "vec_pop" ||
+        head == "vec_as_slice" || head == "vec_as_mut_slice") {
+        if (node.items.size() != 2) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(" + head + " <vec>) expects 1 argument", "1",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        Expr v;
+        if (!decode_expr_sexpr(node.items[1], path + ".vec", depth + 1, v, diags)) return false;
+        if (head == "vec_len") out = Expr::make_vec_len(std::move(v));
+        else if (head == "vec_cap") out = Expr::make_vec_cap(std::move(v));
+        else if (head == "vec_pop") out = Expr::make_vec_pop(std::move(v));
+        else if (head == "vec_as_slice") out = Expr::make_vec_as_slice(std::move(v));
+        else out = Expr::make_vec_as_mut_slice(std::move(v));
+        return true;
+    }
+
+    if (head == "vec_push" || head == "vec_get" || head == "vec_borrow" ||
+        head == "vec_borrow_mut" || head == "vec_remove") {
+        if (node.items.size() != 3) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(" + head + " <vec> <arg>) expects 2 arguments", "2",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        Expr v, a;
+        bool ok = decode_expr_sexpr(node.items[1], path + ".vec", depth + 1, v, diags);
+        ok = decode_expr_sexpr(node.items[2], path + ".arg", depth + 1, a, diags) && ok;
+        if (!ok) return false;
+        if (head == "vec_push") out = Expr::make_vec_push(std::move(v), std::move(a));
+        else if (head == "vec_get") out = Expr::make_vec_get(std::move(v), std::move(a));
+        else if (head == "vec_borrow") out = Expr::make_vec_borrow(std::move(v), std::move(a));
+        else if (head == "vec_borrow_mut") out = Expr::make_vec_borrow_mut(std::move(v), std::move(a));
+        else out = Expr::make_vec_remove(std::move(v), std::move(a));
+        return true;
+    }
+
+    if (head == "arc_new_with_drop") {
+        if (node.items.size() != 4) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(arc_new_with_drop <type> <value> <drop_fn>) expects 3 arguments", "3",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        TelosType elem_t;
+        Expr val, dfn;
+        bool ok = decode_type_sexpr(node.items[1], path + ".elem_type", elem_t, diags, 1);
+        ok = decode_expr_sexpr(node.items[2], path + ".value", depth + 1, val, diags) && ok;
+        ok = decode_expr_sexpr(node.items[3], path + ".drop_fn", depth + 1, dfn, diags) && ok;
+        if (!ok) return false;
+        out = Expr::make_arc_new_with_drop(std::move(elem_t), std::move(val), std::move(dfn));
+        return true;
+    }
+
+    if (head == "arc_into_raw") {
+        if (node.items.size() != 3) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(arc_into_raw <arc> \"Tag\") expects 2 arguments", "2",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        Expr a;
+        std::string tag_s;
+        bool ok = decode_expr_sexpr(node.items[1], path + ".arc", depth + 1, a, diags);
+        ok = expect_string(node.items[2], path + ".tag", tag_s, diags) && ok;
+        if (!ok) return false;
+        out = Expr::make_arc_into_raw(std::move(a), std::move(tag_s));
+        return true;
+    }
+
+    if (head == "arc_from_raw" || head == "arc_borrow_raw" || head == "arc_clone_raw") {
+        if (node.items.size() != 3) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(" + head + " <type> <raw>) expects 2 arguments", "2",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        TelosType elem_t;
+        Expr raw;
+        bool ok = decode_type_sexpr(node.items[1], path + ".elem_type", elem_t, diags, 1);
+        ok = decode_expr_sexpr(node.items[2], path + ".raw", depth + 1, raw, diags) && ok;
+        if (!ok) return false;
+        if (head == "arc_from_raw") out = Expr::make_arc_from_raw(std::move(elem_t), std::move(raw));
+        else if (head == "arc_borrow_raw") out = Expr::make_arc_borrow_raw(std::move(elem_t), std::move(raw));
+        else out = Expr::make_arc_clone_raw(std::move(elem_t), std::move(raw));
+        return true;
+    }
+
+    if (head == "atomic_fetch_sub" || head == "atomic_swap") {
+        if (node.items.size() != 4) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(" + head + " <order> <target> <val>) expects 3 arguments", "3",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        MemoryOrder ord = MemoryOrder::SeqCst;
+        Expr tgt, val;
+        bool ok = expect_memory_order(node.items[1], path + ".order", ord, diags);
+        ok = decode_expr_sexpr(node.items[2], path + ".target", depth + 1, tgt, diags) && ok;
+        ok = decode_expr_sexpr(node.items[3], path + ".value", depth + 1, val, diags) && ok;
+        if (!ok) return false;
+        if (head == "atomic_fetch_sub") out = Expr::make_atomic_fetch_sub(std::move(tgt), std::move(val), ord);
+        else out = Expr::make_atomic_swap(std::move(tgt), std::move(val), ord);
+        return true;
+    }
+
+    if (head == "handle_null") {
+        if (node.items.size() != 2) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(handle_null \"Tag\") expects 1 argument", "1",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        std::string tag_s;
+        if (!expect_string(node.items[1], path + ".tag", tag_s, diags)) return false;
+        out = Expr::make_handle_null(std::move(tag_s));
+        return true;
+    }
+
+    if (head == "handle_is_null" || head == "slice_as_raw_ptr") {
+        if (node.items.size() != 2) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(" + head + " <expr>) expects 1 argument", "1",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        Expr op;
+        if (!decode_expr_sexpr(node.items[1], path + ".operand", depth + 1, op, diags)) return false;
+        if (head == "handle_is_null") out = Expr::make_handle_is_null(std::move(op));
+        else out = Expr::make_slice_as_raw_ptr(std::move(op));
+        return true;
+    }
+
+    if (head == "raw_ptr_as_slice" || head == "raw_ptr_as_mut_slice") {
+        if (node.items.size() != 3) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(" + head + " <ptr> <len>) expects 2 arguments", "2",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        Expr ptr, len;
+        bool ok = decode_expr_sexpr(node.items[1], path + ".ptr", depth + 1, ptr, diags);
+        ok = decode_expr_sexpr(node.items[2], path + ".len", depth + 1, len, diags) && ok;
+        if (!ok) return false;
+        if (head == "raw_ptr_as_slice") out = Expr::make_raw_ptr_as_slice(std::move(ptr), std::move(len));
+        else out = Expr::make_raw_ptr_as_mut_slice(std::move(ptr), std::move(len));
+        return true;
+    }
+
+    if (head == "os_errno_get" || head == "cpu_count") {
+        if (node.items.size() != 1) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(" + head + ") takes 0 arguments", "0",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        out = (head == "os_errno_get") ? Expr::make_os_errno_get() : Expr::make_cpu_count();
+        return true;
+    }
+
+    if (head == "aligned_alloc_bytes") {
+        if (node.items.size() != 3) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(aligned_alloc_bytes <align> <size>) expects 2 arguments", "2",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        Expr al, sz;
+        bool ok = decode_expr_sexpr(node.items[1], path + ".align", depth + 1, al, diags);
+        ok = decode_expr_sexpr(node.items[2], path + ".size", depth + 1, sz, diags) && ok;
+        if (!ok) return false;
+        out = Expr::make_aligned_alloc_bytes(std::move(al), std::move(sz));
+        return true;
+    }
+
     diags.push_back(make_diag(
         ErrorCode::UnknownOp,
         "UnknownExprOp",
@@ -3715,6 +4078,77 @@ bool decode_stmt_sexpr(const SExpr& node,
         out = (head == "with_read_lock")
                   ? Stmt::make_with_read_lock(std::move(rw_expr), std::move(guard_name), std::move(body))
                   : Stmt::make_with_write_lock(std::move(rw_expr), std::move(guard_name), std::move(body));
+        return true;
+    }
+
+    if (head == "vec_set") {
+        if (node.items.size() != 4) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(vec_set <vec> <index> <value>) expects 3 arguments", "3",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        Expr v, idx, val;
+        bool ok = decode_expr_sexpr(node.items[1], path + ".vec", depth + 1, v, diags);
+        ok = decode_expr_sexpr(node.items[2], path + ".index", depth + 1, idx, diags) && ok;
+        ok = decode_expr_sexpr(node.items[3], path + ".value", depth + 1, val, diags) && ok;
+        if (!ok) return false;
+        out = Stmt::make_vec_set(std::move(v), std::move(idx), std::move(val));
+        return true;
+    }
+
+    if (head == "vec_clear") {
+        if (node.items.size() != 2) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(vec_clear <vec>) expects 1 argument", "1",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        Expr v;
+        if (!decode_expr_sexpr(node.items[1], path + ".vec", depth + 1, v, diags)) return false;
+        out = Stmt::make_vec_clear(std::move(v));
+        return true;
+    }
+
+    if (head == "os_errno_set") {
+        if (node.items.size() != 2) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(os_errno_set <val>) expects 1 argument", "1",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        Expr val;
+        if (!decode_expr_sexpr(node.items[1], path + ".value", depth + 1, val, diags)) return false;
+        out = Stmt::make_os_errno_set(std::move(val));
+        return true;
+    }
+
+    if (head == "thread_yield") {
+        if (node.items.size() != 1) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(thread_yield) takes 0 arguments", "0",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        out = Stmt::make_thread_yield();
+        return true;
+    }
+
+    if (head == "aligned_free_bytes") {
+        if (node.items.size() != 2) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(aligned_free_bytes <ptr>) expects 1 argument", "1",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        Expr p;
+        if (!decode_expr_sexpr(node.items[1], path + ".ptr", depth + 1, p, diags)) return false;
+        out = Stmt::make_aligned_free_bytes(std::move(p));
         return true;
     }
 
@@ -4880,19 +5314,21 @@ CodecResult<TelosModule> decode_sexpr(std::string_view sexpr) {
         res.value.ir_version = *explicit_ir_version;
     } else {
         res.value.ir_version =
-            uses_v8_features(res.value)
-                ? 8U
-                : (uses_v7_features(res.value)
-                       ? 7U
-                       : (uses_v6_features(res.value)
-                              ? 6U
-                              : (uses_v5_features(res.value)
-                                     ? 5U
-                                     : (uses_v4_features(res.value)
-                                            ? 4U
-                                            : (uses_v3_features(res.value)
-                                                   ? 3U
-                                                   : (uses_v2_features(res.value) ? 2U : 1U))))));
+            uses_v9_features(res.value)
+                ? 9U
+                : (uses_v8_features(res.value)
+                       ? 8U
+                       : (uses_v7_features(res.value)
+                              ? 7U
+                              : (uses_v6_features(res.value)
+                                     ? 6U
+                                     : (uses_v5_features(res.value)
+                                            ? 5U
+                                            : (uses_v4_features(res.value)
+                                                   ? 4U
+                                                   : (uses_v3_features(res.value)
+                                                          ? 3U
+                                                          : (uses_v2_features(res.value) ? 2U : 1U)))))));
     }
 
     if (res.value.ir_version >= 5) {

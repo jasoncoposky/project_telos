@@ -193,6 +193,7 @@ bool is_copy_type_impl(const TelosType& root,
             case TypeKind::CondVar:
             case TypeKind::RwLock:
             case TypeKind::Arc:
+            case TypeKind::Vec:
             case TypeKind::TypeParam:
             case TypeKind::TypeApp:
                 return false;
@@ -514,6 +515,7 @@ private:
                 case TypeKind::ThreadHandle:
                 case TypeKind::RwLock:
                 case TypeKind::Arc:
+                case TypeKind::Vec:
                     if (t.elem) {
                         stack.push_back(WorkItem{t.elem.get(), cur.type_depth + 1});
                     }
@@ -591,6 +593,7 @@ private:
                 case TypeKind::Mutex:
                 case TypeKind::RwLock:
                 case TypeKind::Arc:
+                case TypeKind::Vec:
                 case TypeKind::MutRef:
                 case TypeKind::MutSlice:
                     if (t.elem) {
@@ -1726,6 +1729,22 @@ private:
                         active_locked_vars_.erase(*locked_key);
                     }
                     return body_ret;
+                } else if constexpr (std::is_same_v<T, Stmt::VecSet>) {
+                    (void)check_expr(node.vec, path + ".vec", scopes, /*allow_move=*/false, depth + 1);
+                    (void)check_expr(node.index, path + ".index", scopes, /*allow_move=*/false, depth + 1);
+                    (void)check_expr(node.value, path + ".value", scopes, /*allow_move=*/true, depth + 1);
+                    return false;
+                } else if constexpr (std::is_same_v<T, Stmt::VecClear>) {
+                    (void)check_expr(node.vec, path + ".vec", scopes, /*allow_move=*/false, depth + 1);
+                    return false;
+                } else if constexpr (std::is_same_v<T, Stmt::OsErrnoSet>) {
+                    (void)check_expr(node.value, path + ".value", scopes, /*allow_move=*/false, depth + 1);
+                    return false;
+                } else if constexpr (std::is_same_v<T, Stmt::ThreadYield>) {
+                    return false;
+                } else if constexpr (std::is_same_v<T, Stmt::AlignedFreeBytes>) {
+                    (void)check_expr(node.ptr, path + ".ptr", scopes, /*allow_move=*/false, depth + 1);
+                    return false;
                 } else if constexpr (std::is_same_v<T, Stmt::CondVarWait>) {
                     (void)check_expr(node.condvar, path + ".condvar", scopes, /*allow_move=*/false, depth + 1);
                     (void)check_expr(node.mutex, path + ".mutex", scopes, /*allow_move=*/false, depth + 1);
@@ -1784,6 +1803,22 @@ private:
                         active_locked_vars_.erase(*locked_key);
                     }
                     return body_ret;
+                } else if constexpr (std::is_same_v<T, Stmt::VecSet>) {
+                    (void)check_expr(node.vec, path + ".vec", scopes, /*allow_move=*/false, depth + 1);
+                    (void)check_expr(node.index, path + ".index", scopes, /*allow_move=*/false, depth + 1);
+                    (void)check_expr(node.value, path + ".value", scopes, /*allow_move=*/true, depth + 1);
+                    return false;
+                } else if constexpr (std::is_same_v<T, Stmt::VecClear>) {
+                    (void)check_expr(node.vec, path + ".vec", scopes, /*allow_move=*/false, depth + 1);
+                    return false;
+                } else if constexpr (std::is_same_v<T, Stmt::OsErrnoSet>) {
+                    (void)check_expr(node.value, path + ".value", scopes, /*allow_move=*/false, depth + 1);
+                    return false;
+                } else if constexpr (std::is_same_v<T, Stmt::ThreadYield>) {
+                    return false;
+                } else if constexpr (std::is_same_v<T, Stmt::AlignedFreeBytes>) {
+                    (void)check_expr(node.ptr, path + ".ptr", scopes, /*allow_move=*/false, depth + 1);
+                    return false;
                 } else if constexpr (std::is_same_v<T, Stmt::ExprStmt>) {
                     const ExprCheckInfo info =
                         check_expr(node.expr, path + ".expr", scopes, /*allow_move=*/true, depth + 1);
@@ -2886,6 +2921,145 @@ private:
                 } else if constexpr (std::is_same_v<T, Expr::ClockMonotonicNs> ||
                                      std::is_same_v<T, Expr::ClockRealtimeNs>) {
                     return {TelosType{TypeKind::I64}, false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::VecNew>) {
+                    const TelosType canon_elem = canonicalize_local_type(node.elem_type);
+                    return {TelosType::make_vec(canon_elem), false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::VecLen> || std::is_same_v<T, Expr::VecCap>) {
+                    if (node.vec) (void)check_expr(*node.vec, path + ".vec", scopes, /*allow_move=*/false, depth + 1);
+                    return {TelosType{TypeKind::I64}, false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::VecPush>) {
+                    if (node.vec) (void)check_expr(*node.vec, path + ".vec", scopes, /*allow_move=*/false, depth + 1);
+                    if (node.value) (void)check_expr(*node.value, path + ".value", scopes, /*allow_move=*/true, depth + 1);
+                    return {TelosType::make_result(TelosType{TypeKind::I64}, TelosType{TypeKind::I32}), false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::VecPop>) {
+                    ExprCheckInfo vi;
+                    if (node.vec) vi = check_expr(*node.vec, path + ".vec", scopes, /*allow_move=*/false, depth + 1);
+                    if (vi.type.has_value()) {
+                        const TelosType* u = &(*vi.type);
+                        if ((u->kind == TypeKind::MutRef || u->kind == TypeKind::Own) && u->elem) u = u->elem.get();
+                        if (u->kind == TypeKind::Vec && u->elem) {
+                            return {TelosType::make_result(*u->elem, TelosType{TypeKind::I32}), false, std::nullopt, {}};
+                        }
+                    }
+                    return {};
+                } else if constexpr (std::is_same_v<T, Expr::VecGet> || std::is_same_v<T, Expr::VecBorrow> ||
+                                     std::is_same_v<T, Expr::VecBorrowMut> || std::is_same_v<T, Expr::VecRemove>) {
+                    ExprCheckInfo vi;
+                    std::optional<VarKey> root_key;
+                    if (node.vec) {
+                        root_key = resolve_root_var_key(*node.vec, scopes);
+                        vi = check_expr(*node.vec, path + ".vec", scopes, /*allow_move=*/false, depth + 1);
+                    }
+                    if (node.index) (void)check_expr(*node.index, path + ".index", scopes, /*allow_move=*/false, depth + 1);
+                    if (vi.type.has_value()) {
+                        const TelosType* u = &(*vi.type);
+                        if ((u->kind == TypeKind::Ref || u->kind == TypeKind::MutRef || u->kind == TypeKind::Own) && u->elem) {
+                            u = u->elem.get();
+                        }
+                        if (u->kind == TypeKind::Vec && u->elem) {
+                            if constexpr (std::is_same_v<T, Expr::VecGet>) {
+                                return {*u->elem, false, std::nullopt, {}};
+                            } else if constexpr (std::is_same_v<T, Expr::VecBorrow>) {
+                                std::set<VarKey> pins = vi.spawn_pins;
+                                if (root_key.has_value()) pins.insert(*root_key);
+                                return {TelosType::make_ref(*u->elem), true,
+                                        root_key.has_value() ? std::optional<std::string>(root_key->second) : vi.root_var,
+                                        std::move(pins)};
+                            } else if constexpr (std::is_same_v<T, Expr::VecBorrowMut>) {
+                                std::set<VarKey> pins = vi.spawn_pins;
+                                if (root_key.has_value()) pins.insert(*root_key);
+                                return {TelosType::make_mut_ref(*u->elem), true,
+                                        root_key.has_value() ? std::optional<std::string>(root_key->second) : vi.root_var,
+                                        std::move(pins)};
+                            } else {
+                                return {TelosType::make_result(*u->elem, TelosType{TypeKind::I32}), false, std::nullopt, {}};
+                            }
+                        }
+                    }
+                    return {};
+                } else if constexpr (std::is_same_v<T, Expr::VecAsSlice> || std::is_same_v<T, Expr::VecAsMutSlice>) {
+                    ExprCheckInfo vi;
+                    std::optional<VarKey> root_key;
+                    if (node.vec) {
+                        root_key = resolve_root_var_key(*node.vec, scopes);
+                        vi = check_expr(*node.vec, path + ".vec", scopes, /*allow_move=*/false, depth + 1);
+                    }
+                    if (vi.type.has_value()) {
+                        const TelosType* u = &(*vi.type);
+                        if ((u->kind == TypeKind::Ref || u->kind == TypeKind::MutRef || u->kind == TypeKind::Own) && u->elem) {
+                            u = u->elem.get();
+                        }
+                        if (u->kind == TypeKind::Vec && u->elem) {
+                            std::set<VarKey> pins = vi.spawn_pins;
+                            if (root_key.has_value()) pins.insert(*root_key);
+                            TelosType st = std::is_same_v<T, Expr::VecAsMutSlice>
+                                               ? TelosType::make_mut_slice(*u->elem)
+                                               : TelosType::make_slice(*u->elem);
+                            return {std::move(st), true,
+                                    root_key.has_value() ? std::optional<std::string>(root_key->second) : vi.root_var,
+                                    std::move(pins)};
+                        }
+                    }
+                    return {};
+                } else if constexpr (std::is_same_v<T, Expr::ArcNewWithDrop>) {
+                    const TelosType canon_elem = canonicalize_local_type(node.elem_type);
+                    if (node.value) (void)check_expr(*node.value, path + ".value", scopes, /*allow_move=*/true, depth + 1);
+                    if (node.drop_fn) (void)check_expr(*node.drop_fn, path + ".drop_fn", scopes, /*allow_move=*/false, depth + 1);
+                    return {TelosType::make_result(TelosType::make_arc(canon_elem), TelosType{TypeKind::I32}), false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::ArcIntoRaw>) {
+                    if (node.arc) (void)check_expr(*node.arc, path + ".arc", scopes, /*allow_move=*/true, depth + 1);
+                    return {TelosType::make_handle(node.tag), false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::ArcFromRaw> || std::is_same_v<T, Expr::ArcCloneRaw>) {
+                    const TelosType canon_elem = canonicalize_local_type(node.elem_type);
+                    if (node.raw) (void)check_expr(*node.raw, path + ".raw", scopes, /*allow_move=*/false, depth + 1);
+                    return {TelosType::make_arc(canon_elem), false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::ArcBorrowRaw>) {
+                    const TelosType canon_elem = canonicalize_local_type(node.elem_type);
+                    if (node.raw) (void)check_expr(*node.raw, path + ".raw", scopes, /*allow_move=*/false, depth + 1);
+                    return {TelosType::make_ref(canon_elem), false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::AtomicFetchSub>) {
+                    ExprCheckInfo ti;
+                    if (node.target) ti = check_expr(*node.target, path + ".target", scopes, /*allow_move=*/false, depth + 1);
+                    if (node.delta) (void)check_expr(*node.delta, path + ".delta", scopes, /*allow_move=*/false, depth + 1);
+                    if (ti.type.has_value()) {
+                        const TelosType* u = &(*ti.type);
+                        if ((u->kind == TypeKind::Ref || u->kind == TypeKind::Own) && u->elem) u = u->elem.get();
+                        if (u->kind == TypeKind::Atomic && u->elem) return {*u->elem, false, std::nullopt, {}};
+                    }
+                    return {};
+                } else if constexpr (std::is_same_v<T, Expr::AtomicSwap>) {
+                    ExprCheckInfo ti;
+                    if (node.target) ti = check_expr(*node.target, path + ".target", scopes, /*allow_move=*/false, depth + 1);
+                    if (node.value) (void)check_expr(*node.value, path + ".value", scopes, /*allow_move=*/false, depth + 1);
+                    if (ti.type.has_value()) {
+                        const TelosType* u = &(*ti.type);
+                        if ((u->kind == TypeKind::Ref || u->kind == TypeKind::Own) && u->elem) u = u->elem.get();
+                        if (u->kind == TypeKind::Atomic && u->elem) return {*u->elem, false, std::nullopt, {}};
+                    }
+                    return {};
+                } else if constexpr (std::is_same_v<T, Expr::HandleNull>) {
+                    return {TelosType::make_handle(node.tag), false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::HandleIsNull>) {
+                    if (node.operand) (void)check_expr(*node.operand, path + ".operand", scopes, /*allow_move=*/false, depth + 1);
+                    return {TelosType{TypeKind::Bool}, false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::RawPtrAsSlice> || std::is_same_v<T, Expr::RawPtrAsMutSlice>) {
+                    if (node.ptr) (void)check_expr(*node.ptr, path + ".ptr", scopes, /*allow_move=*/false, depth + 1);
+                    if (node.len) (void)check_expr(*node.len, path + ".len", scopes, /*allow_move=*/false, depth + 1);
+                    TelosType st = std::is_same_v<T, Expr::RawPtrAsMutSlice>
+                                       ? TelosType::make_mut_slice(TelosType{TypeKind::U8})
+                                       : TelosType::make_slice(TelosType{TypeKind::U8});
+                    return {std::move(st), false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::SliceAsRawPtr>) {
+                    if (node.slice) (void)check_expr(*node.slice, path + ".slice", scopes, /*allow_move=*/false, depth + 1);
+                    return {TelosType::make_handle("RawBuf"), false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::OsErrnoGet>) {
+                    return {TelosType{TypeKind::I32}, false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::CpuCount>) {
+                    return {TelosType{TypeKind::U32}, false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::AlignedAllocBytes>) {
+                    if (node.align) (void)check_expr(*node.align, path + ".align", scopes, /*allow_move=*/false, depth + 1);
+                    if (node.size) (void)check_expr(*node.size, path + ".size", scopes, /*allow_move=*/false, depth + 1);
+                    return {TelosType::make_handle("RawBuf"), false, std::nullopt, {}};
                 }
             },
             expr.node);

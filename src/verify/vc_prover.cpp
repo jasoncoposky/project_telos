@@ -1371,7 +1371,8 @@ private:
             }
             case TypeKind::Slice:
             case TypeKind::MutSlice:
-            case TypeKind::Buf: {
+            case TypeKind::Buf:
+            case TypeKind::Vec: {
                 SymVal sv;
                 sv.type = type;
                 z3::expr len = ctx_.bv_const((sym_name + "_len").c_str(), 64);
@@ -2114,6 +2115,37 @@ private:
                                         }
                                     }
                                 }
+                            } else if (const auto* vms = std::get_if<Expr::VecAsMutSlice>(&unwrapped_arg->node)) {
+                                if (vms->vec) {
+                                    if (const auto* vv = std::get_if<Expr::Var>(&vms->vec->node)) {
+                                        if (SymVal* cur = env.lookup_mut(vv->name);
+                                            cur != nullptr && cur->slice_data.has_value()) {
+                                            const std::string arr_name =
+                                                "mutvec_" + sanitize_ident(vv->name) + "_f" +
+                                                std::to_string(fn_idx_) + "_" +
+                                                std::to_string(++fresh_counter_);
+                                            cur->slice_data = ctx_.constant(
+                                                arr_name.c_str(), cur->slice_data->get_sort());
+                                        }
+                                    }
+                                }
+                            } else if (const auto* vbm = std::get_if<Expr::VecBorrowMut>(&unwrapped_arg->node)) {
+                                if (vbm->vec) {
+                                    if (const auto* vv = std::get_if<Expr::Var>(&vbm->vec->node)) {
+                                        if (SymVal* cur = env.lookup_mut(vv->name);
+                                            cur != nullptr && cur->slice_data.has_value()) {
+                                            const std::string arr_name =
+                                                "mutvec_" + sanitize_ident(vv->name) + "_f" +
+                                                std::to_string(fn_idx_) + "_" +
+                                                std::to_string(++fresh_counter_);
+                                            cur->slice_data = ctx_.constant(
+                                                arr_name.c_str(), cur->slice_data->get_sort());
+                                        }
+                                    }
+                                }
+                            } else if (std::holds_alternative<Expr::RawPtrAsMutSlice>(unwrapped_arg->node)) {
+                                // Raw FFI pointer memory is untracked in the SMT array model;
+                                // mutating through raw_ptr_as_mut_slice cannot stale-alias any local.
                             } else if (is_mut_arg_val) {
                                 fail_incomplete(
                                     "ProofIncomplete",
@@ -3450,6 +3482,221 @@ private:
                         extra_pc = extra_pc && nonneg;
                     }
                     return res;
+                } else if constexpr (std::is_same_v<T, Expr::VecNew>) {
+                    SymVal sv;
+                    sv.type = TelosType::make_vec(node.elem_type);
+                    sv.slice_len = ctx_.bv_val(0, 64);
+                    return sv;
+                } else if constexpr (std::is_same_v<T, Expr::VecLen>) {
+                    if (!node.vec) return SymVal{};
+                    SymVal vv = eval_expr(*node.vec, env, pc, extra_pc, path + ".vec", check_safety, havoc_mut_borrows);
+                    if (vv.slice_len.has_value()) {
+                        SymVal res;
+                        res.type = TelosType{TypeKind::I64};
+                        res.expr = *vv.slice_len;
+                        return res;
+                    }
+                    z3::expr assump = ctx_.bool_val(true);
+                    SymVal res = make_fresh_sym("vec_len", TelosType{TypeKind::I64}, &assump);
+                    if (res.expr.has_value()) {
+                        const z3::expr nn = z3::sge(*res.expr, ctx_.bv_val(0, 64));
+                        pc = pc && nn;
+                        extra_pc = extra_pc && nn;
+                    }
+                    return res;
+                } else if constexpr (std::is_same_v<T, Expr::VecCap>) {
+                    if (node.vec) (void)eval_expr(*node.vec, env, pc, extra_pc, path + ".vec", check_safety, havoc_mut_borrows);
+                    z3::expr assump = ctx_.bool_val(true);
+                    SymVal res = make_fresh_sym("vec_cap", TelosType{TypeKind::I64}, &assump);
+                    if (res.expr.has_value()) {
+                        const z3::expr nn = z3::sge(*res.expr, ctx_.bv_val(0, 64));
+                        pc = pc && nn;
+                        extra_pc = extra_pc && nn;
+                    }
+                    return res;
+                } else if constexpr (std::is_same_v<T, Expr::VecPush>) {
+                    if (node.vec) {
+                        (void)eval_expr(*node.vec, env, pc, extra_pc, path + ".vec", check_safety, havoc_mut_borrows);
+                        if (const auto* var = std::get_if<Expr::Var>(&node.vec->node)) {
+                            if (SymVal* slot = env.lookup_mut(var->name)) {
+                                z3::expr nl = ctx_.bv_const(("vec_len_" + std::to_string(fresh_counter_++)).c_str(), 64);
+                                const z3::expr nn = z3::sge(nl, ctx_.bv_val(0, 64));
+                                pc = pc && nn;
+                                extra_pc = extra_pc && nn;
+                                slot->slice_len = nl;
+                            }
+                        }
+                    }
+                    if (node.value) (void)eval_expr(*node.value, env, pc, extra_pc, path + ".value", check_safety, havoc_mut_borrows);
+                    z3::expr assump = ctx_.bool_val(true);
+                    return make_fresh_sym("vec_push", TelosType::make_result(TelosType{TypeKind::I64}, TelosType{TypeKind::I32}), &assump);
+                } else if constexpr (std::is_same_v<T, Expr::VecPop> || std::is_same_v<T, Expr::VecRemove>) {
+                    SymVal vv;
+                    if (node.vec) {
+                        vv = eval_expr(*node.vec, env, pc, extra_pc, path + ".vec", check_safety, havoc_mut_borrows);
+                        if (const auto* var = std::get_if<Expr::Var>(&node.vec->node)) {
+                            if (SymVal* slot = env.lookup_mut(var->name)) {
+                                z3::expr nl = ctx_.bv_const(("vec_len_" + std::to_string(fresh_counter_++)).c_str(), 64);
+                                const z3::expr nn = z3::sge(nl, ctx_.bv_val(0, 64));
+                                pc = pc && nn;
+                                extra_pc = extra_pc && nn;
+                                slot->slice_len = nl;
+                            }
+                        }
+                    }
+                    if constexpr (std::is_same_v<T, Expr::VecRemove>) {
+                        if (node.index) (void)eval_expr(*node.index, env, pc, extra_pc, path + ".index", check_safety, havoc_mut_borrows);
+                    }
+                    const TelosType* u = &vv.type;
+                    while ((u->kind == TypeKind::Ref || u->kind == TypeKind::MutRef || u->kind == TypeKind::Own) && u->elem) u = u->elem.get();
+                    TelosType elem_ty = (u->kind == TypeKind::Vec && u->elem) ? *u->elem : TelosType{TypeKind::I64};
+                    z3::expr assump = ctx_.bool_val(true);
+                    return make_fresh_sym("vec_pop", TelosType::make_result(elem_ty, TelosType{TypeKind::I32}), &assump);
+                } else if constexpr (std::is_same_v<T, Expr::VecGet> || std::is_same_v<T, Expr::VecBorrow> ||
+                                     std::is_same_v<T, Expr::VecBorrowMut>) {
+                    if (!node.vec || !node.index) return SymVal{};
+                    SymVal vv = eval_expr(*node.vec, env, pc, extra_pc, path + ".vec", check_safety, havoc_mut_borrows);
+                    SymVal iv = eval_expr(*node.index, env, pc, extra_pc, path + ".index", check_safety, havoc_mut_borrows);
+                    if (check_safety && vv.slice_len.has_value() && iv.expr.has_value()) {
+                        const z3::expr zero = ctx_.bv_val(0, 64);
+                        const z3::expr in_bounds = z3::sge(*iv.expr, zero) && z3::slt(*iv.expr, *vv.slice_len);
+                        if (prove_obligation(
+                                pc,
+                                in_bounds,
+                                env.snapshot_visible(),
+                                "VecIndexBounds",
+                                path,
+                                "Vec index may be out of bounds (must prove 0 <= idx < vec_len)",
+                                "0 <= index && index < vec_len",
+                                "vec_index")) {
+                            ++summary_.slice_bounds_proved;
+                        }
+                    }
+                    const TelosType* u = &vv.type;
+                    while ((u->kind == TypeKind::Ref || u->kind == TypeKind::MutRef || u->kind == TypeKind::Own) && u->elem) u = u->elem.get();
+                    TelosType elem_ty = (u->kind == TypeKind::Vec && u->elem) ? *u->elem : TelosType{TypeKind::I64};
+                    z3::expr assump = ctx_.bool_val(true);
+                    if constexpr (std::is_same_v<T, Expr::VecGet>) {
+                        return make_fresh_sym("vec_get", elem_ty, &assump);
+                    } else if constexpr (std::is_same_v<T, Expr::VecBorrow>) {
+                        return make_fresh_sym("vec_borrow", TelosType::make_ref(elem_ty), &assump);
+                    } else {
+                        return make_fresh_sym("vec_borrow_mut", TelosType::make_mut_ref(elem_ty), &assump);
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::VecAsSlice> || std::is_same_v<T, Expr::VecAsMutSlice>) {
+                    if (!node.vec) return SymVal{};
+                    SymVal vv = eval_expr(*node.vec, env, pc, extra_pc, path + ".vec", check_safety, havoc_mut_borrows);
+                    const TelosType* u = &vv.type;
+                    while ((u->kind == TypeKind::Ref || u->kind == TypeKind::MutRef || u->kind == TypeKind::Own) && u->elem) u = u->elem.get();
+                    TelosType elem_ty = (u->kind == TypeKind::Vec && u->elem) ? *u->elem : TelosType{TypeKind::U8};
+                    vv.type = std::is_same_v<T, Expr::VecAsMutSlice> ? TelosType::make_mut_slice(elem_ty)
+                                                                     : TelosType::make_slice(elem_ty);
+                    return vv;
+                } else if constexpr (std::is_same_v<T, Expr::ArcNewWithDrop>) {
+                    SymVal val_sv;
+                    if (node.value) val_sv = eval_expr(*node.value, env, pc, extra_pc, path + ".value", check_safety, havoc_mut_borrows);
+                    if (node.drop_fn) (void)eval_expr(*node.drop_fn, env, pc, extra_pc, path + ".drop_fn", check_safety, havoc_mut_borrows);
+                    val_sv.type = TelosType::make_arc(node.elem_type);
+                    const TelosType res_ty = TelosType::make_result(TelosType::make_arc(node.elem_type), TelosType{TypeKind::I32});
+                    z3::expr assump = ctx_.bool_val(true);
+                    SymVal res_sv = make_fresh_sym("arc_new_drop", res_ty, &assump);
+                    if (!assump.is_true()) { pc = pc && assump; extra_pc = extra_pc && assump; }
+                    res_sv.payloads[0] = std::move(val_sv);
+                    return res_sv;
+                } else if constexpr (std::is_same_v<T, Expr::ArcIntoRaw>) {
+                    if (node.arc) (void)eval_expr(*node.arc, env, pc, extra_pc, path + ".arc", check_safety, havoc_mut_borrows);
+                    z3::expr assump = ctx_.bool_val(true);
+                    return make_fresh_sym("arc_raw", TelosType::make_handle(node.tag), &assump);
+                } else if constexpr (std::is_same_v<T, Expr::ArcFromRaw> || std::is_same_v<T, Expr::ArcCloneRaw>) {
+                    if (node.raw) (void)eval_expr(*node.raw, env, pc, extra_pc, path + ".raw", check_safety, havoc_mut_borrows);
+                    z3::expr assump = ctx_.bool_val(true);
+                    return make_fresh_sym("arc_from_raw", TelosType::make_arc(node.elem_type), &assump);
+                } else if constexpr (std::is_same_v<T, Expr::ArcBorrowRaw>) {
+                    if (node.raw) (void)eval_expr(*node.raw, env, pc, extra_pc, path + ".raw", check_safety, havoc_mut_borrows);
+                    z3::expr assump = ctx_.bool_val(true);
+                    return make_fresh_sym("arc_borrow_raw", TelosType::make_ref(node.elem_type), &assump);
+                } else if constexpr (std::is_same_v<T, Expr::AtomicFetchSub> || std::is_same_v<T, Expr::AtomicSwap>) {
+                    SymVal tv;
+                    if (node.target) tv = eval_expr(*node.target, env, pc, extra_pc, path + ".target", check_safety, havoc_mut_borrows);
+                    if constexpr (std::is_same_v<T, Expr::AtomicFetchSub>) {
+                        if (node.delta) (void)eval_expr(*node.delta, env, pc, extra_pc, path + ".delta", check_safety, havoc_mut_borrows);
+                    } else {
+                        if (node.value) (void)eval_expr(*node.value, env, pc, extra_pc, path + ".value", check_safety, havoc_mut_borrows);
+                    }
+                    const TelosType* u = &tv.type;
+                    if ((u->kind == TypeKind::Ref || u->kind == TypeKind::Own) && u->elem) u = u->elem.get();
+                    TelosType et = (u->kind == TypeKind::Atomic && u->elem) ? *u->elem : TelosType{TypeKind::I64};
+                    z3::expr assump = ctx_.bool_val(true);
+                    return make_fresh_sym("atomic_rmw", et, &assump);
+                } else if constexpr (std::is_same_v<T, Expr::HandleNull>) {
+                    SymVal sv;
+                    sv.type = TelosType::make_handle(node.tag);
+                    sv.expr = ctx_.bv_val(0, 64);
+                    return sv;
+                } else if constexpr (std::is_same_v<T, Expr::HandleIsNull>) {
+                    if (!node.operand) return SymVal{};
+                    SymVal op = eval_expr(*node.operand, env, pc, extra_pc, path + ".operand", check_safety, havoc_mut_borrows);
+                    SymVal res;
+                    res.type = TelosType{TypeKind::Bool};
+                    if (op.expr.has_value()) {
+                        res.expr = (*op.expr == ctx_.bv_val(0, 64));
+                    } else {
+                        z3::expr assump = ctx_.bool_val(true);
+                        return make_fresh_sym("h_isnull", TelosType{TypeKind::Bool}, &assump);
+                    }
+                    return res;
+                } else if constexpr (std::is_same_v<T, Expr::RawPtrAsSlice> || std::is_same_v<T, Expr::RawPtrAsMutSlice>) {
+                    if (node.ptr) (void)eval_expr(*node.ptr, env, pc, extra_pc, path + ".ptr", check_safety, havoc_mut_borrows);
+                    SymVal lv;
+                    if (node.len) lv = eval_expr(*node.len, env, pc, extra_pc, path + ".len", check_safety, havoc_mut_borrows);
+                    if (check_safety && lv.expr.has_value()) {
+                        if (prove_obligation(
+                                pc,
+                                z3::sge(*lv.expr, ctx_.bv_val(0, 64)),
+                                env.snapshot_visible(),
+                                "RawSliceLenNonNeg",
+                                path,
+                                "raw_ptr_as_slice length must be provably >= 0",
+                                "len >= 0",
+                                "raw_ptr_as_slice")) {
+                            ++summary_.slice_bounds_proved;
+                        }
+                    }
+                    SymVal sv;
+                    sv.type = std::is_same_v<T, Expr::RawPtrAsMutSlice>
+                                  ? TelosType::make_mut_slice(TelosType{TypeKind::U8})
+                                  : TelosType::make_slice(TelosType{TypeKind::U8});
+                    if (lv.expr.has_value()) {
+                        sv.slice_len = *lv.expr;
+                    } else {
+                        z3::expr sl = ctx_.bv_const(("raw_sl_len_" + std::to_string(fresh_counter_++)).c_str(), 64);
+                        const z3::expr nn = z3::sge(sl, ctx_.bv_val(0, 64));
+                        pc = pc && nn;
+                        extra_pc = extra_pc && nn;
+                        sv.slice_len = sl;
+                    }
+                    return sv;
+                } else if constexpr (std::is_same_v<T, Expr::SliceAsRawPtr>) {
+                    if (node.slice) (void)eval_expr(*node.slice, env, pc, extra_pc, path + ".slice", check_safety, havoc_mut_borrows);
+                    z3::expr assump = ctx_.bool_val(true);
+                    return make_fresh_sym("slice_ptr", TelosType::make_handle("RawBuf"), &assump);
+                } else if constexpr (std::is_same_v<T, Expr::OsErrnoGet>) {
+                    z3::expr assump = ctx_.bool_val(true);
+                    return make_fresh_sym("errno", TelosType{TypeKind::I32}, &assump);
+                } else if constexpr (std::is_same_v<T, Expr::CpuCount>) {
+                    z3::expr assump = ctx_.bool_val(true);
+                    SymVal res = make_fresh_sym("cpus", TelosType{TypeKind::U32}, &assump);
+                    if (res.expr.has_value()) {
+                        const z3::expr ge1 = z3::uge(*res.expr, ctx_.bv_val(1, 32));
+                        pc = pc && ge1;
+                        extra_pc = extra_pc && ge1;
+                    }
+                    return res;
+                } else if constexpr (std::is_same_v<T, Expr::AlignedAllocBytes>) {
+                    if (node.align) (void)eval_expr(*node.align, env, pc, extra_pc, path + ".align", check_safety, havoc_mut_borrows);
+                    if (node.size) (void)eval_expr(*node.size, env, pc, extra_pc, path + ".size", check_safety, havoc_mut_borrows);
+                    z3::expr assump = ctx_.bool_val(true);
+                    return make_fresh_sym("aligned_ptr", TelosType::make_handle("RawBuf"), &assump);
                 } else {
                     (void)node;
                     return SymVal{};
@@ -4055,6 +4302,42 @@ private:
                     const bool body_term = exec_block(node.body, stmt_path + ".body", env, pc, extra_pc);
                     env.pop_scope();
                     return body_term;
+                } else if constexpr (std::is_same_v<T, Stmt::VecSet>) {
+                    SymVal vv = eval_expr(node.vec, env, pc, extra_pc, stmt_path + ".vec", true);
+                    SymVal iv = eval_expr(node.index, env, pc, extra_pc, stmt_path + ".index", true);
+                    (void)eval_expr(node.value, env, pc, extra_pc, stmt_path + ".value", true);
+                    if (vv.slice_len.has_value() && iv.expr.has_value()) {
+                        const z3::expr zero = ctx_.bv_val(0, 64);
+                        const z3::expr in_bounds = z3::sge(*iv.expr, zero) && z3::slt(*iv.expr, *vv.slice_len);
+                        if (prove_obligation(
+                                pc,
+                                in_bounds,
+                                env.snapshot_visible(),
+                                "VecSetBounds",
+                                stmt_path,
+                                "vec_set index may be out of bounds (must prove 0 <= idx < vec_len)",
+                                "0 <= index && index < vec_len",
+                                "vec_set")) {
+                            ++summary_.slice_bounds_proved;
+                        }
+                    }
+                    return false;
+                } else if constexpr (std::is_same_v<T, Stmt::VecClear>) {
+                    (void)eval_expr(node.vec, env, pc, extra_pc, stmt_path + ".vec", true);
+                    if (const auto* var = std::get_if<Expr::Var>(&node.vec.node)) {
+                        if (SymVal* slot = env.lookup_mut(var->name)) {
+                            slot->slice_len = ctx_.bv_val(0, 64);
+                        }
+                    }
+                    return false;
+                } else if constexpr (std::is_same_v<T, Stmt::OsErrnoSet>) {
+                    (void)eval_expr(node.value, env, pc, extra_pc, stmt_path + ".value", true);
+                    return false;
+                } else if constexpr (std::is_same_v<T, Stmt::ThreadYield>) {
+                    return false;
+                } else if constexpr (std::is_same_v<T, Stmt::AlignedFreeBytes>) {
+                    (void)eval_expr(node.ptr, env, pc, extra_pc, stmt_path + ".ptr", true);
+                    return false;
                 } else {
                     (void)node;
                     return false;

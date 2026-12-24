@@ -2040,16 +2040,16 @@ void test_v2_while_extern_contracts_and_tests_bijection() {
         check_bijection(deep_while);
     }
 
-    // 5. Invalid ir_version (0, 9) & duplicate (ir_version ...) rejected
+    // 5. Invalid ir_version (0, 10) & duplicate (ir_version ...) rejected
     {
-        const auto rj = decode_json(R"({"ir_version":9,"module_name":"bad","externs":[],"functions":[]})");
+        const auto rj = decode_json(R"({"ir_version":10,"module_name":"bad","externs":[],"functions":[]})");
         CHECK(!rj.ok);
         CHECK(!rj.diagnostics.empty());
         if (!rj.diagnostics.empty()) {
             CHECK(rj.diagnostics[0].code == "UnsupportedIrVersion");
         }
 
-        const auto rs9 = decode_sexpr(R"lisp((module "bad" (ir_version 9)))lisp");
+        const auto rs9 = decode_sexpr(R"lisp((module "bad" (ir_version 10)))lisp");
         CHECK(!rs9.ok);
         CHECK(!rs9.diagnostics.empty());
         if (!rs9.diagnostics.empty()) {

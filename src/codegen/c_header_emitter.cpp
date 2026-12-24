@@ -197,6 +197,7 @@ private:
             case TypeKind::Mutex:
             case TypeKind::RwLock:
             case TypeKind::Arc:
+            case TypeKind::Vec:
             case TypeKind::Atomic:
             case TypeKind::ThreadHandle:
                 return true;
@@ -268,6 +269,8 @@ private:
                 const std::string bname = c_buf_typedef_name(t);
                 return elaborated_agg ? ("struct " + bname) : bname;
             }
+            case TypeKind::Vec:
+                return elaborated_agg ? "struct telos_vec" : "telos_vec";
             case TypeKind::StackBuf:
                 return t.elem ? c_type_name(*t.elem, elaborated_agg) : std::string("uint8_t");
             case TypeKind::Arena:
@@ -336,6 +339,7 @@ private:
             case TypeKind::Mutex:
             case TypeKind::RwLock:
             case TypeKind::Arc:
+            case TypeKind::Vec:
             case TypeKind::Atomic:
                 return t.elem && reaches_in_progress(*t.elem, seen, depth + 1);
             case TypeKind::FnPtr: {
@@ -470,6 +474,12 @@ private:
             case TypeKind::CondVar: {
                 if (emitted_.insert("condvar:telos_condvar").second) {
                     defs_ << "typedef struct telos_condvar { uint64_t _opaque[6]; } telos_condvar;\n";
+                }
+                break;
+            }
+            case TypeKind::Vec: {
+                if (emitted_.insert("vec:telos_vec").second) {
+                    defs_ << "typedef struct telos_vec { void* data; int64_t len; int64_t cap; } telos_vec;\n";
                 }
                 break;
             }

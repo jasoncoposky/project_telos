@@ -333,6 +333,7 @@ private:
     llvm::StructType* lower_slice_type(const TelosType& elem_t);
     llvm::StructType* lower_mut_slice_type(const TelosType& elem_t);
     llvm::StructType* lower_buf_type(const TelosType& elem_t);
+    llvm::StructType* lower_vec_type(const TelosType& elem_t);
     llvm::StructType* lower_arena_type();
     llvm::StructType* lower_mutex_type(const TelosType& elem_t, uint32_t depth = 0);
     llvm::ArrayType* lower_condvar_type();
@@ -386,8 +387,13 @@ private:
     llvm::GlobalVariable* intern_string_literal(const std::string& val);
 
     llvm::Function* get_or_declare_malloc();
+    llvm::Function* get_or_declare_realloc();
     llvm::Function* get_or_declare_posix_memalign();
     llvm::Function* get_or_declare_free();
+    llvm::Function* get_or_declare_memmove();
+    llvm::Function* get_or_declare_errno_location();
+    llvm::Function* get_or_declare_sched_yield();
+    llvm::Function* get_or_declare_sysconf();
     llvm::Function* get_or_declare_pthread_mutex_op(const char* name);
     llvm::Function* get_or_declare_pthread_cond_wait();
     llvm::Function* get_or_declare_pthread_cond_timedwait();

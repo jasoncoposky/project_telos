@@ -104,11 +104,36 @@ std::optional<TelosType> infer_smt_expr_type(const Expr& expr,
                                  std::is_same_v<T, Expr::ArenaCap> ||
                                  std::is_same_v<T, Expr::ArcStrongCount> ||
                                  std::is_same_v<T, Expr::ClockMonotonicNs> ||
-                                 std::is_same_v<T, Expr::ClockRealtimeNs>) {
+                                 std::is_same_v<T, Expr::ClockRealtimeNs> ||
+                                 std::is_same_v<T, Expr::VecLen> ||
+                                 std::is_same_v<T, Expr::VecCap>) {
                 return TelosType{TypeKind::I64};
             } else if constexpr (std::is_same_v<T, Expr::FnPtrIsNull> ||
-                                 std::is_same_v<T, Expr::CondVarWaitTimeout>) {
+                                 std::is_same_v<T, Expr::CondVarWaitTimeout> ||
+                                 std::is_same_v<T, Expr::HandleIsNull>) {
                 return TelosType{TypeKind::Bool};
+            } else if constexpr (std::is_same_v<T, Expr::OsErrnoGet>) {
+                return TelosType{TypeKind::I32};
+            } else if constexpr (std::is_same_v<T, Expr::CpuCount>) {
+                return TelosType{TypeKind::U32};
+            } else if constexpr (std::is_same_v<T, Expr::VecNew>) {
+                return TelosType::make_vec(node.elem_type);
+            } else if constexpr (std::is_same_v<T, Expr::VecPush>) {
+                return TelosType::make_result(TelosType{TypeKind::I64}, TelosType{TypeKind::I32});
+            } else if constexpr (std::is_same_v<T, Expr::ArcNewWithDrop>) {
+                return TelosType::make_result(TelosType::make_arc(node.elem_type), TelosType{TypeKind::I32});
+            } else if constexpr (std::is_same_v<T, Expr::ArcIntoRaw> || std::is_same_v<T, Expr::HandleNull>) {
+                return TelosType::make_handle(node.tag);
+            } else if constexpr (std::is_same_v<T, Expr::ArcFromRaw> || std::is_same_v<T, Expr::ArcCloneRaw>) {
+                return TelosType::make_arc(node.elem_type);
+            } else if constexpr (std::is_same_v<T, Expr::ArcBorrowRaw>) {
+                return TelosType::make_ref(node.elem_type);
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrAsSlice>) {
+                return TelosType::make_slice(TelosType{TypeKind::U8});
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrAsMutSlice>) {
+                return TelosType::make_mut_slice(TelosType{TypeKind::U8});
+            } else if constexpr (std::is_same_v<T, Expr::SliceAsRawPtr> || std::is_same_v<T, Expr::AlignedAllocBytes>) {
+                return TelosType::make_handle("RawBuf");
             } else if constexpr (std::is_same_v<T, Expr::CondVarNew>) {
                 return TelosType::make_condvar();
             } else if constexpr (std::is_same_v<T, Expr::RwLockNew>) {
@@ -1575,8 +1600,71 @@ private:
                 } else if constexpr (std::is_same_v<T, Expr::FnPtrNull> ||
                                      std::is_same_v<T, Expr::CondVarNew> ||
                                      std::is_same_v<T, Expr::ClockMonotonicNs> ||
-                                     std::is_same_v<T, Expr::ClockRealtimeNs>) {
+                                     std::is_same_v<T, Expr::ClockRealtimeNs> ||
+                                     std::is_same_v<T, Expr::VecNew> ||
+                                     std::is_same_v<T, Expr::HandleNull> ||
+                                     std::is_same_v<T, Expr::OsErrnoGet> ||
+                                     std::is_same_v<T, Expr::CpuCount>) {
                     return LoweredExpr{pred_bb, 0, {}, false, false, false};
+                } else if constexpr (std::is_same_v<T, Expr::VecLen> || std::is_same_v<T, Expr::VecCap> ||
+                                     std::is_same_v<T, Expr::VecPop> || std::is_same_v<T, Expr::VecAsSlice> ||
+                                     std::is_same_v<T, Expr::VecAsMutSlice>) {
+                    if (!node.vec) return LoweredExpr{pred_bb, 0, {}, false, false, false};
+                    LoweredExpr sub = lower_expr_anf(*node.vec, pred_bb, fn_sym, stmt_path, scopes, depth + 1);
+                    return LoweredExpr{sub.tail_bb, sub.value_node, std::move(sub.deps), false, false, false};
+                } else if constexpr (std::is_same_v<T, Expr::VecPush>) {
+                    insight::NodeId cur_bb = pred_bb;
+                    if (node.vec) cur_bb = lower_expr_anf(*node.vec, cur_bb, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                    if (node.value) cur_bb = lower_expr_anf(*node.value, cur_bb, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                    return LoweredExpr{cur_bb, 0, {}, false, false, false};
+                } else if constexpr (std::is_same_v<T, Expr::VecGet> || std::is_same_v<T, Expr::VecBorrow> ||
+                                     std::is_same_v<T, Expr::VecBorrowMut> || std::is_same_v<T, Expr::VecRemove>) {
+                    insight::NodeId cur_bb = pred_bb;
+                    if (node.vec) cur_bb = lower_expr_anf(*node.vec, cur_bb, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                    if (node.index) cur_bb = lower_expr_anf(*node.index, cur_bb, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                    return LoweredExpr{cur_bb, 0, {}, false, false, false};
+                } else if constexpr (std::is_same_v<T, Expr::ArcNewWithDrop>) {
+                    insight::NodeId cur_bb = pred_bb;
+                    if (node.value) cur_bb = lower_expr_anf(*node.value, cur_bb, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                    if (node.drop_fn) cur_bb = lower_expr_anf(*node.drop_fn, cur_bb, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                    return LoweredExpr{cur_bb, 0, {}, false, false, false};
+                } else if constexpr (std::is_same_v<T, Expr::ArcIntoRaw>) {
+                    if (!node.arc) return LoweredExpr{pred_bb, 0, {}, false, false, false};
+                    LoweredExpr sub = lower_expr_anf(*node.arc, pred_bb, fn_sym, stmt_path, scopes, depth + 1);
+                    return LoweredExpr{sub.tail_bb, sub.value_node, std::move(sub.deps), false, false, false};
+                } else if constexpr (std::is_same_v<T, Expr::ArcFromRaw> || std::is_same_v<T, Expr::ArcBorrowRaw> ||
+                                     std::is_same_v<T, Expr::ArcCloneRaw>) {
+                    if (!node.raw) return LoweredExpr{pred_bb, 0, {}, false, false, false};
+                    LoweredExpr sub = lower_expr_anf(*node.raw, pred_bb, fn_sym, stmt_path, scopes, depth + 1);
+                    return LoweredExpr{sub.tail_bb, sub.value_node, std::move(sub.deps), false, false, false};
+                } else if constexpr (std::is_same_v<T, Expr::AtomicFetchSub>) {
+                    insight::NodeId cur_bb = pred_bb;
+                    if (node.target) cur_bb = lower_expr_anf(*node.target, cur_bb, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                    if (node.delta) cur_bb = lower_expr_anf(*node.delta, cur_bb, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                    return LoweredExpr{cur_bb, 0, {}, false, false, false};
+                } else if constexpr (std::is_same_v<T, Expr::AtomicSwap>) {
+                    insight::NodeId cur_bb = pred_bb;
+                    if (node.target) cur_bb = lower_expr_anf(*node.target, cur_bb, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                    if (node.value) cur_bb = lower_expr_anf(*node.value, cur_bb, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                    return LoweredExpr{cur_bb, 0, {}, false, false, false};
+                } else if constexpr (std::is_same_v<T, Expr::HandleIsNull>) {
+                    if (!node.operand) return LoweredExpr{pred_bb, 0, {}, false, false, false};
+                    LoweredExpr sub = lower_expr_anf(*node.operand, pred_bb, fn_sym, stmt_path, scopes, depth + 1);
+                    return LoweredExpr{sub.tail_bb, sub.value_node, std::move(sub.deps), false, false, false};
+                } else if constexpr (std::is_same_v<T, Expr::RawPtrAsSlice> || std::is_same_v<T, Expr::RawPtrAsMutSlice>) {
+                    insight::NodeId cur_bb = pred_bb;
+                    if (node.ptr) cur_bb = lower_expr_anf(*node.ptr, cur_bb, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                    if (node.len) cur_bb = lower_expr_anf(*node.len, cur_bb, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                    return LoweredExpr{cur_bb, 0, {}, false, false, false};
+                } else if constexpr (std::is_same_v<T, Expr::SliceAsRawPtr>) {
+                    if (!node.slice) return LoweredExpr{pred_bb, 0, {}, false, false, false};
+                    LoweredExpr sub = lower_expr_anf(*node.slice, pred_bb, fn_sym, stmt_path, scopes, depth + 1);
+                    return LoweredExpr{sub.tail_bb, sub.value_node, std::move(sub.deps), false, false, false};
+                } else if constexpr (std::is_same_v<T, Expr::AlignedAllocBytes>) {
+                    insight::NodeId cur_bb = pred_bb;
+                    if (node.align) cur_bb = lower_expr_anf(*node.align, cur_bb, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                    if (node.size) cur_bb = lower_expr_anf(*node.size, cur_bb, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                    return LoweredExpr{cur_bb, 0, {}, false, false, false};
                 } else if constexpr (std::is_same_v<T, Expr::AtomicLoad>) {
                     if (!node.target) {
                         return LoweredExpr{pred_bb, 0, {}, false, false, false};
@@ -3138,6 +3226,19 @@ private:
                     } else if constexpr (std::is_same_v<T, Stmt::CondVarNotify>) {
                         const LoweredExpr cv_res = lower_expr_anf(node.condvar, *curr_tail, fn_sym, stmt_path, scopes, depth + 1);
                         curr_tail = cv_res.tail_bb;
+                    } else if constexpr (std::is_same_v<T, Stmt::VecSet>) {
+                        insight::NodeId cur = lower_expr_anf(node.vec, *curr_tail, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                        cur = lower_expr_anf(node.index, cur, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                        cur = lower_expr_anf(node.value, cur, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                        curr_tail = cur;
+                    } else if constexpr (std::is_same_v<T, Stmt::VecClear>) {
+                        curr_tail = lower_expr_anf(node.vec, *curr_tail, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                    } else if constexpr (std::is_same_v<T, Stmt::OsErrnoSet>) {
+                        curr_tail = lower_expr_anf(node.value, *curr_tail, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                    } else if constexpr (std::is_same_v<T, Stmt::ThreadYield>) {
+                        // no subexpressions
+                    } else if constexpr (std::is_same_v<T, Stmt::AlignedFreeBytes>) {
+                        curr_tail = lower_expr_anf(node.ptr, *curr_tail, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
                     } else if constexpr (std::is_same_v<T, Stmt::WithReadLock> ||
                                          std::is_same_v<T, Stmt::WithWriteLock>) {
                         constexpr bool is_write = std::is_same_v<T, Stmt::WithWriteLock>;

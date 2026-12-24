@@ -374,6 +374,7 @@ private:
             case TypeKind::Mutex:
             case TypeKind::RwLock:
             case TypeKind::Arc:
+            case TypeKind::Vec:
             case TypeKind::Own:
             case TypeKind::Ref:
             case TypeKind::MutRef:
@@ -437,6 +438,7 @@ private:
             case TypeKind::Mutex:
             case TypeKind::RwLock:
             case TypeKind::Arc:
+            case TypeKind::Vec:
             case TypeKind::Own:
             case TypeKind::Ref:
             case TypeKind::MutRef:
@@ -522,6 +524,7 @@ private:
                 case TypeKind::Mutex:
                 case TypeKind::RwLock:
                 case TypeKind::Arc:
+                case TypeKind::Vec:
                 case TypeKind::ThreadHandle:
                     if (t.elem) {
                         stack.push_back(WorkItem{t.elem.get(), cur.type_depth + 1});
@@ -692,7 +695,8 @@ private:
             case TypeKind::Buf:
             case TypeKind::Mutex:
             case TypeKind::RwLock:
-            case TypeKind::Arc: {
+            case TypeKind::Arc:
+            case TypeKind::Vec: {
                 if (!t.elem) {
                     diags_.push_back(make_diag(
                         ErrorCode::DomainValidationFailed, "InvalidType", path + ".elem",
@@ -910,6 +914,7 @@ private:
             case TypeKind::Arena:
             case TypeKind::CondVar:
             case TypeKind::Arc:
+            case TypeKind::Vec:
             case TypeKind::FnPtr:
             case TypeKind::ThreadHandle:
             case TypeKind::Ref:
@@ -3334,6 +3339,72 @@ private:
                         check_stmt(node.body[k], path + ".body[" + std::to_string(k) + "]", depth + 1, fn, allowed_effects);
                     }
                     pop_scope();
+                } else if constexpr (std::is_same_v<T, Stmt::VecSet>) {
+                    if ((allowed_effects & EffectBits::WriteMem) == 0) {
+                        diags_.push_back(make_diag(ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "vec_set requires effect 'write_mem'", "write_mem", format_effects(allowed_effects)));
+                    }
+                    const auto v_ty = check_expr(node.vec, path + ".vec", depth + 1, allowed_effects);
+                    const auto i_ty = check_expr(node.index, path + ".index", depth + 1, allowed_effects);
+                    const auto x_ty = check_expr(node.value, path + ".value", depth + 1, allowed_effects);
+                    if (i_ty.has_value() && i_ty->kind != TypeKind::I64) {
+                        diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".index",
+                            "vec_set index must be 'i64'", "i64", type_to_string(*i_ty)));
+                    }
+                    if (v_ty.has_value()) {
+                        const TelosType* u = &(*v_ty);
+                        if ((u->kind == TypeKind::MutRef || u->kind == TypeKind::Own) && u->elem) u = u->elem.get();
+                        if (u->kind != TypeKind::Vec || !u->elem) {
+                            diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".vec",
+                                "vec_set target must be 'vec<T>' or 'mut_ref<vec<T>>'", "vec<T>", type_to_string(*v_ty)));
+                        } else if (x_ty.has_value() && !types_assignable(*x_ty, *u->elem)) {
+                            diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".value",
+                                "vec_set value type mismatch", type_to_string(*u->elem), type_to_string(*x_ty)));
+                        }
+                    }
+                } else if constexpr (std::is_same_v<T, Stmt::VecClear>) {
+                    if ((allowed_effects & EffectBits::WriteMem) == 0) {
+                        diags_.push_back(make_diag(ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "vec_clear requires effect 'write_mem'", "write_mem", format_effects(allowed_effects)));
+                    }
+                    const auto v_ty = check_expr(node.vec, path + ".vec", depth + 1, allowed_effects);
+                    if (v_ty.has_value()) {
+                        const TelosType* u = &(*v_ty);
+                        if ((u->kind == TypeKind::MutRef || u->kind == TypeKind::Own) && u->elem) u = u->elem.get();
+                        if (u->kind != TypeKind::Vec || !u->elem) {
+                            diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".vec",
+                                "vec_clear target must be 'vec<T>' or 'mut_ref<vec<T>>'", "vec<T>", type_to_string(*v_ty)));
+                        }
+                    }
+                } else if constexpr (std::is_same_v<T, Stmt::OsErrnoSet>) {
+                    if ((allowed_effects & (EffectBits::WriteMem | EffectBits::Ffi)) !=
+                        (EffectBits::WriteMem | EffectBits::Ffi)) {
+                        diags_.push_back(make_diag(ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "os_errno_set requires effects 'write_mem' and 'ffi'", "write_mem, ffi",
+                            format_effects(allowed_effects)));
+                    }
+                    const auto val_ty = check_expr(node.value, path + ".value", depth + 1, allowed_effects);
+                    if (val_ty.has_value() && val_ty->kind != TypeKind::I32) {
+                        diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".value",
+                            "os_errno_set value must be 'i32'", "i32", type_to_string(*val_ty)));
+                    }
+                } else if constexpr (std::is_same_v<T, Stmt::ThreadYield>) {
+                    if ((allowed_effects & EffectBits::Thread) == 0) {
+                        diags_.push_back(make_diag(ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "thread_yield requires effect 'thread'", "thread", format_effects(allowed_effects)));
+                    }
+                } else if constexpr (std::is_same_v<T, Stmt::AlignedFreeBytes>) {
+                    if ((allowed_effects & (EffectBits::Alloc | EffectBits::Ffi)) !=
+                        (EffectBits::Alloc | EffectBits::Ffi)) {
+                        diags_.push_back(make_diag(ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "aligned_free_bytes requires effects 'alloc' and 'ffi'", "alloc, ffi",
+                            format_effects(allowed_effects)));
+                    }
+                    const auto ptr_ty = check_expr(node.ptr, path + ".ptr", depth + 1, allowed_effects);
+                    if (ptr_ty.has_value() && ptr_ty->kind != TypeKind::Handle) {
+                        diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".ptr",
+                            "aligned_free_bytes requires handle<Tag>", "handle<Tag>", type_to_string(*ptr_ty)));
+                    }
                 }
             },
             stmt.node);
@@ -5241,6 +5312,327 @@ private:
                             "clock intrinsic requires effect 'io'", "io", format_effects(allowed_effects)));
                     }
                     return TelosType{TypeKind::I64};
+                } else if constexpr (std::is_same_v<T, Expr::VecNew>) {
+                    const bool elem_ok = validate_type(node.elem_type, path + ".elem_type", false, true, 0, "BorrowInAggregate", true);
+                    const TelosType canon_elem = canonicalize_local_type(node.elem_type);
+                    if (elem_ok && contains_slice_type_canonical(canon_elem)) {
+                        diags_.push_back(make_diag(ErrorCode::DomainValidationFailed, "EscapingBorrow", path + ".elem_type",
+                            "vec_new cannot store borrowed slice type", "owned or copy type", type_to_string(node.elem_type)));
+                        return std::nullopt;
+                    }
+                    if (!elem_ok) return std::nullopt;
+                    return TelosType::make_vec(canon_elem);
+                } else if constexpr (std::is_same_v<T, Expr::VecLen> || std::is_same_v<T, Expr::VecCap>) {
+                    if (!node.vec) return std::nullopt;
+                    const auto v_ty = check_expr(*node.vec, path + ".vec", depth + 1, allowed_effects);
+                    if (v_ty.has_value()) {
+                        const TelosType* u = &(*v_ty);
+                        if ((u->kind == TypeKind::Ref || u->kind == TypeKind::MutRef || u->kind == TypeKind::Own) && u->elem) {
+                            u = u->elem.get();
+                        }
+                        if (u->kind != TypeKind::Vec) {
+                            diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".vec",
+                                "vec_len/vec_cap requires 'vec<T>'", "vec<T>", type_to_string(*v_ty)));
+                        }
+                    }
+                    return TelosType{TypeKind::I64};
+                } else if constexpr (std::is_same_v<T, Expr::VecPush>) {
+                    if ((allowed_effects & (EffectBits::WriteMem | EffectBits::Alloc)) !=
+                        (EffectBits::WriteMem | EffectBits::Alloc)) {
+                        diags_.push_back(make_diag(ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "vec_push requires effects 'write_mem' and 'alloc'", "write_mem, alloc",
+                            format_effects(allowed_effects)));
+                    }
+                    if (!node.vec || !node.value) return std::nullopt;
+                    const auto v_ty = check_expr(*node.vec, path + ".vec", depth + 1, allowed_effects);
+                    const auto x_ty = check_expr(*node.value, path + ".value", depth + 1, allowed_effects);
+                    if (!v_ty.has_value()) return std::nullopt;
+                    const TelosType* u = &(*v_ty);
+                    if ((u->kind == TypeKind::MutRef || u->kind == TypeKind::Own) && u->elem) u = u->elem.get();
+                    if (u->kind != TypeKind::Vec || !u->elem) {
+                        diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".vec",
+                            "vec_push target must be 'vec<T>' or 'mut_ref<vec<T>>'", "vec<T>", type_to_string(*v_ty)));
+                        return std::nullopt;
+                    }
+                    if (x_ty.has_value() && !types_assignable(*x_ty, *u->elem)) {
+                        diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".value",
+                            "vec_push value type mismatch", type_to_string(*u->elem), type_to_string(*x_ty)));
+                    }
+                    return TelosType::make_result(TelosType{TypeKind::I64}, TelosType{TypeKind::I32});
+                } else if constexpr (std::is_same_v<T, Expr::VecPop>) {
+                    if ((allowed_effects & (EffectBits::ReadMem | EffectBits::WriteMem)) !=
+                        (EffectBits::ReadMem | EffectBits::WriteMem)) {
+                        diags_.push_back(make_diag(ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "vec_pop requires effects 'read_mem' and 'write_mem'", "read_mem, write_mem",
+                            format_effects(allowed_effects)));
+                    }
+                    if (!node.vec) return std::nullopt;
+                    const auto v_ty = check_expr(*node.vec, path + ".vec", depth + 1, allowed_effects);
+                    if (!v_ty.has_value()) return std::nullopt;
+                    const TelosType* u = &(*v_ty);
+                    if ((u->kind == TypeKind::MutRef || u->kind == TypeKind::Own) && u->elem) u = u->elem.get();
+                    if (u->kind != TypeKind::Vec || !u->elem) {
+                        diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".vec",
+                            "vec_pop target must be 'vec<T>' or 'mut_ref<vec<T>>'", "vec<T>", type_to_string(*v_ty)));
+                        return std::nullopt;
+                    }
+                    return TelosType::make_result(*u->elem, TelosType{TypeKind::I32});
+                } else if constexpr (std::is_same_v<T, Expr::VecGet> || std::is_same_v<T, Expr::VecBorrow> ||
+                                     std::is_same_v<T, Expr::VecBorrowMut> || std::is_same_v<T, Expr::VecRemove>) {
+                    constexpr bool needs_write = std::is_same_v<T, Expr::VecBorrowMut> || std::is_same_v<T, Expr::VecRemove>;
+                    const uint32_t req_eff = needs_write ? (EffectBits::ReadMem | EffectBits::WriteMem) : EffectBits::ReadMem;
+                    if ((allowed_effects & req_eff) != req_eff) {
+                        diags_.push_back(make_diag(ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "vec index/remove operation missing required memory effect",
+                            format_effects(req_eff), format_effects(allowed_effects)));
+                    }
+                    if (!node.vec || !node.index) return std::nullopt;
+                    const auto v_ty = check_expr(*node.vec, path + ".vec", depth + 1, allowed_effects);
+                    const auto i_ty = check_expr(*node.index, path + ".index", depth + 1, allowed_effects);
+                    if (i_ty.has_value() && i_ty->kind != TypeKind::I64) {
+                        diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".index",
+                            "vec index must be 'i64'", "i64", type_to_string(*i_ty)));
+                    }
+                    if (!v_ty.has_value()) return std::nullopt;
+                    const TelosType* u = &(*v_ty);
+                    if constexpr (needs_write) {
+                        if ((u->kind == TypeKind::MutRef || u->kind == TypeKind::Own) && u->elem) u = u->elem.get();
+                    } else {
+                        if ((u->kind == TypeKind::Ref || u->kind == TypeKind::MutRef || u->kind == TypeKind::Own) && u->elem) {
+                            u = u->elem.get();
+                        }
+                    }
+                    if (u->kind != TypeKind::Vec || !u->elem) {
+                        diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".vec",
+                            "vec operation target must be 'vec<T>'", "vec<T>", type_to_string(*v_ty)));
+                        return std::nullopt;
+                    }
+                    if constexpr (std::is_same_v<T, Expr::VecGet>) {
+                        return *u->elem;
+                    } else if constexpr (std::is_same_v<T, Expr::VecBorrow>) {
+                        return TelosType::make_ref(*u->elem);
+                    } else if constexpr (std::is_same_v<T, Expr::VecBorrowMut>) {
+                        return TelosType::make_mut_ref(*u->elem);
+                    } else {
+                        return TelosType::make_result(*u->elem, TelosType{TypeKind::I32});
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::VecAsSlice> || std::is_same_v<T, Expr::VecAsMutSlice>) {
+                    constexpr bool is_mut = std::is_same_v<T, Expr::VecAsMutSlice>;
+                    if (!node.vec) return std::nullopt;
+                    const auto v_ty = check_expr(*node.vec, path + ".vec", depth + 1, allowed_effects);
+                    if (!v_ty.has_value()) return std::nullopt;
+                    const TelosType* u = &(*v_ty);
+                    if (is_mut) {
+                        if ((u->kind == TypeKind::MutRef || u->kind == TypeKind::Own) && u->elem) u = u->elem.get();
+                    } else {
+                        if ((u->kind == TypeKind::Ref || u->kind == TypeKind::MutRef || u->kind == TypeKind::Own) && u->elem) {
+                            u = u->elem.get();
+                        }
+                    }
+                    if (u->kind != TypeKind::Vec || !u->elem) {
+                        diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".vec",
+                            "vec_as_slice requires 'vec<T>'", "vec<T>", type_to_string(*v_ty)));
+                        return std::nullopt;
+                    }
+                    return is_mut ? TelosType::make_mut_slice(*u->elem) : TelosType::make_slice(*u->elem);
+                } else if constexpr (std::is_same_v<T, Expr::ArcNewWithDrop>) {
+                    if ((allowed_effects & EffectBits::Alloc) == 0) {
+                        diags_.push_back(make_diag(ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "arc_new_with_drop requires effect 'alloc'", "alloc", format_effects(allowed_effects)));
+                    }
+                    const bool elem_ok = validate_type(node.elem_type, path + ".elem_type", false, true, 0, "BorrowInAggregate", true);
+                    const TelosType canon_elem = canonicalize_local_type(node.elem_type);
+                    if (elem_ok && contains_slice_type_canonical(canon_elem)) {
+                        diags_.push_back(make_diag(ErrorCode::DomainValidationFailed, "EscapingBorrow", path + ".elem_type",
+                            "arc_new_with_drop cannot store borrowed slice type", "owned or copy type", type_to_string(node.elem_type)));
+                        return std::nullopt;
+                    }
+                    if (node.value) {
+                        const auto val_ty = check_expr(*node.value, path + ".value", depth + 1, allowed_effects);
+                        if (elem_ok && val_ty.has_value() && !types_assignable(*val_ty, canon_elem)) {
+                            diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".value",
+                                "arc_new_with_drop value type mismatch", type_to_string(canon_elem), type_to_string(*val_ty)));
+                        }
+                    }
+                    if (node.drop_fn) {
+                        const auto df_ty = check_expr(*node.drop_fn, path + ".drop_fn", depth + 1, allowed_effects);
+                        if (elem_ok && df_ty.has_value()) {
+                            const TelosType expected_param = TelosType::make_mut_ref(canon_elem);
+                            const bool sig_ok = df_ty->kind == TypeKind::FnPtr &&
+                                                df_ty->fn_params.size() == 1 &&
+                                                df_ty->fn_params[0] == expected_param &&
+                                                df_ty->elem != nullptr &&
+                                                df_ty->elem->kind == TypeKind::Void;
+                            if (!sig_ok) {
+                                diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".drop_fn",
+                                    "arc_new_with_drop drop_fn must have type fn_ptr<(mut_ref<T>)->void>",
+                                    "fn_ptr<(mut_ref<" + type_to_string(canon_elem) + ">)->void>",
+                                    type_to_string(*df_ty)));
+                            }
+                        }
+                    }
+                    if (!elem_ok) return std::nullopt;
+                    return TelosType::make_result(TelosType::make_arc(canon_elem), TelosType{TypeKind::I32});
+                } else if constexpr (std::is_same_v<T, Expr::ArcIntoRaw>) {
+                    if ((allowed_effects & EffectBits::Ffi) == 0) {
+                        diags_.push_back(make_diag(ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "arc_into_raw requires effect 'ffi'", "ffi", format_effects(allowed_effects)));
+                    }
+                    if (node.arc) {
+                        const auto a_ty = check_expr(*node.arc, path + ".arc", depth + 1, allowed_effects);
+                        if (a_ty.has_value()) {
+                            const TelosType* u = &(*a_ty);
+                            if (u->kind == TypeKind::Own && u->elem) u = u->elem.get();
+                            if (u->kind != TypeKind::Arc || !u->elem) {
+                                diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".arc",
+                                    "arc_into_raw requires owned 'arc<T>'", "arc<T>", type_to_string(*a_ty)));
+                            }
+                        }
+                    }
+                    return TelosType::make_handle(node.tag);
+                } else if constexpr (std::is_same_v<T, Expr::ArcFromRaw> || std::is_same_v<T, Expr::ArcBorrowRaw> ||
+                                     std::is_same_v<T, Expr::ArcCloneRaw>) {
+                    constexpr bool is_borrow = std::is_same_v<T, Expr::ArcBorrowRaw>;
+                    constexpr bool is_clone = std::is_same_v<T, Expr::ArcCloneRaw>;
+                    const uint32_t req_eff = is_clone ? (EffectBits::Ffi | EffectBits::ReadMem | EffectBits::Lock)
+                                           : is_borrow ? (EffectBits::Ffi | EffectBits::ReadMem)
+                                                       : EffectBits::Ffi;
+                    if ((allowed_effects & req_eff) != req_eff) {
+                        diags_.push_back(make_diag(ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "arc_*_raw missing required effect", format_effects(req_eff), format_effects(allowed_effects)));
+                    }
+                    const bool elem_ok = validate_type(node.elem_type, path + ".elem_type", false, true, 0, "BorrowInAggregate", true);
+                    const TelosType canon_elem = canonicalize_local_type(node.elem_type);
+                    if (node.raw) {
+                        const auto r_ty = check_expr(*node.raw, path + ".raw", depth + 1, allowed_effects);
+                        if (r_ty.has_value() && r_ty->kind != TypeKind::Handle) {
+                            diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".raw",
+                                "arc_*_raw requires 'handle<Tag>'", "handle<Tag>", type_to_string(*r_ty)));
+                        }
+                    }
+                    if (!elem_ok) return std::nullopt;
+                    if constexpr (is_borrow) return TelosType::make_ref(canon_elem);
+                    else return TelosType::make_arc(canon_elem);
+                } else if constexpr (std::is_same_v<T, Expr::AtomicFetchSub> || std::is_same_v<T, Expr::AtomicSwap>) {
+                    constexpr bool is_sub = std::is_same_v<T, Expr::AtomicFetchSub>;
+                    if ((allowed_effects & EffectBits::Lock) == 0) {
+                        diags_.push_back(make_diag(ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            std::string(is_sub ? "atomic_fetch_sub" : "atomic_swap") + " requires effect 'lock'",
+                            "lock", format_effects(allowed_effects)));
+                    }
+                    std::optional<TelosType> tgt_ty;
+                    std::optional<TelosType> val_ty;
+                    if (node.target) tgt_ty = check_expr(*node.target, path + ".target", depth + 1, allowed_effects);
+                    if constexpr (is_sub) {
+                        if (node.delta) val_ty = check_expr(*node.delta, path + ".delta", depth + 1, allowed_effects);
+                    } else {
+                        if (node.value) val_ty = check_expr(*node.value, path + ".value", depth + 1, allowed_effects);
+                    }
+                    if (!tgt_ty.has_value()) return std::nullopt;
+                    const TelosType* unwrapped = &(*tgt_ty);
+                    if ((unwrapped->kind == TypeKind::Ref || unwrapped->kind == TypeKind::Own) && unwrapped->elem) {
+                        unwrapped = unwrapped->elem.get();
+                    }
+                    if (unwrapped->kind != TypeKind::Atomic || !unwrapped->elem) {
+                        diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".target",
+                            "atomic op target must be 'atomic<T>'", "atomic<T>", type_to_string(*tgt_ty)));
+                        return std::nullopt;
+                    }
+                    if constexpr (is_sub) {
+                        if (!is_int_arith(unwrapped->elem->kind)) {
+                            diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".target",
+                                "atomic_fetch_sub requires integer atomic", "i32|i64|u32|u64",
+                                type_to_string(*unwrapped->elem)));
+                            return std::nullopt;
+                        }
+                    }
+                    if (val_ty.has_value() && *val_ty != *unwrapped->elem) {
+                        diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path,
+                            "atomic operand type mismatch", type_to_string(*unwrapped->elem), type_to_string(*val_ty)));
+                    }
+                    return *unwrapped->elem;
+                } else if constexpr (std::is_same_v<T, Expr::HandleNull>) {
+                    return TelosType::make_handle(node.tag);
+                } else if constexpr (std::is_same_v<T, Expr::HandleIsNull>) {
+                    if (node.operand) {
+                        const auto op_ty = check_expr(*node.operand, path + ".operand", depth + 1, allowed_effects);
+                        if (op_ty.has_value() && op_ty->kind != TypeKind::Handle) {
+                            diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".operand",
+                                "handle_is_null requires 'handle<Tag>'", "handle<Tag>", type_to_string(*op_ty)));
+                        }
+                    }
+                    return TelosType{TypeKind::Bool};
+                } else if constexpr (std::is_same_v<T, Expr::RawPtrAsSlice> || std::is_same_v<T, Expr::RawPtrAsMutSlice>) {
+                    constexpr bool is_mut = std::is_same_v<T, Expr::RawPtrAsMutSlice>;
+                    if ((allowed_effects & EffectBits::Ffi) == 0) {
+                        diags_.push_back(make_diag(ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "raw_ptr_as_slice requires effect 'ffi'", "ffi", format_effects(allowed_effects)));
+                    }
+                    if (node.ptr) {
+                        const auto p_ty = check_expr(*node.ptr, path + ".ptr", depth + 1, allowed_effects);
+                        if (p_ty.has_value() && p_ty->kind != TypeKind::Handle) {
+                            diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".ptr",
+                                "raw_ptr_as_slice ptr must be 'handle<Tag>'", "handle<Tag>", type_to_string(*p_ty)));
+                        }
+                    }
+                    if (node.len) {
+                        const auto l_ty = check_expr(*node.len, path + ".len", depth + 1, allowed_effects);
+                        if (l_ty.has_value() && l_ty->kind != TypeKind::I64) {
+                            diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".len",
+                                "raw_ptr_as_slice len must be 'i64'", "i64", type_to_string(*l_ty)));
+                        }
+                    }
+                    return is_mut ? TelosType::make_mut_slice(TelosType{TypeKind::U8})
+                                  : TelosType::make_slice(TelosType{TypeKind::U8});
+                } else if constexpr (std::is_same_v<T, Expr::SliceAsRawPtr>) {
+                    if ((allowed_effects & EffectBits::Ffi) == 0) {
+                        diags_.push_back(make_diag(ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "slice_as_raw_ptr requires effect 'ffi'", "ffi", format_effects(allowed_effects)));
+                    }
+                    if (node.slice) {
+                        const auto s_ty = check_expr(*node.slice, path + ".slice", depth + 1, allowed_effects);
+                        if (s_ty.has_value() && s_ty->kind != TypeKind::Slice && s_ty->kind != TypeKind::MutSlice) {
+                            diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".slice",
+                                "slice_as_raw_ptr requires 'slice<T>' or 'mut_slice<T>'", "slice<T>", type_to_string(*s_ty)));
+                        }
+                    }
+                    return TelosType::make_handle("RawBuf");
+                } else if constexpr (std::is_same_v<T, Expr::OsErrnoGet>) {
+                    if ((allowed_effects & (EffectBits::ReadMem | EffectBits::Ffi)) !=
+                        (EffectBits::ReadMem | EffectBits::Ffi)) {
+                        diags_.push_back(make_diag(ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "os_errno_get requires effects 'read_mem' and 'ffi'", "read_mem, ffi",
+                            format_effects(allowed_effects)));
+                    }
+                    return TelosType{TypeKind::I32};
+                } else if constexpr (std::is_same_v<T, Expr::CpuCount>) {
+                    if ((allowed_effects & EffectBits::Io) == 0) {
+                        diags_.push_back(make_diag(ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "cpu_count requires effect 'io'", "io", format_effects(allowed_effects)));
+                    }
+                    return TelosType{TypeKind::U32};
+                } else if constexpr (std::is_same_v<T, Expr::AlignedAllocBytes>) {
+                    if ((allowed_effects & (EffectBits::Alloc | EffectBits::Ffi)) !=
+                        (EffectBits::Alloc | EffectBits::Ffi)) {
+                        diags_.push_back(make_diag(ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "aligned_alloc_bytes requires effects 'alloc' and 'ffi'", "alloc, ffi",
+                            format_effects(allowed_effects)));
+                    }
+                    if (node.align) {
+                        const auto a_ty = check_expr(*node.align, path + ".align", depth + 1, allowed_effects);
+                        if (a_ty.has_value() && a_ty->kind != TypeKind::U64) {
+                            diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".align",
+                                "aligned_alloc_bytes align must be 'u64'", "u64", type_to_string(*a_ty)));
+                        }
+                    }
+                    if (node.size) {
+                        const auto s_ty = check_expr(*node.size, path + ".size", depth + 1, allowed_effects);
+                        if (s_ty.has_value() && s_ty->kind != TypeKind::U64) {
+                            diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".size",
+                                "aligned_alloc_bytes size must be 'u64'", "u64", type_to_string(*s_ty)));
+                        }
+                    }
+                    return TelosType::make_handle("RawBuf");
                 }
             },
             expr.node);
