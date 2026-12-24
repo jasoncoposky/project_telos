@@ -384,6 +384,7 @@ public:
         for (const auto& ext : mod.externs) {
             if (!ext.id.empty()) {
                 callee_ret_types_.emplace(ext.id, canonicalize_local_type(ext.ret_type));
+                extern_callee_ids_.insert(ext.id);
             }
         }
         for (const auto& fn : mod.functions) {
@@ -1179,9 +1180,17 @@ private:
                                      std::is_same_v<T, Expr::BufAsSlice>) {
                     counts[node.var_name].shared_borrows++;
                 } else if constexpr (std::is_same_v<T, Expr::Var>) {
-                    counts[node.name].direct_uses++;
-                    if (allow_move) {
-                        counts[node.name].moving_uses++;
+                    const VarSlot* slot = lookup_var_const(scopes, node.name);
+                    if (slot != nullptr &&
+                        (slot->type.kind == TypeKind::MutRef || slot->type.kind == TypeKind::MutSlice) &&
+                        allow_move) {
+                        // Passing a second-class mut_ref / mut_slice to a call is an exclusive scoped reborrow.
+                        counts[node.name].mut_borrows++;
+                    } else {
+                        counts[node.name].direct_uses++;
+                        if (allow_move) {
+                            counts[node.name].moving_uses++;
+                        }
                     }
                 } else if constexpr (std::is_same_v<T, Expr::Unary>) {
                     if (node.operand) {
@@ -2276,12 +2285,26 @@ private:
                         }
                     }
 
+                    const bool is_telos_callee = !extern_callee_ids_.contains(node.callee_id);
                     for (size_t i = 0; i < node.args.size(); ++i) {
+                        bool arg_allow_move = true;
+                        if (is_telos_callee) {
+                            if (const auto* av = std::get_if<Expr::Var>(&node.args[i].node)) {
+                                const VarSlot* slot = lookup_var_const(scopes, av->name);
+                                if (slot != nullptr &&
+                                    (slot->type.kind == TypeKind::MutRef ||
+                                     slot->type.kind == TypeKind::MutSlice)) {
+                                    // Second-class mut_ref/mut_slice is scoped-reborrowed across verified
+                                    // Telos calls (disjointness enforced above via mut_borrows exclusivity).
+                                    arg_allow_move = false;
+                                }
+                            }
+                        }
                         (void)check_expr(
                             node.args[i],
                             path + ".args[" + std::to_string(i) + "]",
                             scopes,
-                            /*allow_move=*/true,
+                            arg_allow_move,
                             depth + 1,
                             /*allow_buf_as_slice=*/true);
                     }
@@ -3076,6 +3099,7 @@ private:
     const ImportedSymbolTable* imports_ = nullptr;
     BorrowTypeTables types_;
     std::unordered_map<std::string, TelosType> callee_ret_types_;
+    std::unordered_set<std::string> extern_callee_ids_;
     std::unordered_map<std::string, std::string> global_canonical_key_;
     std::set<VarKey> active_locked_vars_;
     std::vector<RepairDiagnostic> diags_;
