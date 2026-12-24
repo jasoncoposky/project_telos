@@ -839,7 +839,7 @@ void test_mcp_stdio_agent_self_repair_loop() {
             CHECK((*resp)["id"] == 1);
             CHECK((*resp)["result"]["protocolVersion"] == "2024-11-05");
             CHECK((*resp)["result"]["serverInfo"]["name"] == "telos");
-            CHECK((*resp)["result"]["serverInfo"]["version"] == "0.6.0");
+            CHECK((*resp)["result"]["serverInfo"]["version"] == "1.0.0");
             CHECK((*resp)["result"]["capabilities"].contains("tools"));
             CHECK((*resp)["result"]["capabilities"].contains("resources"));
         }
@@ -1961,12 +1961,12 @@ const std::string kStrongAbsM3Sexpr = R"sexpr((module "strong_abs_m3"
 void test_cli_mutate_and_verify_ambiguity_gate() {
     TempDirGuard tmp("telos_e2e_m3_mutate");
 
-    // 8a. telos --version reports 0.6.0
+    // 8a. telos --version reports 1.0.0
     {
         const ProcResult r = run_telos({"--version"});
         CHECK(r.spawned);
         CHECK(r.exit_code == 0);
-        CHECK(r.stdout_data == "telos 0.6.0\n");
+        CHECK(r.stdout_data == "telos 1.0.0\n");
     }
 
     const auto weak_path = tmp.dir / "weak_abs.telos";
@@ -2333,7 +2333,7 @@ void test_mcp_ten_tools_and_mutate_audit_loop() {
         });
         CHECK(resp.has_value());
         if (resp.has_value()) {
-            CHECK((*resp)["result"]["serverInfo"]["version"] == "0.6.0");
+            CHECK((*resp)["result"]["serverInfo"]["version"] == "1.0.0");
         }
     }
 
@@ -3097,7 +3097,7 @@ void test_mcp_m4_concurrency_verify_and_jit() {
         });
         CHECK(resp.has_value());
         if (resp.has_value()) {
-            CHECK((*resp)["result"]["serverInfo"]["version"] == "0.6.0");
+            CHECK((*resp)["result"]["serverInfo"]["version"] == "1.0.0");
         }
     }
 
@@ -3817,7 +3817,7 @@ void test_mcp_m5a_fifteen_tools_warm_workspace_loop() {
         });
         CHECK(resp.has_value());
         if (resp.has_value()) {
-            CHECK((*resp)["result"]["serverInfo"]["version"] == "0.6.0");
+            CHECK((*resp)["result"]["serverInfo"]["version"] == "1.0.0");
         }
     }
 
@@ -5139,7 +5139,7 @@ void test_m6a_cross_ws_deps_lockfile_mcp17_and_onboarding() {
             {"method", "initialize"},
             {"params", {{"protocolVersion", "2024-11-05"}, {"clientInfo", {{"name", "m6a-e2e"}}}}},
         });
-        CHECK(init.has_value() && (*init)["result"]["serverInfo"]["version"] == "0.6.0");
+        CHECK(init.has_value() && (*init)["result"]["serverInfo"]["version"] == "1.0.0");
 
         const auto tl = mcp.rpc_call({
             {"jsonrpc", "2.0"},

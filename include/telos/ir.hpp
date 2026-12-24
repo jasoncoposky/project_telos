@@ -12,8 +12,8 @@
 
 namespace telos {
 
-inline constexpr std::string_view kTelosVersion = "0.11.0";
-inline constexpr uint32_t kMaxIrVersion = 10;
+inline constexpr std::string_view kTelosVersion = "1.0.0";
+inline constexpr uint32_t kMaxIrVersion = 11;
 inline constexpr uint32_t kMaxTypeDepth = 16;
 
 enum class TypeKind : uint8_t {
@@ -154,6 +154,7 @@ struct StructDecl {
     std::vector<std::string> type_params{};
     uint32_t align_bytes = 0;
     bool is_linear = false;
+    bool repr_c = false;
 
     bool operator==(const StructDecl&) const = default;
 };
@@ -799,6 +800,34 @@ struct Expr {
         bool operator==(const SliceLoadU16& other) const;
     };
 
+    // IR v11: C-FFI out-params, raw pointer arithmetic/load/store, sizeof_type
+    struct VarAddrMut {
+        std::string var_name;
+        bool operator==(const VarAddrMut&) const = default;
+    };
+
+    struct RawPtrOffset {
+        std::unique_ptr<Expr> ptr;
+        std::unique_ptr<Expr> byte_offset;
+        bool operator==(const RawPtrOffset& other) const;
+    };
+
+    struct RawPtrLoadPtr {
+        std::unique_ptr<Expr> ptr;
+        bool operator==(const RawPtrLoadPtr& other) const;
+    };
+
+    struct RawPtrLoadScalar {
+        TelosType value_type{};  // u32 or u64
+        std::unique_ptr<Expr> ptr;
+        bool operator==(const RawPtrLoadScalar& other) const;
+    };
+
+    struct SizeofType {
+        TelosType target_type{};
+        bool operator==(const SizeofType&) const = default;
+    };
+
     using Variant = std::variant<
         LitBool,
         LitI32,
@@ -889,7 +918,12 @@ struct Expr {
         VecReserve,
         VecExtendSlice,
         SliceLoadBe,
-        SliceLoadU16>;
+        SliceLoadU16,
+        VarAddrMut,
+        RawPtrOffset,
+        RawPtrLoadPtr,
+        RawPtrLoadScalar,
+        SizeofType>;
 
     Variant node = LitI32{0};
 
@@ -984,6 +1018,11 @@ struct Expr {
     Expr(VecExtendSlice v);
     Expr(SliceLoadBe v);
     Expr(SliceLoadU16 v);
+    Expr(VarAddrMut v);
+    Expr(RawPtrOffset v);
+    Expr(RawPtrLoadPtr v);
+    Expr(RawPtrLoadScalar v);
+    Expr(SizeofType v);
     explicit Expr(Variant v);
 
     Expr(const Expr& other);
@@ -1098,6 +1137,11 @@ struct Expr {
     static Expr make_vec_extend_slice(Expr vec, Expr src);
     static Expr make_slice_load_be(TelosType target_type, Expr slice, Expr offset);
     static Expr make_slice_load_u16(bool big_endian, Expr slice, Expr offset);
+    static Expr make_var_addr_mut(std::string var_name);
+    static Expr make_raw_ptr_offset(Expr ptr, Expr byte_offset);
+    static Expr make_raw_ptr_load_ptr(Expr ptr);
+    static Expr make_raw_ptr_load_scalar(TelosType value_type, Expr ptr);
+    static Expr make_sizeof_type(TelosType target_type);
 };
 
 struct Stmt;
@@ -1335,6 +1379,22 @@ struct Stmt {
         bool operator==(const ThreadSleepNs& other) const;
     };
 
+    // IR v11: Raw pointer store statements for C-FFI out-params & struct tables
+    struct RawPtrStorePtr {
+        Expr ptr;
+        Expr value;
+
+        bool operator==(const RawPtrStorePtr& other) const;
+    };
+
+    struct RawPtrStoreScalar {
+        TelosType value_type{};  // u32 or u64
+        Expr ptr;
+        Expr value;
+
+        bool operator==(const RawPtrStoreScalar& other) const;
+    };
+
     using Variant = std::variant<
         Let,
         Assign,
@@ -1364,7 +1424,9 @@ struct Stmt {
         VecTruncate,
         SliceStoreBe,
         SliceStoreU16,
-        ThreadSleepNs>;
+        ThreadSleepNs,
+        RawPtrStorePtr,
+        RawPtrStoreScalar>;
 
     Variant node = Return{std::nullopt};
 
@@ -1398,6 +1460,8 @@ struct Stmt {
     Stmt(SliceStoreBe v);
     Stmt(SliceStoreU16 v);
     Stmt(ThreadSleepNs v);
+    Stmt(RawPtrStorePtr v);
+    Stmt(RawPtrStoreScalar v);
     explicit Stmt(Variant v);
 
     Stmt(const Stmt& other);
@@ -1451,6 +1515,8 @@ struct Stmt {
                                      Expr offset,
                                      Expr value);
     static Stmt make_thread_sleep_ns(Expr ns);
+    static Stmt make_raw_ptr_store_ptr(Expr ptr, Expr value);
+    static Stmt make_raw_ptr_store_scalar(TelosType value_type, Expr ptr, Expr value);
 };
 
 struct GlobalDecl {
@@ -1601,6 +1667,7 @@ struct TelosPatch {
 [[nodiscard]] bool uses_v8_features(const TelosModule& mod) noexcept;
 [[nodiscard]] bool uses_v9_features(const TelosModule& mod) noexcept;
 [[nodiscard]] bool uses_v10_features(const TelosModule& mod) noexcept;
+[[nodiscard]] bool uses_v11_features(const TelosModule& mod) noexcept;
 
 [[nodiscard]] TelosModule make_hello_world_module();
 

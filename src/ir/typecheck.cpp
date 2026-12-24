@@ -3538,6 +3538,46 @@ private:
                         diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".ns",
                             "thread_sleep_ns duration must have type 'i64'", "i64", type_to_string(*ns_ty)));
                     }
+                } else if constexpr (std::is_same_v<T, Stmt::RawPtrStorePtr>) {
+                    if ((allowed_effects & (EffectBits::Ffi | EffectBits::WriteMem)) !=
+                        (EffectBits::Ffi | EffectBits::WriteMem)) {
+                        diags_.push_back(make_diag(ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "raw_ptr_store_ptr requires effects 'ffi' and 'write_mem'", "ffi, write_mem",
+                            format_effects(allowed_effects)));
+                    }
+                    const auto p_ty = check_expr(node.ptr, path + ".ptr", depth + 1, allowed_effects);
+                    if (p_ty.has_value() && p_ty->kind != TypeKind::Handle) {
+                        diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".ptr",
+                            "raw_ptr_store_ptr ptr must be 'handle<Tag>'", "handle<Tag>", type_to_string(*p_ty)));
+                    }
+                    const auto v_ty = check_expr(node.value, path + ".value", depth + 1, allowed_effects);
+                    if (v_ty.has_value() && v_ty->kind != TypeKind::Handle) {
+                        diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".value",
+                            "raw_ptr_store_ptr value must be 'handle<Tag>'", "handle<Tag>", type_to_string(*v_ty)));
+                    }
+                } else if constexpr (std::is_same_v<T, Stmt::RawPtrStoreScalar>) {
+                    if ((allowed_effects & (EffectBits::Ffi | EffectBits::WriteMem)) !=
+                        (EffectBits::Ffi | EffectBits::WriteMem)) {
+                        diags_.push_back(make_diag(ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "raw_ptr_store_scalar requires effects 'ffi' and 'write_mem'", "ffi, write_mem",
+                            format_effects(allowed_effects)));
+                    }
+                    if (node.value_type.kind != TypeKind::U32 && node.value_type.kind != TypeKind::U64) {
+                        diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".value_type",
+                            "raw_ptr_store_scalar value_type must be 'u32' or 'u64'", "u32 | u64",
+                            type_to_string(node.value_type)));
+                    }
+                    const auto p_ty = check_expr(node.ptr, path + ".ptr", depth + 1, allowed_effects);
+                    if (p_ty.has_value() && p_ty->kind != TypeKind::Handle) {
+                        diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".ptr",
+                            "raw_ptr_store_scalar ptr must be 'handle<Tag>'", "handle<Tag>", type_to_string(*p_ty)));
+                    }
+                    const auto v_ty = check_expr(node.value, path + ".value", depth + 1, allowed_effects);
+                    if (v_ty.has_value() && *v_ty != node.value_type) {
+                        diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".value",
+                            "raw_ptr_store_scalar value does not match value_type",
+                            type_to_string(node.value_type), type_to_string(*v_ty)));
+                    }
                 }
             },
             stmt.node);
@@ -5750,7 +5790,8 @@ private:
                             "slice_as_raw_ptr requires effect 'ffi'", "ffi", format_effects(allowed_effects)));
                     }
                     if (node.slice) {
-                        const auto s_ty = check_expr(*node.slice, path + ".slice", depth + 1, allowed_effects);
+                        const auto s_ty = check_expr(*node.slice, path + ".slice", depth + 1, allowed_effects,
+                                                     /*allow_buf_as_slice=*/true);
                         if (s_ty.has_value() && s_ty->kind != TypeKind::Slice && s_ty->kind != TypeKind::MutSlice) {
                             diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".slice",
                                 "slice_as_raw_ptr requires 'slice<T>' or 'mut_slice<T>'", "slice<T>", type_to_string(*s_ty)));
@@ -5985,6 +6026,84 @@ private:
                     if (!ok) return std::nullopt;
                     if constexpr (is_u16) return TelosType{TypeKind::U32};
                     else return node.target_type;
+                } else if constexpr (std::is_same_v<T, Expr::VarAddrMut>) {
+                    if ((allowed_effects & (EffectBits::Ffi | EffectBits::WriteMem)) !=
+                        (EffectBits::Ffi | EffectBits::WriteMem)) {
+                        diags_.push_back(make_diag(ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "var_addr_mut requires effects 'ffi' and 'write_mem'", "ffi, write_mem",
+                            format_effects(allowed_effects)));
+                    }
+                    const auto var_ty = lookup_var(node.var_name);
+                    if (!var_ty.has_value()) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::UnboundVariable, "UnknownVariable", path + ".var_name",
+                            "var_addr_mut references undeclared variable '" + node.var_name + "'",
+                            "declared local variable", node.var_name,
+                            rank_visible_var_candidates(node.var_name)));
+                        return std::nullopt;
+                    }
+                    return TelosType::make_handle("RawBuf");
+                } else if constexpr (std::is_same_v<T, Expr::RawPtrOffset>) {
+                    if ((allowed_effects & EffectBits::Ffi) == 0) {
+                        diags_.push_back(make_diag(ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "raw_ptr_offset requires effect 'ffi'", "ffi", format_effects(allowed_effects)));
+                    }
+                    if (node.ptr) {
+                        const auto p_ty = check_expr(*node.ptr, path + ".ptr", depth + 1, allowed_effects);
+                        if (p_ty.has_value() && p_ty->kind != TypeKind::Handle) {
+                            diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".ptr",
+                                "raw_ptr_offset ptr must be 'handle<Tag>'", "handle<Tag>", type_to_string(*p_ty)));
+                        }
+                    }
+                    if (node.byte_offset) {
+                        const auto o_ty = check_expr(*node.byte_offset, path + ".byte_offset", depth + 1, allowed_effects);
+                        if (o_ty.has_value() && o_ty->kind != TypeKind::I64) {
+                            diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".byte_offset",
+                                "raw_ptr_offset byte_offset must be 'i64'", "i64", type_to_string(*o_ty)));
+                        }
+                    }
+                    return TelosType::make_handle("RawBuf");
+                } else if constexpr (std::is_same_v<T, Expr::RawPtrLoadPtr>) {
+                    if ((allowed_effects & (EffectBits::Ffi | EffectBits::ReadMem)) !=
+                        (EffectBits::Ffi | EffectBits::ReadMem)) {
+                        diags_.push_back(make_diag(ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "raw_ptr_load_ptr requires effects 'ffi' and 'read_mem'", "ffi, read_mem",
+                            format_effects(allowed_effects)));
+                    }
+                    if (node.ptr) {
+                        const auto p_ty = check_expr(*node.ptr, path + ".ptr", depth + 1, allowed_effects);
+                        if (p_ty.has_value() && p_ty->kind != TypeKind::Handle) {
+                            diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".ptr",
+                                "raw_ptr_load_ptr ptr must be 'handle<Tag>'", "handle<Tag>", type_to_string(*p_ty)));
+                        }
+                    }
+                    return TelosType::make_handle("RawBuf");
+                } else if constexpr (std::is_same_v<T, Expr::RawPtrLoadScalar>) {
+                    if ((allowed_effects & (EffectBits::Ffi | EffectBits::ReadMem)) !=
+                        (EffectBits::Ffi | EffectBits::ReadMem)) {
+                        diags_.push_back(make_diag(ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "raw_ptr_load_scalar requires effects 'ffi' and 'read_mem'", "ffi, read_mem",
+                            format_effects(allowed_effects)));
+                    }
+                    if (node.value_type.kind != TypeKind::U32 && node.value_type.kind != TypeKind::U64) {
+                        diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".value_type",
+                            "raw_ptr_load_scalar value_type must be 'u32' or 'u64'", "u32 | u64",
+                            type_to_string(node.value_type)));
+                    }
+                    if (node.ptr) {
+                        const auto p_ty = check_expr(*node.ptr, path + ".ptr", depth + 1, allowed_effects);
+                        if (p_ty.has_value() && p_ty->kind != TypeKind::Handle) {
+                            diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".ptr",
+                                "raw_ptr_load_scalar ptr must be 'handle<Tag>'", "handle<Tag>", type_to_string(*p_ty)));
+                        }
+                    }
+                    return node.value_type;
+                } else if constexpr (std::is_same_v<T, Expr::SizeofType>) {
+                    if (!validate_type(node.target_type, path + ".target_type",
+                                       /*allow_void=*/false, /*forbid_borrow=*/false)) {
+                        return std::nullopt;
+                    }
+                    return TelosType{TypeKind::U64};
                 }
             },
             expr.node);

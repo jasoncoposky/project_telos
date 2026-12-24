@@ -607,6 +607,22 @@ int cmd_run(int argc, char** argv) {
                 return 1;
             }
             codegen_opts.cpu = std::string(cpu_val);
+        } else if (arg == "-l" || arg == "--link-lib") {
+            if (i + 1 >= argc) { std::cerr << "Error: " << arg << " requires a library name\n"; return 1; }
+            codegen_opts.jit_link_opts.link_libs.push_back(argv[++i]);
+        } else if (arg.size() > 2 && arg.rfind("-l", 0) == 0) {
+            codegen_opts.jit_link_opts.link_libs.push_back(std::string(arg.substr(2)));
+        } else if (arg == "-L" || arg == "--link-dir") {
+            if (i + 1 >= argc) { std::cerr << "Error: " << arg << " requires a directory path\n"; return 1; }
+            codegen_opts.jit_link_opts.link_dirs.push_back(argv[++i]);
+        } else if (arg.size() > 2 && arg.rfind("-L", 0) == 0) {
+            codegen_opts.jit_link_opts.link_dirs.push_back(std::string(arg.substr(2)));
+        } else if (arg == "--pkg-config") {
+            if (i + 1 >= argc) { std::cerr << "Error: --pkg-config requires a package name\n"; return 1; }
+            codegen_opts.jit_link_opts.pkg_config.push_back(argv[++i]);
+        } else if (arg == "--link-obj") {
+            if (i + 1 >= argc) { std::cerr << "Error: --link-obj requires a file path\n"; return 1; }
+            codegen_opts.jit_link_opts.extra_objs.push_back(argv[++i]);
         } else if (arg == "--no-strict-taint") {
             verify_opts.strict_taint = false;
         } else if (arg == "--no-strict-typestate") {
@@ -659,9 +675,11 @@ int cmd_run(int argc, char** argv) {
 int cmd_build(int argc, char** argv) {
     std::string input;
     std::optional<std::string> out_bin;
+    std::optional<std::string> emit_shared_path;
     std::optional<std::string> emit_ir_path;
     std::optional<std::string> emit_obj_path;
     std::optional<std::string> emit_header_path;
+    telos::LinkOptions link_opts;
     SealerConfig sealer_cfg;
     telos::CodegenOptions codegen_opts;
     telos::TelosVerifyOptions verify_opts;
@@ -680,6 +698,28 @@ int cmd_build(int argc, char** argv) {
                 return 1;
             }
             out_bin = argv[++i];
+        } else if (arg == "--emit-shared") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --emit-shared requires a shared library path (.so)\n";
+                return 1;
+            }
+            emit_shared_path = argv[++i];
+        } else if (arg == "-l" || arg == "--link-lib") {
+            if (i + 1 >= argc) { std::cerr << "Error: " << arg << " requires a library name\n"; return 1; }
+            link_opts.link_libs.push_back(argv[++i]);
+        } else if (arg.size() > 2 && arg.rfind("-l", 0) == 0) {
+            link_opts.link_libs.push_back(std::string(arg.substr(2)));
+        } else if (arg == "-L" || arg == "--link-dir") {
+            if (i + 1 >= argc) { std::cerr << "Error: " << arg << " requires a directory path\n"; return 1; }
+            link_opts.link_dirs.push_back(argv[++i]);
+        } else if (arg.size() > 2 && arg.rfind("-L", 0) == 0) {
+            link_opts.link_dirs.push_back(std::string(arg.substr(2)));
+        } else if (arg == "--pkg-config") {
+            if (i + 1 >= argc) { std::cerr << "Error: --pkg-config requires a package name\n"; return 1; }
+            link_opts.pkg_config.push_back(argv[++i]);
+        } else if (arg == "--link-obj") {
+            if (i + 1 >= argc) { std::cerr << "Error: --link-obj requires a file path\n"; return 1; }
+            link_opts.extra_objs.push_back(argv[++i]);
         } else if (arg == "--emit-ir") {
             if (i + 1 >= argc) {
                 std::cerr << "Error: --emit-ir requires a file path\n";
@@ -751,9 +791,9 @@ int cmd_build(int argc, char** argv) {
         std::cerr << "Error: 'telos build' requires --input <file|bundle.l3b>\n";
         return 1;
     }
-    if (!out_bin.has_value() && !emit_ir_path.has_value() && !emit_obj_path.has_value() &&
-        !emit_header_path.has_value()) {
-        std::cerr << "Error: 'telos build' requires at least one output (--out, --emit-ir, "
+    if (!out_bin.has_value() && !emit_shared_path.has_value() && !emit_ir_path.has_value() &&
+        !emit_obj_path.has_value() && !emit_header_path.has_value()) {
+        std::cerr << "Error: 'telos build' requires at least one output (--out, --emit-shared, --emit-ir, "
                      "--emit-obj, or --emit-header)\n";
         return 1;
     }
@@ -780,7 +820,7 @@ int cmd_build(int argc, char** argv) {
         }
     }
 
-    const bool need_obj = emit_obj_path.has_value() || out_bin.has_value();
+    const bool need_obj = emit_obj_path.has_value() || out_bin.has_value() || emit_shared_path.has_value();
     if (need_obj) {
         TempObjFileGuard temp_obj;
         std::string obj_path;
@@ -812,7 +852,15 @@ int cmd_build(int argc, char** argv) {
 
         if (out_bin.has_value()) {
             const telos::LinkResult link_res =
-                telos::TelosLlvmBackend::link_executable(obj_path, *out_bin);
+                telos::TelosLlvmBackend::link_executable(obj_path, *out_bin, link_opts);
+            if (!link_res.ok) {
+                std::cerr << "Error: " << link_res.error << "\n";
+                return 1;
+            }
+        }
+        if (emit_shared_path.has_value()) {
+            const telos::LinkResult link_res =
+                telos::TelosLlvmBackend::link_objects_to_shared_lib({obj_path}, *emit_shared_path, link_opts);
             if (!link_res.ok) {
                 std::cerr << "Error: " << link_res.error << "\n";
                 return 1;

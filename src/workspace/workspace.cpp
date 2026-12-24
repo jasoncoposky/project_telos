@@ -624,6 +624,11 @@ void collect_cdc_callees_expr(const Expr& expr, std::vector<std::string>& out, u
             } else if constexpr (std::is_same_v<T, Expr::SliceLoadBe> || std::is_same_v<T, Expr::SliceLoadU16>) {
                 if (node.slice) collect_cdc_callees_expr(*node.slice, out, depth + 1);
                 if (node.offset) collect_cdc_callees_expr(*node.offset, out, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrOffset>) {
+                if (node.ptr) collect_cdc_callees_expr(*node.ptr, out, depth + 1);
+                if (node.byte_offset) collect_cdc_callees_expr(*node.byte_offset, out, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrLoadPtr> || std::is_same_v<T, Expr::RawPtrLoadScalar>) {
+                if (node.ptr) collect_cdc_callees_expr(*node.ptr, out, depth + 1);
             }
         },
         expr.node);
@@ -705,6 +710,10 @@ void collect_cdc_callees_stmts(const std::vector<Stmt>& stmts, std::vector<std::
                     collect_cdc_callees_expr(node.value, out, depth + 1);
                 } else if constexpr (std::is_same_v<T, Stmt::ThreadSleepNs>) {
                     collect_cdc_callees_expr(node.ns, out, depth + 1);
+                } else if constexpr (std::is_same_v<T, Stmt::RawPtrStorePtr> ||
+                                     std::is_same_v<T, Stmt::RawPtrStoreScalar>) {
+                    collect_cdc_callees_expr(node.ptr, out, depth + 1);
+                    collect_cdc_callees_expr(node.value, out, depth + 1);
                 }
             },
             s.node);
@@ -1003,6 +1012,18 @@ std::string format_cdc_expr(const Expr& expr, uint32_t depth = 0) {
                 return std::string(node.big_endian ? "load_u16_be(" : "load_u16_le(") +
                        (node.slice ? format_cdc_expr(*node.slice, depth + 1) : "?") + ", " +
                        (node.offset ? format_cdc_expr(*node.offset, depth + 1) : "0") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::VarAddrMut>) {
+                return "&mut_raw(" + node.var_name + ")";
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrOffset>) {
+                return "raw_ptr_offset(" + (node.ptr ? format_cdc_expr(*node.ptr, depth + 1) : "?") + ", " +
+                       (node.byte_offset ? format_cdc_expr(*node.byte_offset, depth + 1) : "0") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrLoadPtr>) {
+                return "raw_ptr_load_ptr(" + (node.ptr ? format_cdc_expr(*node.ptr, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrLoadScalar>) {
+                return "raw_ptr_load_" + type_to_string(node.value_type) + "(" +
+                       (node.ptr ? format_cdc_expr(*node.ptr, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::SizeofType>) {
+                return "sizeof<" + type_to_string(node.target_type) + ">()";
             }
         },
         expr.node);
@@ -1184,6 +1205,12 @@ void emit_cdc_stmt_blocks(const std::vector<Stmt>& stmts,
                         {node.var_name + "@" + format_cdc_expr(node.offset), format_cdc_expr(node.value)}, indent});
                 } else if constexpr (std::is_same_v<T, Stmt::ThreadSleepNs>) {
                     out.push_back(WorkspaceCdcBlock{"THREAD_SLEEP_NS", "#ec4899", {format_cdc_expr(node.ns)}, indent});
+                } else if constexpr (std::is_same_v<T, Stmt::RawPtrStorePtr>) {
+                    out.push_back(WorkspaceCdcBlock{"RAW_PTR_STORE_PTR", "#f59e0b",
+                        {format_cdc_expr(node.ptr), format_cdc_expr(node.value)}, indent});
+                } else if constexpr (std::is_same_v<T, Stmt::RawPtrStoreScalar>) {
+                    out.push_back(WorkspaceCdcBlock{"RAW_PTR_STORE_" + type_to_string(node.value_type), "#f59e0b",
+                        {format_cdc_expr(node.ptr), format_cdc_expr(node.value)}, indent});
                 }
             },
             s.node);
@@ -1822,7 +1849,79 @@ WorkspaceSyncResult TelosWorkspace::sync(bool force_rebuild) {
         }
     };
 
-    discover_deps(discover_deps, root_canon, next_manifest, /*is_root=*/true, "");
+    auto resolve_bundled_stdlib_dir = [&]() -> std::optional<std::filesystem::path> {
+        auto check_dir = [](const std::filesystem::path& p) -> std::optional<std::filesystem::path> {
+            std::error_code ec;
+            if (!p.empty() && std::filesystem::is_regular_file(p / kWorkspaceManifestFilename, ec)) {
+                auto canon = std::filesystem::weakly_canonical(p, ec);
+                return ec ? p : canon;
+            }
+            return std::nullopt;
+        };
+        if (const char* env_dir = std::getenv("TELOS_STDLIB_DIR"); env_dir != nullptr && *env_dir != '\0') {
+            if (auto found = check_dir(std::filesystem::path(env_dir))) return found;
+        }
+        {
+            std::error_code ec;
+            const auto exe_path = std::filesystem::read_symlink("/proc/self/exe", ec);
+            if (!ec && !exe_path.empty()) {
+                const auto exe_dir = exe_path.parent_path();
+                if (auto found = check_dir(exe_dir / ".." / "share" / "telos" / "stdlib")) return found;
+                if (auto found = check_dir(exe_dir / ".." / "stdlib")) return found;
+            }
+        }
+#ifdef TELOS_BUNDLED_STDLIB_DIR
+        if (auto found = check_dir(std::filesystem::path(TELOS_BUNDLED_STDLIB_DIR))) return found;
+#endif
+        return std::nullopt;
+    };
+
+    WorkspaceManifest effective_root_manifest = next_manifest;
+    if (const auto stdlib_dir = resolve_bundled_stdlib_dir();
+        stdlib_dir.has_value() && *stdlib_dir != root_canon) {
+        bool already_has_stdlib = false;
+        for (const auto& dep : effective_root_manifest.dependencies) {
+            if (dep.name == "std" || dep.name == "telos_stdlib") {
+                already_has_stdlib = true;
+                break;
+            }
+            std::error_code ec;
+            std::filesystem::path rp(dep.path);
+            std::filesystem::path joined = rp.is_absolute() ? rp : (root_canon / rp);
+            if (std::filesystem::weakly_canonical(joined, ec) == *stdlib_dir) {
+                already_has_stdlib = true;
+                break;
+            }
+        }
+        if (!already_has_stdlib) {
+            auto std_man_res = load_workspace_manifest(*stdlib_dir);
+            if (std_man_res.ok) {
+                std::unordered_set<std::string> std_mod_names;
+                for (const auto& m : std_man_res.manifest.modules) {
+                    std_mod_names.insert(m.name);
+                }
+                bool needs_stdlib = false;
+                for (const auto& mod : loaded_mods) {
+                    for (const auto& imp : mod.imports) {
+                        if (!manifest_mod_names.contains(imp.module_name) &&
+                            std_mod_names.contains(imp.module_name)) {
+                            needs_stdlib = true;
+                            break;
+                        }
+                    }
+                    if (needs_stdlib) break;
+                }
+                if (needs_stdlib) {
+                    WorkspaceDependency std_dep;
+                    std_dep.name = "std";
+                    std_dep.path = stdlib_dir->string();
+                    effective_root_manifest.dependencies.push_back(std::move(std_dep));
+                }
+            }
+        }
+    }
+
+    discover_deps(discover_deps, root_canon, effective_root_manifest, /*is_root=*/true, "");
 
     std::sort(next_resolved_deps.begin(), next_resolved_deps.end(),
               [](const ResolvedDependencyWorkspace& a, const ResolvedDependencyWorkspace& b) {

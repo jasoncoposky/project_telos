@@ -28,8 +28,12 @@ inline constexpr std::string_view kWorkspaceStateDirName = ".telos_ws";
 struct WorkspaceBuildConfig {
     std::string opt_level = "O2";
     std::string cpu = "generic";
-    std::string artifact_kind = "exe";
+    std::string artifact_kind = "exe";  // "exe" | "lib" | "shared"
     bool lto = false;
+    std::vector<std::string> link_libs;
+    std::vector<std::string> link_dirs;
+    std::vector<std::string> pkg_config;
+    std::vector<std::string> extra_objs;
 
     bool operator==(const WorkspaceBuildConfig&) const = default;
 };

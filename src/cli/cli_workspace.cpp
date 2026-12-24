@@ -118,7 +118,8 @@ void print_ws_usage(std::ostream& os = std::cerr) {
        << "                  [--no-strict-typestate] [--no-strict-concurrency]\n"
        << "                  [--no-strict-dead-branches] [--no-strict-dead-code]\n"
        << "  telos ws build [--dir <path>] [-O0|-O2|-O3] [--cpu <name>] [--target <triple>]\n"
-       << "                 [--emit-exe <path>] [--emit-lib <path.a>] [--emit-header <path.h>]\n"
+       << "                 [--emit-exe <path>] [--emit-lib <path.a>] [--emit-shared <path.so>] [--emit-header <path.h>]\n"
+       << "                 [-l <lib>] [-L <dir>] [--pkg-config <pkg>] [--link-obj <path.o>]\n"
        << "                 [--lto|--no-lto] [--depfile <path.d>] [--entry-module <name>] [--entry-fn <name>]\n"
        << "                 [strictness flags]\n"
        << "  telos ws run [--dir <path>] [--module <name>] [--fn <name>] [-O0|-O2|-O3]\n"
@@ -514,6 +515,9 @@ OrderedJson workspace_build_result_to_json(const WorkspaceBuildResult& br) {
     if (!br.emitted_lib.empty()) {
         obj["emitted_lib"] = br.emitted_lib;
     }
+    if (!br.emitted_shared.empty()) {
+        obj["emitted_shared"] = br.emitted_shared;
+    }
     if (!br.emitted_header.empty()) {
         obj["emitted_header"] = br.emitted_header;
     }
@@ -703,6 +707,12 @@ WorkspaceBuildResult build_workspace_with_cache(telos::TelosWorkspace& ws,
         out.error = "'emit_lib' path must not be empty";
         return out;
     }
+    if (req.emit_shared.has_value() && req.emit_shared->empty()) {
+        out.ok = false;
+        out.exit_code = 1;
+        out.error = "'emit_shared' path must not be empty";
+        return out;
+    }
     if (req.emit_header.has_value() && req.emit_header->empty()) {
         out.ok = false;
         out.exit_code = 1;
@@ -723,17 +733,18 @@ WorkspaceBuildResult build_workspace_with_cache(telos::TelosWorkspace& ws,
             return out;
         }
         if (!req.emit_exe.has_value() && !req.emit_lib.has_value() &&
-            !req.emit_header.has_value()) {
+            !req.emit_shared.has_value() && !req.emit_header.has_value()) {
             out.ok = false;
             out.exit_code = 1;
             out.error = "'depfile' requires at least one output artifact "
-                        "(--emit-exe, --emit-lib, or --emit-header)";
+                        "(--emit-exe, --emit-lib, --emit-shared, or --emit-header)";
             return out;
         }
         // Validate all target & prerequisite paths for depfile forbidden characters up front
         // before compiling or emitting any partial artifacts.
         if ((req.emit_exe.has_value() && has_depfile_forbidden_chars(*req.emit_exe)) ||
             (req.emit_lib.has_value() && has_depfile_forbidden_chars(*req.emit_lib)) ||
+            (req.emit_shared.has_value() && has_depfile_forbidden_chars(*req.emit_shared)) ||
             (req.emit_header.has_value() && has_depfile_forbidden_chars(*req.emit_header))) {
             out.ok = false;
             out.exit_code = 1;
@@ -982,7 +993,19 @@ WorkspaceBuildResult build_workspace_with_cache(telos::TelosWorkspace& ws,
         out.object_paths.push_back(final_path->string());
     }
 
-    // Step 3: Emit requested artifacts (can combine --emit-exe, --emit-lib, --emit-header!)
+    // Merge manifest build link options + CLI link options
+    telos::LinkOptions eff_link_opts;
+    const auto& mb = ws.manifest().build;
+    eff_link_opts.link_libs.insert(eff_link_opts.link_libs.end(), mb.link_libs.begin(), mb.link_libs.end());
+    eff_link_opts.link_libs.insert(eff_link_opts.link_libs.end(), req.link_opts.link_libs.begin(), req.link_opts.link_libs.end());
+    eff_link_opts.link_dirs.insert(eff_link_opts.link_dirs.end(), mb.link_dirs.begin(), mb.link_dirs.end());
+    eff_link_opts.link_dirs.insert(eff_link_opts.link_dirs.end(), req.link_opts.link_dirs.begin(), req.link_opts.link_dirs.end());
+    eff_link_opts.pkg_config.insert(eff_link_opts.pkg_config.end(), mb.pkg_config.begin(), mb.pkg_config.end());
+    eff_link_opts.pkg_config.insert(eff_link_opts.pkg_config.end(), req.link_opts.pkg_config.begin(), req.link_opts.pkg_config.end());
+    eff_link_opts.extra_objs.insert(eff_link_opts.extra_objs.end(), mb.extra_objs.begin(), mb.extra_objs.end());
+    eff_link_opts.extra_objs.insert(eff_link_opts.extra_objs.end(), req.link_opts.extra_objs.begin(), req.link_opts.extra_objs.end());
+
+    // Step 3: Emit requested artifacts (can combine --emit-exe, --emit-lib, --emit-shared, --emit-header!)
     if (req.emit_exe.has_value()) {
         if (out.object_paths.empty()) {
             out.ok = false;
@@ -990,8 +1013,8 @@ WorkspaceBuildResult build_workspace_with_cache(telos::TelosWorkspace& ws,
             out.error = "Cannot link executable: workspace contains zero modules";
             return out;
         }
-        const auto lr =
-            telos::TelosLlvmBackend::link_objects_to_executable(out.object_paths, *req.emit_exe);
+        const auto lr = telos::TelosLlvmBackend::link_objects_to_executable(
+            out.object_paths, *req.emit_exe, eff_link_opts);
         if (!lr.ok) {
             out.ok = false;
             out.exit_code = 1;
@@ -1019,6 +1042,24 @@ WorkspaceBuildResult build_workspace_with_cache(telos::TelosWorkspace& ws,
         out.emitted_lib = *req.emit_lib;
     }
 
+    if (req.emit_shared.has_value()) {
+        if (out.object_paths.empty()) {
+            out.ok = false;
+            out.exit_code = 1;
+            out.error = "Cannot link shared library: workspace contains zero modules";
+            return out;
+        }
+        const auto lr = telos::TelosLlvmBackend::link_objects_to_shared_lib(
+            out.object_paths, *req.emit_shared, eff_link_opts);
+        if (!lr.ok) {
+            out.ok = false;
+            out.exit_code = 1;
+            out.error = "Failed linking shared library '" + *req.emit_shared + "': " + lr.error;
+            return out;
+        }
+        out.emitted_shared = *req.emit_shared;
+    }
+
     if (req.emit_header.has_value()) {
         const std::string hdr = telos::TelosLlvmBackend::emit_workspace_c_header(verified_ws);
         const auto wres = telos::write_file_atomic(std::filesystem::path(*req.emit_header), hdr);
@@ -1038,6 +1079,9 @@ WorkspaceBuildResult build_workspace_with_cache(telos::TelosWorkspace& ws,
         }
         if (!out.emitted_lib.empty()) {
             dep_targets.push_back(out.emitted_lib);
+        }
+        if (!out.emitted_shared.empty()) {
+            dep_targets.push_back(out.emitted_shared);
         }
         if (!out.emitted_header.empty()) {
             dep_targets.push_back(out.emitted_header);
@@ -1386,6 +1430,33 @@ int ws_action_build(int argc, char** argv) {
                 return 1;
             }
             req.emit_lib = std::string(p);
+        } else if (arg == "--emit-shared") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --emit-shared requires an output path (.so)\n";
+                return 1;
+            }
+            const std::string_view p = argv[++i];
+            if (p.empty()) {
+                std::cerr << "Error: --emit-shared path must not be empty\n";
+                return 1;
+            }
+            req.emit_shared = std::string(p);
+        } else if (arg == "-l" || arg == "--link-lib") {
+            if (i + 1 >= argc) { std::cerr << "Error: " << arg << " requires a library name\n"; return 1; }
+            req.link_opts.link_libs.push_back(argv[++i]);
+        } else if (arg.size() > 2 && arg.rfind("-l", 0) == 0) {
+            req.link_opts.link_libs.push_back(std::string(arg.substr(2)));
+        } else if (arg == "-L" || arg == "--link-dir") {
+            if (i + 1 >= argc) { std::cerr << "Error: " << arg << " requires a directory path\n"; return 1; }
+            req.link_opts.link_dirs.push_back(argv[++i]);
+        } else if (arg.size() > 2 && arg.rfind("-L", 0) == 0) {
+            req.link_opts.link_dirs.push_back(std::string(arg.substr(2)));
+        } else if (arg == "--pkg-config") {
+            if (i + 1 >= argc) { std::cerr << "Error: --pkg-config requires a package name\n"; return 1; }
+            req.link_opts.pkg_config.push_back(argv[++i]);
+        } else if (arg == "--link-obj") {
+            if (i + 1 >= argc) { std::cerr << "Error: --link-obj requires a file path\n"; return 1; }
+            req.link_opts.extra_objs.push_back(argv[++i]);
         } else if (arg == "--emit-header" || arg == "--header") {
             if (i + 1 >= argc) {
                 std::cerr << "Error: " << arg << " requires an output path (.h)\n";
@@ -1520,6 +1591,22 @@ int ws_action_run(int argc, char** argv) {
                 return 1;
             }
             cg_opts.cpu = std::string(cpu_val);
+        } else if (arg == "-l" || arg == "--link-lib") {
+            if (i + 1 >= argc) { std::cerr << "Error: " << arg << " requires a library name\n"; return 1; }
+            cg_opts.jit_link_opts.link_libs.push_back(argv[++i]);
+        } else if (arg.size() > 2 && arg.rfind("-l", 0) == 0) {
+            cg_opts.jit_link_opts.link_libs.push_back(std::string(arg.substr(2)));
+        } else if (arg == "-L" || arg == "--link-dir") {
+            if (i + 1 >= argc) { std::cerr << "Error: " << arg << " requires a directory path\n"; return 1; }
+            cg_opts.jit_link_opts.link_dirs.push_back(argv[++i]);
+        } else if (arg.size() > 2 && arg.rfind("-L", 0) == 0) {
+            cg_opts.jit_link_opts.link_dirs.push_back(std::string(arg.substr(2)));
+        } else if (arg == "--pkg-config") {
+            if (i + 1 >= argc) { std::cerr << "Error: --pkg-config requires a package name\n"; return 1; }
+            cg_opts.jit_link_opts.pkg_config.push_back(argv[++i]);
+        } else if (arg == "--link-obj") {
+            if (i + 1 >= argc) { std::cerr << "Error: --link-obj requires a file path\n"; return 1; }
+            cg_opts.jit_link_opts.extra_objs.push_back(argv[++i]);
         } else if (try_parse_strictness_flag(arg, verify_opts)) {
             // parsed
         } else {
@@ -1564,6 +1651,17 @@ int ws_action_run(int argc, char** argv) {
             return 1;
         }
         cg_opts.cpu = open_res.workspace->manifest().build.cpu;
+    }
+    {
+        const auto& mb = open_res.workspace->manifest().build;
+        cg_opts.jit_link_opts.link_libs.insert(
+            cg_opts.jit_link_opts.link_libs.begin(), mb.link_libs.begin(), mb.link_libs.end());
+        cg_opts.jit_link_opts.link_dirs.insert(
+            cg_opts.jit_link_opts.link_dirs.begin(), mb.link_dirs.begin(), mb.link_dirs.end());
+        cg_opts.jit_link_opts.pkg_config.insert(
+            cg_opts.jit_link_opts.pkg_config.begin(), mb.pkg_config.begin(), mb.pkg_config.end());
+        cg_opts.jit_link_opts.extra_objs.insert(
+            cg_opts.jit_link_opts.extra_objs.begin(), mb.extra_objs.begin(), mb.extra_objs.end());
     }
 
     const auto vo = open_res.workspace->verify(verify_opts);
@@ -1678,6 +1776,17 @@ int ws_action_test(int argc, char** argv) {
             return 1;
         }
         cg_opts.cpu = open_res.workspace->manifest().build.cpu;
+    }
+    {
+        const auto& mb = open_res.workspace->manifest().build;
+        cg_opts.jit_link_opts.link_libs.insert(
+            cg_opts.jit_link_opts.link_libs.begin(), mb.link_libs.begin(), mb.link_libs.end());
+        cg_opts.jit_link_opts.link_dirs.insert(
+            cg_opts.jit_link_opts.link_dirs.begin(), mb.link_dirs.begin(), mb.link_dirs.end());
+        cg_opts.jit_link_opts.pkg_config.insert(
+            cg_opts.jit_link_opts.pkg_config.begin(), mb.pkg_config.begin(), mb.pkg_config.end());
+        cg_opts.jit_link_opts.extra_objs.insert(
+            cg_opts.jit_link_opts.extra_objs.begin(), mb.extra_objs.begin(), mb.extra_objs.end());
     }
 
     const auto vo = open_res.workspace->verify(verify_opts);

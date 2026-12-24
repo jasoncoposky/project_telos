@@ -356,6 +356,9 @@ OrderedJson encode_struct_json(const StructDecl& s, bool emit_vis = false) {
     if (s.is_linear) {
         obj["linear"] = true;
     }
+    if (s.repr_c) {
+        obj["repr_c"] = true;
+    }
     OrderedJson fields = OrderedJson::array();
     for (const auto& f : s.fields) {
         OrderedJson fobj = OrderedJson::object();
@@ -774,6 +777,23 @@ OrderedJson encode_expr_json(const Expr& expr) {
                 obj["big_endian"] = node.big_endian;
                 obj["slice"] = node.slice ? encode_expr_json(*node.slice) : OrderedJson(nullptr);
                 obj["offset"] = node.offset ? encode_expr_json(*node.offset) : OrderedJson(nullptr);
+            } else if constexpr (std::is_same_v<T, Expr::VarAddrMut>) {
+                obj["kind"] = "var_addr_mut";
+                obj["var_name"] = node.var_name;
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrOffset>) {
+                obj["kind"] = "raw_ptr_offset";
+                obj["ptr"] = node.ptr ? encode_expr_json(*node.ptr) : OrderedJson(nullptr);
+                obj["byte_offset"] = node.byte_offset ? encode_expr_json(*node.byte_offset) : OrderedJson(nullptr);
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrLoadPtr>) {
+                obj["kind"] = "raw_ptr_load_ptr";
+                obj["ptr"] = node.ptr ? encode_expr_json(*node.ptr) : OrderedJson(nullptr);
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrLoadScalar>) {
+                obj["kind"] = "raw_ptr_load_scalar";
+                obj["value_type"] = encode_type_json(node.value_type);
+                obj["ptr"] = node.ptr ? encode_expr_json(*node.ptr) : OrderedJson(nullptr);
+            } else if constexpr (std::is_same_v<T, Expr::SizeofType>) {
+                obj["kind"] = "sizeof_type";
+                obj["target_type"] = encode_type_json(node.target_type);
             }
             return obj;
         },
@@ -959,6 +979,15 @@ OrderedJson encode_stmt_json(const Stmt& stmt) {
             } else if constexpr (std::is_same_v<T, Stmt::ThreadSleepNs>) {
                 obj["kind"] = "thread_sleep_ns";
                 obj["ns"] = encode_expr_json(node.ns);
+            } else if constexpr (std::is_same_v<T, Stmt::RawPtrStorePtr>) {
+                obj["kind"] = "raw_ptr_store_ptr";
+                obj["ptr"] = encode_expr_json(node.ptr);
+                obj["value"] = encode_expr_json(node.value);
+            } else if constexpr (std::is_same_v<T, Stmt::RawPtrStoreScalar>) {
+                obj["kind"] = "raw_ptr_store_scalar";
+                obj["value_type"] = encode_type_json(node.value_type);
+                obj["ptr"] = encode_expr_json(node.ptr);
+                obj["value"] = encode_expr_json(node.value);
             }
             return obj;
         },
@@ -1668,8 +1697,8 @@ bool decode_struct_json(const Json& j,
             "StructDecl must be a JSON object", "object", j.type_name()));
         return false;
     }
-    static constexpr std::array<std::string_view, 6> kKeys = {
-        {"name", "fields", "visibility", "type_params", "align", "linear"}};
+    static constexpr std::array<std::string_view, 7> kKeys = {
+        {"name", "fields", "visibility", "type_params", "align", "linear", "repr_c"}};
     bool ok = reject_unknown_keys(j, kKeys, path, diags);
     ok = decode_required_string(j, "name", path, out.name, diags) && ok;
     ok = decode_visibility_field(j, path, out.visibility, nullptr, diags) && ok;
@@ -1693,6 +1722,16 @@ bool decode_struct_json(const Json& j,
             ok = false;
         } else {
             out.is_linear = lit->get<bool>();
+        }
+    }
+    if (auto rit = j.find("repr_c"); rit != j.end()) {
+        if (!rit->is_boolean()) {
+            diags.push_back(make_diag(
+                ErrorCode::AttrTypeMismatch, "TypeMismatch", path + ".repr_c",
+                "StructDecl 'repr_c' must be a boolean", "bool", rit->type_name()));
+            ok = false;
+        } else {
+            out.repr_c = rit->get<bool>();
         }
     }
     auto fit = j.find("fields");
@@ -3527,6 +3566,69 @@ bool decode_expr_json(const Json& j,
         return true;
     }
 
+    if (kind == "var_addr_mut") {
+        static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "var_name"}};
+        bool ok = reject_unknown_keys(j, kKeys, path, diags);
+        std::string vname;
+        ok = decode_required_string(j, "var_name", path, vname, diags) && ok;
+        if (!ok) return false;
+        out = Expr::make_var_addr_mut(std::move(vname));
+        return true;
+    }
+
+    if (kind == "raw_ptr_offset") {
+        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "ptr", "byte_offset"}};
+        bool ok = reject_unknown_keys(j, kKeys, path, diags);
+        auto pit = j.find("ptr");
+        auto oit = j.find("byte_offset");
+        if (pit == j.end() || oit == j.end()) return false;
+        Expr p, ofs;
+        ok = decode_expr_json(*pit, path + ".ptr", depth + 1, p, diags) && ok;
+        ok = decode_expr_json(*oit, path + ".byte_offset", depth + 1, ofs, diags) && ok;
+        if (!ok) return false;
+        out = Expr::make_raw_ptr_offset(std::move(p), std::move(ofs));
+        return true;
+    }
+
+    if (kind == "raw_ptr_load_ptr") {
+        static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "ptr"}};
+        bool ok = reject_unknown_keys(j, kKeys, path, diags);
+        auto pit = j.find("ptr");
+        if (pit == j.end()) return false;
+        Expr p;
+        ok = decode_expr_json(*pit, path + ".ptr", depth + 1, p, diags) && ok;
+        if (!ok) return false;
+        out = Expr::make_raw_ptr_load_ptr(std::move(p));
+        return true;
+    }
+
+    if (kind == "raw_ptr_load_scalar") {
+        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "value_type", "ptr"}};
+        bool ok = reject_unknown_keys(j, kKeys, path, diags);
+        auto vit = j.find("value_type");
+        auto pit = j.find("ptr");
+        if (vit == j.end() || pit == j.end()) return false;
+        TelosType vt;
+        Expr p;
+        ok = decode_type_value(*vit, path + ".value_type", vt, diags) && ok;
+        ok = decode_expr_json(*pit, path + ".ptr", depth + 1, p, diags) && ok;
+        if (!ok) return false;
+        out = Expr::make_raw_ptr_load_scalar(std::move(vt), std::move(p));
+        return true;
+    }
+
+    if (kind == "sizeof_type") {
+        static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "target_type"}};
+        bool ok = reject_unknown_keys(j, kKeys, path, diags);
+        auto tit = j.find("target_type");
+        if (tit == j.end()) return false;
+        TelosType tt;
+        ok = decode_type_value(*tit, path + ".target_type", tt, diags) && ok;
+        if (!ok) return false;
+        out = Expr::make_sizeof_type(std::move(tt));
+        return true;
+    }
+
     diags.push_back(make_diag(
         ErrorCode::UnknownOp,
         "UnknownExprKind",
@@ -4273,6 +4375,38 @@ bool decode_stmt_json(const Json& j,
         return true;
     }
 
+    if (kind == "raw_ptr_store_ptr") {
+        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "ptr", "value"}};
+        bool ok = reject_unknown_keys(j, kKeys, path, diags);
+        auto pit = j.find("ptr");
+        auto vit = j.find("value");
+        if (pit == j.end() || vit == j.end()) return false;
+        Expr p, v;
+        ok = decode_expr_json(*pit, path + ".ptr", depth + 1, p, diags) && ok;
+        ok = decode_expr_json(*vit, path + ".value", depth + 1, v, diags) && ok;
+        if (!ok) return false;
+        out = Stmt::make_raw_ptr_store_ptr(std::move(p), std::move(v));
+        return true;
+    }
+
+    if (kind == "raw_ptr_store_scalar") {
+        static constexpr std::array<std::string_view, 4> kKeys = {
+            {"kind", "value_type", "ptr", "value"}};
+        bool ok = reject_unknown_keys(j, kKeys, path, diags);
+        auto tit = j.find("value_type");
+        auto pit = j.find("ptr");
+        auto vit = j.find("value");
+        if (tit == j.end() || pit == j.end() || vit == j.end()) return false;
+        TelosType vt;
+        Expr p, v;
+        ok = decode_type_value(*tit, path + ".value_type", vt, diags) && ok;
+        ok = decode_expr_json(*pit, path + ".ptr", depth + 1, p, diags) && ok;
+        ok = decode_expr_json(*vit, path + ".value", depth + 1, v, diags) && ok;
+        if (!ok) return false;
+        out = Stmt::make_raw_ptr_store_scalar(std::move(vt), std::move(p), std::move(v));
+        return true;
+    }
+
     if (kind == "with_lock") {
         static constexpr std::array<std::string_view, 4> kKeys = {
             {"kind", "mutex_expr", "guard_name", "body"}};
@@ -4789,6 +4923,8 @@ inline constexpr lite3cpp::HashedKey kL3Additional("additional");
 inline constexpr lite3cpp::HashedKey kL3NewLen("new_len");
 inline constexpr lite3cpp::HashedKey kL3BigEndian("big_endian");
 inline constexpr lite3cpp::HashedKey kL3Ns("ns");
+inline constexpr lite3cpp::HashedKey kL3ReprC("repr_c");
+inline constexpr lite3cpp::HashedKey kL3ByteOffset("byte_offset");
 
 std::string_view l3_type_name(lite3cpp::Type t) noexcept {
     switch (t) {
@@ -5055,6 +5191,9 @@ bool encode_struct_l3(lite3cpp::Buffer& buf,
     }
     if (s.is_linear) {
         buf.set_bool(obj_ofs, kL3Linear, true);
+    }
+    if (s.repr_c) {
+        buf.set_bool(obj_ofs, kL3ReprC, true);
     }
     const size_t arr_ofs = buf.set_arr(obj_ofs, kL3Fields);
     for (size_t i = 0; i < s.fields.size(); ++i) {
@@ -5860,6 +5999,31 @@ bool encode_expr_l3(lite3cpp::Buffer& buf,
                 if (!encode_expr_l3(buf, s_ofs, *node.slice, path + ".slice", depth + 1, diags)) return false;
                 const size_t o_ofs = buf.set_obj(obj_ofs, kL3Offset);
                 return encode_expr_l3(buf, o_ofs, *node.offset, path + ".offset", depth + 1, diags);
+            } else if constexpr (std::is_same_v<T, Expr::VarAddrMut>) {
+                buf.set_str(obj_ofs, kL3Kind, "var_addr_mut");
+                buf.set_str(obj_ofs, kL3VarName, node.var_name);
+                return check_encode_size_l3(buf, node.var_name.size(), path, diags);
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrOffset>) {
+                if (!node.ptr || !node.byte_offset) return false;
+                buf.set_str(obj_ofs, kL3Kind, "raw_ptr_offset");
+                const size_t p_ofs = buf.set_obj(obj_ofs, kL3Ptr);
+                if (!encode_expr_l3(buf, p_ofs, *node.ptr, path + ".ptr", depth + 1, diags)) return false;
+                const size_t o_ofs = buf.set_obj(obj_ofs, kL3ByteOffset);
+                return encode_expr_l3(buf, o_ofs, *node.byte_offset, path + ".byte_offset", depth + 1, diags);
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrLoadPtr>) {
+                if (!node.ptr) return false;
+                buf.set_str(obj_ofs, kL3Kind, "raw_ptr_load_ptr");
+                const size_t p_ofs = buf.set_obj(obj_ofs, kL3Ptr);
+                return encode_expr_l3(buf, p_ofs, *node.ptr, path + ".ptr", depth + 1, diags);
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrLoadScalar>) {
+                if (!node.ptr) return false;
+                buf.set_str(obj_ofs, kL3Kind, "raw_ptr_load_scalar");
+                if (!encode_type_l3(buf, obj_ofs, kL3ValueType, node.value_type, path + ".value_type", 0, diags)) return false;
+                const size_t p_ofs = buf.set_obj(obj_ofs, kL3Ptr);
+                return encode_expr_l3(buf, p_ofs, *node.ptr, path + ".ptr", depth + 1, diags);
+            } else if constexpr (std::is_same_v<T, Expr::SizeofType>) {
+                buf.set_str(obj_ofs, kL3Kind, "sizeof_type");
+                return encode_type_l3(buf, obj_ofs, kL3TargetType, node.target_type, path + ".target_type", 0, diags);
             }
         },
         expr.node);
@@ -6208,6 +6372,19 @@ bool encode_stmt_l3(lite3cpp::Buffer& buf,
                 buf.set_str(obj_ofs, kL3Kind, "thread_sleep_ns");
                 const size_t n_ofs = buf.set_obj(obj_ofs, kL3Ns);
                 return encode_expr_l3(buf, n_ofs, node.ns, path + ".ns", depth + 1, diags);
+            } else if constexpr (std::is_same_v<T, Stmt::RawPtrStorePtr>) {
+                buf.set_str(obj_ofs, kL3Kind, "raw_ptr_store_ptr");
+                const size_t p_ofs = buf.set_obj(obj_ofs, kL3Ptr);
+                if (!encode_expr_l3(buf, p_ofs, node.ptr, path + ".ptr", depth + 1, diags)) return false;
+                const size_t v_ofs = buf.set_obj(obj_ofs, kL3Value);
+                return encode_expr_l3(buf, v_ofs, node.value, path + ".value", depth + 1, diags);
+            } else if constexpr (std::is_same_v<T, Stmt::RawPtrStoreScalar>) {
+                buf.set_str(obj_ofs, kL3Kind, "raw_ptr_store_scalar");
+                if (!encode_type_l3(buf, obj_ofs, kL3ValueType, node.value_type, path + ".value_type", 0, diags)) return false;
+                const size_t p_ofs = buf.set_obj(obj_ofs, kL3Ptr);
+                if (!encode_expr_l3(buf, p_ofs, node.ptr, path + ".ptr", depth + 1, diags)) return false;
+                const size_t v_ofs = buf.set_obj(obj_ofs, kL3Value);
+                return encode_expr_l3(buf, v_ofs, node.value, path + ".value", depth + 1, diags);
             }
         },
         stmt.node);
@@ -7102,8 +7279,8 @@ bool decode_struct_l3(Lite3DecodeCtx& ctx,
     const auto& view = ctx.view;
     auto& diags = ctx.diags;
     if (!ctx.consume_node(path)) return false;
-    static constexpr std::array<std::string_view, 6> kKeys = {
-        {"name", "fields", "visibility", "type_params", "align", "linear"}};
+    static constexpr std::array<std::string_view, 7> kKeys = {
+        {"name", "fields", "visibility", "type_params", "align", "linear", "repr_c"}};
     bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
     ok = decode_required_string_l3(view, obj_ofs, kL3Name, path, out.name, diags) && ok;
     ok = decode_visibility_l3(ctx, obj_ofs, path, out.visibility) && ok;
@@ -7128,6 +7305,17 @@ bool decode_struct_l3(Lite3DecodeCtx& ctx,
             ok = false;
         } else {
             out.is_linear = *lv;
+        }
+    }
+    if (view.get_type_noexcept(obj_ofs, kL3ReprC) != lite3cpp::Type::Invalid) {
+        const auto rv = view.try_get_bool(obj_ofs, kL3ReprC);
+        if (!rv.has_value()) {
+            diags.push_back(make_diag(
+                ErrorCode::AttrTypeMismatch, "TypeMismatch", path + ".repr_c",
+                "StructDecl 'repr_c' must be a boolean", "bool"));
+            ok = false;
+        } else {
+            out.repr_c = *rv;
         }
     }
     const auto arr_ofs = view.try_get_arr(obj_ofs, kL3Fields);
@@ -8839,6 +9027,66 @@ bool decode_expr_l3(Lite3DecodeCtx& ctx,
         return true;
     }
 
+    if (kind == "var_addr_mut") {
+        static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "var_name"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        std::string vname;
+        ok = decode_required_string_l3(view, obj_ofs, kL3VarName, path, vname, diags) && ok;
+        if (!ok) return false;
+        out = Expr::make_var_addr_mut(std::move(vname));
+        return true;
+    }
+
+    if (kind == "raw_ptr_offset") {
+        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "ptr", "byte_offset"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        const auto p_ofs = view.try_get_obj(obj_ofs, kL3Ptr);
+        const auto o_ofs = view.try_get_obj(obj_ofs, kL3ByteOffset);
+        if (!p_ofs.has_value() || !o_ofs.has_value()) return false;
+        Expr p, ofs;
+        ok = decode_expr_l3(ctx, *p_ofs, path + ".ptr", depth + 1, p) && ok;
+        ok = decode_expr_l3(ctx, *o_ofs, path + ".byte_offset", depth + 1, ofs) && ok;
+        if (!ok) return false;
+        out = Expr::make_raw_ptr_offset(std::move(p), std::move(ofs));
+        return true;
+    }
+
+    if (kind == "raw_ptr_load_ptr") {
+        static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "ptr"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        const auto p_ofs = view.try_get_obj(obj_ofs, kL3Ptr);
+        if (!p_ofs.has_value()) return false;
+        Expr p;
+        ok = decode_expr_l3(ctx, *p_ofs, path + ".ptr", depth + 1, p) && ok;
+        if (!ok) return false;
+        out = Expr::make_raw_ptr_load_ptr(std::move(p));
+        return true;
+    }
+
+    if (kind == "raw_ptr_load_scalar") {
+        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "value_type", "ptr"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        const auto p_ofs = view.try_get_obj(obj_ofs, kL3Ptr);
+        if (!p_ofs.has_value()) return false;
+        TelosType vt;
+        Expr p;
+        ok = decode_type_field_l3(ctx, obj_ofs, kL3ValueType, path, vt) && ok;
+        ok = decode_expr_l3(ctx, *p_ofs, path + ".ptr", depth + 1, p) && ok;
+        if (!ok) return false;
+        out = Expr::make_raw_ptr_load_scalar(std::move(vt), std::move(p));
+        return true;
+    }
+
+    if (kind == "sizeof_type") {
+        static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "target_type"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        TelosType tt;
+        ok = decode_type_field_l3(ctx, obj_ofs, kL3TargetType, path, tt) && ok;
+        if (!ok) return false;
+        out = Expr::make_sizeof_type(std::move(tt));
+        return true;
+    }
+
     diags.push_back(make_diag(
         ErrorCode::UnknownOp, "UnknownExprKind", path + ".kind",
         "Unknown expression kind '" + kind + "'", "valid Expr kind", kind, kExprKindVocab));
@@ -9658,6 +9906,37 @@ bool decode_stmt_l3(Lite3DecodeCtx& ctx,
         ok = decode_expr_l3(ctx, *n_ofs, path + ".ns", depth + 1, ns) && ok;
         if (!ok) return false;
         out = Stmt::make_thread_sleep_ns(std::move(ns));
+        return true;
+    }
+
+    if (kind == "raw_ptr_store_ptr") {
+        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "ptr", "value"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        const auto p_ofs = view.try_get_obj(obj_ofs, kL3Ptr);
+        const auto v_ofs = view.try_get_obj(obj_ofs, kL3Value);
+        if (!p_ofs.has_value() || !v_ofs.has_value()) return false;
+        Expr p, v;
+        ok = decode_expr_l3(ctx, *p_ofs, path + ".ptr", depth + 1, p) && ok;
+        ok = decode_expr_l3(ctx, *v_ofs, path + ".value", depth + 1, v) && ok;
+        if (!ok) return false;
+        out = Stmt::make_raw_ptr_store_ptr(std::move(p), std::move(v));
+        return true;
+    }
+
+    if (kind == "raw_ptr_store_scalar") {
+        static constexpr std::array<std::string_view, 4> kKeys = {
+            {"kind", "value_type", "ptr", "value"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        const auto p_ofs = view.try_get_obj(obj_ofs, kL3Ptr);
+        const auto v_ofs = view.try_get_obj(obj_ofs, kL3Value);
+        if (!p_ofs.has_value() || !v_ofs.has_value()) return false;
+        TelosType vt;
+        Expr p, v;
+        ok = decode_type_field_l3(ctx, obj_ofs, kL3ValueType, path, vt) && ok;
+        ok = decode_expr_l3(ctx, *p_ofs, path + ".ptr", depth + 1, p) && ok;
+        ok = decode_expr_l3(ctx, *v_ofs, path + ".value", depth + 1, v) && ok;
+        if (!ok) return false;
+        out = Stmt::make_raw_ptr_store_scalar(std::move(vt), std::move(p), std::move(v));
         return true;
     }
 
@@ -10493,13 +10772,15 @@ CodecResult<TelosModule> decode_json(std::string_view json) {
             res.value.ir_version = 9U;
         } else if (check_ver(10)) {
             res.value.ir_version = 10U;
+        } else if (check_ver(11)) {
+            res.value.ir_version = 11U;
         } else {
             res.diagnostics.push_back(make_diag(
                 ErrorCode::EnumConstraintViolation,
                 "UnsupportedIrVersion",
                 "$.ir_version",
-                "Unsupported TelosIR version; expected 1..10",
-                "1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10",
+                "Unsupported TelosIR version; expected 1..11",
+                "1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11",
                 ver_it->dump()));
         }
     }

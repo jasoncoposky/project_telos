@@ -6,6 +6,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RUN_TESTS=0
 BUILD_DEBUG=0
 CUSTOM_BUILD_DIR=""
+DO_INSTALL=0
+INSTALL_PREFIX=""
 
 usage() {
     cat <<'EOF'
@@ -17,6 +19,8 @@ Options:
   --test              Run the full CTest verification suite after building
   --debug             Build in Debug mode (uses CMake preset 'debug')
   --build-dir <dir>   Use a custom CMake build directory instead of CMakePresets.json
+  --install           Install telos, bundled stdlib, and TelosConfig.cmake after building
+  --prefix <dir>      Install prefix (implies --install)
   -h, --help          Show this help message and exit
 
 Examples:
@@ -43,6 +47,19 @@ while [[ $# -gt 0 ]]; do
                 exit 1
             fi
             CUSTOM_BUILD_DIR="$2"
+            shift 2
+            ;;
+        --install)
+            DO_INSTALL=1
+            shift
+            ;;
+        --prefix)
+            if [[ $# -lt 2 || -z "${2}" ]]; then
+                echo "Error: --prefix requires a non-empty directory path." >&2
+                exit 1
+            fi
+            INSTALL_PREFIX="$2"
+            DO_INSTALL=1
             shift 2
             ;;
         -h|--help)
@@ -146,7 +163,16 @@ else
     fi
 fi
 
+if [[ "$DO_INSTALL" -eq 1 ]]; then
+    echo "==> Installing Project Telos (binary, stdlib, TelosConfig.cmake)"
+    if [[ -n "$INSTALL_PREFIX" ]]; then
+        cmake --install "${BUILD_DIR}" --prefix "${INSTALL_PREFIX}"
+    else
+        cmake --install "${BUILD_DIR}"
+    fi
+fi
+
 echo ""
-echo "Project Telos built successfully: ${BUILD_DIR}/telos"
+echo "Project Telos built successfully: ${BUILD_DIR}/telos ($("${BUILD_DIR}/telos" --version))"
 echo "Add to your shell environment:"
 echo "  export TELOS_ROOT=\"${SCRIPT_DIR}\" PATH=\"${BUILD_DIR}:\$PATH\""

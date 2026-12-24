@@ -1042,6 +1042,14 @@ private:
                         (void)infer_expr_readonly(*node.slice, scopes, depth + 1);
                     }
                     return {TelosType{TypeKind::U32}, false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::VarAddrMut> ||
+                                     std::is_same_v<T, Expr::RawPtrOffset> ||
+                                     std::is_same_v<T, Expr::RawPtrLoadPtr>) {
+                    return {TelosType::make_handle("RawBuf"), false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::RawPtrLoadScalar>) {
+                    return {node.value_type, false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::SizeofType>) {
+                    return {TelosType{TypeKind::U64}, false, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::StrzAsSlice>) {
                     return {TelosType::make_slice(TelosType{TypeKind::U8}), false, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::SliceCmp>) {
@@ -1274,6 +1282,12 @@ private:
                 } else if constexpr (std::is_same_v<T, Expr::SliceFindByte>) {
                     if (node.slice) collect_call_arg_uses(*node.slice, scopes, /*allow_move=*/false, counts, depth + 1);
                     if (node.needle) collect_call_arg_uses(*node.needle, scopes, /*allow_move=*/true, counts, depth + 1);
+                } else if constexpr (std::is_same_v<T, Expr::RawPtrOffset>) {
+                    if (node.ptr) collect_call_arg_uses(*node.ptr, scopes, /*allow_move=*/false, counts, depth + 1);
+                    if (node.byte_offset) collect_call_arg_uses(*node.byte_offset, scopes, /*allow_move=*/true, counts, depth + 1);
+                } else if constexpr (std::is_same_v<T, Expr::RawPtrLoadPtr> ||
+                                     std::is_same_v<T, Expr::RawPtrLoadScalar>) {
+                    if (node.ptr) collect_call_arg_uses(*node.ptr, scopes, /*allow_move=*/false, counts, depth + 1);
                 } else if constexpr (std::is_same_v<T, Expr::VecReserve>) {
                     if (node.vec) collect_call_arg_uses(*node.vec, scopes, /*allow_move=*/false, counts, depth + 1);
                     if (node.additional) collect_call_arg_uses(*node.additional, scopes, /*allow_move=*/true, counts, depth + 1);
@@ -1802,6 +1816,11 @@ private:
                     return false;
                 } else if constexpr (std::is_same_v<T, Stmt::ThreadSleepNs>) {
                     (void)check_expr(node.ns, path + ".ns", scopes, /*allow_move=*/true, depth + 1);
+                    return false;
+                } else if constexpr (std::is_same_v<T, Stmt::RawPtrStorePtr> ||
+                                     std::is_same_v<T, Stmt::RawPtrStoreScalar>) {
+                    (void)check_expr(node.ptr, path + ".ptr", scopes, /*allow_move=*/false, depth + 1);
+                    (void)check_expr(node.value, path + ".value", scopes, /*allow_move=*/false, depth + 1);
                     return false;
                 } else if constexpr (std::is_same_v<T, Stmt::CondVarWait>) {
                     (void)check_expr(node.condvar, path + ".condvar", scopes, /*allow_move=*/false, depth + 1);
@@ -3140,7 +3159,7 @@ private:
                                        : TelosType::make_slice(TelosType{TypeKind::U8});
                     return {std::move(st), false, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::SliceAsRawPtr>) {
-                    if (node.slice) (void)check_expr(*node.slice, path + ".slice", scopes, /*allow_move=*/false, depth + 1);
+                    if (node.slice) (void)check_expr(*node.slice, path + ".slice", scopes, /*allow_move=*/false, depth + 1, /*allow_buf_as_slice=*/true);
                     return {TelosType::make_handle("RawBuf"), false, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::OsErrnoGet>) {
                     return {TelosType{TypeKind::I32}, false, std::nullopt, {}};
@@ -3180,6 +3199,41 @@ private:
                     if (node.slice) (void)check_expr(*node.slice, path + ".slice", scopes, /*allow_move=*/false, depth + 1, /*allow_buf_as_slice=*/true);
                     if (node.offset) (void)check_expr(*node.offset, path + ".offset", scopes, /*allow_move=*/true, depth + 1);
                     return {TelosType{TypeKind::U32}, false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::VarAddrMut>) {
+                    auto found = lookup_var_scoped(scopes, node.var_name);
+                    if (found.has_value()) {
+                        const size_t sidx = found->first;
+                        VarSlot* slot = found->second;
+                        if (slot->is_global) {
+                            diags_.push_back(make_diag(
+                                "ImmutableGlobal", path,
+                                "Cannot take mutable address of module global '" + node.var_name + "'",
+                                "local variable", node.var_name));
+                        } else if (!slot->is_copy && slot->state != MoveState::Owned) {
+                            diags_.push_back(make_diag(
+                                "UseAfterMove", path,
+                                "Cannot take mutable address of moved variable '" + node.var_name + "'",
+                                "owned variable", node.var_name));
+                        } else {
+                            check_not_locked(sidx, node.var_name, path, "take mutable address of");
+                            check_not_pinned(scopes, sidx, node.var_name, *slot,
+                                             /*allow_sync_interior_mut=*/false, path,
+                                             "take mutable address of");
+                        }
+                    }
+                    return {TelosType::make_handle("RawBuf"), false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::RawPtrOffset>) {
+                    if (node.ptr) (void)check_expr(*node.ptr, path + ".ptr", scopes, /*allow_move=*/false, depth + 1);
+                    if (node.byte_offset) (void)check_expr(*node.byte_offset, path + ".byte_offset", scopes, /*allow_move=*/true, depth + 1);
+                    return {TelosType::make_handle("RawBuf"), false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::RawPtrLoadPtr>) {
+                    if (node.ptr) (void)check_expr(*node.ptr, path + ".ptr", scopes, /*allow_move=*/false, depth + 1);
+                    return {TelosType::make_handle("RawBuf"), false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::RawPtrLoadScalar>) {
+                    if (node.ptr) (void)check_expr(*node.ptr, path + ".ptr", scopes, /*allow_move=*/false, depth + 1);
+                    return {node.value_type, false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::SizeofType>) {
+                    return {TelosType{TypeKind::U64}, false, std::nullopt, {}};
                 }
             },
             expr.node);

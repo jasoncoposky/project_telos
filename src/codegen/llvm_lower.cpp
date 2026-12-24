@@ -206,6 +206,11 @@ void collect_callees_in_expr(const Expr& expr, std::unordered_set<std::string>& 
             } else if constexpr (std::is_same_v<T, Expr::SliceLoadBe> || std::is_same_v<T, Expr::SliceLoadU16>) {
                 if (node.slice) collect_callees_in_expr(*node.slice, out);
                 if (node.offset) collect_callees_in_expr(*node.offset, out);
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrOffset>) {
+                if (node.ptr) collect_callees_in_expr(*node.ptr, out);
+                if (node.byte_offset) collect_callees_in_expr(*node.byte_offset, out);
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrLoadPtr> || std::is_same_v<T, Expr::RawPtrLoadScalar>) {
+                if (node.ptr) collect_callees_in_expr(*node.ptr, out);
             }
         },
         expr.node);
@@ -288,6 +293,10 @@ void collect_callees_in_stmts(const std::vector<Stmt>& stmts,
                     collect_callees_in_expr(node.value, out);
                 } else if constexpr (std::is_same_v<T, Stmt::ThreadSleepNs>) {
                     collect_callees_in_expr(node.ns, out);
+                } else if constexpr (std::is_same_v<T, Stmt::RawPtrStorePtr> ||
+                                     std::is_same_v<T, Stmt::RawPtrStoreScalar>) {
+                    collect_callees_in_expr(node.ptr, out);
+                    collect_callees_in_expr(node.value, out);
                 }
             },
             s.node);
@@ -495,6 +504,11 @@ bool expr_touches_mutex(const Expr& expr,
             } else if constexpr (std::is_same_v<T, Expr::SliceLoadBe> || std::is_same_v<T, Expr::SliceLoadU16>) {
                 return (node.slice && expr_touches_mutex(*node.slice, structs, enums)) ||
                        (node.offset && expr_touches_mutex(*node.offset, structs, enums));
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrOffset>) {
+                return (node.ptr && expr_touches_mutex(*node.ptr, structs, enums)) ||
+                       (node.byte_offset && expr_touches_mutex(*node.byte_offset, structs, enums));
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrLoadPtr> || std::is_same_v<T, Expr::RawPtrLoadScalar>) {
+                return node.ptr && expr_touches_mutex(*node.ptr, structs, enums);
             }
             return false;
         },
@@ -573,6 +587,10 @@ bool stmts_touch_mutex(const std::vector<Stmt>& stmts,
                 } else if constexpr (std::is_same_v<T, Stmt::SliceStoreBe> ||
                                      std::is_same_v<T, Stmt::SliceStoreU16>) {
                     return expr_touches_mutex(node.offset, structs, enums) ||
+                           expr_touches_mutex(node.value, structs, enums);
+                } else if constexpr (std::is_same_v<T, Stmt::RawPtrStorePtr> ||
+                                     std::is_same_v<T, Stmt::RawPtrStoreScalar>) {
+                    return expr_touches_mutex(node.ptr, structs, enums) ||
                            expr_touches_mutex(node.value, structs, enums);
                 }
                 return false;
@@ -6442,6 +6460,57 @@ ModuleLowerer::TypedValue ModuleLowerer::lower_expr(const Expr& expr,
                     }
                     return TypedValue{val, node.target_type};
                 }
+            } else if constexpr (std::is_same_v<T, Expr::VarAddrMut>) {
+                const VarSlot* slot = lookup_var(scopes, node.var_name);
+                if (slot == nullptr || slot->alloca == nullptr) {
+                    set_error("VarAddrMut on undeclared local variable: " + node.var_name);
+                    return {};
+                }
+                return TypedValue{slot->alloca, TelosType::make_handle("RawBuf")};
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrOffset>) {
+                if (!node.ptr || !node.byte_offset) {
+                    set_error("Null operand in RawPtrOffset");
+                    return {};
+                }
+                TypedValue pv = lower_expr(*node.ptr, cur_fn, scopes, depth + 1, /*allow_move=*/false);
+                if (pv.val == nullptr) return {};
+                TypedValue ov = lower_expr(*node.byte_offset, cur_fn, scopes, depth + 1, /*allow_move=*/true);
+                if (ov.val == nullptr) return {};
+                llvm::Type* i8_ty = llvm::Type::getInt8Ty(ctx_);
+                llvm::Value* gep = tag(builder_.CreateGEP(i8_ty, pv.val, {ov.val}, "rawptr.ofs"));
+                return TypedValue{gep, TelosType::make_handle("RawBuf")};
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrLoadPtr>) {
+                if (!node.ptr) {
+                    set_error("Null ptr in RawPtrLoadPtr");
+                    return {};
+                }
+                TypedValue pv = lower_expr(*node.ptr, cur_fn, scopes, depth + 1, /*allow_move=*/false);
+                if (pv.val == nullptr) return {};
+                llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(ctx_);
+                llvm::Value* loaded = tag(builder_.CreateAlignedLoad(ptr_ty, pv.val, llvm::Align(1), "rawptr.load_ptr"));
+                return TypedValue{loaded, TelosType::make_handle("RawBuf")};
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrLoadScalar>) {
+                if (!node.ptr) {
+                    set_error("Null ptr in RawPtrLoadScalar");
+                    return {};
+                }
+                TypedValue pv = lower_expr(*node.ptr, cur_fn, scopes, depth + 1, /*allow_move=*/false);
+                if (pv.val == nullptr) return {};
+                llvm::Type* int_ty = (node.value_type.kind == TypeKind::U64)
+                                         ? llvm::Type::getInt64Ty(ctx_)
+                                         : llvm::Type::getInt32Ty(ctx_);
+                llvm::Value* loaded = tag(builder_.CreateAlignedLoad(int_ty, pv.val, llvm::Align(1), "rawptr.load_scalar"));
+                return TypedValue{loaded, node.value_type};
+            } else if constexpr (std::is_same_v<T, Expr::SizeofType>) {
+                llvm::Type* mem_ty = lower_mem_type(node.target_type);
+                if (mem_ty == nullptr) {
+                    set_error("Cannot compute sizeof_type for invalid type");
+                    return {};
+                }
+                const uint64_t sz = llvm_mod_->getDataLayout().getTypeAllocSize(mem_ty);
+                return TypedValue{
+                    llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx_), sz),
+                    TelosType{TypeKind::U64}};
             } else {
                 set_error("Unsupported v0.4 expression in LLVM lowering");
                 return {};
@@ -7922,6 +7991,16 @@ bool ModuleLowerer::lower_stmt_list(const std::vector<Stmt>& stmts,
                     tag(builder_.CreateBr(done_bb));
 
                     builder_.SetInsertPoint(done_bb);
+                    flush_temp_drops(temp_mark, cur_fn);
+                    return true;
+                } else if constexpr (std::is_same_v<T, Stmt::RawPtrStorePtr> ||
+                                     std::is_same_v<T, Stmt::RawPtrStoreScalar>) {
+                    const size_t temp_mark = temp_drops_.size();
+                    TypedValue pv = lower_expr(node.ptr, cur_fn, scopes, depth + 1, /*allow_move=*/false);
+                    if (pv.val == nullptr) { temp_drops_.resize(temp_mark); return false; }
+                    TypedValue vv = lower_expr(node.value, cur_fn, scopes, depth + 1, /*allow_move=*/false);
+                    if (vv.val == nullptr) { temp_drops_.resize(temp_mark); return false; }
+                    tag(builder_.CreateAlignedStore(vv.val, pv.val, llvm::Align(1)));
                     flush_temp_drops(temp_mark, cur_fn);
                     return true;
                 } else {

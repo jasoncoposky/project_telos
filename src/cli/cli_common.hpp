@@ -29,7 +29,7 @@ inline constexpr size_t kMaxMcpJsonNestingDepth =
     static_cast<size_t>(telos::kMaxIrDepth) * 4 + 64;
 inline constexpr size_t kMaxKeyFileBytes = 65536;
 inline constexpr size_t kMaxMutantsUpperBound = 128;
-inline constexpr const char* kTelosVersion = "0.6.0";
+inline constexpr std::string_view kTelosVersion = telos::kTelosVersion;
 
 bool check_mcp_json_nesting(std::string_view line, size_t max_depth) noexcept;
 int64_t current_time_ms();
@@ -174,10 +174,12 @@ struct WorkspaceBuildRequest {
     std::string target_triple;
     std::optional<std::string> emit_exe;
     std::optional<std::string> emit_lib;
+    std::optional<std::string> emit_shared;
     std::optional<std::string> emit_header;
     std::optional<std::string> depfile;
     std::optional<std::string> entry_module;
     std::optional<std::string> entry_fn;
+    telos::LinkOptions link_opts;
     bool run_tests = false;
     bool capture_test_stdout = false;
 };
@@ -194,6 +196,7 @@ struct WorkspaceBuildResult {
     std::vector<std::string> object_paths;
     std::string emitted_exe;
     std::string emitted_lib;
+    std::string emitted_shared;
     std::string emitted_header;
     std::string emitted_depfile;
     size_t proof_cache_hits = 0;

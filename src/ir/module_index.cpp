@@ -290,6 +290,13 @@ void collect_expr_aliases(const Expr& expr,
             } else if constexpr (std::is_same_v<T, Expr::SliceLoadBe> || std::is_same_v<T, Expr::SliceLoadU16>) {
                 if (node.slice) collect_expr_aliases(*node.slice, aliases, depth + 1);
                 if (node.offset) collect_expr_aliases(*node.offset, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrOffset>) {
+                if (node.ptr) collect_expr_aliases(*node.ptr, aliases, depth + 1);
+                if (node.byte_offset) collect_expr_aliases(*node.byte_offset, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrLoadPtr> || std::is_same_v<T, Expr::RawPtrLoadScalar>) {
+                if (node.ptr) collect_expr_aliases(*node.ptr, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::SizeofType>) {
+                collect_type_aliases(node.target_type, aliases);
             }
         },
         expr.node);
@@ -391,6 +398,10 @@ void collect_stmts_aliases(const std::vector<Stmt>& stmts,
                     collect_expr_aliases(node.value, aliases);
                 } else if constexpr (std::is_same_v<T, Stmt::ThreadSleepNs>) {
                     collect_expr_aliases(node.ns, aliases);
+                } else if constexpr (std::is_same_v<T, Stmt::RawPtrStorePtr> ||
+                                     std::is_same_v<T, Stmt::RawPtrStoreScalar>) {
+                    collect_expr_aliases(node.ptr, aliases);
+                    collect_expr_aliases(node.value, aliases);
                 }
             },
             s.node);

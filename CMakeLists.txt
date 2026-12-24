@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(project_telos VERSION 0.7.0 LANGUAGES C CXX)
+project(project_telos VERSION 1.0.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -125,6 +125,9 @@ target_link_libraries(telos_workspace PUBLIC
     telos_verify
 )
 target_compile_options(telos_workspace PRIVATE -Wall -Wextra)
+target_compile_definitions(telos_workspace PRIVATE
+    TELOS_BUNDLED_STDLIB_DIR="${CMAKE_CURRENT_SOURCE_DIR}/stdlib"
+)
 
 if(DEFINED ENV{L3KVG_ROOT})
     set(DEFAULT_L3KVG_ROOT "$ENV{L3KVG_ROOT}")
@@ -318,6 +321,20 @@ target_compile_definitions(test_telos_e2e PRIVATE
 )
 add_dependencies(test_telos_e2e telos)
 add_test(NAME test_telos_e2e COMMAND test_telos_e2e)
+
+add_executable(test_telos_m12_ga tests/test_telos_m12_ga.cpp)
+target_link_libraries(test_telos_m12_ga PRIVATE telos_llvm telos_workspace Threads::Threads dl)
+target_compile_options(test_telos_m12_ga PRIVATE -Wall -Wextra)
+target_compile_definitions(test_telos_m12_ga PRIVATE
+    TELOS_CLI_PATH="$<TARGET_FILE:telos>"
+    TELOS_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+)
+add_dependencies(test_telos_m12_ga telos)
+add_test(NAME test_telos_m12_ga COMMAND test_telos_m12_ga)
+
+install(TARGETS telos RUNTIME DESTINATION bin)
+install(DIRECTORY stdlib/ DESTINATION share/telos/stdlib)
+install(FILES cmake/TelosConfig.cmake DESTINATION lib/cmake/Telos)
 
 option(TELOS_BUILD_BENCHMARKS "Build optional Telos vs Clang-18 performance shootout (requires clang++)" OFF)
 if(TELOS_BUILD_BENCHMARKS)

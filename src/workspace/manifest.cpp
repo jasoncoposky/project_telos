@@ -114,13 +114,14 @@ std::vector<RepairDiagnostic> validate_manifest(const std::filesystem::path& wor
             "O0 | O2 | O3",
             manifest.build.opt_level));
     }
-    if (manifest.build.artifact_kind != "exe" && manifest.build.artifact_kind != "lib") {
+    if (manifest.build.artifact_kind != "exe" && manifest.build.artifact_kind != "lib" &&
+        manifest.build.artifact_kind != "shared") {
         diags.push_back(make_manifest_diag(
             ErrorCode::DomainValidationFailed,
             "InvalidArtifactKind",
             "$.build.artifact_kind",
-            "build.artifact_kind must be 'exe' or 'lib'",
-            "exe | lib",
+            "build.artifact_kind must be 'exe', 'lib', or 'shared'",
+            "exe | lib | shared",
             manifest.build.artifact_kind));
     }
 
@@ -726,6 +727,34 @@ ManifestResult load_workspace_manifest(const std::filesystem::path& workspace_ro
             }
             m.build.lto = bj["lto"].get<bool>();
         }
+        auto parse_str_array = [&](const char* key, const char* code,
+                                   std::vector<std::string>& dest) -> bool {
+            if (!bj.contains(key)) return true;
+            if (!bj[key].is_array()) {
+                res.error = std::string("build.") + key + " must be an array of strings";
+                res.diagnostics.push_back(make_manifest_diag(
+                    ErrorCode::TypeMismatch, code, std::string("$.build.") + key, res.error));
+                return false;
+            }
+            for (size_t i = 0; i < bj[key].size(); ++i) {
+                if (!bj[key][i].is_string() || bj[key][i].get<std::string>().empty()) {
+                    res.error = std::string("build.") + key + "[" + std::to_string(i) +
+                                "] must be a non-empty string";
+                    res.diagnostics.push_back(make_manifest_diag(
+                        ErrorCode::TypeMismatch, code,
+                        std::string("$.build.") + key + "[" + std::to_string(i) + "]", res.error));
+                    return false;
+                }
+                dest.push_back(bj[key][i].get<std::string>());
+            }
+            return true;
+        };
+        if (!parse_str_array("link_libs", "InvalidBuildLinkLibs", m.build.link_libs) ||
+            !parse_str_array("link_dirs", "InvalidBuildLinkDirs", m.build.link_dirs) ||
+            !parse_str_array("pkg_config", "InvalidBuildPkgConfig", m.build.pkg_config) ||
+            !parse_str_array("extra_objs", "InvalidBuildExtraObjs", m.build.extra_objs)) {
+            return res;
+        }
     }
 
     auto diags = validate_manifest(workspace_root, m);
@@ -783,6 +812,18 @@ WorkspaceIoResult save_workspace_manifest_atomic(const std::filesystem::path& wo
     };
     if (manifest.build.lto) {
         build_j["lto"] = true;
+    }
+    if (!manifest.build.link_libs.empty()) {
+        build_j["link_libs"] = manifest.build.link_libs;
+    }
+    if (!manifest.build.link_dirs.empty()) {
+        build_j["link_dirs"] = manifest.build.link_dirs;
+    }
+    if (!manifest.build.pkg_config.empty()) {
+        build_j["pkg_config"] = manifest.build.pkg_config;
+    }
+    if (!manifest.build.extra_objs.empty()) {
+        build_j["extra_objs"] = manifest.build.extra_objs;
     }
     j["build"] = std::move(build_j);
 

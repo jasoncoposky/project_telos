@@ -390,6 +390,11 @@ void collect_calls_in_expr(const Expr& expr,
                 if (node.desired != nullptr) {
                     collect_calls_in_expr(*node.desired, path + ".desired", fn_id_to_idx, out);
                 }
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrOffset>) {
+                if (node.ptr != nullptr) collect_calls_in_expr(*node.ptr, path + ".ptr", fn_id_to_idx, out);
+                if (node.byte_offset != nullptr) collect_calls_in_expr(*node.byte_offset, path + ".byte_offset", fn_id_to_idx, out);
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrLoadPtr> || std::is_same_v<T, Expr::RawPtrLoadScalar>) {
+                if (node.ptr != nullptr) collect_calls_in_expr(*node.ptr, path + ".ptr", fn_id_to_idx, out);
             }
         },
         expr.node);
@@ -460,6 +465,10 @@ void collect_calls_in_block(const std::vector<Stmt>& stmts,
                     collect_calls_in_expr(node.new_len, p + ".new_len", fn_id_to_idx, out);
                 } else if constexpr (std::is_same_v<T, Stmt::ThreadSleepNs>) {
                     collect_calls_in_expr(node.ns, p + ".ns", fn_id_to_idx, out);
+                } else if constexpr (std::is_same_v<T, Stmt::RawPtrStorePtr> ||
+                                     std::is_same_v<T, Stmt::RawPtrStoreScalar>) {
+                    collect_calls_in_expr(node.ptr, p + ".ptr", fn_id_to_idx, out);
+                    collect_calls_in_expr(node.value, p + ".value", fn_id_to_idx, out);
                 } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
                     collect_calls_in_expr(node.dst, p + ".dst", fn_id_to_idx, out);
                     collect_calls_in_expr(node.dst_ofs, p + ".dst_ofs", fn_id_to_idx, out);
@@ -4010,6 +4019,39 @@ private:
                         }
                     }
                     return fresh;
+                } else if constexpr (std::is_same_v<T, Expr::VarAddrMut>) {
+                    if (havoc_mut_borrows) {
+                        if (SymVal* slot = env.lookup_mut(node.var_name)) {
+                            z3::expr assump = ctx_.bool_val(true);
+                            *slot = make_fresh_sym("var_addr_havoc", slot->type, &assump);
+                            pc = pc && assump;
+                            extra_pc = extra_pc && assump;
+                        }
+                    }
+                    z3::expr ptr_assump = ctx_.bool_val(true);
+                    return make_fresh_sym("var_addr_mut", TelosType::make_handle("RawBuf"), &ptr_assump);
+                } else if constexpr (std::is_same_v<T, Expr::RawPtrOffset>) {
+                    if (node.ptr) (void)eval_expr(*node.ptr, env, pc, extra_pc, path + ".ptr", check_safety, havoc_mut_borrows);
+                    if (node.byte_offset) (void)eval_expr(*node.byte_offset, env, pc, extra_pc, path + ".byte_offset", check_safety, havoc_mut_borrows);
+                    z3::expr assump = ctx_.bool_val(true);
+                    return make_fresh_sym("raw_ptr_offset", TelosType::make_handle("RawBuf"), &assump);
+                } else if constexpr (std::is_same_v<T, Expr::RawPtrLoadPtr>) {
+                    if (node.ptr) (void)eval_expr(*node.ptr, env, pc, extra_pc, path + ".ptr", check_safety, havoc_mut_borrows);
+                    z3::expr assump = ctx_.bool_val(true);
+                    return make_fresh_sym("raw_ptr_load_ptr", TelosType::make_handle("RawBuf"), &assump);
+                } else if constexpr (std::is_same_v<T, Expr::RawPtrLoadScalar>) {
+                    if (node.ptr) (void)eval_expr(*node.ptr, env, pc, extra_pc, path + ".ptr", check_safety, havoc_mut_borrows);
+                    z3::expr assump = ctx_.bool_val(true);
+                    return make_fresh_sym("raw_ptr_load_scalar", node.value_type, &assump);
+                } else if constexpr (std::is_same_v<T, Expr::SizeofType>) {
+                    z3::expr assump = ctx_.bool_val(true);
+                    SymVal fresh = make_fresh_sym("sizeof_type", TelosType{TypeKind::U64}, &assump);
+                    if (fresh.expr.has_value()) {
+                        const z3::expr pos = z3::ugt(*fresh.expr, ctx_.bv_val(0, 64));
+                        pc = pc && pos;
+                        extra_pc = extra_pc && pos;
+                    }
+                    return fresh;
                 } else {
                     (void)node;
                     return SymVal{};
@@ -4752,6 +4794,11 @@ private:
                             "thread_sleep_ns");
                     }
                     return false;
+                } else if constexpr (std::is_same_v<T, Stmt::RawPtrStorePtr> ||
+                                     std::is_same_v<T, Stmt::RawPtrStoreScalar>) {
+                    (void)eval_expr(node.ptr, env, pc, extra_pc, stmt_path + ".ptr", true);
+                    (void)eval_expr(node.value, env, pc, extra_pc, stmt_path + ".value", true);
+                    return false;
                 } else {
                     (void)node;
                     return false;
@@ -4827,7 +4874,8 @@ private:
                 std::visit(
                     [&](const auto& node) {
                         using E = std::decay_t<decltype(node)>;
-                        if constexpr (std::is_same_v<E, Expr::BorrowMut>) {
+                        if constexpr (std::is_same_v<E, Expr::BorrowMut> ||
+                                      std::is_same_v<E, Expr::VarAddrMut>) {
                             if (!is_sh(node.var_name) && outer_names.contains(node.var_name)) {
                                 length_may_change.insert(node.var_name);
                             }

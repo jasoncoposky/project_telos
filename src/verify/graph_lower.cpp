@@ -148,6 +148,14 @@ std::optional<TelosType> infer_smt_expr_type(const Expr& expr,
                 return node.target_type;
             } else if constexpr (std::is_same_v<T, Expr::SliceLoadU16>) {
                 return TelosType{TypeKind::U32};
+            } else if constexpr (std::is_same_v<T, Expr::VarAddrMut> ||
+                                 std::is_same_v<T, Expr::RawPtrOffset> ||
+                                 std::is_same_v<T, Expr::RawPtrLoadPtr>) {
+                return TelosType::make_handle("RawBuf");
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrLoadScalar>) {
+                return node.value_type;
+            } else if constexpr (std::is_same_v<T, Expr::SizeofType>) {
+                return TelosType{TypeKind::U64};
             } else if constexpr (std::is_same_v<T, Expr::CondVarNew>) {
                 return TelosType::make_condvar();
             } else if constexpr (std::is_same_v<T, Expr::RwLockNew>) {
@@ -1707,6 +1715,17 @@ private:
                     insight::NodeId cur_bb = pred_bb;
                     if (node.slice) cur_bb = lower_expr_anf(*node.slice, cur_bb, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
                     if (node.offset) cur_bb = lower_expr_anf(*node.offset, cur_bb, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                    return LoweredExpr{cur_bb, 0, {}, false, false, false};
+                } else if constexpr (std::is_same_v<T, Expr::VarAddrMut> || std::is_same_v<T, Expr::SizeofType>) {
+                    return LoweredExpr{pred_bb, 0, {}, false, false, false};
+                } else if constexpr (std::is_same_v<T, Expr::RawPtrOffset>) {
+                    insight::NodeId cur_bb = pred_bb;
+                    if (node.ptr) cur_bb = lower_expr_anf(*node.ptr, cur_bb, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                    if (node.byte_offset) cur_bb = lower_expr_anf(*node.byte_offset, cur_bb, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                    return LoweredExpr{cur_bb, 0, {}, false, false, false};
+                } else if constexpr (std::is_same_v<T, Expr::RawPtrLoadPtr> || std::is_same_v<T, Expr::RawPtrLoadScalar>) {
+                    insight::NodeId cur_bb = pred_bb;
+                    if (node.ptr) cur_bb = lower_expr_anf(*node.ptr, cur_bb, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
                     return LoweredExpr{cur_bb, 0, {}, false, false, false};
                 } else if constexpr (std::is_same_v<T, Expr::AtomicLoad>) {
                     if (!node.target) {
@@ -3293,6 +3312,10 @@ private:
                         curr_tail = lower_expr_anf(node.value, cur, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
                     } else if constexpr (std::is_same_v<T, Stmt::ThreadSleepNs>) {
                         curr_tail = lower_expr_anf(node.ns, *curr_tail, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                    } else if constexpr (std::is_same_v<T, Stmt::RawPtrStorePtr> ||
+                                         std::is_same_v<T, Stmt::RawPtrStoreScalar>) {
+                        insight::NodeId cur = lower_expr_anf(node.ptr, *curr_tail, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                        curr_tail = lower_expr_anf(node.value, cur, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
                     } else if constexpr (std::is_same_v<T, Stmt::WithReadLock> ||
                                          std::is_same_v<T, Stmt::WithWriteLock>) {
                         constexpr bool is_write = std::is_same_v<T, Stmt::WithWriteLock>;

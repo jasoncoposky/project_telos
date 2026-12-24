@@ -30,6 +30,7 @@
 #include <cerrno>
 #include <charconv>
 #include <cstdio>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <filesystem>
 #include <memory>
@@ -998,13 +999,212 @@ CodegenResult TelosLlvmBackend::emit_workspace_lto_object(
     return CodegenResult{true, std::move(ir_str), {}};
 }
 
+namespace {
+
+bool is_safe_link_token(std::string_view s) noexcept {
+    if (s.empty() || s.size() > 256) return false;
+    for (unsigned char c : s) {
+        if (c <= 0x20 || c == 0x7f || c == ';' || c == '|' || c == '&' ||
+            c == '$' || c == '`' || c == '"' || c == '\'' || c == '\n' || c == '\r') {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_safe_pkg_name(std::string_view s) noexcept {
+    if (s.empty() || s.size() > 128 || s[0] == '-') return false;
+    for (unsigned char c : s) {
+        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                        (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == '+';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+bool run_pkg_config_libs(const std::vector<std::string>& pkgs,
+                         std::vector<std::string>& out_flags,
+                         std::string& err_out) {
+    if (pkgs.empty()) return true;
+    for (const auto& pkg : pkgs) {
+        if (!is_safe_pkg_name(pkg)) {
+            err_out = "Invalid pkg-config package name: '" + pkg + "'";
+            return false;
+        }
+    }
+    int pipefd[2] = {-1, -1};
+    if (::pipe(pipefd) != 0) {
+        err_out = "Failed creating pipe for pkg-config";
+        return false;
+    }
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+        ::close(pipefd[0]);
+        ::close(pipefd[1]);
+        err_out = "Failed to fork pkg-config";
+        return false;
+    }
+    if (pid == 0) {
+        ::close(pipefd[0]);
+        ::dup2(pipefd[1], STDOUT_FILENO);
+        ::dup2(pipefd[1], STDERR_FILENO);
+        ::close(pipefd[1]);
+        std::vector<char*> argv;
+        argv.push_back(const_cast<char*>("pkg-config"));
+        argv.push_back(const_cast<char*>("--libs"));
+        for (const auto& p : pkgs) argv.push_back(const_cast<char*>(p.c_str()));
+        argv.push_back(nullptr);
+        ::execvp("pkg-config", argv.data());
+        ::_exit(127);
+    }
+    ::close(pipefd[1]);
+    std::string output;
+    char buf[1024];
+    for (;;) {
+        const ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
+        if (n > 0) output.append(buf, static_cast<size_t>(n));
+        else if (n == 0) break;
+        else if (errno == EINTR) continue;
+        else break;
+    }
+    ::close(pipefd[0]);
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        err_out = "pkg-config --libs failed: " + output;
+        return false;
+    }
+    // Split whitespace-separated flags cleanly
+    size_t i = 0;
+    while (i < output.size()) {
+        while (i < output.size() && (output[i] == ' ' || output[i] == '\t' || output[i] == '\n' || output[i] == '\r')) ++i;
+        if (i >= output.size()) break;
+        size_t j = i;
+        while (j < output.size() && output[j] != ' ' && output[j] != '\t' && output[j] != '\n' && output[j] != '\r') ++j;
+        std::string tok = output.substr(i, j - i);
+        if (!tok.empty()) out_flags.push_back(std::move(tok));
+        i = j;
+    }
+    return true;
+}
+
+bool append_link_options_args(const LinkOptions& link_opts,
+                              std::vector<std::string>& args,
+                              std::string& err_out) {
+    for (const auto& dir : link_opts.link_dirs) {
+        if (!is_safe_link_token(dir) || dir[0] == '-') {
+            err_out = "Invalid link search directory: '" + dir + "'";
+            return false;
+        }
+        args.push_back("-L" + dir);
+        args.push_back("-Wl,-rpath," + dir);
+    }
+    for (const auto& obj : link_opts.extra_objs) {
+        if (!is_safe_link_token(obj) || obj[0] == '-') {
+            err_out = "Invalid extra link object/archive: '" + obj + "'";
+            return false;
+        }
+        args.push_back(obj);
+    }
+    for (const auto& lib : link_opts.link_libs) {
+        if (!is_safe_link_token(lib)) {
+            err_out = "Invalid link library: '" + lib + "'";
+            return false;
+        }
+        if (lib.rfind("-l", 0) == 0 || lib.find('/') != std::string::npos) {
+            args.push_back(lib);
+        } else {
+            args.push_back("-l" + lib);
+        }
+    }
+    if (!link_opts.pkg_config.empty()) {
+        std::vector<std::string> pc_flags;
+        if (!run_pkg_config_libs(link_opts.pkg_config, pc_flags, err_out)) {
+            return false;
+        }
+        for (const auto& f : pc_flags) {
+            args.push_back(f);
+            if (f.rfind("-L", 0) == 0 && f.size() > 2) {
+                args.push_back("-Wl,-rpath," + f.substr(2));
+            }
+        }
+    }
+    return true;
+}
+
+bool load_jit_external_libs(const LinkOptions& link_opts, std::string& err_out) {
+    if (link_opts.empty()) return true;
+    std::vector<std::string> search_dirs = link_opts.link_dirs;
+    std::vector<std::string> libs = link_opts.link_libs;
+    if (!link_opts.pkg_config.empty()) {
+        std::vector<std::string> pc_flags;
+        if (!run_pkg_config_libs(link_opts.pkg_config, pc_flags, err_out)) {
+            return false;
+        }
+        for (const auto& f : pc_flags) {
+            if (f.rfind("-L", 0) == 0 && f.size() > 2) {
+                search_dirs.push_back(f.substr(2));
+            } else if (f.rfind("-l", 0) == 0 && f.size() > 2) {
+                libs.push_back(f.substr(2));
+            }
+        }
+    }
+    // Load explicit shared libs in extra_objs first
+    for (const auto& obj : link_opts.extra_objs) {
+        if (obj.find(".so") != std::string::npos) {
+            if (::dlopen(obj.c_str(), RTLD_NOW | RTLD_GLOBAL) == nullptr) {
+                const char* dlerr = ::dlerror();
+                err_out = "Failed dlopen('" + obj + "'): " + (dlerr ? dlerr : "unknown error");
+                return false;
+            }
+        }
+    }
+    for (const auto& raw_lib : libs) {
+        const std::string lib = (raw_lib.rfind("-l", 0) == 0) ? raw_lib.substr(2) : raw_lib;
+        if (lib == "pthread" || lib == "c" || lib == "dl" || lib == "rt") continue;
+
+        auto try_open = [](const std::string& path) -> bool {
+            return ::dlopen(path.c_str(), RTLD_NOW | RTLD_GLOBAL) != nullptr;
+        };
+
+        bool loaded = false;
+        if (lib.find('/') != std::string::npos) {
+            loaded = try_open(lib);
+        } else {
+            for (const auto& d : search_dirs) {
+                if (try_open(d + "/lib" + lib + ".so")) { loaded = true; break; }
+            }
+            if (!loaded) {
+                if (try_open("lib" + lib + ".so")) loaded = true;
+            }
+            if (!loaded) {
+                // Probe common versioned sonames (.so.1, .so.3, .so.0, .so.2)
+                for (const char* suffix : {".so.1", ".so.3", ".so.0", ".so.2", ".so.5", ".so.6"}) {
+                    if (try_open("lib" + lib + suffix)) { loaded = true; break; }
+                }
+            }
+        }
+        if (!loaded) {
+            const char* dlerr = ::dlerror();
+            err_out = "Failed loading external shared library '-l" + lib + "' for JIT: " +
+                      (dlerr ? dlerr : "not found");
+            return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
 LinkResult TelosLlvmBackend::link_executable(const std::string& obj_path,
-                                             const std::string& exe_path) {
-    return link_objects_to_executable({obj_path}, exe_path);
+                                             const std::string& exe_path,
+                                             const LinkOptions& link_opts) {
+    return link_objects_to_executable({obj_path}, exe_path, link_opts);
 }
 
 LinkResult TelosLlvmBackend::link_objects_to_executable(const std::vector<std::string>& obj_paths,
-                                                        const std::string& exe_path) {
+                                                        const std::string& exe_path,
+                                                        const LinkOptions& link_opts) {
     if (obj_paths.empty()) {
         return LinkResult{false, "At least one object path is required"};
     }
@@ -1018,14 +1218,50 @@ LinkResult TelosLlvmBackend::link_objects_to_executable(const std::vector<std::s
     }
 
     std::vector<std::string> args;
-    args.reserve(obj_paths.size() + 4);
+    args.reserve(obj_paths.size() + 12);
     args.push_back("cc");
     for (const auto& obj : obj_paths) {
         args.push_back(obj);
     }
+    std::string link_err;
+    if (!append_link_options_args(link_opts, args, link_err)) {
+        return LinkResult{false, std::move(link_err)};
+    }
     args.push_back("-pthread");
     args.push_back("-o");
     args.push_back(exe_path);
+    return run_linker_tool("cc", args);
+}
+
+LinkResult TelosLlvmBackend::link_objects_to_shared_lib(const std::vector<std::string>& obj_paths,
+                                                        const std::string& shared_lib_path,
+                                                        const LinkOptions& link_opts) {
+    if (obj_paths.empty()) {
+        return LinkResult{false, "At least one object path is required"};
+    }
+    for (const auto& obj : obj_paths) {
+        if (auto err = validate_link_path(obj, "Object path"); err.has_value()) {
+            return LinkResult{false, std::move(*err)};
+        }
+    }
+    if (auto err = validate_link_path(shared_lib_path, "Shared library path"); err.has_value()) {
+        return LinkResult{false, std::move(*err)};
+    }
+
+    std::vector<std::string> args;
+    args.reserve(obj_paths.size() + 14);
+    args.push_back("cc");
+    args.push_back("-shared");
+    for (const auto& obj : obj_paths) {
+        args.push_back(obj);
+    }
+    std::string link_err;
+    if (!append_link_options_args(link_opts, args, link_err)) {
+        return LinkResult{false, std::move(link_err)};
+    }
+    args.push_back("-pthread");
+    args.push_back("-o");
+    args.push_back(shared_lib_path);
     return run_linker_tool("cc", args);
 }
 
@@ -1119,6 +1355,13 @@ JitRunResult TelosLlvmBackend::run_jit(const VerifiedTelosModule& verified,
                 false,
                 0,
                 "Cannot JIT-execute non-host target architecture '" + opts.target_triple + "'"};
+        }
+    }
+
+    if (!opts.jit_link_opts.empty()) {
+        std::string dl_err;
+        if (!load_jit_external_libs(opts.jit_link_opts, dl_err)) {
+            return JitRunResult{false, 0, std::move(dl_err)};
         }
     }
 
@@ -1252,6 +1495,13 @@ JitRunResult TelosLlvmBackend::run_workspace_jit(const VerifiedWorkspace& ws,
                 false,
                 0,
                 "Cannot JIT-execute non-host target architecture '" + opts.target_triple + "'"};
+        }
+    }
+
+    if (!opts.jit_link_opts.empty()) {
+        std::string dl_err;
+        if (!load_jit_external_libs(opts.jit_link_opts, dl_err)) {
+            return JitRunResult{false, 0, std::move(dl_err)};
         }
     }
 

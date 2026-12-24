@@ -1073,6 +1073,30 @@ void encode_expr_sexpr_into(const Expr& expr, std::string& out, uint32_t depth =
                 out.push_back(' ');
                 if (node.offset) recurse(*node.offset); else out.append("(i64 0)");
                 out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::VarAddrMut>) {
+                out.append("(var_addr_mut ");
+                out.append(node.var_name);
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrOffset>) {
+                out.append("(raw_ptr_offset ");
+                if (node.ptr) recurse(*node.ptr); else out.append("(handle_null \"raw_ptr\")");
+                out.push_back(' ');
+                if (node.byte_offset) recurse(*node.byte_offset); else out.append("(i64 0)");
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrLoadPtr>) {
+                out.append("(raw_ptr_load_ptr ");
+                if (node.ptr) recurse(*node.ptr); else out.append("(handle_null \"raw_ptr\")");
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrLoadScalar>) {
+                out.append(node.value_type.kind == TypeKind::U64
+                               ? "(raw_ptr_load_u64 "
+                               : "(raw_ptr_load_u32 ");
+                if (node.ptr) recurse(*node.ptr); else out.append("(handle_null \"raw_ptr\")");
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::SizeofType>) {
+                out.append("(sizeof_type ");
+                encode_type_sexpr(node.target_type, out);
+                out.push_back(')');
             }
         },
         expr.node);
@@ -1334,6 +1358,20 @@ void encode_stmt_sexpr(const Stmt& stmt, size_t indent, std::string& out) {
             } else if constexpr (std::is_same_v<T, Stmt::ThreadSleepNs>) {
                 out.append("(thread_sleep_ns ");
                 encode_expr_sexpr(node.ns, out);
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Stmt::RawPtrStorePtr>) {
+                out.append("(raw_ptr_store_ptr ");
+                encode_expr_sexpr(node.ptr, out);
+                out.push_back(' ');
+                encode_expr_sexpr(node.value, out);
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Stmt::RawPtrStoreScalar>) {
+                out.append(node.value_type.kind == TypeKind::U64
+                               ? "(raw_ptr_store_u64 "
+                               : "(raw_ptr_store_u32 ");
+                encode_expr_sexpr(node.ptr, out);
+                out.push_back(' ');
+                encode_expr_sexpr(node.value, out);
                 out.push_back(')');
             }
         },
@@ -2130,6 +2168,7 @@ bool decode_struct_sexpr(const SExpr& node,
     bool seen_type_params = false;
     bool seen_align = false;
     bool seen_linear = false;
+    bool seen_repr = false;
     out.fields.reserve(node.items.size() - 2);
     for (size_t i = 2; i < node.items.size(); ++i) {
         const auto& f = node.items[i];
@@ -2200,6 +2239,38 @@ bool decode_struct_sexpr(const SExpr& node,
                 diags.push_back(make_diag(
                     ErrorCode::ArityMismatch, "ArityMismatch", path + ".linear",
                     "(linear [true|false]) expects 0 or 1 bool argument", "0 or 1",
+                    std::to_string(f.items.size() - 1)));
+                ok = false;
+            }
+            continue;
+        }
+        if (f.kind == SExpr::Kind::List && !f.items.empty() &&
+            f.items[0].kind == SExpr::Kind::Atom && f.items[0].text == "repr") {
+            if (seen_repr) {
+                diags.push_back(make_diag(
+                    ErrorCode::DuplicateDefinition, "DuplicateClause", path + ".repr",
+                    "Duplicate (repr ...) clause in struct"));
+                ok = false;
+            } else if (f.items.size() == 2) {
+                seen_repr = true;
+                std::string repr_name;
+                if (expect_atom(f.items[1], path + ".repr", repr_name, diags)) {
+                    if (repr_name == "c" || repr_name == "C") {
+                        out.repr_c = true;
+                    } else {
+                        diags.push_back(make_diag(
+                            ErrorCode::EnumConstraintViolation, "InvalidRepr", path + ".repr",
+                            "Unsupported struct repr '" + repr_name + "'; expected 'c'",
+                            "c", repr_name));
+                        ok = false;
+                    }
+                } else {
+                    ok = false;
+                }
+            } else {
+                diags.push_back(make_diag(
+                    ErrorCode::ArityMismatch, "ArityMismatch", path + ".repr",
+                    "(repr c) expects 1 argument", "1",
                     std::to_string(f.items.size() - 1)));
                 ok = false;
             }
@@ -3732,6 +3803,80 @@ bool decode_expr_sexpr(const SExpr& node,
         return true;
     }
 
+    if (head == "var_addr_mut") {
+        if (node.items.size() != 2) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(var_addr_mut <var>) expects 1 argument", "1",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        std::string vname;
+        if (!expect_atom(node.items[1], path + ".var_name", vname, diags)) return false;
+        out = Expr::make_var_addr_mut(std::move(vname));
+        return true;
+    }
+
+    if (head == "raw_ptr_offset") {
+        if (node.items.size() != 3) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(raw_ptr_offset <ptr> <byte_offset>) expects 2 arguments", "2",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        Expr p, ofs;
+        bool ok = decode_expr_sexpr(node.items[1], path + ".ptr", depth + 1, p, diags);
+        ok = decode_expr_sexpr(node.items[2], path + ".byte_offset", depth + 1, ofs, diags) && ok;
+        if (!ok) return false;
+        out = Expr::make_raw_ptr_offset(std::move(p), std::move(ofs));
+        return true;
+    }
+
+    if (head == "raw_ptr_load_ptr") {
+        if (node.items.size() != 2) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(raw_ptr_load_ptr <ptr>) expects 1 argument", "1",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        Expr p;
+        if (!decode_expr_sexpr(node.items[1], path + ".ptr", depth + 1, p, diags)) return false;
+        out = Expr::make_raw_ptr_load_ptr(std::move(p));
+        return true;
+    }
+
+    if (head == "raw_ptr_load_u32" || head == "raw_ptr_load_u64") {
+        if (node.items.size() != 2) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(" + head + " <ptr>) expects 1 argument", "1",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        Expr p;
+        if (!decode_expr_sexpr(node.items[1], path + ".ptr", depth + 1, p, diags)) return false;
+        out = Expr::make_raw_ptr_load_scalar(
+            TelosType{head == "raw_ptr_load_u64" ? TypeKind::U64 : TypeKind::U32},
+            std::move(p));
+        return true;
+    }
+
+    if (head == "sizeof_type") {
+        if (node.items.size() != 2) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(sizeof_type <type>) expects 1 argument", "1",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        TelosType ty;
+        if (!decode_type_sexpr(node.items[1], path + ".target_type", ty, diags)) return false;
+        out = Expr::make_sizeof_type(std::move(ty));
+        return true;
+    }
+
     diags.push_back(make_diag(
         ErrorCode::UnknownOp,
         "UnknownExprOp",
@@ -4429,6 +4574,40 @@ bool decode_stmt_sexpr(const SExpr& node,
         Expr ns;
         if (!decode_expr_sexpr(node.items[1], path + ".ns", depth + 1, ns, diags)) return false;
         out = Stmt::make_thread_sleep_ns(std::move(ns));
+        return true;
+    }
+
+    if (head == "raw_ptr_store_ptr") {
+        if (node.items.size() != 3) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(raw_ptr_store_ptr <ptr> <value>) expects 2 arguments", "2",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        Expr p, v;
+        bool ok = decode_expr_sexpr(node.items[1], path + ".ptr", depth + 1, p, diags);
+        ok = decode_expr_sexpr(node.items[2], path + ".value", depth + 1, v, diags) && ok;
+        if (!ok) return false;
+        out = Stmt::make_raw_ptr_store_ptr(std::move(p), std::move(v));
+        return true;
+    }
+
+    if (head == "raw_ptr_store_u32" || head == "raw_ptr_store_u64") {
+        if (node.items.size() != 3) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(" + head + " <ptr> <value>) expects 2 arguments", "2",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        Expr p, v;
+        bool ok = decode_expr_sexpr(node.items[1], path + ".ptr", depth + 1, p, diags);
+        ok = decode_expr_sexpr(node.items[2], path + ".value", depth + 1, v, diags) && ok;
+        if (!ok) return false;
+        out = Stmt::make_raw_ptr_store_scalar(
+            TelosType{head == "raw_ptr_store_u64" ? TypeKind::U64 : TypeKind::U32},
+            std::move(p), std::move(v));
         return true;
     }
 
@@ -5211,6 +5390,7 @@ std::string encode_sexpr(const TelosModule& mod) {
     out.append("(module ");
     append_escaped_string(out, mod.module_name);
 
+    const bool has_v11 = uses_v11_features(mod);
     const bool has_v10 = uses_v10_features(mod);
     const bool has_v9 = uses_v9_features(mod);
     const bool has_v8 = uses_v8_features(mod);
@@ -5221,8 +5401,8 @@ std::string encode_sexpr(const TelosModule& mod) {
     const bool has_v3 = uses_v3_features(mod);
     const bool has_v2 = uses_v2_features(mod);
     const uint32_t inferred_ver =
-        has_v10 ? 10U : (has_v9 ? 9U : (has_v8 ? 8U : (has_v7 ? 7U :
-        (has_v6 ? 6U : (has_v5 ? 5U : (has_v4 ? 4U : (has_v3 ? 3U : (has_v2 ? 2U : 1U))))))));
+        has_v11 ? 11U : (has_v10 ? 10U : (has_v9 ? 9U : (has_v8 ? 8U : (has_v7 ? 7U :
+        (has_v6 ? 6U : (has_v5 ? 5U : (has_v4 ? 4U : (has_v3 ? 3U : (has_v2 ? 2U : 1U)))))))));
     if (mod.ir_version != inferred_ver) {
         out.append("\n  (ir_version ");
         out.append(std::to_string(mod.ir_version));
@@ -5271,6 +5451,9 @@ std::string encode_sexpr(const TelosModule& mod) {
         }
         if (s.is_linear) {
             out.append(" (linear true)");
+        }
+        if (s.repr_c) {
+            out.append(" (repr c)");
         }
         for (const auto& f : s.fields) {
             out.append(" (field ");
@@ -5626,23 +5809,25 @@ CodecResult<TelosModule> decode_sexpr(std::string_view sexpr) {
         res.value.ir_version = *explicit_ir_version;
     } else {
         res.value.ir_version =
-            uses_v10_features(res.value)
-                ? 10U
-                : (uses_v9_features(res.value)
-                       ? 9U
-                       : (uses_v8_features(res.value)
-                              ? 8U
-                              : (uses_v7_features(res.value)
-                                     ? 7U
-                                     : (uses_v6_features(res.value)
-                                            ? 6U
-                                            : (uses_v5_features(res.value)
-                                                   ? 5U
-                                                   : (uses_v4_features(res.value)
-                                                          ? 4U
-                                                          : (uses_v3_features(res.value)
-                                                                 ? 3U
-                                                                 : (uses_v2_features(res.value) ? 2U : 1U))))))));
+            uses_v11_features(res.value)
+                ? 11U
+                : (uses_v10_features(res.value)
+                       ? 10U
+                       : (uses_v9_features(res.value)
+                              ? 9U
+                              : (uses_v8_features(res.value)
+                                     ? 8U
+                                     : (uses_v7_features(res.value)
+                                            ? 7U
+                                            : (uses_v6_features(res.value)
+                                                   ? 6U
+                                                   : (uses_v5_features(res.value)
+                                                          ? 5U
+                                                          : (uses_v4_features(res.value)
+                                                                 ? 4U
+                                                                 : (uses_v3_features(res.value)
+                                                                        ? 3U
+                                                                        : (uses_v2_features(res.value) ? 2U : 1U)))))))));
     }
 
     if (res.value.ir_version >= 5) {

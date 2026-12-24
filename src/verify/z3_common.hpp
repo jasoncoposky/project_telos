@@ -190,7 +190,8 @@ inline void collect_mut_borrowed_outer_vars_expr(
         [&](const auto& node) {
             using T = std::decay_t<decltype(node)>;
             if constexpr (std::is_same_v<T, Expr::BorrowMut> ||
-                          std::is_same_v<T, Expr::BufAsMutSlice>) {
+                          std::is_same_v<T, Expr::BufAsMutSlice> ||
+                          std::is_same_v<T, Expr::VarAddrMut>) {
                 if (!is_shadowed(node.var_name) && outer_names.contains(node.var_name)) {
                     modified.insert(node.var_name);
                 }
@@ -358,6 +359,11 @@ inline void collect_mut_borrowed_outer_vars_expr(
             } else if constexpr (std::is_same_v<T, Expr::SliceFindByte>) {
                 if (node.slice) collect_mut_borrowed_outer_vars_expr(*node.slice, outer_names, local_scopes, modified);
                 if (node.needle) collect_mut_borrowed_outer_vars_expr(*node.needle, outer_names, local_scopes, modified);
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrOffset>) {
+                if (node.ptr) collect_mut_borrowed_outer_vars_expr(*node.ptr, outer_names, local_scopes, modified);
+                if (node.byte_offset) collect_mut_borrowed_outer_vars_expr(*node.byte_offset, outer_names, local_scopes, modified);
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrLoadPtr> || std::is_same_v<T, Expr::RawPtrLoadScalar>) {
+                if (node.ptr) collect_mut_borrowed_outer_vars_expr(*node.ptr, outer_names, local_scopes, modified);
             }
         },
         expr.node);
@@ -465,6 +471,10 @@ inline void collect_modified_outer_vars_block(
                     collect_mut_borrowed_outer_vars_expr(node.new_len, outer_names, local_scopes, modified);
                 } else if constexpr (std::is_same_v<T, Stmt::ThreadSleepNs>) {
                     collect_mut_borrowed_outer_vars_expr(node.ns, outer_names, local_scopes, modified);
+                } else if constexpr (std::is_same_v<T, Stmt::RawPtrStorePtr> ||
+                                     std::is_same_v<T, Stmt::RawPtrStoreScalar>) {
+                    collect_mut_borrowed_outer_vars_expr(node.ptr, outer_names, local_scopes, modified);
+                    collect_mut_borrowed_outer_vars_expr(node.value, outer_names, local_scopes, modified);
                 } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
                     collect_mut_borrowed_outer_vars_expr(
                         node.dst, outer_names, local_scopes, modified);

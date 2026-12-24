@@ -16,11 +16,23 @@ namespace telos {
 
 enum class OptLevel : uint8_t { O0, O2, O3 };
 
+struct LinkOptions {
+    std::vector<std::string> link_libs;    // e.g. "crypto", "z", "erasurecode" (-l<name>)
+    std::vector<std::string> link_dirs;    // e.g. "/usr/local/lib" (-L<dir> + -Wl,-rpath,<dir>)
+    std::vector<std::string> pkg_config;   // e.g. "libcrypto", "zlib", "fuse"
+    std::vector<std::string> extra_objs;   // additional .o/.a/.so files to link
+
+    bool empty() const noexcept {
+        return link_libs.empty() && link_dirs.empty() && pkg_config.empty() && extra_objs.empty();
+    }
+};
+
 struct CodegenOptions {
     std::string target_triple = {};   // empty -> host default target triple
     std::string cpu = {};             // empty -> "x86-64" on x86_64, else "generic"
     OptLevel opt_level = OptLevel::O2;
     bool emit_node_metadata = true;
+    LinkOptions jit_link_opts = {};   // external C libraries to dlopen for ORC JIT execution
 };
 
 struct CodegenResult {
@@ -108,11 +120,18 @@ public:
 
     [[nodiscard]] static LinkResult link_executable(
         const std::string& obj_path,
-        const std::string& exe_path);
+        const std::string& exe_path,
+        const LinkOptions& link_opts = {});
 
     [[nodiscard]] static LinkResult link_objects_to_executable(
         const std::vector<std::string>& obj_paths,
-        const std::string& exe_path);
+        const std::string& exe_path,
+        const LinkOptions& link_opts = {});
+
+    [[nodiscard]] static LinkResult link_objects_to_shared_lib(
+        const std::vector<std::string>& obj_paths,
+        const std::string& shared_lib_path,
+        const LinkOptions& link_opts = {});
 
     [[nodiscard]] static LinkResult link_objects_to_static_lib(
         const std::vector<std::string>& obj_paths,

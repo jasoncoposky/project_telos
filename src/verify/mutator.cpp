@@ -874,6 +874,11 @@ private:
                 } else if constexpr (std::is_same_v<T, Expr::VecExtendSlice>) {
                     if (node.vec) walk_expr(*node.vec, path + ".vec", pass, depth + 1);
                     if (node.src) walk_expr(*node.src, path + ".src", pass, depth + 1);
+                } else if constexpr (std::is_same_v<T, Expr::RawPtrOffset>) {
+                    if (node.ptr) walk_expr(*node.ptr, path + ".ptr", pass, depth + 1);
+                    if (node.byte_offset) walk_expr(*node.byte_offset, path + ".byte_offset", pass, depth + 1);
+                } else if constexpr (std::is_same_v<T, Expr::RawPtrLoadPtr> || std::is_same_v<T, Expr::RawPtrLoadScalar>) {
+                    if (node.ptr) walk_expr(*node.ptr, path + ".ptr", pass, depth + 1);
                 } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
                     if (node.slice) {
                         walk_expr(*node.slice, path + ".slice", pass, depth + 1);
@@ -993,6 +998,12 @@ private:
                     } else if constexpr (std::is_same_v<T, Stmt::ThreadSleepNs>) {
                         if (pass != MutPass::RetZero) {
                             walk_expr(node.ns, p + ".ns", pass, depth + 1);
+                        }
+                    } else if constexpr (std::is_same_v<T, Stmt::RawPtrStorePtr> ||
+                                         std::is_same_v<T, Stmt::RawPtrStoreScalar>) {
+                        if (pass != MutPass::RetZero) {
+                            walk_expr(node.ptr, p + ".ptr", pass, depth + 1);
+                            walk_expr(node.value, p + ".value", pass, depth + 1);
                         }
                     }
                 },
