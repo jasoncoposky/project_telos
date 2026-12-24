@@ -270,8 +270,9 @@ private:
                 const std::string rname = c_result_typedef_name(t);
                 return elaborated_agg ? ("struct " + rname) : rname;
             }
-            case TypeKind::Mutex:
             case TypeKind::Atomic:
+                return t.elem ? c_type_name(*t.elem, elaborated_agg) : std::string("uint64_t");
+            case TypeKind::Mutex:
             case TypeKind::ThreadHandle:
                 return "void*";
             case TypeKind::TypeParam:
