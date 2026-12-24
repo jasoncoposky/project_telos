@@ -46,6 +46,7 @@ bool type_contains_pointer(const TelosType& t,
         case TypeKind::MutSlice:
         case TypeKind::Box:
         case TypeKind::Buf:
+        case TypeKind::Arena:
         case TypeKind::Mutex:
         case TypeKind::Atomic:
         case TypeKind::ThreadHandle:
@@ -119,6 +120,7 @@ bool type_needs_drop_impl(const TelosType& t,
             return false;
         case TypeKind::Box:
         case TypeKind::Buf:
+        case TypeKind::Arena:
         case TypeKind::Mutex:
             return true;
         case TypeKind::Own:
@@ -596,6 +598,20 @@ llvm::StructType* ModuleLowerer::lower_buf_type(const TelosType& elem_t) {
     return sty;
 }
 
+llvm::StructType* ModuleLowerer::lower_arena_type() {
+    if (arena_type_ != nullptr) {
+        return arena_type_;
+    }
+    // { uint8_t* base; int64_t cap; int64_t offset; } (24 bytes, align 8)
+    arena_type_ = llvm::StructType::create(
+        ctx_,
+        {llvm::PointerType::getUnqual(ctx_),
+         llvm::Type::getInt64Ty(ctx_),
+         llvm::Type::getInt64Ty(ctx_)},
+        "telos.arena");
+    return arena_type_;
+}
+
 llvm::StructType* ModuleLowerer::lower_mutex_type(const TelosType& elem_t, uint32_t depth) {
     if (!require_x86_64_linux("Mutex<T>")) {
         return nullptr;
@@ -716,6 +732,8 @@ llvm::Type* ModuleLowerer::lower_mem_type(const TelosType& t, uint32_t depth) {
             }
             return llvm::ArrayType::get(elem_mem, t.array_len);
         }
+        case TypeKind::Arena:
+            return lower_arena_type();
         case TypeKind::Mutex:
             if (!t.elem) {
                 set_error("Mutex type missing elem type in LLVM lowering");
@@ -967,6 +985,7 @@ bool ModuleLowerer::classify_eightbytes(const TelosType& t,
             return true;
         }
         case TypeKind::Own:
+        case TypeKind::Arena:
         case TypeKind::Mutex:
         case TypeKind::TypeParam:
         case TypeKind::TypeApp:

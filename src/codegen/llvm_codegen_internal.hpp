@@ -326,6 +326,7 @@ private:
     llvm::StructType* lower_slice_type(const TelosType& elem_t);
     llvm::StructType* lower_mut_slice_type(const TelosType& elem_t);
     llvm::StructType* lower_buf_type(const TelosType& elem_t);
+    llvm::StructType* lower_arena_type();
     llvm::StructType* lower_mutex_type(const TelosType& elem_t, uint32_t depth = 0);
     llvm::StructType* lower_thread_handle_type(const TelosType& ret_t);
     llvm::Type* lower_mem_type(const TelosType& t, uint32_t depth = 0);
@@ -491,6 +492,7 @@ private:
     std::unordered_map<std::string, llvm::StructType*> enum_types_;
     std::unordered_map<std::string, llvm::StructType*> result_types_;
     std::unordered_map<std::string, llvm::StructType*> slice_types_;
+    llvm::StructType* arena_type_ = nullptr;
     std::unordered_map<std::string, llvm::StructType*> mutex_types_;
     std::unordered_map<std::string, llvm::StructType*> thread_handle_types_;
     std::unordered_map<std::string, GlobalSlot> global_ptrs_;

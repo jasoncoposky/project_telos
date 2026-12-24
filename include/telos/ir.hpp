@@ -44,6 +44,7 @@ enum class TypeKind : uint8_t {
     TypeParam,
     TypeApp,
     StackBuf,
+    Arena,
 };
 
 struct TelosType {
@@ -408,6 +409,34 @@ struct Expr {
         bool operator==(const StackBufZero&) const = default;
     };
 
+    struct ArenaCreate {
+        std::unique_ptr<Expr> cap;
+        uint32_t align_bytes = 0;
+
+        bool operator==(const ArenaCreate& other) const;
+    };
+
+    struct ArenaAlloc {
+        std::string var_name;
+        TelosType elem_type{};
+        std::unique_ptr<Expr> len;
+        uint32_t align_bytes = 0;
+
+        bool operator==(const ArenaAlloc& other) const;
+    };
+
+    struct ArenaUsed {
+        std::unique_ptr<Expr> arena;
+
+        bool operator==(const ArenaUsed& other) const;
+    };
+
+    struct ArenaCap {
+        std::unique_ptr<Expr> arena;
+
+        bool operator==(const ArenaCap& other) const;
+    };
+
     struct BufLen {
         std::unique_ptr<Expr> buf;
 
@@ -508,6 +537,10 @@ struct Expr {
         BoxNew,
         BufAlloc,
         StackBufZero,
+        ArenaCreate,
+        ArenaAlloc,
+        ArenaUsed,
+        ArenaCap,
         BufLen,
         BufAsSlice,
         BufAsMutSlice,
@@ -551,6 +584,10 @@ struct Expr {
     Expr(BoxNew v);
     Expr(BufAlloc v);
     Expr(StackBufZero v);
+    Expr(ArenaCreate v);
+    Expr(ArenaAlloc v);
+    Expr(ArenaUsed v);
+    Expr(ArenaCap v);
     Expr(BufLen v);
     Expr(BufAsSlice v);
     Expr(BufAsMutSlice v);
@@ -607,6 +644,13 @@ struct Expr {
     static Expr make_box_new(TelosType elem_type, Expr value);
     static Expr make_buf_alloc(TelosType elem_type, Expr len, uint32_t align_bytes = 0);
     static Expr make_stack_buf_zero(TelosType elem_type, uint64_t len);
+    static Expr make_arena_create(Expr cap, uint32_t align_bytes = 0);
+    static Expr make_arena_alloc(std::string var_name,
+                                 TelosType elem_type,
+                                 Expr len,
+                                 uint32_t align_bytes = 0);
+    static Expr make_arena_used(Expr arena);
+    static Expr make_arena_cap(Expr arena);
     static Expr make_buf_len(Expr buf);
     static Expr make_buf_as_slice(std::string var_name);
     static Expr make_buf_as_mut_slice(std::string var_name);
@@ -753,6 +797,12 @@ struct Stmt {
         bool operator==(const WithLock& other) const;
     };
 
+    struct ArenaReset {
+        std::string var_name;
+
+        bool operator==(const ArenaReset&) const = default;
+    };
+
     using Variant = std::variant<
         Let,
         Assign,
@@ -767,7 +817,8 @@ struct Stmt {
         SliceCopy,
         SliceStoreLe,
         AtomicStore,
-        WithLock>;
+        WithLock,
+        ArenaReset>;
 
     Variant node = Return{std::nullopt};
 
@@ -786,6 +837,7 @@ struct Stmt {
     Stmt(SliceStoreLe v);
     Stmt(AtomicStore v);
     Stmt(WithLock v);
+    Stmt(ArenaReset v);
     explicit Stmt(Variant v);
 
     Stmt(const Stmt& other);
@@ -814,6 +866,7 @@ struct Stmt {
     static Stmt make_with_lock(Expr mutex_expr,
                                std::string guard_name,
                                std::vector<Stmt> body = {});
+    static Stmt make_arena_reset(std::string var_name);
 };
 
 struct GlobalDecl {

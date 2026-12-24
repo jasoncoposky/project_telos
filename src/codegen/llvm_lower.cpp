@@ -105,6 +105,13 @@ void collect_callees_in_expr(const Expr& expr, std::unordered_set<std::string>& 
                 if (node.operand) collect_callees_in_expr(*node.operand, out);
             } else if constexpr (std::is_same_v<T, Expr::BufAlloc>) {
                 if (node.len) collect_callees_in_expr(*node.len, out);
+            } else if constexpr (std::is_same_v<T, Expr::ArenaCreate>) {
+                if (node.cap) collect_callees_in_expr(*node.cap, out);
+            } else if constexpr (std::is_same_v<T, Expr::ArenaAlloc>) {
+                if (node.len) collect_callees_in_expr(*node.len, out);
+            } else if constexpr (std::is_same_v<T, Expr::ArenaUsed> ||
+                                 std::is_same_v<T, Expr::ArenaCap>) {
+                if (node.arena) collect_callees_in_expr(*node.arena, out);
             } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
                 if (node.buf) collect_callees_in_expr(*node.buf, out);
             } else if constexpr (std::is_same_v<T, Expr::MutexNew> ||
@@ -1399,6 +1406,27 @@ void ModuleLowerer::emit_drop_value_inline(llvm::Value* val_ptr,
                 }
             }
             tag(builder_.CreateCall(get_or_declare_free(), {data_ptr}));
+            tag(builder_.CreateBr(done_bb));
+
+            builder_.SetInsertPoint(done_bb);
+            return;
+        }
+        case TypeKind::Arena: {
+            llvm::StructType* aty = lower_arena_type();
+            llvm::Value* base_field =
+                tag(builder_.CreateStructGEP(aty, val_ptr, 0, "drop.arena.base.ptr"));
+            llvm::Value* base_ptr =
+                tag(builder_.CreateLoad(ptr_ty, base_field, "drop.arena.base"));
+            llvm::Value* nonnull = tag(builder_.CreateICmpNE(
+                base_ptr, llvm::ConstantPointerNull::get(ptr_ty), "drop.arena.nonnull"));
+            llvm::BasicBlock* free_bb =
+                llvm::BasicBlock::Create(ctx_, "drop.arena.free", cur_fn);
+            llvm::BasicBlock* done_bb =
+                llvm::BasicBlock::Create(ctx_, "drop.arena.done", cur_fn);
+            tag(builder_.CreateCondBr(nonnull, free_bb, done_bb));
+
+            builder_.SetInsertPoint(free_bb);
+            tag(builder_.CreateCall(get_or_declare_free(), {base_ptr}));
             tag(builder_.CreateBr(done_bb));
 
             builder_.SetInsertPoint(done_bb);
@@ -3275,6 +3303,278 @@ ModuleLowerer::TypedValue ModuleLowerer::lower_expr(const Expr& expr,
                     return {};
                 }
                 return TypedValue{llvm::ConstantAggregateZero::get(arr_ty), sb_ty};
+            } else if constexpr (std::is_same_v<T, Expr::ArenaCreate>) {
+                if (!node.cap) {
+                    set_error("Null cap in ArenaCreate during LLVM lowering");
+                    return {};
+                }
+                TypedValue cv =
+                    lower_expr(*node.cap, cur_fn, scopes, depth + 1, /*allow_move=*/true);
+                if (cv.val == nullptr) {
+                    return {};
+                }
+                llvm::Type* i64_ty = llvm::Type::getInt64Ty(ctx_);
+                llvm::Type* i32_ty = llvm::Type::getInt32Ty(ctx_);
+                llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(ctx_);
+                llvm::Value* cap64 = cv.val;
+                if (unwrap_own(cv.type).kind == TypeKind::I32) {
+                    cap64 = tag(builder_.CreateSExt(cv.val, i64_ty, "arena.cap.sext"));
+                }
+                const TelosType arena_ty{TypeKind::Arena};
+                const TelosType err_ty{TypeKind::I32};
+                llvm::StructType* aty = lower_arena_type();
+                llvm::StructType* rty = lower_result_type(arena_ty, err_ty);
+                if (aty == nullptr || rty == nullptr) {
+                    return {};
+                }
+                llvm::Value* is_neg = tag(builder_.CreateICmpSLT(
+                    cap64, llvm::ConstantInt::getSigned(i64_ty, 0), "arena.neg"));
+                llvm::AllocaInst* res_alloca =
+                    create_entry_alloca(cur_fn, rty, "arena_create.res");
+                tag(builder_.CreateStore(llvm::ConstantAggregateZero::get(rty), res_alloca));
+
+                llvm::BasicBlock* alloc_bb =
+                    llvm::BasicBlock::Create(ctx_, "arena.alloc", cur_fn);
+                llvm::BasicBlock* ok_bb = llvm::BasicBlock::Create(ctx_, "arena.ok", cur_fn);
+                llvm::BasicBlock* err_bb = llvm::BasicBlock::Create(ctx_, "arena.err", cur_fn);
+                llvm::BasicBlock* done_bb = llvm::BasicBlock::Create(ctx_, "arena.done", cur_fn);
+                tag(builder_.CreateCondBr(is_neg, err_bb, alloc_bb));
+
+                builder_.SetInsertPoint(alloc_bb);
+                llvm::Value* is_zero = tag(builder_.CreateICmpEQ(
+                    cap64, llvm::ConstantInt::get(i64_ty, 0), "arena.zero"));
+                llvm::Value* req_bytes = tag(builder_.CreateSelect(
+                    is_zero, llvm::ConstantInt::get(i64_ty, 1), cap64, "arena.req"));
+                const uint64_t req_align =
+                    std::max<uint64_t>(static_cast<uint64_t>(node.align_bytes), 16u);
+                llvm::Value* raw_ptr = nullptr;
+                llvm::Value* alloc_failed = nullptr;
+                if (req_align > 16) {
+                    llvm::AllocaInst* out_slot =
+                        create_entry_alloca(cur_fn, ptr_ty, "arena.aligned_out");
+                    tag(builder_.CreateStore(llvm::ConstantPointerNull::get(ptr_ty), out_slot));
+                    llvm::Value* rc = tag(builder_.CreateCall(
+                        get_or_declare_posix_memalign(),
+                        {out_slot, llvm::ConstantInt::get(i64_ty, req_align), req_bytes},
+                        "arena.memalign"));
+                    raw_ptr = tag(builder_.CreateLoad(ptr_ty, out_slot, "arena.raw"));
+                    llvm::Value* bad_rc = tag(builder_.CreateICmpNE(
+                        rc, llvm::ConstantInt::getSigned(i32_ty, 0), "arena.rc.err"));
+                    llvm::Value* is_null = tag(builder_.CreateICmpEQ(
+                        raw_ptr, llvm::ConstantPointerNull::get(ptr_ty), "arena.isnull"));
+                    alloc_failed = tag(builder_.CreateOr(bad_rc, is_null, "arena.fail"));
+                } else {
+                    raw_ptr = tag(builder_.CreateCall(
+                        get_or_declare_malloc(), {req_bytes}, "arena.raw"));
+                    alloc_failed = tag(builder_.CreateICmpEQ(
+                        raw_ptr, llvm::ConstantPointerNull::get(ptr_ty), "arena.isnull"));
+                }
+                tag(builder_.CreateCondBr(alloc_failed, err_bb, ok_bb));
+
+                builder_.SetInsertPoint(ok_bb);
+                llvm::Value* arena_val = llvm::PoisonValue::get(aty);
+                arena_val = tag(builder_.CreateInsertValue(arena_val, raw_ptr, {0}, "arena.base"));
+                arena_val = tag(builder_.CreateInsertValue(arena_val, cap64, {1}, "arena.cap"));
+                arena_val = tag(builder_.CreateInsertValue(
+                    arena_val, llvm::ConstantInt::get(i64_ty, 0), {2}, "arena.off"));
+                llvm::Value* ok_tag_ptr =
+                    tag(builder_.CreateStructGEP(rty, res_alloca, 0, "arena.ok.tag"));
+                tag(builder_.CreateStore(llvm::ConstantInt::getSigned(i32_ty, 0), ok_tag_ptr));
+                llvm::Value* ok_pay_ptr =
+                    tag(builder_.CreateStructGEP(rty, res_alloca, 1, "arena.ok.payload"));
+                tag(builder_.CreateStore(arena_val, ok_pay_ptr));
+                tag(builder_.CreateBr(done_bb));
+
+                builder_.SetInsertPoint(err_bb);
+                llvm::Value* err_tag_ptr =
+                    tag(builder_.CreateStructGEP(rty, res_alloca, 0, "arena.err.tag"));
+                tag(builder_.CreateStore(llvm::ConstantInt::getSigned(i32_ty, 1), err_tag_ptr));
+                llvm::Value* err_pay_ptr =
+                    tag(builder_.CreateStructGEP(rty, res_alloca, 1, "arena.err.payload"));
+                tag(builder_.CreateStore(
+                    llvm::ConstantInt::getSigned(i32_ty, -1), err_pay_ptr));
+                tag(builder_.CreateBr(done_bb));
+
+                builder_.SetInsertPoint(done_bb);
+                return finalize_rvalue(
+                    tag(builder_.CreateLoad(rty, res_alloca, "arena_create")),
+                    TelosType::make_result(arena_ty, err_ty),
+                    cur_fn,
+                    allow_move,
+                    "arena_create",
+                    scopes.size() - 1);
+            } else if constexpr (std::is_same_v<T, Expr::ArenaAlloc>) {
+                if (!node.len) {
+                    set_error("Null len in ArenaAlloc during LLVM lowering");
+                    return {};
+                }
+                const VarSlot* slot = lookup_var(scopes, node.var_name);
+                if (slot == nullptr) {
+                    set_error("ArenaAlloc on undeclared variable: " + node.var_name);
+                    return {};
+                }
+                TypedValue lv =
+                    lower_expr(*node.len, cur_fn, scopes, depth + 1, /*allow_move=*/true);
+                if (lv.val == nullptr) {
+                    return {};
+                }
+                llvm::Type* elem_mem_ty = lower_mem_type(node.elem_type);
+                if (elem_mem_ty == nullptr) {
+                    return {};
+                }
+                const TelosType ms_ty = TelosType::make_mut_slice(node.elem_type);
+                const TelosType err_ty{TypeKind::I32};
+                llvm::StructType* aty = lower_arena_type();
+                llvm::StructType* msty = lower_mut_slice_type(node.elem_type);
+                llvm::StructType* rty = lower_result_type(ms_ty, err_ty);
+                if (aty == nullptr || msty == nullptr || rty == nullptr) {
+                    return {};
+                }
+
+                llvm::Type* i64_ty = llvm::Type::getInt64Ty(ctx_);
+                llvm::Type* i32_ty = llvm::Type::getInt32Ty(ctx_);
+                llvm::Type* i8_ty = llvm::Type::getInt8Ty(ctx_);
+                llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(ctx_);
+
+                const TelosType* cur = &slot->telos_type;
+                bool is_mut_ref = false;
+                while ((cur->kind == TypeKind::Own || cur->kind == TypeKind::MutRef) && cur->elem) {
+                    if (cur->kind == TypeKind::MutRef) is_mut_ref = true;
+                    cur = cur->elem.get();
+                }
+                llvm::Value* arena_ptr =
+                    is_mut_ref
+                        ? tag(builder_.CreateLoad(ptr_ty, slot->alloca, node.var_name + ".ptr"))
+                        : static_cast<llvm::Value*>(slot->alloca);
+
+                llvm::Value* base_ptr = tag(builder_.CreateLoad(
+                    ptr_ty,
+                    tag(builder_.CreateStructGEP(aty, arena_ptr, 0, "arena.base.ptr")),
+                    "arena.base"));
+                llvm::Value* cap_val = tag(builder_.CreateLoad(
+                    i64_ty,
+                    tag(builder_.CreateStructGEP(aty, arena_ptr, 1, "arena.cap.ptr")),
+                    "arena.cap"));
+                llvm::Value* off_ptr =
+                    tag(builder_.CreateStructGEP(aty, arena_ptr, 2, "arena.off.ptr"));
+                llvm::Value* cur_off = tag(builder_.CreateLoad(i64_ty, off_ptr, "arena.off"));
+
+                llvm::Value* len64 = lv.val;
+                if (unwrap_own(lv.type).kind == TypeKind::I32) {
+                    len64 = tag(builder_.CreateSExt(lv.val, i64_ty, "arena.len.sext"));
+                }
+                const llvm::DataLayout& dl = llvm_mod_->getDataLayout();
+                const uint64_t elem_size = std::max<uint64_t>(1, dl.getTypeAllocSize(elem_mem_ty));
+                const uint64_t req_align = std::max<uint64_t>(
+                    1u, std::max<uint64_t>(static_cast<uint64_t>(node.align_bytes),
+                                           effective_type_align(node.elem_type)));
+                const uint64_t align_mask = req_align - 1u;
+
+                llvm::Function* sadd_ov = llvm::Intrinsic::getDeclaration(
+                    llvm_mod_.get(), llvm::Intrinsic::sadd_with_overflow, {i64_ty});
+                llvm::Function* smul_ov = llvm::Intrinsic::getDeclaration(
+                    llvm_mod_.get(), llvm::Intrinsic::smul_with_overflow, {i64_ty});
+
+                llvm::Value* align_pair = tag(builder_.CreateCall(
+                    sadd_ov, {cur_off, llvm::ConstantInt::get(i64_ty, align_mask)}, "arena.al"));
+                llvm::Value* off_plus_mask =
+                    tag(builder_.CreateExtractValue(align_pair, {0}, "arena.al.sum"));
+                llvm::Value* align_ov =
+                    tag(builder_.CreateExtractValue(align_pair, {1}, "arena.al.ov"));
+                llvm::Value* aligned_off = tag(builder_.CreateAnd(
+                    off_plus_mask,
+                    llvm::ConstantInt::get(i64_ty, ~align_mask),
+                    "arena.aligned_off"));
+
+                llvm::Value* is_neg = tag(builder_.CreateICmpSLT(
+                    len64, llvm::ConstantInt::getSigned(i64_ty, 0), "arena.len.neg"));
+                llvm::Value* mul_pair = tag(builder_.CreateCall(
+                    smul_ov, {len64, llvm::ConstantInt::get(i64_ty, elem_size)}, "arena.mul"));
+                llvm::Value* total_bytes =
+                    tag(builder_.CreateExtractValue(mul_pair, {0}, "arena.bytes"));
+                llvm::Value* mul_ov =
+                    tag(builder_.CreateExtractValue(mul_pair, {1}, "arena.mul.ov"));
+
+                llvm::Value* end_pair = tag(builder_.CreateCall(
+                    sadd_ov, {aligned_off, total_bytes}, "arena.end"));
+                llvm::Value* new_off =
+                    tag(builder_.CreateExtractValue(end_pair, {0}, "arena.new_off"));
+                llvm::Value* end_ov =
+                    tag(builder_.CreateExtractValue(end_pair, {1}, "arena.end.ov"));
+                llvm::Value* oom = tag(builder_.CreateICmpSGT(new_off, cap_val, "arena.oom"));
+
+                llvm::Value* bad = tag(builder_.CreateOr(is_neg, align_ov, "arena.bad0"));
+                bad = tag(builder_.CreateOr(bad, mul_ov, "arena.bad1"));
+                bad = tag(builder_.CreateOr(bad, end_ov, "arena.bad2"));
+                bad = tag(builder_.CreateOr(bad, oom, "arena.bad3"));
+
+                llvm::AllocaInst* res_alloca =
+                    create_entry_alloca(cur_fn, rty, "arena_alloc.res");
+                tag(builder_.CreateStore(llvm::ConstantAggregateZero::get(rty), res_alloca));
+
+                llvm::BasicBlock* ok_bb =
+                    llvm::BasicBlock::Create(ctx_, "arena_alloc.ok", cur_fn);
+                llvm::BasicBlock* err_bb =
+                    llvm::BasicBlock::Create(ctx_, "arena_alloc.err", cur_fn);
+                llvm::BasicBlock* done_bb =
+                    llvm::BasicBlock::Create(ctx_, "arena_alloc.done", cur_fn);
+                tag(builder_.CreateCondBr(bad, err_bb, ok_bb));
+
+                builder_.SetInsertPoint(ok_bb);
+                tag(builder_.CreateStore(new_off, off_ptr));
+                llvm::Value* data_ptr =
+                    tag(builder_.CreateInBoundsGEP(i8_ty, base_ptr, aligned_off, "arena.slice.ptr"));
+                llvm::Value* ms_val = llvm::PoisonValue::get(msty);
+                ms_val = tag(builder_.CreateInsertValue(ms_val, data_ptr, {0}, "arena.ms.p0"));
+                ms_val = tag(builder_.CreateInsertValue(ms_val, len64, {1}, "arena.ms.p1"));
+                llvm::Value* ok_tag_ptr =
+                    tag(builder_.CreateStructGEP(rty, res_alloca, 0, "arena_alloc.ok.tag"));
+                tag(builder_.CreateStore(llvm::ConstantInt::getSigned(i32_ty, 0), ok_tag_ptr));
+                llvm::Value* ok_pay_ptr =
+                    tag(builder_.CreateStructGEP(rty, res_alloca, 1, "arena_alloc.ok.payload"));
+                tag(builder_.CreateStore(ms_val, ok_pay_ptr));
+                tag(builder_.CreateBr(done_bb));
+
+                builder_.SetInsertPoint(err_bb);
+                llvm::Value* err_tag_ptr =
+                    tag(builder_.CreateStructGEP(rty, res_alloca, 0, "arena_alloc.err.tag"));
+                tag(builder_.CreateStore(llvm::ConstantInt::getSigned(i32_ty, 1), err_tag_ptr));
+                llvm::Value* err_pay_ptr =
+                    tag(builder_.CreateStructGEP(rty, res_alloca, 1, "arena_alloc.err.payload"));
+                tag(builder_.CreateStore(
+                    llvm::ConstantInt::getSigned(i32_ty, -1), err_pay_ptr));
+                tag(builder_.CreateBr(done_bb));
+
+                builder_.SetInsertPoint(done_bb);
+                return TypedValue{
+                    tag(builder_.CreateLoad(rty, res_alloca, "arena_alloc")),
+                    TelosType::make_result(ms_ty, err_ty)};
+            } else if constexpr (std::is_same_v<T, Expr::ArenaUsed> ||
+                                 std::is_same_v<T, Expr::ArenaCap>) {
+                constexpr bool is_used = std::is_same_v<T, Expr::ArenaUsed>;
+                if (!node.arena) {
+                    set_error("Null arena in ArenaUsed/ArenaCap");
+                    return {};
+                }
+                TypedValue av =
+                    lower_expr(*node.arena, cur_fn, scopes, depth + 1, /*allow_move=*/false);
+                if (av.val == nullptr) {
+                    return {};
+                }
+                const TelosType* cur = &av.type;
+                bool is_ref = false;
+                while ((cur->kind == TypeKind::Own || cur->kind == TypeKind::Ref ||
+                        cur->kind == TypeKind::MutRef) && cur->elem) {
+                    if (cur->kind == TypeKind::Ref || cur->kind == TypeKind::MutRef) is_ref = true;
+                    cur = cur->elem.get();
+                }
+                llvm::StructType* aty = lower_arena_type();
+                llvm::Value* a_val = is_ref
+                                         ? tag(builder_.CreateLoad(aty, av.val, "arena.ref.load"))
+                                         : av.val;
+                llvm::Value* field_val = tag(builder_.CreateExtractValue(
+                    a_val, {is_used ? 2u : 1u}, is_used ? "arena.used" : "arena.cap"));
+                return {field_val, TelosType{TypeKind::I64}};
             } else if constexpr (std::is_same_v<T, Expr::Borrow> ||
                                  std::is_same_v<T, Expr::BorrowMut>) {
                 constexpr bool is_mut = std::is_same_v<T, Expr::BorrowMut>;
@@ -4049,6 +4349,29 @@ bool ModuleLowerer::lower_stmt_list(const std::vector<Stmt>& stmts,
                     }
                     tag(builder_.CreateStore(to_mem_value(vv.val, elem_ty), elem_ptr));
                     flush_temp_drops(temp_mark, cur_fn);
+                    return true;
+                } else if constexpr (std::is_same_v<T, Stmt::ArenaReset>) {
+                    const VarSlot* slot = lookup_var(scopes, node.var_name);
+                    if (slot == nullptr) {
+                        set_error("ArenaReset on undeclared variable: " + node.var_name);
+                        return false;
+                    }
+                    const TelosType* cur = &slot->telos_type;
+                    bool is_mut_ref = false;
+                    while ((cur->kind == TypeKind::Own || cur->kind == TypeKind::MutRef) && cur->elem) {
+                        if (cur->kind == TypeKind::MutRef) is_mut_ref = true;
+                        cur = cur->elem.get();
+                    }
+                    llvm::StructType* aty = lower_arena_type();
+                    llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(ctx_);
+                    llvm::Type* i64_ty = llvm::Type::getInt64Ty(ctx_);
+                    llvm::Value* arena_ptr =
+                        is_mut_ref
+                            ? tag(builder_.CreateLoad(ptr_ty, slot->alloca, node.var_name + ".ptr"))
+                            : static_cast<llvm::Value*>(slot->alloca);
+                    llvm::Value* off_ptr =
+                        tag(builder_.CreateStructGEP(aty, arena_ptr, 2, "arena.reset.off"));
+                    tag(builder_.CreateStore(llvm::ConstantInt::get(i64_ty, 0), off_ptr));
                     return true;
                 } else if constexpr (std::is_same_v<T, Stmt::SliceStoreLe>) {
                     const size_t temp_mark = temp_drops_.size();

@@ -185,6 +185,14 @@ void collect_expr_aliases(const Expr& expr,
                 if (node.len) collect_expr_aliases(*node.len, aliases, depth + 1);
             } else if constexpr (std::is_same_v<T, Expr::StackBufZero>) {
                 collect_type_aliases(node.elem_type, aliases);
+            } else if constexpr (std::is_same_v<T, Expr::ArenaCreate>) {
+                if (node.cap) collect_expr_aliases(*node.cap, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::ArenaAlloc>) {
+                collect_type_aliases(node.elem_type, aliases);
+                if (node.len) collect_expr_aliases(*node.len, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::ArenaUsed> ||
+                                 std::is_same_v<T, Expr::ArenaCap>) {
+                if (node.arena) collect_expr_aliases(*node.arena, aliases, depth + 1);
             } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
                 if (node.buf) collect_expr_aliases(*node.buf, aliases, depth + 1);
             } else if constexpr (std::is_same_v<T, Expr::MutexNew> ||
@@ -256,6 +264,8 @@ void collect_stmts_aliases(const std::vector<Stmt>& stmts,
                     maybe_record(node.var_name);
                     collect_expr_aliases(node.offset, aliases);
                     collect_expr_aliases(node.value, aliases);
+                } else if constexpr (std::is_same_v<T, Stmt::ArenaReset>) {
+                    maybe_record(node.var_name);
                 } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
                     collect_expr_aliases(node.dst, aliases);
                     collect_expr_aliases(node.dst_ofs, aliases);

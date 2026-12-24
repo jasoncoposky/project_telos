@@ -30,10 +30,10 @@ using dendron::ErrorCode;
 using dendron::synth::RepairDiagnostic;
 using dendron::synth::SynthStage;
 
-inline constexpr std::array<std::string_view, 28> kTypeVocab = {{
+inline constexpr std::array<std::string_view, 29> kTypeVocab = {{
     "void", "bool", "i32", "i64", "u8", "str_z", "u32", "u64", "f32", "f64",
     "struct", "enum", "result", "slice", "own", "ref", "mut_ref", "handle", "linear_handle",
-    "mut_slice", "box", "buf", "stack_buf", "mutex", "atomic", "thread_handle",
+    "mut_slice", "box", "buf", "stack_buf", "arena", "mutex", "atomic", "thread_handle",
     "type_param", "type_app",
 }};
 
@@ -72,20 +72,22 @@ inline constexpr std::array<std::string_view, 18> kBinaryOpVocab = {{
     "eq", "neq", "lt", "lte", "gt", "gte", "and", "or",
 }};
 
-inline constexpr std::array<std::string_view, 39> kExprKindVocab = {{
+inline constexpr std::array<std::string_view, 43> kExprKindVocab = {{
     "lit_bool", "lit_i32", "lit_i64", "lit_str_z", "var", "unary", "binary", "call",
     "struct_init", "field_get", "enum_init", "ok", "err",
     "slice_len", "slice_index", "subslice", "slice_load_le", "borrow", "borrow_mut", "deref",
     "lit_u32", "lit_u64", "lit_f32", "lit_f64", "cast", "bitcast",
-    "box_new", "buf_alloc", "stack_buf_zero", "buf_len", "buf_as_slice", "buf_as_mut_slice",
+    "box_new", "buf_alloc", "stack_buf_zero",
+    "arena_create", "arena_alloc", "arena_used", "arena_cap",
+    "buf_len", "buf_as_slice", "buf_as_mut_slice",
     "mutex_new", "atomic_new", "atomic_load", "atomic_fetch_add", "atomic_cas",
     "spawn", "join",
 }};
 
-inline constexpr std::array<std::string_view, 14> kStmtKindVocab = {{
+inline constexpr std::array<std::string_view, 15> kStmtKindVocab = {{
     "let", "assign", "if", "while", "return", "expr",
     "field_set", "deref_assign", "match",
-    "slice_set", "slice_copy", "slice_store_le", "atomic_store", "with_lock",
+    "slice_set", "slice_copy", "slice_store_le", "atomic_store", "with_lock", "arena_reset",
 }};
 
 bool is_primitive_kind(TypeKind k) noexcept {
@@ -100,6 +102,7 @@ bool is_primitive_kind(TypeKind k) noexcept {
         case TypeKind::U64:
         case TypeKind::F32:
         case TypeKind::F64:
+        case TypeKind::Arena:
             return true;
         default:
             return false;
@@ -517,6 +520,26 @@ OrderedJson encode_expr_json(const Expr& expr) {
                 obj["kind"] = "stack_buf_zero";
                 obj["elem_type"] = encode_type_json(node.elem_type);
                 obj["len"] = node.len;
+            } else if constexpr (std::is_same_v<T, Expr::ArenaCreate>) {
+                obj["kind"] = "arena_create";
+                obj["cap"] = node.cap ? encode_expr_json(*node.cap) : OrderedJson(nullptr);
+                if (node.align_bytes > 0) {
+                    obj["align"] = node.align_bytes;
+                }
+            } else if constexpr (std::is_same_v<T, Expr::ArenaAlloc>) {
+                obj["kind"] = "arena_alloc";
+                obj["var_name"] = node.var_name;
+                obj["elem_type"] = encode_type_json(node.elem_type);
+                obj["len"] = node.len ? encode_expr_json(*node.len) : OrderedJson(nullptr);
+                if (node.align_bytes > 0) {
+                    obj["align"] = node.align_bytes;
+                }
+            } else if constexpr (std::is_same_v<T, Expr::ArenaUsed>) {
+                obj["kind"] = "arena_used";
+                obj["arena"] = node.arena ? encode_expr_json(*node.arena) : OrderedJson(nullptr);
+            } else if constexpr (std::is_same_v<T, Expr::ArenaCap>) {
+                obj["kind"] = "arena_cap";
+                obj["arena"] = node.arena ? encode_expr_json(*node.arena) : OrderedJson(nullptr);
             } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
                 obj["kind"] = "buf_len";
                 obj["buf"] = node.buf ? encode_expr_json(*node.buf) : OrderedJson(nullptr);
@@ -679,6 +702,9 @@ OrderedJson encode_stmt_json(const Stmt& stmt) {
                     body_arr.push_back(encode_stmt_json(s));
                 }
                 obj["body"] = std::move(body_arr);
+            } else if constexpr (std::is_same_v<T, Stmt::ArenaReset>) {
+                obj["kind"] = "arena_reset";
+                obj["var_name"] = node.var_name;
             }
             return obj;
         },
@@ -2438,6 +2464,95 @@ bool decode_expr_json(const Json& j,
         return true;
     }
 
+    if (kind == "arena_create") {
+        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "cap", "align"}};
+        bool ok = reject_unknown_keys(j, kKeys, path, diags);
+        Expr cap;
+        auto cap_it = j.find("cap");
+        if (cap_it == j.end()) {
+            diags.push_back(make_diag(
+                ErrorCode::MissingRequiredAttr, "MissingField", path + ".cap",
+                "arena_create requires 'cap'", "Expr"));
+            ok = false;
+        } else {
+            ok = decode_expr_json(*cap_it, path + ".cap", depth + 1, cap, diags) && ok;
+        }
+        uint32_t align_bytes = 0;
+        if (auto al_it = j.find("align"); al_it != j.end() && !al_it->is_null()) {
+            if (!al_it->is_number_unsigned() && (!al_it->is_number_integer() || al_it->get<int64_t>() < 0)) {
+                diags.push_back(make_diag(
+                    ErrorCode::AttrTypeMismatch, "TypeMismatch", path + ".align",
+                    "arena_create 'align' must be a non-negative integer", "u32"));
+                ok = false;
+            } else {
+                align_bytes = static_cast<uint32_t>(al_it->get<uint64_t>());
+            }
+        }
+        if (!ok) return false;
+        out = Expr::make_arena_create(std::move(cap), align_bytes);
+        return true;
+    }
+
+    if (kind == "arena_alloc") {
+        static constexpr std::array<std::string_view, 5> kKeys = {
+            {"kind", "var_name", "elem_type", "len", "align"}};
+        bool ok = reject_unknown_keys(j, kKeys, path, diags);
+        std::string var_name;
+        ok = decode_required_string(j, "var_name", path, var_name, diags) && ok;
+        TelosType elem_t;
+        auto et_it = j.find("elem_type");
+        if (et_it == j.end()) {
+            diags.push_back(make_diag(
+                ErrorCode::MissingRequiredAttr, "MissingField", path + ".elem_type",
+                "arena_alloc requires 'elem_type'", "TelosType"));
+            ok = false;
+        } else {
+            ok = decode_type_value(*et_it, path + ".elem_type", elem_t, diags, /*type_depth=*/2) && ok;
+        }
+        Expr len;
+        auto len_it = j.find("len");
+        if (len_it == j.end()) {
+            diags.push_back(make_diag(
+                ErrorCode::MissingRequiredAttr, "MissingField", path + ".len",
+                "arena_alloc requires 'len'", "Expr"));
+            ok = false;
+        } else {
+            ok = decode_expr_json(*len_it, path + ".len", depth + 1, len, diags) && ok;
+        }
+        uint32_t align_bytes = 0;
+        if (auto al_it = j.find("align"); al_it != j.end() && !al_it->is_null()) {
+            if (!al_it->is_number_unsigned() && (!al_it->is_number_integer() || al_it->get<int64_t>() < 0)) {
+                diags.push_back(make_diag(
+                    ErrorCode::AttrTypeMismatch, "TypeMismatch", path + ".align",
+                    "arena_alloc 'align' must be a non-negative integer", "u32"));
+                ok = false;
+            } else {
+                align_bytes = static_cast<uint32_t>(al_it->get<uint64_t>());
+            }
+        }
+        if (!ok) return false;
+        out = Expr::make_arena_alloc(std::move(var_name), std::move(elem_t), std::move(len), align_bytes);
+        return true;
+    }
+
+    if (kind == "arena_used" || kind == "arena_cap") {
+        static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "arena"}};
+        bool ok = reject_unknown_keys(j, kKeys, path, diags);
+        auto it = j.find("arena");
+        Expr a;
+        if (it == j.end()) {
+            diags.push_back(make_diag(
+                ErrorCode::MissingRequiredAttr, "MissingField", path + ".arena",
+                kind + " requires 'arena'", "Expr"));
+            return false;
+        }
+        ok = decode_expr_json(*it, path + ".arena", depth + 1, a, diags) && ok;
+        if (!ok) return false;
+        out = (kind == "arena_used") ? Expr::make_arena_used(std::move(a))
+                                     : Expr::make_arena_cap(std::move(a));
+        return true;
+    }
+
     if (kind == "buf_len") {
         static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "buf"}};
         bool ok = reject_unknown_keys(j, kKeys, path, diags);
@@ -3173,6 +3288,16 @@ bool decode_stmt_json(const Json& j,
         return true;
     }
 
+    if (kind == "arena_reset") {
+        static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "var_name"}};
+        bool ok = reject_unknown_keys(j, kKeys, path, diags);
+        std::string var_name;
+        ok = decode_required_string(j, "var_name", path, var_name, diags) && ok;
+        if (!ok) return false;
+        out = Stmt::make_arena_reset(std::move(var_name));
+        return true;
+    }
+
     if (kind == "with_lock") {
         static constexpr std::array<std::string_view, 4> kKeys = {
             {"kind", "mutex_expr", "guard_name", "body"}};
@@ -3658,6 +3783,8 @@ inline constexpr lite3cpp::HashedKey kL3TypeParams("type_params");
 inline constexpr lite3cpp::HashedKey kL3TypeArgs("type_args");
 inline constexpr lite3cpp::HashedKey kL3Offset("offset");
 inline constexpr lite3cpp::HashedKey kL3ValueType("value_type");
+inline constexpr lite3cpp::HashedKey kL3Cap("cap");
+inline constexpr lite3cpp::HashedKey kL3Arena("arena");
 
 std::string_view l3_type_name(lite3cpp::Type t) noexcept {
     switch (t) {
@@ -4300,6 +4427,52 @@ bool encode_expr_l3(lite3cpp::Buffer& buf,
                 }
                 buf.set_i64(obj_ofs, kL3Len, static_cast<int64_t>(node.len));
                 return check_encode_size_l3(buf, 0, path, diags);
+            } else if constexpr (std::is_same_v<T, Expr::ArenaCreate>) {
+                if (!node.cap) {
+                    diags.push_back(make_diag(
+                        ErrorCode::MissingRequiredAttr, "NullOperand", path + ".cap",
+                        "ArenaCreate has null cap"));
+                    return false;
+                }
+                buf.set_str(obj_ofs, kL3Kind, "arena_create");
+                if (node.align_bytes > 0) {
+                    buf.set_i64(obj_ofs, kL3Align, static_cast<int64_t>(node.align_bytes));
+                }
+                const size_t c_ofs = buf.set_obj(obj_ofs, kL3Cap);
+                return encode_expr_l3(buf, c_ofs, *node.cap, path + ".cap", depth + 1, diags);
+            } else if constexpr (std::is_same_v<T, Expr::ArenaAlloc>) {
+                if (!node.len) {
+                    diags.push_back(make_diag(
+                        ErrorCode::MissingRequiredAttr, "NullOperand", path + ".len",
+                        "ArenaAlloc has null len"));
+                    return false;
+                }
+                if (!check_encode_size_l3(buf, node.var_name.size(), path + ".var_name", diags)) {
+                    return false;
+                }
+                buf.set_str(obj_ofs, kL3Kind, "arena_alloc");
+                buf.set_str(obj_ofs, kL3VarName, node.var_name);
+                if (!encode_type_l3(buf, obj_ofs, kL3ElemType, node.elem_type,
+                                    path + ".elem_type", 2, diags)) {
+                    return false;
+                }
+                if (node.align_bytes > 0) {
+                    buf.set_i64(obj_ofs, kL3Align, static_cast<int64_t>(node.align_bytes));
+                }
+                const size_t l_ofs = buf.set_obj(obj_ofs, kL3Len);
+                return encode_expr_l3(buf, l_ofs, *node.len, path + ".len", depth + 1, diags);
+            } else if constexpr (std::is_same_v<T, Expr::ArenaUsed> ||
+                                 std::is_same_v<T, Expr::ArenaCap>) {
+                if (!node.arena) {
+                    diags.push_back(make_diag(
+                        ErrorCode::MissingRequiredAttr, "NullOperand", path + ".arena",
+                        "ArenaUsed/ArenaCap has null arena"));
+                    return false;
+                }
+                buf.set_str(obj_ofs, kL3Kind,
+                            std::is_same_v<T, Expr::ArenaUsed> ? "arena_used" : "arena_cap");
+                const size_t a_ofs = buf.set_obj(obj_ofs, kL3Arena);
+                return encode_expr_l3(buf, a_ofs, *node.arena, path + ".arena", depth + 1, diags);
             } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
                 if (!node.buf) {
                     diags.push_back(make_diag(
@@ -4670,6 +4843,13 @@ bool encode_stmt_l3(lite3cpp::Buffer& buf,
                         return false;
                     }
                 }
+                return check_encode_size_l3(buf, 0, path, diags);
+            } else if constexpr (std::is_same_v<T, Stmt::ArenaReset>) {
+                if (!check_encode_size_l3(buf, node.var_name.size(), path + ".var_name", diags)) {
+                    return false;
+                }
+                buf.set_str(obj_ofs, kL3Kind, "arena_reset");
+                buf.set_str(obj_ofs, kL3VarName, node.var_name);
                 return check_encode_size_l3(buf, 0, path, diags);
             }
         },
@@ -6506,6 +6686,89 @@ bool decode_expr_l3(Lite3DecodeCtx& ctx,
         return true;
     }
 
+    if (kind == "arena_create") {
+        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "cap", "align"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        const auto c_ofs = view.try_get_obj(obj_ofs, kL3Cap);
+        Expr cap;
+        if (!c_ofs.has_value()) {
+            diags.push_back(make_diag(
+                ErrorCode::MissingRequiredAttr, "MissingField", path + ".cap",
+                "arena_create requires object 'cap'", "Expr"));
+            ok = false;
+        } else {
+            ok = decode_expr_l3(ctx, *c_ofs, path + ".cap", depth + 1, cap) && ok;
+        }
+        uint32_t align_bytes = 0;
+        if (view.get_type_noexcept(obj_ofs, kL3Align) != lite3cpp::Type::Invalid) {
+            const auto av = view.try_get_i64(obj_ofs, kL3Align);
+            if (!av.has_value() || *av < 0) {
+                diags.push_back(make_diag(
+                    ErrorCode::AttrTypeMismatch, "TypeMismatch", path + ".align",
+                    "arena_create 'align' must be a non-negative integer", "u32"));
+                ok = false;
+            } else {
+                align_bytes = static_cast<uint32_t>(*av);
+            }
+        }
+        if (!ok) return false;
+        out = Expr::make_arena_create(std::move(cap), align_bytes);
+        return true;
+    }
+
+    if (kind == "arena_alloc") {
+        static constexpr std::array<std::string_view, 5> kKeys = {
+            {"kind", "var_name", "elem_type", "len", "align"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        std::string var_name;
+        ok = decode_required_string_l3(view, obj_ofs, kL3VarName, path, var_name, diags) && ok;
+        TelosType elem_t;
+        ok = decode_type_field_l3(ctx, obj_ofs, kL3ElemType, path, elem_t, /*type_depth=*/2) && ok;
+        const auto l_ofs = view.try_get_obj(obj_ofs, kL3Len);
+        Expr len;
+        if (!l_ofs.has_value()) {
+            diags.push_back(make_diag(
+                ErrorCode::MissingRequiredAttr, "MissingField", path + ".len",
+                "arena_alloc requires object 'len'", "Expr"));
+            ok = false;
+        } else {
+            ok = decode_expr_l3(ctx, *l_ofs, path + ".len", depth + 1, len) && ok;
+        }
+        uint32_t align_bytes = 0;
+        if (view.get_type_noexcept(obj_ofs, kL3Align) != lite3cpp::Type::Invalid) {
+            const auto av = view.try_get_i64(obj_ofs, kL3Align);
+            if (!av.has_value() || *av < 0) {
+                diags.push_back(make_diag(
+                    ErrorCode::AttrTypeMismatch, "TypeMismatch", path + ".align",
+                    "arena_alloc 'align' must be a non-negative integer", "u32"));
+                ok = false;
+            } else {
+                align_bytes = static_cast<uint32_t>(*av);
+            }
+        }
+        if (!ok) return false;
+        out = Expr::make_arena_alloc(std::move(var_name), std::move(elem_t), std::move(len), align_bytes);
+        return true;
+    }
+
+    if (kind == "arena_used" || kind == "arena_cap") {
+        static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "arena"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        const auto a_ofs = view.try_get_obj(obj_ofs, kL3Arena);
+        Expr a;
+        if (!a_ofs.has_value()) {
+            diags.push_back(make_diag(
+                ErrorCode::MissingRequiredAttr, "MissingField", path + ".arena",
+                kind + " requires object 'arena'", "Expr"));
+            return false;
+        }
+        ok = decode_expr_l3(ctx, *a_ofs, path + ".arena", depth + 1, a) && ok;
+        if (!ok) return false;
+        out = (kind == "arena_used") ? Expr::make_arena_used(std::move(a))
+                                     : Expr::make_arena_cap(std::move(a));
+        return true;
+    }
+
     if (kind == "buf_len") {
         static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "buf"}};
         bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
@@ -7326,6 +7589,16 @@ bool decode_stmt_l3(Lite3DecodeCtx& ctx,
         }
         if (!ok) return false;
         out = Stmt::make_atomic_store(std::move(tgt), std::move(val), ord);
+        return true;
+    }
+
+    if (kind == "arena_reset") {
+        static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "var_name"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        std::string var_name;
+        ok = decode_required_string_l3(view, obj_ofs, kL3VarName, path, var_name, diags) && ok;
+        if (!ok) return false;
+        out = Stmt::make_arena_reset(std::move(var_name));
         return true;
     }
 

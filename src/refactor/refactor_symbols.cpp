@@ -594,6 +594,15 @@ bool rewrite_expr(Expr& expr,
                 return ch;
             } else if constexpr (std::is_same_v<T, Expr::StackBufZero>) {
                 return rewrite_type(node.elem_type, rules);
+            } else if constexpr (std::is_same_v<T, Expr::ArenaCreate>) {
+                return node.cap ? rewrite_expr(*node.cap, rules, shadows, depth + 1) : false;
+            } else if constexpr (std::is_same_v<T, Expr::ArenaAlloc>) {
+                bool ch = rewrite_type(node.elem_type, rules);
+                if (node.len) ch |= rewrite_expr(*node.len, rules, shadows, depth + 1);
+                return ch;
+            } else if constexpr (std::is_same_v<T, Expr::ArenaUsed> ||
+                                 std::is_same_v<T, Expr::ArenaCap>) {
+                return node.arena ? rewrite_expr(*node.arena, rules, shadows, depth + 1) : false;
             } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
                 return node.buf ? rewrite_expr(*node.buf, rules, shadows, depth + 1) : false;
             } else if constexpr (std::is_same_v<T, Expr::MutexNew> ||
@@ -1732,6 +1741,14 @@ void collect_refs_in_expr(const Expr& expr,
                 if (node.len) collect_refs_in_expr(*node.len, owner_mod, shadows, refs, depth + 1);
             } else if constexpr (std::is_same_v<T, Expr::StackBufZero>) {
                 collect_refs_in_type(node.elem_type, owner_mod, refs);
+            } else if constexpr (std::is_same_v<T, Expr::ArenaCreate>) {
+                if (node.cap) collect_refs_in_expr(*node.cap, owner_mod, shadows, refs, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::ArenaAlloc>) {
+                collect_refs_in_type(node.elem_type, owner_mod, refs);
+                if (node.len) collect_refs_in_expr(*node.len, owner_mod, shadows, refs, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::ArenaUsed> ||
+                                 std::is_same_v<T, Expr::ArenaCap>) {
+                if (node.arena) collect_refs_in_expr(*node.arena, owner_mod, shadows, refs, depth + 1);
             } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
                 if (node.buf) collect_refs_in_expr(*node.buf, owner_mod, shadows, refs, depth + 1);
             } else if constexpr (std::is_same_v<T, Expr::MutexNew> ||

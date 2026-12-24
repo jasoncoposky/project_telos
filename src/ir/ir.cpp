@@ -171,6 +171,34 @@ Expr::Variant clone_expr_variant(const Expr::Variant& v) {
                 return copy;
             } else if constexpr (std::is_same_v<T, Expr::StackBufZero>) {
                 return node;
+            } else if constexpr (std::is_same_v<T, Expr::ArenaCreate>) {
+                Expr::ArenaCreate copy;
+                if (node.cap) {
+                    copy.cap = std::make_unique<Expr>(node.cap->clone());
+                }
+                copy.align_bytes = node.align_bytes;
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::ArenaAlloc>) {
+                Expr::ArenaAlloc copy;
+                copy.var_name = node.var_name;
+                copy.elem_type = node.elem_type;
+                if (node.len) {
+                    copy.len = std::make_unique<Expr>(node.len->clone());
+                }
+                copy.align_bytes = node.align_bytes;
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::ArenaUsed>) {
+                Expr::ArenaUsed copy;
+                if (node.arena) {
+                    copy.arena = std::make_unique<Expr>(node.arena->clone());
+                }
+                return copy;
+            } else if constexpr (std::is_same_v<T, Expr::ArenaCap>) {
+                Expr::ArenaCap copy;
+                if (node.arena) {
+                    copy.arena = std::make_unique<Expr>(node.arena->clone());
+                }
+                return copy;
             } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
                 Expr::BufLen copy;
                 if (node.buf) {
@@ -317,6 +345,8 @@ Stmt::Variant clone_stmt_variant(const Stmt::Variant& v) {
                 };
             } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
                 return Stmt::AtomicStore{node.target.clone(), node.value.clone(), node.order};
+            } else if constexpr (std::is_same_v<T, Stmt::ArenaReset>) {
+                return node;
             } else {
                 // Stmt::WithLock
                 Stmt::WithLock copy;
@@ -363,6 +393,7 @@ bool is_v3_type(const TelosType& t) noexcept {
         case TypeKind::TypeParam:
         case TypeKind::TypeApp:
         case TypeKind::StackBuf:
+        case TypeKind::Arena:
             return false;
     }
     return false;
@@ -408,6 +439,7 @@ bool is_v4_type(const TelosType& t, uint32_t depth = 0) noexcept {
         case TypeKind::Handle:
         case TypeKind::TypeParam:
         case TypeKind::StackBuf:
+        case TypeKind::Arena:
             return false;
     }
     return false;
@@ -695,6 +727,7 @@ std::optional<TelosType> parse_type_string_impl(std::string_view raw, uint32_t d
     if (s == "thread_handle") return TelosType{TypeKind::ThreadHandle};
     if (s == "type_param")    return TelosType{TypeKind::TypeParam};
     if (s == "type_app")      return TelosType{TypeKind::TypeApp};
+    if (s == "arena")         return TelosType{TypeKind::Arena};
 
     if (s.starts_with("type_param:")) {
         const std::string_view name = s.substr(11);
@@ -969,6 +1002,14 @@ bool expr_uses_v6(const Expr& expr, uint32_t depth = 0) noexcept {
                        (node.len && expr_uses_v6(*node.len, depth + 1));
             } else if constexpr (std::is_same_v<T, Expr::StackBufZero>) {
                 return has_v6_type(node.elem_type);
+            } else if constexpr (std::is_same_v<T, Expr::ArenaCreate>) {
+                return node.cap && expr_uses_v6(*node.cap, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::ArenaAlloc>) {
+                return has_v6_type(node.elem_type) ||
+                       (node.len && expr_uses_v6(*node.len, depth + 1));
+            } else if constexpr (std::is_same_v<T, Expr::ArenaUsed> ||
+                                 std::is_same_v<T, Expr::ArenaCap>) {
+                return node.arena && expr_uses_v6(*node.arena, depth + 1);
             } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
                 return node.buf && expr_uses_v6(*node.buf, depth + 1);
             } else if constexpr (std::is_same_v<T, Expr::MutexNew> ||
@@ -1196,7 +1237,8 @@ bool has_v7_type(const TelosType& t, uint32_t depth = 0) noexcept {
     if (depth > kMaxTypeDepth) {
         return false;
     }
-    if (t.kind == TypeKind::StackBuf || (t.kind == TypeKind::Handle && t.is_linear)) {
+    if (t.kind == TypeKind::StackBuf || t.kind == TypeKind::Arena ||
+        (t.kind == TypeKind::Handle && t.is_linear)) {
         return true;
     }
     if (t.elem && has_v7_type(*t.elem, depth + 1)) {
@@ -1220,7 +1262,11 @@ bool expr_uses_v7(const Expr& expr, uint32_t depth = 0) noexcept {
     return std::visit(
         [depth](const auto& node) -> bool {
             using T = std::decay_t<decltype(node)>;
-            if constexpr (std::is_same_v<T, Expr::StackBufZero>) {
+            if constexpr (std::is_same_v<T, Expr::StackBufZero> ||
+                          std::is_same_v<T, Expr::ArenaCreate> ||
+                          std::is_same_v<T, Expr::ArenaAlloc> ||
+                          std::is_same_v<T, Expr::ArenaUsed> ||
+                          std::is_same_v<T, Expr::ArenaCap>) {
                 return true;
             } else if constexpr (std::is_same_v<T, Expr::BufAlloc>) {
                 return node.align_bytes > 0 || has_v7_type(node.elem_type) ||
@@ -1341,6 +1387,8 @@ bool stmts_use_v7(const std::vector<Stmt>& stmts, uint32_t depth = 0) noexcept {
                     return expr_uses_v7(node.target) || expr_uses_v7(node.value);
                 } else if constexpr (std::is_same_v<T, Stmt::WithLock>) {
                     return expr_uses_v7(node.mutex_expr) || stmts_use_v7(node.body, depth + 1);
+                } else if constexpr (std::is_same_v<T, Stmt::ArenaReset>) {
+                    return true;
                 } else {
                     return false;
                 }
@@ -1597,6 +1645,23 @@ bool Expr::BufAlloc::operator==(const BufAlloc& other) const {
            align_bytes == other.align_bytes;
 }
 
+bool Expr::ArenaCreate::operator==(const ArenaCreate& other) const {
+    return expr_ptr_equal(cap, other.cap) && align_bytes == other.align_bytes;
+}
+
+bool Expr::ArenaAlloc::operator==(const ArenaAlloc& other) const {
+    return var_name == other.var_name && elem_type == other.elem_type &&
+           expr_ptr_equal(len, other.len) && align_bytes == other.align_bytes;
+}
+
+bool Expr::ArenaUsed::operator==(const ArenaUsed& other) const {
+    return expr_ptr_equal(arena, other.arena);
+}
+
+bool Expr::ArenaCap::operator==(const ArenaCap& other) const {
+    return expr_ptr_equal(arena, other.arena);
+}
+
 bool Expr::BufLen::operator==(const BufLen& other) const {
     return expr_ptr_equal(buf, other.buf);
 }
@@ -1658,6 +1723,10 @@ Expr::Expr(BitCast v) : node(std::move(v)) {}
 Expr::Expr(BoxNew v) : node(std::move(v)) {}
 Expr::Expr(BufAlloc v) : node(std::move(v)) {}
 Expr::Expr(StackBufZero v) : node(std::move(v)) {}
+Expr::Expr(ArenaCreate v) : node(std::move(v)) {}
+Expr::Expr(ArenaAlloc v) : node(std::move(v)) {}
+Expr::Expr(ArenaUsed v) : node(std::move(v)) {}
+Expr::Expr(ArenaCap v) : node(std::move(v)) {}
 Expr::Expr(BufLen v) : node(std::move(v)) {}
 Expr::Expr(BufAsSlice v) : node(std::move(v)) {}
 Expr::Expr(BufAsMutSlice v) : node(std::move(v)) {}
@@ -1815,6 +1884,27 @@ Expr Expr::make_stack_buf_zero(TelosType elem_type, uint64_t len) {
     return Expr(StackBufZero{std::move(elem_type), len});
 }
 
+Expr Expr::make_arena_create(Expr cap, uint32_t align_bytes) {
+    return Expr(ArenaCreate{std::make_unique<Expr>(std::move(cap)), align_bytes});
+}
+
+Expr Expr::make_arena_alloc(std::string var_name,
+                            TelosType elem_type,
+                            Expr len,
+                            uint32_t align_bytes) {
+    return Expr(ArenaAlloc{
+        std::move(var_name), std::move(elem_type), std::make_unique<Expr>(std::move(len)),
+        align_bytes});
+}
+
+Expr Expr::make_arena_used(Expr arena) {
+    return Expr(ArenaUsed{std::make_unique<Expr>(std::move(arena))});
+}
+
+Expr Expr::make_arena_cap(Expr arena) {
+    return Expr(ArenaCap{std::make_unique<Expr>(std::move(arena))});
+}
+
 Expr Expr::make_buf_len(Expr buf) {
     return Expr(BufLen{std::make_unique<Expr>(std::move(buf))});
 }
@@ -1965,6 +2055,7 @@ Stmt::Stmt(SliceCopy v) : node(std::move(v)) {}
 Stmt::Stmt(SliceStoreLe v) : node(std::move(v)) {}
 Stmt::Stmt(AtomicStore v) : node(std::move(v)) {}
 Stmt::Stmt(WithLock v) : node(std::move(v)) {}
+Stmt::Stmt(ArenaReset v) : node(std::move(v)) {}
 Stmt::Stmt(Variant v) : node(std::move(v)) {}
 
 Stmt::Stmt(const Stmt& other) : node(clone_stmt_variant(other.node)) {}
@@ -2046,6 +2137,10 @@ Stmt Stmt::make_with_lock(Expr mutex_expr, std::string guard_name, std::vector<S
     return Stmt(WithLock{std::move(mutex_expr), std::move(guard_name), std::move(body)});
 }
 
+Stmt Stmt::make_arena_reset(std::string var_name) {
+    return Stmt(ArenaReset{std::move(var_name)});
+}
+
 // ============================================================================
 // Conversion Helpers
 // ============================================================================
@@ -2079,6 +2174,7 @@ std::string_view primitive_type_to_string(TypeKind k) noexcept {
         case TypeKind::TypeParam:    return "type_param";
         case TypeKind::TypeApp:      return "type_app";
         case TypeKind::StackBuf:     return "stack_buf";
+        case TypeKind::Arena:        return "arena";
     }
     return "void";
 }
@@ -2127,6 +2223,8 @@ std::string type_to_string(const TelosType& t) {
             return t.elem ? ("stack_buf<" + type_to_string(*t.elem) + "," +
                              std::to_string(t.array_len) + ">")
                           : "stack_buf";
+        case TypeKind::Arena:
+            return "arena";
         case TypeKind::Mutex:
             return t.elem ? ("mutex<" + type_to_string(*t.elem) + ">") : "mutex";
         case TypeKind::Atomic:

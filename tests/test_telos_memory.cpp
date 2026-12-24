@@ -680,6 +680,159 @@ void test_codegen_requires_llvm_assume_dce() {
     std::cout << "[PASS] test_codegen_requires_llvm_assume_dce\n";
 }
 
+void test_arena_codecs_borrow_z3_and_jit() {
+    // 1. Codec round-trip (S-expr, JSON, Lite3)
+    const std::string sexpr = R"(
+(module "m_arena_e2e"
+  (ir_version 7)
+  (fn "fn:bump_scratch" (name "bump_scratch")
+    (params (a (mut_ref arena)))
+    (ret i64)
+    (effects read_mem write_mem)
+    (body
+      (match (arena_alloc a u8 (i64 128) (align 64))
+        (arm "Ok" s
+          (slice_store_u64_le s (i64 120) (u64 1337))
+          (ret (cast i64 (slice_load_u64_le (var s) (i64 120)))))
+        (arm "Err" e
+          (ret (cast i64 (var e)))))))
+  (fn "fn:main" (name "main")
+    (params)
+    (ret i64)
+    (effects alloc read_mem write_mem)
+    (body
+      (let r (result arena i32) (arena_create (i64 4096) (align 64)))
+      (match (var r)
+        (arm "Ok" a
+          (let v1 i64 (call "fn:bump_scratch" (borrow_mut a)))
+          (let u1 i64 (arena_used (var a)))
+          (arena_reset a)
+          (let u2 i64 (arena_used (var a)))
+          (let v2 i64 (call "fn:bump_scratch" (borrow_mut a)))
+          (let cap i64 (arena_cap (var a)))
+          (if (and (eq (var u2) (i64 0)) (and (gte (var u1) (i64 128)) (eq (var cap) (i64 4096))))
+            (then (ret (add (var v1) (var v2))))
+            (else (ret (i64 -99)))))
+        (arm "Err" e
+          (ret (cast i64 (var e))))))))
+)";
+    const auto dec = decode_sexpr(sexpr);
+    if (!dec.ok) {
+        for (const auto& d : dec.diagnostics) {
+            std::cerr << "arena decode diag: [" << d.code << "] " << d.message << "\n";
+        }
+    }
+    CHECK(dec.ok);
+    CHECK(uses_v7_features(dec.value));
+
+    const auto dec2 = decode_sexpr(encode_sexpr(dec.value));
+    CHECK(dec2.ok && dec2.value == dec.value);
+
+    const auto dec_json = decode_json(encode_json(dec.value));
+    CHECK(dec_json.ok && dec_json.value == dec.value);
+
+    const auto enc_l3 = encode_lite3(dec.value);
+    CHECK(enc_l3.ok);
+    const auto dec_l3 = decode_lite3(enc_l3.value);
+    CHECK(dec_l3.ok && dec_l3.value == dec.value);
+
+    // 2. Full verification (Z3 bounds proved on arena_alloc slice + zero Alloc effect in bump_scratch!)
+    const auto vres = TelosVerifier::verify(dec.value);
+    if (!vres.ok) {
+        for (const auto& d : vres.diagnostics) {
+            std::cerr << "arena verify diag: [" << d.code << "] " << d.message << "\n";
+        }
+    }
+    CHECK(vres.ok);
+
+    // 3. JIT execution at O0 & O3 + LLVM IR check (bump_scratch has ZERO malloc!)
+    CodegenOptions opts_o0;
+    opts_o0.opt_level = OptLevel::O0;
+    const auto ir_o0 = TelosLlvmBackend::emit_ir(*vres.verified, opts_o0);
+    CHECK(ir_o0.ok);
+    CHECK(ir_o0.llvm_ir.find("%telos.arena = type { ptr, i64, i64 }") != std::string::npos);
+
+    const auto jit_o0 = TelosLlvmBackend::run_jit(*vres.verified, "main", opts_o0);
+    if (!jit_o0.ok) std::cerr << "arena jit o0 err: " << jit_o0.error << "\n";
+    CHECK(jit_o0.ok);
+    CHECK(jit_o0.exit_value == 2674);
+
+    CodegenOptions opts_o3;
+    opts_o3.opt_level = OptLevel::O3;
+    const auto jit_o3 = TelosLlvmBackend::run_jit(*vres.verified, "main", opts_o3);
+    CHECK(jit_o3.ok);
+    CHECK(jit_o3.exit_value == 2674);
+
+    // 4. Negative borrow test: arena_reset while borrowed slice is live -> ArenaResetWhileBorrowed
+    {
+        const auto bad_reset = decode_sexpr(R"(
+(module "m_arena_bad_reset"
+  (ir_version 7)
+  (fn "fn:bad" (name "bad") (export_c true)
+    (params (a (mut_ref arena)))
+    (ret i64)
+    (effects read_mem write_mem)
+    (body
+      (match (arena_alloc a u8 (i64 32))
+        (arm "Ok" s
+          (arena_reset a)
+          (ret (slice_len (var s))))
+        (arm "Err" e
+          (ret (cast i64 (var e))))))))
+)");
+        CHECK(bad_reset.ok);
+        CHECK(TelosTypeChecker().check(bad_reset.value).ok);
+        const auto bc = TelosBorrowChecker().check(bad_reset.value);
+        CHECK(!bc.ok);
+        CHECK(has_diag_code(bc.diagnostics, "ArenaResetWhileBorrowed"));
+    }
+
+    // 5. Negative borrow test: returning slice from arena_alloc -> EscapingStackBorrow
+    {
+        const auto bad_escape = decode_sexpr(R"(
+(module "m_arena_escape"
+  (ir_version 7)
+  (fn "fn:esc" (name "esc")
+    (params (a (mut_ref arena)))
+    (ret (mut_slice u8))
+    (effects read_mem write_mem)
+    (body
+      (match (arena_alloc a u8 (i64 32))
+        (arm "Ok" s
+          (ret (var s)))
+        (arm "Err" e
+          (ret (buf_as_mut_slice a)))))))
+)");
+        CHECK(bad_escape.ok);
+        const auto bc = TelosBorrowChecker().check(bad_escape.value);
+        CHECK(!bc.ok);
+        CHECK(has_diag_code(bc.diagnostics, "EscapingStackBorrow"));
+    }
+
+    // 6. Negative Z3 test: out-of-bounds read on arena_alloc slice rejected!
+    {
+        const auto bad_oob = decode_sexpr(R"(
+(module "m_arena_oob"
+  (ir_version 7)
+  (fn "fn:oob" (name "oob") (export_c true)
+    (params (a (mut_ref arena)))
+    (ret u32)
+    (effects read_mem write_mem)
+    (body
+      (match (arena_alloc a u8 (i64 8))
+        (arm "Ok" s
+          (ret (slice_load_u32_le (var s) (i64 5))))
+        (arm "Err" e
+          (ret (u32 0)))))))
+)");
+        CHECK(bad_oob.ok);
+        const auto v_oob = TelosVerifier::verify(bad_oob.value);
+        CHECK(!v_oob.ok);
+    }
+
+    std::cout << "[PASS] test_arena_codecs_borrow_z3_and_jit\n";
+}
+
 }  // namespace
 
 int main() {
@@ -690,6 +843,7 @@ int main() {
     test_codegen_aligned_buf_alloc();
     test_codegen_stack_buf_zero_malloc();
     test_codegen_requires_llvm_assume_dce();
+    test_arena_codecs_borrow_z3_and_jit();
     std::cout << "ALL test_telos_memory checks passed!\n";
     return 0;
 }

@@ -627,6 +627,9 @@ struct SymVal {
     std::optional<z3::expr> slice_len;
     std::optional<z3::expr> slice_data;
     std::optional<z3::expr> slice_data_offset;
+    // Arena: cap (bv64 >= 0) + used (0 <= used <= cap)
+    std::optional<z3::expr> arena_cap;
+    std::optional<z3::expr> arena_used;
 
     SymVal() = default;
     SymVal(TelosType t, std::optional<z3::expr> e)
@@ -1381,6 +1384,20 @@ private:
                 }
                 return sv;
             }
+            case TypeKind::Arena: {
+                SymVal sv;
+                sv.type = type;
+                z3::expr cap = ctx_.bv_const((sym_name + "_cap").c_str(), 64);
+                z3::expr used = ctx_.bv_const((sym_name + "_used").c_str(), 64);
+                sv.arena_cap = cap;
+                sv.arena_used = used;
+                if (assumptions != nullptr) {
+                    const z3::expr zero = ctx_.bv_val(0, 64);
+                    *assumptions = *assumptions && z3::sge(cap, zero) &&
+                                   z3::sge(used, zero) && z3::sle(used, cap);
+                }
+                return sv;
+            }
         }
         return SymVal{};
     }
@@ -1442,6 +1459,8 @@ private:
         out.tag = ite_opt_expr(cond, a.tag, b.tag);
         out.slice_len = ite_opt_expr(cond, a.slice_len, b.slice_len);
         out.slice_data = ite_opt_expr(cond, a.slice_data, b.slice_data);
+        out.arena_cap = ite_opt_expr(cond, a.arena_cap, b.arena_cap);
+        out.arena_used = ite_opt_expr(cond, a.arena_used, b.arena_used);
         if (a.slice_data_offset.has_value() || b.slice_data_offset.has_value()) {
             const z3::expr zero = cond.ctx().bv_val(0, 64);
             const z3::expr oa = a.slice_data_offset.value_or(zero);
@@ -2915,6 +2934,137 @@ private:
                         }
                     }
                     return sv;
+                } else if constexpr (std::is_same_v<T, Expr::ArenaCreate>) {
+                    if (node.cap == nullptr) {
+                        if (check_safety) {
+                            fail_incomplete("ProofIncomplete", path,
+                                            "Malformed ArenaCreate missing cap operand");
+                        }
+                        return SymVal{};
+                    }
+                    const SymVal cv = eval_expr(
+                        *node.cap, env, pc, extra_pc, path + ".cap", check_safety,
+                        havoc_mut_borrows);
+                    std::optional<z3::expr> cap_64;
+                    if (cv.expr.has_value()) {
+                        cap_64 = (cv.type.kind == TypeKind::I32) ? z3::sext(*cv.expr, 32)
+                                                                 : *cv.expr;
+                        if (check_safety) {
+                            std::map<std::string, SymVal> tracked = env.snapshot_visible();
+                            prove_obligation(
+                                pc,
+                                z3::sge(*cap_64, ctx_.bv_val(0, 64)),
+                                tracked,
+                                "NegativeAllocSize",
+                                path,
+                                "Arena capacity may be negative (requires cap >= 0)",
+                                "cap >= 0",
+                                "arena_create");
+                        }
+                    } else if (check_safety) {
+                        fail_incomplete("ProofIncomplete", path,
+                                        "Cannot prove ArenaCreate capacity non-negativity");
+                    }
+                    const TelosType res_ty = TelosType::make_result(
+                        TelosType{TypeKind::Arena}, TelosType{TypeKind::I32});
+                    z3::expr assump = ctx_.bool_val(true);
+                    SymVal res_sv = make_fresh_sym("arena_create", res_ty, &assump);
+                    if (!assump.is_true()) {
+                        pc = pc && assump;
+                        extra_pc = extra_pc && assump;
+                    }
+                    if (auto it_ok = res_sv.payloads.find(0); it_ok != res_sv.payloads.end()) {
+                        if (cap_64.has_value()) {
+                            it_ok->second.arena_cap = *cap_64;
+                        }
+                        it_ok->second.arena_used = ctx_.bv_val(0, 64);
+                    }
+                    return res_sv;
+                } else if constexpr (std::is_same_v<T, Expr::ArenaAlloc>) {
+                    if (node.len == nullptr) {
+                        if (check_safety) {
+                            fail_incomplete("ProofIncomplete", path,
+                                            "Malformed ArenaAlloc missing len operand");
+                        }
+                        return SymVal{};
+                    }
+                    const SymVal lv = eval_expr(
+                        *node.len, env, pc, extra_pc, path + ".len", check_safety,
+                        havoc_mut_borrows);
+                    std::optional<z3::expr> len_64;
+                    if (lv.expr.has_value()) {
+                        len_64 = (lv.type.kind == TypeKind::I32) ? z3::sext(*lv.expr, 32)
+                                                                 : *lv.expr;
+                        if (check_safety) {
+                            std::map<std::string, SymVal> tracked = env.snapshot_visible();
+                            prove_obligation(
+                                pc,
+                                z3::sge(*len_64, ctx_.bv_val(0, 64)),
+                                tracked,
+                                "NegativeAllocSize",
+                                path,
+                                "Arena allocation length may be negative (requires len >= 0)",
+                                "len >= 0",
+                                "arena_alloc");
+                        }
+                    } else if (check_safety) {
+                        fail_incomplete("ProofIncomplete", path,
+                                        "Cannot prove ArenaAlloc length non-negativity");
+                    }
+                    if (havoc_mut_borrows) {
+                        if (SymVal* asv = env.lookup_mut(node.var_name)) {
+                            const std::string uname =
+                                "arena_used_f" + std::to_string(fn_idx_) + "_" +
+                                std::to_string(++fresh_counter_);
+                            z3::expr new_used = ctx_.bv_const(uname.c_str(), 64);
+                            z3::expr bound = z3::sge(new_used, ctx_.bv_val(0, 64));
+                            if (asv->arena_cap.has_value()) {
+                                bound = bound && z3::sle(new_used, *asv->arena_cap);
+                            }
+                            pc = pc && bound;
+                            extra_pc = extra_pc && bound;
+                            asv->arena_used = new_used;
+                        }
+                    }
+                    const TelosType res_ty = TelosType::make_result(
+                        TelosType::make_mut_slice(node.elem_type), TelosType{TypeKind::I32});
+                    z3::expr assump = ctx_.bool_val(true);
+                    SymVal res_sv = make_fresh_sym("arena_alloc", res_ty, &assump);
+                    if (!assump.is_true()) {
+                        pc = pc && assump;
+                        extra_pc = extra_pc && assump;
+                    }
+                    if (len_64.has_value()) {
+                        if (auto it_ok = res_sv.payloads.find(0); it_ok != res_sv.payloads.end()) {
+                            it_ok->second.slice_len = *len_64;
+                        }
+                    }
+                    return res_sv;
+                } else if constexpr (std::is_same_v<T, Expr::ArenaUsed> ||
+                                     std::is_same_v<T, Expr::ArenaCap>) {
+                    constexpr bool is_used = std::is_same_v<T, Expr::ArenaUsed>;
+                    if (node.arena == nullptr) {
+                        return SymVal{};
+                    }
+                    const SymVal av = eval_expr(
+                        *node.arena, env, pc, extra_pc, path + ".arena", check_safety,
+                        havoc_mut_borrows);
+                    const auto& fld = is_used ? av.arena_used : av.arena_cap;
+                    if (fld.has_value()) {
+                        SymVal out;
+                        out.type = TelosType{TypeKind::I64};
+                        out.expr = *fld;
+                        return out;
+                    }
+                    z3::expr assump = ctx_.bool_val(true);
+                    SymVal fresh = make_fresh_sym(
+                        is_used ? "arena_used" : "arena_cap", TelosType{TypeKind::I64}, &assump);
+                    if (fresh.expr.has_value()) {
+                        const z3::expr nonneg = z3::sge(*fresh.expr, ctx_.bv_val(0, 64));
+                        pc = pc && nonneg;
+                        extra_pc = extra_pc && nonneg;
+                    }
+                    return fresh;
                 } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
                     if (node.buf == nullptr) {
                         return SymVal{};
@@ -3517,6 +3667,11 @@ private:
                         target->slice_data = z3::store(*target->slice_data, idx_64, *vv.expr);
                     }
                     return false;
+                } else if constexpr (std::is_same_v<T, Stmt::ArenaReset>) {
+                    if (SymVal* target = env.lookup_mut(node.var_name)) {
+                        target->arena_used = ctx_.bv_val(0, 64);
+                    }
+                    return false;
                 } else if constexpr (std::is_same_v<T, Stmt::SliceStoreLe>) {
                     const int64_t width = (node.value_type.kind == TypeKind::U64) ? 8 : 4;
                     const SymVal ov = eval_expr(
@@ -3890,6 +4045,10 @@ private:
                     } else if (const auto* ss = std::get_if<Stmt::SliceSet>(&s.node)) {
                         collect_borrow_mut_expr(collect_borrow_mut_expr, ss->index);
                         collect_borrow_mut_expr(collect_borrow_mut_expr, ss->value);
+                    } else if (const auto* ar = std::get_if<Stmt::ArenaReset>(&s.node)) {
+                        if (!is_sh(ar->var_name) && outer_names.contains(ar->var_name)) {
+                            modified_vars.insert(ar->var_name);
+                        }
                     } else if (const auto* sl = std::get_if<Stmt::SliceStoreLe>(&s.node)) {
                         collect_borrow_mut_expr(collect_borrow_mut_expr, sl->offset);
                         collect_borrow_mut_expr(collect_borrow_mut_expr, sl->value);

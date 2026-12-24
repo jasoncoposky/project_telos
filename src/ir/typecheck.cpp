@@ -329,6 +329,7 @@ private:
             case TypeKind::F32:
             case TypeKind::F64:
             case TypeKind::StrZ:
+            case TypeKind::Arena:
                 return true;
             case TypeKind::Struct:
                 return !t.name.empty() && direct_structs_.contains(t.name);
@@ -379,6 +380,7 @@ private:
             case TypeKind::F32:
             case TypeKind::F64:
             case TypeKind::StrZ:
+            case TypeKind::Arena:
                 return true;
             case TypeKind::Struct:
                 return !t.name.empty() && canonical_structs_.contains(t.name);
@@ -458,6 +460,7 @@ private:
                 case TypeKind::StrZ:
                 case TypeKind::Handle:
                 case TypeKind::Atomic:
+                case TypeKind::Arena:
                     break;
                 case TypeKind::Own:
                 case TypeKind::Ref:
@@ -559,6 +562,7 @@ private:
             case TypeKind::F32:
             case TypeKind::F64:
             case TypeKind::StrZ:
+            case TypeKind::Arena:
                 return true;
             case TypeKind::Struct: {
                 if (t.name.empty() || !direct_structs_.contains(t.name)) {
@@ -830,6 +834,7 @@ private:
             case TypeKind::MutSlice:
             case TypeKind::Box:
             case TypeKind::Buf:
+            case TypeKind::Arena:
             case TypeKind::ThreadHandle:
             case TypeKind::Ref:
             case TypeKind::MutRef:
@@ -2906,6 +2911,38 @@ private:
                             "slice_set index must have type 'i32' or 'i64'",
                             "i32 | i64", type_to_string(*idx_ty)));
                     }
+                } else if constexpr (std::is_same_v<T, Stmt::ArenaReset>) {
+                    const auto var_ty = lookup_var(node.var_name);
+                    if (!var_ty.has_value()) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::UnboundVariable, "UnknownVariable", path + ".var_name",
+                            "arena_reset on undeclared variable '" + node.var_name + "'",
+                            "declared arena or mut_ref<arena> variable", node.var_name,
+                            rank_visible_var_candidates(node.var_name)));
+                    } else {
+                        const TelosType* u = &(*var_ty);
+                        bool requires_write_mem = false;
+                        while ((u->kind == TypeKind::Own || u->kind == TypeKind::MutRef) && u->elem) {
+                            if (u->kind == TypeKind::MutRef) requires_write_mem = true;
+                            u = u->elem.get();
+                        }
+                        if (u->kind != TypeKind::Arena) {
+                            diags_.push_back(make_diag(
+                                ErrorCode::TypeMismatch, "TypeMismatch", path + ".var_name",
+                                "arena_reset requires 'arena', 'own<arena>', or 'mut_ref<arena>' variable",
+                                "arena | mut_ref<arena>", type_to_string(*var_ty)));
+                        }
+                        const bool guard_authorized =
+                            is_lock_guard_var(node.var_name) &&
+                            ((allowed_effects & EffectBits::Lock) != 0);
+                        if (requires_write_mem && !guard_authorized &&
+                            (allowed_effects & EffectBits::WriteMem) == 0) {
+                            diags_.push_back(make_diag(
+                                ErrorCode::DomainValidationFailed, "EffectViolation", path,
+                                "arena_reset through mut_ref<arena> requires 'write_mem' effect",
+                                "effects include write_mem", "missing write_mem"));
+                        }
+                    }
                 } else if constexpr (std::is_same_v<T, Stmt::SliceStoreLe>) {
                     if (node.value_type.kind != TypeKind::U32 &&
                         node.value_type.kind != TypeKind::U64) {
@@ -4273,6 +4310,132 @@ private:
                         return std::nullopt;
                     }
                     return canonicalize_local_type(sb_ty);
+                } else if constexpr (std::is_same_v<T, Expr::ArenaCreate>) {
+                    if ((allowed_effects & EffectBits::Alloc) == 0) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "EffectViolation", path,
+                            "arena_create requires 'alloc' effect",
+                            "effects include alloc", "missing alloc"));
+                    }
+                    if (node.align_bytes != 0 &&
+                        (node.align_bytes > 4096 || (node.align_bytes & (node.align_bytes - 1)) != 0)) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "InvalidAlignment", path + ".align",
+                            "arena_create alignment " + std::to_string(node.align_bytes) +
+                                " must be a power of two in [1, 4096]",
+                            "power of 2 in [1, 4096]", std::to_string(node.align_bytes)));
+                    }
+                    if (!node.cap) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "NullOperand", path + ".cap",
+                            "arena_create has null cap", "non-null Expr", "null"));
+                    } else {
+                        const auto cty = check_expr(*node.cap, path + ".cap", depth + 1, allowed_effects);
+                        if (cty.has_value() && !is_signed_int(cty->kind)) {
+                            diags_.push_back(make_diag(
+                                ErrorCode::TypeMismatch, "TypeMismatch", path + ".cap",
+                                "arena_create capacity must have type 'i32' or 'i64'",
+                                "i32 | i64", type_to_string(*cty)));
+                        }
+                    }
+                    return TelosType::make_result(TelosType{TypeKind::Arena},
+                                                  TelosType{TypeKind::I32});
+                } else if constexpr (std::is_same_v<T, Expr::ArenaAlloc>) {
+                    // O(1) bump allocation NEVER calls malloc -> zero EffectBits::Alloc!
+                    const auto var_ty = lookup_var(node.var_name);
+                    if (!var_ty.has_value()) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::UnboundVariable, "UnknownVariable", path + ".var_name",
+                            "arena_alloc on undeclared variable '" + node.var_name + "'",
+                            "declared arena or mut_ref<arena> variable", node.var_name,
+                            rank_visible_var_candidates(node.var_name)));
+                    } else {
+                        const TelosType* u = &(*var_ty);
+                        bool requires_write_mem = false;
+                        while ((u->kind == TypeKind::Own || u->kind == TypeKind::MutRef) && u->elem) {
+                            if (u->kind == TypeKind::MutRef) requires_write_mem = true;
+                            u = u->elem.get();
+                        }
+                        if (u->kind != TypeKind::Arena) {
+                            diags_.push_back(make_diag(
+                                ErrorCode::TypeMismatch, "TypeMismatch", path + ".var_name",
+                                "arena_alloc requires 'arena', 'own<arena>', or 'mut_ref<arena>' variable",
+                                "arena | mut_ref<arena>", type_to_string(*var_ty)));
+                        }
+                        const bool guard_authorized =
+                            is_lock_guard_var(node.var_name) &&
+                            ((allowed_effects & EffectBits::Lock) != 0);
+                        if (requires_write_mem && !guard_authorized &&
+                            (allowed_effects & EffectBits::WriteMem) == 0) {
+                            diags_.push_back(make_diag(
+                                ErrorCode::DomainValidationFailed, "EffectViolation", path,
+                                "arena_alloc through mut_ref<arena> requires 'write_mem' effect",
+                                "effects include write_mem", "missing write_mem"));
+                        }
+                    }
+                    bool elem_ok = validate_type(node.elem_type, path + ".elem_type", false, true,
+                                                 /*depth=*/1, "BorrowInAggregate", true);
+                    const TelosType canon_elem = canonicalize_local_type(node.elem_type);
+                    if (elem_ok &&
+                        (contains_slice_type_canonical(canon_elem) ||
+                         !is_copy_type(node.elem_type, mod_, imports_))) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "InvalidArenaElem", path + ".elem_type",
+                            "arena_alloc element type '" + type_to_string(node.elem_type) +
+                                "' must be a scalar or Copy type without slices",
+                            "scalar or Copy type", type_to_string(node.elem_type)));
+                        elem_ok = false;
+                    }
+                    if (node.align_bytes != 0 &&
+                        (node.align_bytes > 4096 || (node.align_bytes & (node.align_bytes - 1)) != 0)) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "InvalidAlignment", path + ".align",
+                            "arena_alloc alignment " + std::to_string(node.align_bytes) +
+                                " must be a power of two in [1, 4096]",
+                            "power of 2 in [1, 4096]", std::to_string(node.align_bytes)));
+                        elem_ok = false;
+                    }
+                    if (!node.len) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "NullOperand", path + ".len",
+                            "arena_alloc has null len", "non-null Expr", "null"));
+                    } else {
+                        const auto lty = check_expr(*node.len, path + ".len", depth + 1, allowed_effects);
+                        if (lty.has_value() && !is_signed_int(lty->kind)) {
+                            diags_.push_back(make_diag(
+                                ErrorCode::TypeMismatch, "TypeMismatch", path + ".len",
+                                "arena_alloc length must have type 'i32' or 'i64'",
+                                "i32 | i64", type_to_string(*lty)));
+                        }
+                    }
+                    if (!elem_ok) return std::nullopt;
+                    return TelosType::make_result(TelosType::make_mut_slice(canon_elem),
+                                                  TelosType{TypeKind::I32});
+                } else if constexpr (std::is_same_v<T, Expr::ArenaUsed> ||
+                                     std::is_same_v<T, Expr::ArenaCap>) {
+                    const char* op_name =
+                        std::is_same_v<T, Expr::ArenaUsed> ? "arena_used" : "arena_cap";
+                    if (!node.arena) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "NullOperand", path + ".arena",
+                            std::string(op_name) + " has null arena", "non-null Expr", "null"));
+                        return std::nullopt;
+                    }
+                    const auto aty = check_expr(*node.arena, path + ".arena", depth + 1, allowed_effects);
+                    if (!aty.has_value()) return std::nullopt;
+                    const TelosType* unwrapped = &(*aty);
+                    if ((unwrapped->kind == TypeKind::Ref || unwrapped->kind == TypeKind::MutRef ||
+                         unwrapped->kind == TypeKind::Own) && unwrapped->elem) {
+                        unwrapped = unwrapped->elem.get();
+                    }
+                    if (unwrapped->kind != TypeKind::Arena) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::TypeMismatch, "TypeMismatch", path + ".arena",
+                            std::string(op_name) + " requires 'arena', 'ref<arena>', or 'mut_ref<arena>'",
+                            "arena | ref<arena> | mut_ref<arena>", type_to_string(*aty)));
+                        return std::nullopt;
+                    }
+                    return TelosType{TypeKind::I64};
                 } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
                     if (!node.buf) {
                         diags_.push_back(make_diag(

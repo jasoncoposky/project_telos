@@ -264,6 +264,8 @@ private:
             }
             case TypeKind::StackBuf:
                 return t.elem ? c_type_name(*t.elem, elaborated_agg) : std::string("uint8_t");
+            case TypeKind::Arena:
+                return elaborated_agg ? "struct telos_arena" : "telos_arena";
             case TypeKind::Result: {
                 const std::string rname = c_result_typedef_name(t);
                 return elaborated_agg ? ("struct " + rname) : rname;
@@ -304,6 +306,7 @@ private:
             case TypeKind::F64:
             case TypeKind::StrZ:
             case TypeKind::Handle:
+            case TypeKind::Arena:
             case TypeKind::ThreadHandle:
             case TypeKind::TypeParam:
             case TypeKind::TypeApp:
@@ -439,6 +442,12 @@ private:
                 const std::string hname = c_handle_name(t.name);
                 if (emitted_.insert("handle:" + hname).second) {
                     defs_ << "typedef void* " << hname << ";\n";
+                }
+                break;
+            }
+            case TypeKind::Arena: {
+                if (emitted_.insert("arena:telos_arena").second) {
+                    defs_ << "typedef struct telos_arena { uint8_t* base; int64_t cap; int64_t offset; } telos_arena;\n";
                 }
                 break;
             }

@@ -207,6 +207,14 @@ struct WorkspaceDceContext {
                     if (node.len) visit_expr(cur_mod, *node.len, shadows, depth + 1);
                 } else if constexpr (std::is_same_v<T, Expr::StackBufZero>) {
                     mark_type_ref(cur_mod, node.elem_type);
+                } else if constexpr (std::is_same_v<T, Expr::ArenaCreate>) {
+                    if (node.cap) visit_expr(cur_mod, *node.cap, shadows, depth + 1);
+                } else if constexpr (std::is_same_v<T, Expr::ArenaAlloc>) {
+                    mark_type_ref(cur_mod, node.elem_type);
+                    if (node.len) visit_expr(cur_mod, *node.len, shadows, depth + 1);
+                } else if constexpr (std::is_same_v<T, Expr::ArenaUsed> ||
+                                     std::is_same_v<T, Expr::ArenaCap>) {
+                    if (node.arena) visit_expr(cur_mod, *node.arena, shadows, depth + 1);
                 } else if constexpr (std::is_same_v<T, Expr::SliceLen>) {
                     if (node.slice) visit_expr(cur_mod, *node.slice, shadows, depth + 1);
                 } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {

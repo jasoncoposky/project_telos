@@ -22,10 +22,10 @@ using dendron::ErrorCode;
 using dendron::synth::RepairDiagnostic;
 using dendron::synth::SynthStage;
 
-inline constexpr std::array<std::string_view, 28> kTypeVocab = {{
+inline constexpr std::array<std::string_view, 29> kTypeVocab = {{
     "void", "bool", "i32", "i64", "u8", "str_z", "u32", "u64", "f32", "f64",
     "struct", "enum", "result", "slice", "own", "ref", "mut_ref", "handle", "linear_handle",
-    "mut_slice", "box", "buf", "stack_buf", "mutex", "atomic", "thread_handle",
+    "mut_slice", "box", "buf", "stack_buf", "arena", "mutex", "atomic", "thread_handle",
     "type_param", "type_app",
 }};
 
@@ -49,7 +49,7 @@ inline constexpr std::array<std::string_view, 8> kEffectVocab = {{
     "alloc", "ffi", "io", "lock", "pure", "read_mem", "thread", "write_mem",
 }};
 
-inline constexpr std::array<std::string_view, 59> kExprHeadVocab = {{
+inline constexpr std::array<std::string_view, 63> kExprHeadVocab = {{
     "bool", "i32", "i64", "u32", "u64", "f32", "f64", "str_z", "var",
     "neg", "not", "~",
     "add", "sub", "mul", "div", "%", "&", "|", "^", "<<", ">>",
@@ -57,16 +57,18 @@ inline constexpr std::array<std::string_view, 59> kExprHeadVocab = {{
     "call", "struct_init", "field", "enum_init", "ok", "err",
     "slice_len", "slice_index", "subslice", "slice_load_u32_le", "slice_load_u64_le",
     "borrow", "borrow_mut", "deref",
-    "cast", "bitcast", "box_new", "buf_alloc", "stack_buf_zero", "buf_len", "buf_as_slice", "buf_as_mut_slice",
+    "cast", "bitcast", "box_new", "buf_alloc", "stack_buf_zero",
+    "arena_create", "arena_alloc", "arena_used", "arena_cap",
+    "buf_len", "buf_as_slice", "buf_as_mut_slice",
     "mutex_new", "atomic_new", "atomic_load", "atomic_fetch_add", "atomic_cas",
     "spawn", "join",
 }};
 
-inline constexpr std::array<std::string_view, 15> kStmtHeadVocab = {{
+inline constexpr std::array<std::string_view, 16> kStmtHeadVocab = {{
     "let", "set", "if", "while", "ret", "expr",
     "field_set", "deref_set", "match",
     "slice_set", "slice_copy", "slice_store_u32_le", "slice_store_u64_le",
-    "atomic_store", "with_lock",
+    "atomic_store", "with_lock", "arena_reset",
 }};
 
 inline constexpr std::array<std::string_view, 8> kExternClauseVocab = {{
@@ -102,6 +104,7 @@ bool is_primitive_kind(TypeKind k) noexcept {
         case TypeKind::U64:
         case TypeKind::F32:
         case TypeKind::F64:
+        case TypeKind::Arena:
             return true;
         default:
             return false;
@@ -645,6 +648,52 @@ void encode_expr_sexpr_into(const Expr& expr, std::string& out, uint32_t depth =
                 out.push_back(' ');
                 out.append(std::to_string(node.len));
                 out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::ArenaCreate>) {
+                out.append("(arena_create ");
+                if (node.cap) {
+                    recurse(*node.cap);
+                } else {
+                    out.append("(i64 0)");
+                }
+                if (node.align_bytes > 0) {
+                    out.append(" (align ");
+                    out.append(std::to_string(node.align_bytes));
+                    out.push_back(')');
+                }
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::ArenaAlloc>) {
+                out.append("(arena_alloc ");
+                out.append(node.var_name);
+                out.push_back(' ');
+                encode_type_sexpr(node.elem_type, out);
+                out.push_back(' ');
+                if (node.len) {
+                    recurse(*node.len);
+                } else {
+                    out.append("(i64 0)");
+                }
+                if (node.align_bytes > 0) {
+                    out.append(" (align ");
+                    out.append(std::to_string(node.align_bytes));
+                    out.push_back(')');
+                }
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::ArenaUsed>) {
+                out.append("(arena_used ");
+                if (node.arena) {
+                    recurse(*node.arena);
+                } else {
+                    out.append("(i64 0)");
+                }
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Expr::ArenaCap>) {
+                out.append("(arena_cap ");
+                if (node.arena) {
+                    recurse(*node.arena);
+                } else {
+                    out.append("(i64 0)");
+                }
+                out.push_back(')');
             } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
                 out.append("(buf_len ");
                 if (node.buf) {
@@ -914,6 +963,10 @@ void encode_stmt_sexpr(const Stmt& stmt, size_t indent, std::string& out) {
                     out.push_back('\n');
                     encode_stmt_sexpr(s, indent + 2, out);
                 }
+                out.push_back(')');
+            } else if constexpr (std::is_same_v<T, Stmt::ArenaReset>) {
+                out.append("(arena_reset ");
+                out.append(node.var_name);
                 out.push_back(')');
             }
         },
@@ -2520,6 +2573,91 @@ bool decode_expr_sexpr(const SExpr& node,
         return true;
     }
 
+    if (head == "arena_create") {
+        if (node.items.size() != 2 && node.items.size() != 3) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(arena_create <cap> [(align N)]) expects 1 or 2 arguments", "1..2",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        Expr cap;
+        bool ok = decode_expr_sexpr(node.items[1], path + ".cap", depth + 1, cap, diags);
+        uint32_t align_bytes = 0;
+        if (node.items.size() == 3) {
+            const auto& al = node.items[2];
+            if (al.kind != SExpr::Kind::List || al.items.size() != 2 ||
+                al.items[0].kind != SExpr::Kind::Atom || al.items[0].text != "align") {
+                diags.push_back(make_diag(
+                    ErrorCode::WireDecodeError, "InvalidClause", path + ".align",
+                    "arena_create optional clause must have form (align <u32>)", "(align N)"));
+                ok = false;
+            } else {
+                uint64_t av = 0;
+                if (expect_u64(al.items[1], path + ".align", av, diags)) {
+                    align_bytes = static_cast<uint32_t>(av);
+                } else {
+                    ok = false;
+                }
+            }
+        }
+        if (!ok) return false;
+        out = Expr::make_arena_create(std::move(cap), align_bytes);
+        return true;
+    }
+
+    if (head == "arena_alloc") {
+        if (node.items.size() != 4 && node.items.size() != 5) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(arena_alloc <arena_var> <type> <len> [(align N)]) expects 3 or 4 arguments",
+                "3..4", std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        std::string vname;
+        TelosType elem_t;
+        Expr len;
+        bool ok = expect_atom(node.items[1], path + ".var_name", vname, diags);
+        ok = decode_type_sexpr(node.items[2], path + ".elem_type", elem_t, diags, /*type_depth=*/2) && ok;
+        ok = decode_expr_sexpr(node.items[3], path + ".len", depth + 1, len, diags) && ok;
+        uint32_t align_bytes = 0;
+        if (node.items.size() == 5) {
+            const auto& al = node.items[4];
+            if (al.kind != SExpr::Kind::List || al.items.size() != 2 ||
+                al.items[0].kind != SExpr::Kind::Atom || al.items[0].text != "align") {
+                diags.push_back(make_diag(
+                    ErrorCode::WireDecodeError, "InvalidClause", path + ".align",
+                    "arena_alloc optional clause must have form (align <u32>)", "(align N)"));
+                ok = false;
+            } else {
+                uint64_t av = 0;
+                if (expect_u64(al.items[1], path + ".align", av, diags)) {
+                    align_bytes = static_cast<uint32_t>(av);
+                } else {
+                    ok = false;
+                }
+            }
+        }
+        if (!ok) return false;
+        out = Expr::make_arena_alloc(std::move(vname), std::move(elem_t), std::move(len), align_bytes);
+        return true;
+    }
+
+    if (head == "arena_used" || head == "arena_cap") {
+        if (node.items.size() != 2) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(" + head + " <expr>) expects 1 argument", "1",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        Expr a;
+        if (!decode_expr_sexpr(node.items[1], path + ".arena", depth + 1, a, diags)) return false;
+        out = (head == "arena_used") ? Expr::make_arena_used(std::move(a))
+                                     : Expr::make_arena_cap(std::move(a));
+        return true;
+    }
+
     if (head == "buf_len") {
         if (node.items.size() != 2) {
             diags.push_back(make_diag(
@@ -3134,6 +3272,20 @@ bool decode_stmt_sexpr(const SExpr& node,
         ok = decode_expr_sexpr(node.items[3], path + ".value", depth + 1, val, diags) && ok;
         if (!ok) return false;
         out = Stmt::make_atomic_store(std::move(tgt), std::move(val), ord);
+        return true;
+    }
+
+    if (head == "arena_reset") {
+        if (node.items.size() != 2) {
+            diags.push_back(make_diag(
+                ErrorCode::ArityMismatch, "ArityMismatch", path,
+                "(arena_reset <arena_var>) expects 1 variable name", "1",
+                std::to_string(node.items.size() - 1)));
+            return false;
+        }
+        std::string vname;
+        if (!expect_atom(node.items[1], path + ".var_name", vname, diags)) return false;
+        out = Stmt::make_arena_reset(std::move(vname));
         return true;
     }
 

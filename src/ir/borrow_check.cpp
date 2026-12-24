@@ -185,6 +185,7 @@ bool is_copy_type_impl(const TelosType& root,
             case TypeKind::Box:
             case TypeKind::Buf:
             case TypeKind::StackBuf:
+            case TypeKind::Arena:
             case TypeKind::Mutex:
             case TypeKind::Atomic:
             case TypeKind::ThreadHandle:
@@ -349,6 +350,7 @@ struct VarSlot {
     bool is_thread_handle = false;
     bool is_linear_resource = false;
     std::set<VarKey> pinned_vars{};
+    std::optional<std::string> arena_origin{};
 };
 
 using ScopeMap = std::unordered_map<std::string, VarSlot>;
@@ -491,6 +493,7 @@ private:
                 case TypeKind::StrZ:
                 case TypeKind::Handle:
                 case TypeKind::Atomic:
+                case TypeKind::Arena:
                     break;
                 case TypeKind::Own:
                 case TypeKind::Ref:
@@ -1149,8 +1152,14 @@ private:
             [&](const auto& node) {
                 using T = std::decay_t<decltype(node)>;
                 if constexpr (std::is_same_v<T, Expr::BorrowMut> ||
-                              std::is_same_v<T, Expr::BufAsMutSlice>) {
+                              std::is_same_v<T, Expr::BufAsMutSlice> ||
+                              std::is_same_v<T, Expr::ArenaAlloc>) {
                     counts[node.var_name].mut_borrows++;
+                    if constexpr (std::is_same_v<T, Expr::ArenaAlloc>) {
+                        if (node.len) {
+                            collect_call_arg_uses(*node.len, scopes, /*allow_move=*/true, counts, depth + 1);
+                        }
+                    }
                 } else if constexpr (std::is_same_v<T, Expr::Borrow> ||
                                      std::is_same_v<T, Expr::BufAsSlice>) {
                     counts[node.var_name].shared_borrows++;
@@ -1559,6 +1568,40 @@ private:
                         }
                     }
                     return false;
+                } else if constexpr (std::is_same_v<T, Stmt::ArenaReset>) {
+                    if (auto found = lookup_var_scoped(scopes, node.var_name)) {
+                        const size_t sidx = found->first;
+                        VarSlot* slot = found->second;
+                        if (!slot->is_copy && slot->state != MoveState::Owned) {
+                            diags_.push_back(make_diag(
+                                "UseAfterMove",
+                                path + ".var_name",
+                                "Cannot arena_reset moved arena '" + node.var_name + "'",
+                                "owned arena variable",
+                                node.var_name));
+                        } else {
+                            check_not_locked(sidx, node.var_name, path + ".var_name", "reset");
+                            check_not_pinned(scopes, sidx, node.var_name, *slot,
+                                             /*allow_sync_interior_mut=*/false, path + ".var_name",
+                                             "reset");
+                            // Reject arena_reset while any in-scope slice borrows from this arena!
+                            for (const auto& sc : scopes) {
+                                for (const auto& [bname, bslot] : sc) {
+                                    if (bslot.arena_origin.has_value() &&
+                                        *bslot.arena_origin == node.var_name) {
+                                        diags_.push_back(make_diag(
+                                            "ArenaResetWhileBorrowed",
+                                            path + ".var_name",
+                                            "Cannot reset arena '" + node.var_name +
+                                                "' while borrowed slice '" + bname + "' is still live in scope",
+                                            "exit slice borrow scope before arena_reset",
+                                            node.var_name));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return false;
                 } else if constexpr (std::is_same_v<T, Stmt::SliceStoreLe>) {
                     (void)check_expr(node.offset, path + ".offset", scopes, /*allow_move=*/true, depth + 1);
                     (void)check_expr(node.value, path + ".value", scopes, /*allow_move=*/true, depth + 1);
@@ -1805,6 +1848,12 @@ private:
                                 bs.state = MoveState::Owned;
                                 bs.is_thread_handle = (payload_ty->kind == TypeKind::ThreadHandle);
                                 bs.is_linear_resource = is_linear_resource(*payload_ty);
+                                if (arm.variant_name == "Ok" && sc_info.rooted_in_borrow &&
+                                    sc_info.root_var.has_value() &&
+                                    (payload_ty->kind == TypeKind::Slice ||
+                                     payload_ty->kind == TypeKind::MutSlice)) {
+                                    bs.arena_origin = sc_info.root_var;
+                                }
                                 arm_scopes.back().emplace(*arm.bind_name, std::move(bs));
                             }
                         }
@@ -2065,8 +2114,9 @@ private:
                         }
                     }
                     const bool is_ref =
-                        (slot->type.kind == TypeKind::Ref || slot->type.kind == TypeKind::MutRef);
-                    return {slot->type, is_ref, node.name, {}};
+                        (slot->type.kind == TypeKind::Ref || slot->type.kind == TypeKind::MutRef ||
+                         slot->arena_origin.has_value());
+                    return {slot->type, is_ref, slot->arena_origin.value_or(node.name), {}};
                 } else if constexpr (std::is_same_v<T, Expr::Unary>) {
                     if (!node.operand) return {};
                     const ExprCheckInfo op =
@@ -2423,6 +2473,45 @@ private:
                 } else if constexpr (std::is_same_v<T, Expr::StackBufZero>) {
                     const TelosType canon_elem = canonicalize_local_type(node.elem_type);
                     return {TelosType::make_stack_buf(canon_elem, node.len), false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::ArenaCreate>) {
+                    if (node.cap) {
+                        (void)check_expr(*node.cap, path + ".cap", scopes, /*allow_move=*/true, depth + 1);
+                    }
+                    return {TelosType::make_result(TelosType{TypeKind::Arena},
+                                                   TelosType{TypeKind::I32}),
+                            false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::ArenaAlloc>) {
+                    if (node.len) {
+                        (void)check_expr(*node.len, path + ".len", scopes, /*allow_move=*/true, depth + 1);
+                    }
+                    auto found = lookup_var_scoped(scopes, node.var_name);
+                    if (found.has_value()) {
+                        const size_t sidx = found->first;
+                        VarSlot* slot = found->second;
+                        if (!slot->is_copy && !slot->is_global && slot->state != MoveState::Owned) {
+                            diags_.push_back(make_diag(
+                                "UseAfterMove",
+                                path + ".var_name",
+                                "Cannot arena_alloc from moved arena variable '" + node.var_name + "'",
+                                "owned arena variable",
+                                node.var_name));
+                        } else {
+                            check_not_locked(sidx, node.var_name, path + ".var_name", "allocate from");
+                            check_not_pinned(scopes, sidx, node.var_name, *slot,
+                                             /*allow_sync_interior_mut=*/false, path + ".var_name",
+                                             "allocate from");
+                        }
+                    }
+                    const TelosType canon_elem = canonicalize_local_type(node.elem_type);
+                    return {TelosType::make_result(TelosType::make_mut_slice(canon_elem),
+                                                   TelosType{TypeKind::I32}),
+                            /*rooted_in_borrow=*/true, node.var_name, {}};
+                } else if constexpr (std::is_same_v<T, Expr::ArenaUsed> ||
+                                     std::is_same_v<T, Expr::ArenaCap>) {
+                    if (node.arena) {
+                        (void)check_expr(*node.arena, path + ".arena", scopes, /*allow_move=*/false, depth + 1);
+                    }
+                    return {TelosType{TypeKind::I64}, false, std::nullopt, {}};
                 } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
                     if (node.buf) {
                         (void)check_expr(*node.buf, path + ".buf", scopes, /*allow_move=*/false, depth + 1);

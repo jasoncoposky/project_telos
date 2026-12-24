@@ -845,6 +845,14 @@ private:
                     if (node.len) validate_expr_refs(*node.len, scope, ctx, path + ".len", depth + 1);
                 } else if constexpr (std::is_same_v<T, Expr::StackBufZero>) {
                     validate_type_refs(node.elem_type, scope, ctx, path + ".elem_type");
+                } else if constexpr (std::is_same_v<T, Expr::ArenaCreate>) {
+                    if (node.cap) validate_expr_refs(*node.cap, scope, ctx, path + ".cap", depth + 1);
+                } else if constexpr (std::is_same_v<T, Expr::ArenaAlloc>) {
+                    validate_type_refs(node.elem_type, scope, ctx, path + ".elem_type");
+                    if (node.len) validate_expr_refs(*node.len, scope, ctx, path + ".len", depth + 1);
+                } else if constexpr (std::is_same_v<T, Expr::ArenaUsed> ||
+                                     std::is_same_v<T, Expr::ArenaCap>) {
+                    if (node.arena) validate_expr_refs(*node.arena, scope, ctx, path + ".arena", depth + 1);
                 } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
                     if (node.buf) validate_expr_refs(*node.buf, scope, ctx, path + ".buf", depth + 1);
                 } else if constexpr (std::is_same_v<T, Expr::MutexNew> || std::is_same_v<T, Expr::AtomicNew>) {
@@ -1120,6 +1128,9 @@ private:
                     }
                     break;
                 }
+                case TypeKind::Arena:
+                    out.append("arena");
+                    break;
                 case TypeKind::Result: {
                     out.append("Res_");
                     for (const auto* part : {t.elem.get(), t.err_type.get()}) {
@@ -1995,6 +2006,27 @@ private:
                 } else if constexpr (std::is_same_v<T, Expr::StackBufZero>) {
                     TelosType et = substitute_type(node.elem_type, subst, ctx, path + ".elem_type", 0, mono_depth);
                     return Expr::make_stack_buf_zero(std::move(et), node.len);
+                } else if constexpr (std::is_same_v<T, Expr::ArenaCreate>) {
+                    Expr cap = node.cap ? substitute_expr(*node.cap, subst, ctx, path + ".cap",
+                                                          expr_depth + 1, mono_depth)
+                                        : Expr::make_i64(0);
+                    return Expr::make_arena_create(std::move(cap), node.align_bytes);
+                } else if constexpr (std::is_same_v<T, Expr::ArenaAlloc>) {
+                    TelosType et = substitute_type(node.elem_type, subst, ctx, path + ".elem_type", 0, mono_depth);
+                    Expr len = node.len ? substitute_expr(*node.len, subst, ctx, path + ".len",
+                                                          expr_depth + 1, mono_depth)
+                                        : Expr::make_i64(0);
+                    return Expr::make_arena_alloc(node.var_name, std::move(et), std::move(len), node.align_bytes);
+                } else if constexpr (std::is_same_v<T, Expr::ArenaUsed>) {
+                    return Expr::make_arena_used(
+                        node.arena ? substitute_expr(*node.arena, subst, ctx, path + ".arena",
+                                                     expr_depth + 1, mono_depth)
+                                   : Expr::make_i64(0));
+                } else if constexpr (std::is_same_v<T, Expr::ArenaCap>) {
+                    return Expr::make_arena_cap(
+                        node.arena ? substitute_expr(*node.arena, subst, ctx, path + ".arena",
+                                                     expr_depth + 1, mono_depth)
+                                   : Expr::make_i64(0));
                 } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
                     return Expr::make_buf_len(
                         node.buf ? substitute_expr(*node.buf, subst, ctx, path + ".buf",
@@ -2204,6 +2236,8 @@ private:
                             substitute_expr(node.target, subst, ctx, spath + ".target", 0, mono_depth),
                             substitute_expr(node.value, subst, ctx, spath + ".value", 0, mono_depth),
                             node.order);
+                    } else if constexpr (std::is_same_v<T, Stmt::ArenaReset>) {
+                        return Stmt::make_arena_reset(node.var_name);
                     } else {
                         // Stmt::WithLock
                         Expr mutex_expr = substitute_expr(

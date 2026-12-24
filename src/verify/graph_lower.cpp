@@ -94,6 +94,15 @@ std::optional<TelosType> infer_smt_expr_type(const Expr& expr,
                 return TelosType{TypeKind::I64};
             } else if constexpr (std::is_same_v<T, Expr::StackBufZero>) {
                 return TelosType::make_stack_buf(node.elem_type, node.len);
+            } else if constexpr (std::is_same_v<T, Expr::ArenaCreate>) {
+                return TelosType::make_result(TelosType{TypeKind::Arena},
+                                              TelosType{TypeKind::I32});
+            } else if constexpr (std::is_same_v<T, Expr::ArenaAlloc>) {
+                return TelosType::make_result(TelosType::make_mut_slice(node.elem_type),
+                                              TelosType{TypeKind::I32});
+            } else if constexpr (std::is_same_v<T, Expr::ArenaUsed> ||
+                                 std::is_same_v<T, Expr::ArenaCap>) {
+                return TelosType{TypeKind::I64};
             } else if constexpr (std::is_same_v<T, Expr::Deref>) {
                 if (!node.operand) return std::nullopt;
                 auto inner = infer_smt_expr_type(*node.operand, type_resolver, structs, depth + 1);
@@ -1463,6 +1472,28 @@ private:
                     return LoweredExpr{sub.tail_bb, sub.value_node, std::move(sub.deps), false, false, false};
                 } else if constexpr (std::is_same_v<T, Expr::StackBufZero>) {
                     return LoweredExpr{pred_bb, 0, {}, false, false, false};
+                } else if constexpr (std::is_same_v<T, Expr::ArenaCreate>) {
+                    if (!node.cap) {
+                        return LoweredExpr{pred_bb, 0, {}, false, false, false};
+                    }
+                    LoweredExpr sub =
+                        lower_expr_anf(*node.cap, pred_bb, fn_sym, stmt_path, scopes, depth + 1);
+                    return LoweredExpr{sub.tail_bb, sub.value_node, std::move(sub.deps), false, false, false};
+                } else if constexpr (std::is_same_v<T, Expr::ArenaAlloc>) {
+                    if (!node.len) {
+                        return LoweredExpr{pred_bb, 0, {}, false, false, false};
+                    }
+                    LoweredExpr sub =
+                        lower_expr_anf(*node.len, pred_bb, fn_sym, stmt_path, scopes, depth + 1);
+                    return LoweredExpr{sub.tail_bb, sub.value_node, std::move(sub.deps), false, false, false};
+                } else if constexpr (std::is_same_v<T, Expr::ArenaUsed> ||
+                                     std::is_same_v<T, Expr::ArenaCap>) {
+                    if (!node.arena) {
+                        return LoweredExpr{pred_bb, 0, {}, false, false, false};
+                    }
+                    LoweredExpr sub =
+                        lower_expr_anf(*node.arena, pred_bb, fn_sym, stmt_path, scopes, depth + 1);
+                    return LoweredExpr{sub.tail_bb, sub.value_node, std::move(sub.deps), false, false, false};
                 } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
                     if (!node.buf) {
                         return LoweredExpr{pred_bb, 0, {}, false, false, false};

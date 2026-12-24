@@ -21,7 +21,7 @@ inline bool is_aggregate_telos_type(const TelosType& t) noexcept {
     return k == TypeKind::Struct || k == TypeKind::Enum ||
            k == TypeKind::Result || k == TypeKind::Slice ||
            k == TypeKind::MutSlice || k == TypeKind::Buf ||
-           k == TypeKind::StackBuf || k == TypeKind::Mutex;
+           k == TypeKind::StackBuf || k == TypeKind::Arena || k == TypeKind::Mutex;
 }
 
 // Strictly injective, prefix-free type mangling yielding valid C/C++ identifiers.
@@ -65,6 +65,8 @@ inline std::string mangle_type_injective(const TelosType& t, uint32_t depth = 0)
         case TypeKind::StackBuf:
             return "SB" + std::to_string(t.array_len) + "_" +
                    (t.elem ? mangle_type_injective(*t.elem, depth + 1) : std::string("void"));
+        case TypeKind::Arena:
+            return "AR";
         case TypeKind::Slice:
             return "L_" + (t.elem ? mangle_type_injective(*t.elem, depth + 1) : std::string("void"));
         case TypeKind::MutSlice:
