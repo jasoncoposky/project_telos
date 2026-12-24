@@ -195,6 +195,13 @@ private:
     struct ActiveUnlock {
         llvm::Value* mtx_ptr = nullptr;
         size_t scope_depth = 0;
+        const char* unlock_fn = "pthread_mutex_unlock";
+    };
+
+    struct ArcCtrlLayout {
+        llvm::StructType* ctrl_ty = nullptr;
+        unsigned payload_idx = 1;
+        uint64_t align = 8;
     };
 
     struct PlacePtr {
@@ -328,6 +335,9 @@ private:
     llvm::StructType* lower_buf_type(const TelosType& elem_t);
     llvm::StructType* lower_arena_type();
     llvm::StructType* lower_mutex_type(const TelosType& elem_t, uint32_t depth = 0);
+    llvm::ArrayType* lower_condvar_type();
+    llvm::StructType* lower_rwlock_type(const TelosType& elem_t, uint32_t depth = 0);
+    ArcCtrlLayout lower_arc_ctrl_type(const TelosType& elem_t, uint32_t depth = 0);
     llvm::StructType* lower_thread_handle_type(const TelosType& ret_t);
     llvm::Type* lower_mem_type(const TelosType& t, uint32_t depth = 0);
     llvm::Type* lower_ssa_type(const TelosType& t, uint32_t depth = 0);
@@ -379,6 +389,9 @@ private:
     llvm::Function* get_or_declare_posix_memalign();
     llvm::Function* get_or_declare_free();
     llvm::Function* get_or_declare_pthread_mutex_op(const char* name);
+    llvm::Function* get_or_declare_pthread_cond_wait();
+    llvm::Function* get_or_declare_pthread_cond_timedwait();
+    llvm::Function* get_or_declare_clock_gettime();
     llvm::Function* get_or_declare_pthread_create();
     llvm::Function* get_or_declare_pthread_join();
 
@@ -442,6 +455,14 @@ private:
                                llvm::Function* cur_fn,
                                const ScopeStack& scopes,
                                uint32_t depth);
+    SyncTarget lower_rwlock_ptr(const Expr& expr,
+                                llvm::Function* cur_fn,
+                                const ScopeStack& scopes,
+                                uint32_t depth);
+    llvm::Value* lower_condvar_ptr(const Expr& expr,
+                                   llvm::Function* cur_fn,
+                                   const ScopeStack& scopes,
+                                   uint32_t depth);
     SyncTarget lower_atomic_ptr(const Expr& expr,
                                 llvm::Function* cur_fn,
                                 const ScopeStack& scopes,
@@ -494,6 +515,8 @@ private:
     std::unordered_map<std::string, llvm::StructType*> slice_types_;
     llvm::StructType* arena_type_ = nullptr;
     std::unordered_map<std::string, llvm::StructType*> mutex_types_;
+    std::unordered_map<std::string, llvm::StructType*> rwlock_types_;
+    std::unordered_map<std::string, ArcCtrlLayout> arc_ctrl_types_;
     std::unordered_map<std::string, llvm::StructType*> thread_handle_types_;
     std::unordered_map<std::string, GlobalSlot> global_ptrs_;
 

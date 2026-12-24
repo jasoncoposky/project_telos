@@ -184,6 +184,10 @@ private:
                (t.err_type ? mangle_type_injective(*t.err_type) : std::string("void"));
     }
 
+    std::string c_fn_ptr_typedef_name(const TelosType& t) const {
+        return "telos_fn_" + mangle_type_injective(t);
+    }
+
     static bool is_c_pointer_type(const TelosType& inner) noexcept {
         switch (inner.kind) {
             case TypeKind::StrZ:
@@ -191,6 +195,8 @@ private:
             case TypeKind::Ref:
             case TypeKind::MutRef:
             case TypeKind::Mutex:
+            case TypeKind::RwLock:
+            case TypeKind::Arc:
             case TypeKind::Atomic:
             case TypeKind::ThreadHandle:
                 return true;
@@ -272,7 +278,13 @@ private:
             }
             case TypeKind::Atomic:
                 return t.elem ? c_type_name(*t.elem, elaborated_agg) : std::string("uint64_t");
+            case TypeKind::CondVar:
+                return elaborated_agg ? "struct telos_condvar" : "telos_condvar";
+            case TypeKind::FnPtr:
+                return c_fn_ptr_typedef_name(t);
             case TypeKind::Mutex:
+            case TypeKind::RwLock:
+            case TypeKind::Arc:
             case TypeKind::ThreadHandle:
                 return "void*";
             case TypeKind::TypeParam:
@@ -308,6 +320,7 @@ private:
             case TypeKind::StrZ:
             case TypeKind::Handle:
             case TypeKind::Arena:
+            case TypeKind::CondVar:
             case TypeKind::ThreadHandle:
             case TypeKind::TypeParam:
             case TypeKind::TypeApp:
@@ -321,8 +334,21 @@ private:
             case TypeKind::Buf:
             case TypeKind::StackBuf:
             case TypeKind::Mutex:
+            case TypeKind::RwLock:
+            case TypeKind::Arc:
             case TypeKind::Atomic:
                 return t.elem && reaches_in_progress(*t.elem, seen, depth + 1);
+            case TypeKind::FnPtr: {
+                if (t.elem && reaches_in_progress(*t.elem, seen, depth + 1)) {
+                    return true;
+                }
+                for (const auto& p : t.fn_params) {
+                    if (reaches_in_progress(p, seen, depth + 1)) {
+                        return true;
+                    }
+                }
+                return false;
+            }
             case TypeKind::Result:
                 return (t.elem && reaches_in_progress(*t.elem, seen, depth + 1)) ||
                        (t.err_type && reaches_in_progress(*t.err_type, seen, depth + 1));
@@ -434,11 +460,48 @@ private:
             case TypeKind::F64:
             case TypeKind::StrZ:
             case TypeKind::Mutex:
+            case TypeKind::RwLock:
+            case TypeKind::Arc:
             case TypeKind::Atomic:
             case TypeKind::ThreadHandle:
             case TypeKind::TypeParam:
             case TypeKind::TypeApp:
                 break;
+            case TypeKind::CondVar: {
+                if (emitted_.insert("condvar:telos_condvar").second) {
+                    defs_ << "typedef struct telos_condvar { uint64_t _opaque[6]; } telos_condvar;\n";
+                }
+                break;
+            }
+            case TypeKind::FnPtr: {
+                const std::string fname = c_fn_ptr_typedef_name(t);
+                if (emitted_.contains("fnptr:" + fname)) {
+                    break;
+                }
+                if (t.elem) {
+                    emit_type_deps(*t.elem, depth + 1);
+                }
+                for (const auto& p : t.fn_params) {
+                    emit_type_deps(p, depth + 1);
+                }
+                if (emitted_.insert("fnptr:" + fname).second) {
+                    const std::string ret_s =
+                        t.elem ? c_type_name(*t.elem, /*elaborated_agg=*/false) : std::string("void");
+                    defs_ << "typedef " << ret_s << " (*" << fname << ")(";
+                    if (t.fn_params.empty()) {
+                        defs_ << "void";
+                    } else {
+                        for (size_t i = 0; i < t.fn_params.size(); ++i) {
+                            if (i > 0) {
+                                defs_ << ", ";
+                            }
+                            defs_ << c_param_type_name(t.fn_params[i]);
+                        }
+                    }
+                    defs_ << ");\n";
+                }
+                break;
+            }
             case TypeKind::Handle: {
                 const std::string hname = c_handle_name(t.name);
                 if (emitted_.insert("handle:" + hname).second) {
@@ -787,6 +850,9 @@ TelosType canonicalize_ws_type(const TelosType& t,
         out.err_type = std::make_unique<TelosType>(
             canonicalize_ws_type(*out.err_type, owner_mod_name, imports, depth + 1));
     }
+    for (auto& p : out.fn_params) {
+        p = canonicalize_ws_type(p, owner_mod_name, imports, depth + 1);
+    }
     return out;
 }
 
@@ -830,6 +896,10 @@ void collect_referenced_canonical_types(
         collect_referenced_canonical_types(
             *t.err_type, all_structs, all_enums, needed_structs, needed_enums, depth + 1);
     }
+    for (const auto& p : t.fn_params) {
+        collect_referenced_canonical_types(
+            p, all_structs, all_enums, needed_structs, needed_enums, depth + 1);
+    }
 }
 
 TelosType rewrite_canonical_to_c_names(const TelosType& t,
@@ -854,6 +924,9 @@ TelosType rewrite_canonical_to_c_names(const TelosType& t,
     if (out.err_type) {
         out.err_type = std::make_unique<TelosType>(
             rewrite_canonical_to_c_names(*out.err_type, c_names, depth + 1));
+    }
+    for (auto& p : out.fn_params) {
+        p = rewrite_canonical_to_c_names(p, c_names, depth + 1);
     }
     return out;
 }

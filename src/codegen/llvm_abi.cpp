@@ -48,6 +48,10 @@ bool type_contains_pointer(const TelosType& t,
         case TypeKind::Buf:
         case TypeKind::Arena:
         case TypeKind::Mutex:
+        case TypeKind::CondVar:
+        case TypeKind::RwLock:
+        case TypeKind::Arc:
+        case TypeKind::FnPtr:
         case TypeKind::Atomic:
         case TypeKind::ThreadHandle:
         case TypeKind::Ref:
@@ -115,6 +119,8 @@ bool type_needs_drop_impl(const TelosType& t,
         case TypeKind::Atomic:
         case TypeKind::ThreadHandle:
         case TypeKind::StackBuf:
+        case TypeKind::FnPtr:
+        case TypeKind::CondVar:
         case TypeKind::TypeParam:
         case TypeKind::TypeApp:
             return false;
@@ -122,6 +128,8 @@ bool type_needs_drop_impl(const TelosType& t,
         case TypeKind::Buf:
         case TypeKind::Arena:
         case TypeKind::Mutex:
+        case TypeKind::RwLock:
+        case TypeKind::Arc:
             return true;
         case TypeKind::Own:
             return t.elem != nullptr &&
@@ -175,7 +183,9 @@ bool type_contains_mutable_or_drop(const TelosType& t,
                                    const std::unordered_map<std::string, const EnumDecl*>& enums) {
     const TelosType& u = unwrap_own(t);
     if (u.kind == TypeKind::MutRef || u.kind == TypeKind::MutSlice ||
-        u.kind == TypeKind::Mutex || u.kind == TypeKind::Atomic) {
+        u.kind == TypeKind::Mutex || u.kind == TypeKind::Atomic ||
+        u.kind == TypeKind::CondVar || u.kind == TypeKind::RwLock ||
+        u.kind == TypeKind::Arc) {
         return true;
     }
     std::unordered_set<std::string> visited;
@@ -192,6 +202,9 @@ bool type_contains_interior_mutability_impl(
     switch (t.kind) {
         case TypeKind::Mutex:
         case TypeKind::Atomic:
+        case TypeKind::CondVar:
+        case TypeKind::RwLock:
+        case TypeKind::Arc:
             return true;
         case TypeKind::Own:
         case TypeKind::Ref:
@@ -308,6 +321,9 @@ TelosType ModuleLowerer::canonicalize_type(const TelosType& t, uint32_t depth) c
     if (out.err_type) {
         out.err_type = std::make_unique<TelosType>(canonicalize_type(*out.err_type, depth + 1));
     }
+    for (auto& p : out.fn_params) {
+        p = canonicalize_type(p, depth + 1);
+    }
     return out;
 }
 
@@ -382,13 +398,16 @@ uint64_t ModuleLowerer::effective_type_align(const TelosType& t, uint32_t depth)
         }
         case TypeKind::StackBuf:
             return u.elem ? effective_type_align(*u.elem, depth + 1) : 1u;
-        case TypeKind::Mutex: {
+        case TypeKind::Mutex:
+        case TypeKind::RwLock: {
             uint64_t al = 8u;
             if (u.elem) {
                 al = std::max<uint64_t>(al, effective_type_align(*u.elem, depth + 1));
             }
             return al;
         }
+        case TypeKind::CondVar:
+            return 8u;
         case TypeKind::Atomic: {
             llvm::Type* mty = lower_mem_type(u, depth);
             return (mty != nullptr && !mty->isVoidTy())
@@ -636,6 +655,71 @@ llvm::StructType* ModuleLowerer::lower_mutex_type(const TelosType& elem_t, uint3
     return mty;
 }
 
+llvm::ArrayType* ModuleLowerer::lower_condvar_type() {
+    if (!require_x86_64_linux("CondVar")) {
+        return nullptr;
+    }
+    // Linux x86-64 glibc: sizeof(pthread_cond_t) = 48, alignof = 8,
+    // PTHREAD_COND_INITIALIZER is 100% all zeros -> [6 x i64].
+    return llvm::ArrayType::get(llvm::Type::getInt64Ty(ctx_), 6);
+}
+
+llvm::StructType* ModuleLowerer::lower_rwlock_type(const TelosType& elem_t, uint32_t depth) {
+    if (!require_x86_64_linux("RwLock<T>")) {
+        return nullptr;
+    }
+    const std::string key = "telos.rwlock." + mangle_type_injective(canonicalize_type(elem_t));
+    if (auto it = rwlock_types_.find(key); it != rwlock_types_.end()) {
+        return it->second;
+    }
+    if (depth > kMaxTypeDepth) {
+        set_error("RwLock type nesting exceeds kMaxTypeDepth");
+        return nullptr;
+    }
+    llvm::Type* elem_mem_ty = lower_mem_type(elem_t, depth + 1);
+    if (elem_mem_ty == nullptr) {
+        return nullptr;
+    }
+    // Linux x86-64 glibc: sizeof(pthread_rwlock_t) = 56, alignof = 8,
+    // PTHREAD_RWLOCK_INITIALIZER is 100% all zeros -> [7 x i64].
+    llvm::Type* rw_storage_ty = llvm::ArrayType::get(llvm::Type::getInt64Ty(ctx_), 7);
+    auto* rty = llvm::StructType::create(ctx_, {rw_storage_ty, elem_mem_ty}, key);
+    rwlock_types_.emplace(key, rty);
+    return rty;
+}
+
+ModuleLowerer::ArcCtrlLayout ModuleLowerer::lower_arc_ctrl_type(const TelosType& elem_t, uint32_t depth) {
+    const std::string key = "telos.arc_ctrl." + mangle_type_injective(canonicalize_type(elem_t));
+    if (auto it = arc_ctrl_types_.find(key); it != arc_ctrl_types_.end()) {
+        return it->second;
+    }
+    if (depth > kMaxTypeDepth) {
+        set_error("Arc type nesting exceeds kMaxTypeDepth");
+        return {};
+    }
+    llvm::Type* elem_mem_ty = lower_mem_type(elem_t, depth + 1);
+    if (elem_mem_ty == nullptr) {
+        return {};
+    }
+    llvm::Type* i64_ty = llvm::Type::getInt64Ty(ctx_);
+    llvm::Type* i8_ty = llvm::Type::getInt8Ty(ctx_);
+    const uint64_t eff_al = std::max<uint64_t>(8u, effective_type_align(elem_t, depth + 1));
+    ArcCtrlLayout layout;
+    layout.align = eff_al;
+    if (eff_al > 8u) {
+        const uint64_t pad_bytes = eff_al - 8u;
+        llvm::Type* pad_ty = llvm::ArrayType::get(i8_ty, pad_bytes);
+        layout.ctrl_ty = llvm::StructType::create(
+            ctx_, {i64_ty, pad_ty, elem_mem_ty}, key, /*isPacked=*/true);
+        layout.payload_idx = 2;
+    } else {
+        layout.ctrl_ty = llvm::StructType::create(ctx_, {i64_ty, elem_mem_ty}, key);
+        layout.payload_idx = 1;
+    }
+    arc_ctrl_types_.emplace(key, layout);
+    return layout;
+}
+
 llvm::StructType* ModuleLowerer::lower_thread_handle_type(const TelosType& ret_t) {
     if (!require_x86_64_linux("ThreadHandle<R>")) {
         return nullptr;
@@ -682,6 +766,8 @@ llvm::Type* ModuleLowerer::lower_mem_type(const TelosType& t, uint32_t depth) {
         case TypeKind::MutRef:
         case TypeKind::Handle:
         case TypeKind::Box:
+        case TypeKind::Arc:
+        case TypeKind::FnPtr:
             return llvm::PointerType::getUnqual(ctx_);
         case TypeKind::Own:
             if (!t.elem) {
@@ -740,6 +826,14 @@ llvm::Type* ModuleLowerer::lower_mem_type(const TelosType& t, uint32_t depth) {
                 return nullptr;
             }
             return lower_mutex_type(*t.elem, depth);
+        case TypeKind::CondVar:
+            return lower_condvar_type();
+        case TypeKind::RwLock:
+            if (!t.elem) {
+                set_error("RwLock type missing elem type in LLVM lowering");
+                return nullptr;
+            }
+            return lower_rwlock_type(*t.elem, depth);
         case TypeKind::Atomic:
             if (!t.elem) {
                 set_error("Atomic type missing elem type in LLVM lowering");
@@ -872,7 +966,9 @@ bool ModuleLowerer::classify_eightbytes(const TelosType& t,
         case TypeKind::Ref:
         case TypeKind::MutRef:
         case TypeKind::Handle:
-        case TypeKind::Box: {
+        case TypeKind::Box:
+        case TypeKind::Arc:
+        case TypeKind::FnPtr: {
             const uint64_t idx = base_offset / 8;
             if (idx < 2) {
                 merge_eightbyte_class(eb[idx].cls, EightbyteClass::Integer);
@@ -987,6 +1083,8 @@ bool ModuleLowerer::classify_eightbytes(const TelosType& t,
         case TypeKind::Own:
         case TypeKind::Arena:
         case TypeKind::Mutex:
+        case TypeKind::CondVar:
+        case TypeKind::RwLock:
         case TypeKind::TypeParam:
         case TypeKind::TypeApp:
             set_error("Unsupported type in SysV aggregate classification: " + type_to_string(u));
@@ -1024,7 +1122,8 @@ std::optional<ModuleLowerer::FnAbi> ModuleLowerer::compute_fn_abi(const std::vec
     if (is_c_abi_boundary) {
         auto is_non_c_abi_by_value = [](const TelosType& ty) noexcept -> bool {
             const TypeKind k = unwrap_own(ty).kind;
-            return k == TypeKind::Mutex || k == TypeKind::Atomic || k == TypeKind::StackBuf;
+            return k == TypeKind::Mutex || k == TypeKind::Atomic || k == TypeKind::StackBuf ||
+                   k == TypeKind::CondVar || k == TypeKind::RwLock;
         };
         if (is_non_c_abi_by_value(ret_type)) {
             set_error("C ABI boundary function '" + std::string(fn_name) +
@@ -1853,6 +1952,22 @@ ModuleLowerer::ConstTypedVal ModuleLowerer::lower_const_init_ssa(const Expr& exp
                 llvm::Constant* packed =
                     pack_const_tagged_union(rty, is_ok ? 0 : 1, const_to_mem(pv.val, p_ty));
                 return {packed, TelosType::make_result(node.ok_type, node.err_type)};
+            } else if constexpr (std::is_same_v<T, Expr::CondVarNew>) {
+                llvm::ArrayType* cv_ty = lower_condvar_type();
+                if (cv_ty == nullptr) {
+                    return {};
+                }
+                return {llvm::ConstantAggregateZero::get(cv_ty), TelosType::make_condvar()};
+            } else if constexpr (std::is_same_v<T, Expr::FnPtrNull>) {
+                return {llvm::ConstantPointerNull::get(llvm::PointerType::getUnqual(ctx_)),
+                        node.fn_ptr_type};
+            } else if constexpr (std::is_same_v<T, Expr::FnAddr>) {
+                auto it = callee_map_.find(node.callee_id);
+                if (it == callee_map_.end()) {
+                    set_error("Unknown function in global FnAddr initializer: " + node.callee_id);
+                    return {};
+                }
+                return {it->second, TelosType::make_fn_ptr({}, TelosType{TypeKind::Void})};
             } else {
                 set_error("Unsupported expression in global constant initializer");
                 return {};

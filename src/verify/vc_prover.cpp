@@ -630,6 +630,8 @@ struct SymVal {
     // Arena: cap (bv64 >= 0) + used (0 <= used <= cap)
     std::optional<z3::expr> arena_cap;
     std::optional<z3::expr> arena_used;
+    // FnPtr: non-null proof boolean
+    std::optional<z3::expr> fn_ptr_nonnull;
 
     SymVal() = default;
     SymVal(TelosType t, std::optional<z3::expr> e)
@@ -1274,6 +1276,8 @@ private:
             case TypeKind::MutRef:
             case TypeKind::Box:
             case TypeKind::Mutex:
+            case TypeKind::RwLock:
+            case TypeKind::Arc:
             case TypeKind::Atomic: {
                 if (!type.elem) {
                     return SymVal{};
@@ -1281,6 +1285,17 @@ private:
                 SymVal inner = make_fresh_sym(prefix, *type.elem, assumptions, depth + 1);
                 inner.type = type;
                 return inner;
+            }
+            case TypeKind::CondVar: {
+                SymVal sv;
+                sv.type = type;
+                return sv;
+            }
+            case TypeKind::FnPtr: {
+                SymVal sv;
+                sv.type = type;
+                sv.fn_ptr_nonnull = ctx_.bool_const((sym_name + "_nonnull").c_str());
+                return sv;
             }
             case TypeKind::ThreadHandle: {
                 if (type.elem && type.elem->kind != TypeKind::Void) {
@@ -1461,6 +1476,7 @@ private:
         out.slice_data = ite_opt_expr(cond, a.slice_data, b.slice_data);
         out.arena_cap = ite_opt_expr(cond, a.arena_cap, b.arena_cap);
         out.arena_used = ite_opt_expr(cond, a.arena_used, b.arena_used);
+        out.fn_ptr_nonnull = ite_opt_expr(cond, a.fn_ptr_nonnull, b.fn_ptr_nonnull);
         if (a.slice_data_offset.has_value() || b.slice_data_offset.has_value()) {
             const z3::expr zero = cond.ctx().bv_val(0, 64);
             const z3::expr oa = a.slice_data_offset.value_or(zero);
@@ -3298,6 +3314,142 @@ private:
                         extra_pc = extra_pc && assump;
                     }
                     return ret;
+                } else if constexpr (std::is_same_v<T, Expr::FnAddr>) {
+                    SymVal sv;
+                    if (const CalleeContract* c = lookup_callee(node.callee_id)) {
+                        std::vector<TelosType> pt;
+                        if (c->params) {
+                            for (const auto& p : *c->params) pt.push_back(p.type);
+                        }
+                        sv.type = TelosType::make_fn_ptr(std::move(pt), c->ret_type, EffectBits::Pure);
+                    } else {
+                        sv.type = TelosType{TypeKind::FnPtr};
+                    }
+                    sv.fn_ptr_nonnull = ctx_.bool_val(true);
+                    return sv;
+                } else if constexpr (std::is_same_v<T, Expr::FnPtrNull>) {
+                    SymVal sv;
+                    sv.type = node.fn_ptr_type;
+                    sv.fn_ptr_nonnull = ctx_.bool_val(false);
+                    return sv;
+                } else if constexpr (std::is_same_v<T, Expr::FnPtrIsNull>) {
+                    SymVal ov;
+                    if (node.operand) {
+                        ov = eval_expr(*node.operand, env, pc, extra_pc, path + ".operand", check_safety, havoc_mut_borrows);
+                    }
+                    SymVal out;
+                    out.type = TelosType{TypeKind::Bool};
+                    if (ov.fn_ptr_nonnull.has_value()) {
+                        out.expr = !(*ov.fn_ptr_nonnull);
+                    } else {
+                        out.expr = ctx_.bool_const(("fnptr_isnull_" + std::to_string(++fresh_counter_)).c_str());
+                    }
+                    return out;
+                } else if constexpr (std::is_same_v<T, Expr::CallIndirect>) {
+                    SymVal cv;
+                    if (node.callee) {
+                        cv = eval_expr(*node.callee, env, pc, extra_pc, path + ".callee", check_safety, havoc_mut_borrows);
+                    }
+                    for (size_t i = 0; i < node.args.size(); ++i) {
+                        (void)eval_expr(node.args[i], env, pc, extra_pc,
+                                        path + ".args[" + std::to_string(i) + "]",
+                                        check_safety, havoc_mut_borrows);
+                    }
+                    if (check_safety) {
+                        const z3::expr nonnull = cv.fn_ptr_nonnull.has_value()
+                                                     ? *cv.fn_ptr_nonnull
+                                                     : ctx_.bool_const(("fnptr_nn_" + std::to_string(++fresh_counter_)).c_str());
+                        auto tracked = env.snapshot_visible();
+                        (void)prove_obligation(
+                            pc, nonnull, tracked, "NullFnPtrCall", path + ".callee",
+                            "Indirect call target may be null (guard with fn_ptr_is_null or requires)",
+                            "!fn_ptr_is_null(callee)", "call_indirect");
+                    }
+                    if (cv.type.kind == TypeKind::FnPtr && cv.type.elem && cv.type.elem->kind != TypeKind::Void) {
+                        z3::expr assump = ctx_.bool_val(true);
+                        SymVal ret = make_fresh_sym("call_ind", *cv.type.elem, &assump);
+                        if (!assump.is_true()) {
+                            pc = pc && assump;
+                            extra_pc = extra_pc && assump;
+                        }
+                        return ret;
+                    }
+                    return SymVal{};
+                } else if constexpr (std::is_same_v<T, Expr::CondVarNew>) {
+                    SymVal sv;
+                    sv.type = TelosType::make_condvar();
+                    return sv;
+                } else if constexpr (std::is_same_v<T, Expr::CondVarWaitTimeout>) {
+                    if (node.condvar) (void)eval_expr(*node.condvar, env, pc, extra_pc, path + ".condvar", check_safety, havoc_mut_borrows);
+                    if (node.mutex) (void)eval_expr(*node.mutex, env, pc, extra_pc, path + ".mutex", check_safety, havoc_mut_borrows);
+                    if (node.timeout_ns) {
+                        const SymVal tv = eval_expr(*node.timeout_ns, env, pc, extra_pc, path + ".timeout_ns", check_safety, havoc_mut_borrows);
+                        if (check_safety && tv.expr.has_value() && tv.expr->is_bv() && tv.expr->get_sort().bv_size() == 64) {
+                            auto tracked = env.snapshot_visible();
+                            (void)prove_obligation(
+                                pc, z3::sge(*tv.expr, ctx_.bv_val(0, 64)), tracked,
+                                "PreconditionNotMet", path + ".timeout_ns",
+                                "condvar_wait_timeout timeout_ns must be non-negative (>= 0)",
+                                "timeout_ns >= 0", "condvar_wait_timeout");
+                        }
+                    }
+                    z3::expr assump = ctx_.bool_val(true);
+                    return make_fresh_sym("cv_timed", TelosType{TypeKind::Bool}, &assump);
+                } else if constexpr (std::is_same_v<T, Expr::RwLockNew>) {
+                    SymVal init_sv;
+                    if (node.init) {
+                        init_sv = eval_expr(*node.init, env, pc, extra_pc, path + ".init", check_safety, havoc_mut_borrows);
+                    }
+                    init_sv.type = TelosType::make_rwlock(node.elem_type);
+                    return init_sv;
+                } else if constexpr (std::is_same_v<T, Expr::ArcNew>) {
+                    SymVal val_sv;
+                    if (node.value) {
+                        val_sv = eval_expr(*node.value, env, pc, extra_pc, path + ".value", check_safety, havoc_mut_borrows);
+                    }
+                    val_sv.type = TelosType::make_arc(node.elem_type);
+                    const TelosType res_ty = TelosType::make_result(
+                        TelosType::make_arc(node.elem_type), TelosType{TypeKind::I32});
+                    z3::expr assump = ctx_.bool_val(true);
+                    SymVal res_sv = make_fresh_sym("arc_new", res_ty, &assump);
+                    if (!assump.is_true()) {
+                        pc = pc && assump;
+                        extra_pc = extra_pc && assump;
+                    }
+                    res_sv.payloads[0] = std::move(val_sv);
+                    return res_sv;
+                } else if constexpr (std::is_same_v<T, Expr::ArcClone>) {
+                    if (!node.arc) return SymVal{};
+                    return eval_expr(*node.arc, env, pc, extra_pc, path + ".arc", check_safety, havoc_mut_borrows);
+                } else if constexpr (std::is_same_v<T, Expr::ArcDeref>) {
+                    if (!node.arc) return SymVal{};
+                    SymVal av = eval_expr(*node.arc, env, pc, extra_pc, path + ".arc", check_safety, havoc_mut_borrows);
+                    const TelosType* u = &av.type;
+                    if ((u->kind == TypeKind::Ref || u->kind == TypeKind::Own) && u->elem) u = u->elem.get();
+                    if (u->kind == TypeKind::Arc && u->elem) {
+                        av.type = TelosType::make_ref(*u->elem);
+                    }
+                    return av;
+                } else if constexpr (std::is_same_v<T, Expr::ArcStrongCount>) {
+                    if (node.arc) (void)eval_expr(*node.arc, env, pc, extra_pc, path + ".arc", check_safety, havoc_mut_borrows);
+                    z3::expr assump = ctx_.bool_val(true);
+                    SymVal res = make_fresh_sym("arc_sc", TelosType{TypeKind::I64}, &assump);
+                    if (res.expr.has_value()) {
+                        const z3::expr ge1 = z3::sge(*res.expr, ctx_.bv_val(1, 64));
+                        pc = pc && ge1;
+                        extra_pc = extra_pc && ge1;
+                    }
+                    return res;
+                } else if constexpr (std::is_same_v<T, Expr::ClockMonotonicNs> ||
+                                     std::is_same_v<T, Expr::ClockRealtimeNs>) {
+                    z3::expr assump = ctx_.bool_val(true);
+                    SymVal res = make_fresh_sym("clock_ns", TelosType{TypeKind::I64}, &assump);
+                    if (res.expr.has_value()) {
+                        const z3::expr nonneg = z3::sge(*res.expr, ctx_.bv_val(0, 64));
+                        pc = pc && nonneg;
+                        extra_pc = extra_pc && nonneg;
+                    }
+                    return res;
                 } else {
                     (void)node;
                     return SymVal{};
@@ -3825,7 +3977,8 @@ private:
                         node.mutex_expr, env, pc, extra_pc, stmt_path + ".mutex_expr",
                         /*check_safety=*/true);
                     const TelosType* unwrapped = &mv.type;
-                    while ((unwrapped->kind == TypeKind::Ref || unwrapped->kind == TypeKind::Own) &&
+                    while ((unwrapped->kind == TypeKind::Ref || unwrapped->kind == TypeKind::Own ||
+                            unwrapped->kind == TypeKind::Arc) &&
                            unwrapped->elem != nullptr) {
                         unwrapped = unwrapped->elem.get();
                     }
@@ -3870,6 +4023,36 @@ private:
                             return body_term;
                         }
                     }
+                    env.pop_scope();
+                    return body_term;
+                } else if constexpr (std::is_same_v<T, Stmt::CondVarWait>) {
+                    (void)eval_expr(node.condvar, env, pc, extra_pc, stmt_path + ".condvar", true);
+                    (void)eval_expr(node.mutex, env, pc, extra_pc, stmt_path + ".mutex", true);
+                    return false;
+                } else if constexpr (std::is_same_v<T, Stmt::CondVarNotify>) {
+                    (void)eval_expr(node.condvar, env, pc, extra_pc, stmt_path + ".condvar", true);
+                    return false;
+                } else if constexpr (std::is_same_v<T, Stmt::WithReadLock> ||
+                                     std::is_same_v<T, Stmt::WithWriteLock>) {
+                    constexpr bool is_write = std::is_same_v<T, Stmt::WithWriteLock>;
+                    const SymVal rv = eval_expr(node.rwlock_expr, env, pc, extra_pc, stmt_path + ".rwlock_expr", true);
+                    const TelosType* u = &rv.type;
+                    while ((u->kind == TypeKind::Ref || u->kind == TypeKind::Own || u->kind == TypeKind::Arc) && u->elem) {
+                        u = u->elem.get();
+                    }
+                    const TelosType inner_ty = (u->kind == TypeKind::RwLock && u->elem)
+                                                   ? *u->elem
+                                                   : TelosType{TypeKind::Void};
+                    z3::expr lock_assump = ctx_.bool_val(true);
+                    SymVal guard_sv = make_fresh_sym("rwlock_" + sanitize_ident(node.guard_name), inner_ty, &lock_assump);
+                    if (!lock_assump.is_true()) {
+                        pc = pc && lock_assump;
+                        extra_pc = extra_pc && lock_assump;
+                    }
+                    guard_sv.type = is_write ? TelosType::make_mut_ref(inner_ty) : TelosType::make_ref(inner_ty);
+                    env.push_scope();
+                    env.scopes.back().insert_or_assign(node.guard_name, std::move(guard_sv));
+                    const bool body_term = exec_block(node.body, stmt_path + ".body", env, pc, extra_pc);
                     env.pop_scope();
                     return body_term;
                 } else {

@@ -177,6 +177,7 @@ bool is_copy_type_impl(const TelosType& root,
             case TypeKind::StrZ:
             case TypeKind::Slice:
             case TypeKind::Ref:
+            case TypeKind::FnPtr:
                 break;
             case TypeKind::Own:
             case TypeKind::MutRef:
@@ -189,6 +190,9 @@ bool is_copy_type_impl(const TelosType& root,
             case TypeKind::Mutex:
             case TypeKind::Atomic:
             case TypeKind::ThreadHandle:
+            case TypeKind::CondVar:
+            case TypeKind::RwLock:
+            case TypeKind::Arc:
             case TypeKind::TypeParam:
             case TypeKind::TypeApp:
                 return false;
@@ -335,7 +339,9 @@ bool is_sync_interior_mut_type(const TelosType& t) noexcept {
     while (cur->kind == TypeKind::Own && cur->elem) {
         cur = cur->elem.get();
     }
-    return cur->kind == TypeKind::Mutex || cur->kind == TypeKind::Atomic;
+    return cur->kind == TypeKind::Mutex || cur->kind == TypeKind::Atomic ||
+           cur->kind == TypeKind::CondVar || cur->kind == TypeKind::RwLock ||
+           cur->kind == TypeKind::Arc;
 }
 
 bool is_borrow_kind(TypeKind k) noexcept {
@@ -494,6 +500,8 @@ private:
                 case TypeKind::Handle:
                 case TypeKind::Atomic:
                 case TypeKind::Arena:
+                case TypeKind::FnPtr:
+                case TypeKind::CondVar:
                     break;
                 case TypeKind::Own:
                 case TypeKind::Ref:
@@ -504,6 +512,8 @@ private:
                 case TypeKind::StackBuf:
                 case TypeKind::Mutex:
                 case TypeKind::ThreadHandle:
+                case TypeKind::RwLock:
+                case TypeKind::Arc:
                     if (t.elem) {
                         stack.push_back(WorkItem{t.elem.get(), cur.type_depth + 1});
                     }
@@ -579,6 +589,8 @@ private:
                 case TypeKind::Buf:
                 case TypeKind::StackBuf:
                 case TypeKind::Mutex:
+                case TypeKind::RwLock:
+                case TypeKind::Arc:
                 case TypeKind::MutRef:
                 case TypeKind::MutSlice:
                     if (t.elem) {
@@ -1714,6 +1726,64 @@ private:
                         active_locked_vars_.erase(*locked_key);
                     }
                     return body_ret;
+                } else if constexpr (std::is_same_v<T, Stmt::CondVarWait>) {
+                    (void)check_expr(node.condvar, path + ".condvar", scopes, /*allow_move=*/false, depth + 1);
+                    (void)check_expr(node.mutex, path + ".mutex", scopes, /*allow_move=*/false, depth + 1);
+                    return false;
+                } else if constexpr (std::is_same_v<T, Stmt::CondVarNotify>) {
+                    (void)check_expr(node.condvar, path + ".condvar", scopes, /*allow_move=*/false, depth + 1);
+                    return false;
+                } else if constexpr (std::is_same_v<T, Stmt::WithReadLock> ||
+                                     std::is_same_v<T, Stmt::WithWriteLock>) {
+                    constexpr bool is_write = std::is_same_v<T, Stmt::WithWriteLock>;
+                    const std::optional<VarKey> locked_key =
+                        resolve_root_var_key(node.rwlock_expr, scopes);
+                    const bool already_locked =
+                        locked_key.has_value() && active_locked_vars_.contains(*locked_key);
+                    if (already_locked && is_write) {
+                        diags_.push_back(make_diag(
+                            "BorrowConflict",
+                            path + ".rwlock_expr",
+                            "Cannot acquire write lock on rwlock '" + locked_key->second +
+                                "' while it is already locked in an enclosing lock scope",
+                            "non-reentrant write lock acquisition",
+                            locked_key->second));
+                    }
+                    const ExprCheckInfo rw_info =
+                        check_expr(node.rwlock_expr, path + ".rwlock_expr", scopes,
+                                   /*allow_move=*/false, depth + 1);
+                    std::optional<TelosType> inner_ty;
+                    if (rw_info.type.has_value()) {
+                        const TelosType* u = &(*rw_info.type);
+                        while ((u->kind == TypeKind::Ref || u->kind == TypeKind::Own ||
+                                u->kind == TypeKind::Arc) && u->elem) {
+                            u = u->elem.get();
+                        }
+                        if (u->kind == TypeKind::RwLock && u->elem) {
+                            inner_ty = *u->elem;
+                        }
+                    }
+                    const bool inserted_lock =
+                        !already_locked && locked_key.has_value() &&
+                        active_locked_vars_.insert(*locked_key).second;
+                    scopes.emplace_back();
+                    if (inner_ty.has_value() && !node.guard_name.empty()) {
+                        VarSlot gs;
+                        gs.type = is_write ? TelosType::make_mut_ref(*inner_ty)
+                                           : TelosType::make_ref(*inner_ty);
+                        gs.is_copy = !is_write;
+                        gs.state = MoveState::Owned;
+                        scopes.back().emplace(node.guard_name, std::move(gs));
+                    }
+                    const bool body_ret = check_block(node.body, path + ".body", scopes, depth + 1);
+                    if (!body_ret) {
+                        check_unjoined_in_scope(scopes.back(), path + ".body");
+                    }
+                    scopes.pop_back();
+                    if (inserted_lock) {
+                        active_locked_vars_.erase(*locked_key);
+                    }
+                    return body_ret;
                 } else if constexpr (std::is_same_v<T, Stmt::ExprStmt>) {
                     const ExprCheckInfo info =
                         check_expr(node.expr, path + ".expr", scopes, /*allow_move=*/true, depth + 1);
@@ -2716,6 +2786,106 @@ private:
                         return {*slot->type.elem, false, std::nullopt, {}};
                     }
                     return {};
+                } else if constexpr (std::is_same_v<T, Expr::FnAddr>) {
+                    return {std::nullopt, false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::FnPtrNull>) {
+                    return {canonicalize_local_type(node.fn_ptr_type), false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::FnPtrIsNull>) {
+                    if (node.operand) {
+                        (void)check_expr(*node.operand, path + ".operand", scopes, /*allow_move=*/false, depth + 1);
+                    }
+                    return {TelosType{TypeKind::Bool}, false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::CallIndirect>) {
+                    ExprCheckInfo cinfo;
+                    if (node.callee) {
+                        cinfo = check_expr(*node.callee, path + ".callee", scopes, /*allow_move=*/false, depth + 1);
+                    }
+                    for (size_t i = 0; i < node.args.size(); ++i) {
+                        (void)check_expr(node.args[i], path + ".args[" + std::to_string(i) + "]",
+                                         scopes, /*allow_move=*/true, depth + 1, /*allow_buf_as_slice=*/true);
+                    }
+                    if (cinfo.type.has_value() && cinfo.type->kind == TypeKind::FnPtr && cinfo.type->elem) {
+                        return {*cinfo.type->elem, false, std::nullopt, {}};
+                    }
+                    return {};
+                } else if constexpr (std::is_same_v<T, Expr::CondVarNew>) {
+                    return {TelosType::make_condvar(), false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::CondVarWaitTimeout>) {
+                    if (node.condvar) (void)check_expr(*node.condvar, path + ".condvar", scopes, false, depth + 1);
+                    if (node.mutex) (void)check_expr(*node.mutex, path + ".mutex", scopes, false, depth + 1);
+                    if (node.timeout_ns) (void)check_expr(*node.timeout_ns, path + ".timeout_ns", scopes, true, depth + 1);
+                    return {TelosType{TypeKind::Bool}, false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::RwLockNew>) {
+                    const TelosType canon_elem = canonicalize_local_type(node.elem_type);
+                    if (contains_slice_type(canon_elem)) {
+                        diags_.push_back(make_diag(
+                            "EscapingBorrow", path + ".elem_type",
+                            "rwlock_new cannot store borrowed slice type '" + type_to_string(node.elem_type) + "'",
+                            "owned or copy element type without slice", type_to_string(node.elem_type)));
+                    }
+                    if (node.init) {
+                        (void)check_expr(*node.init, path + ".init", scopes, /*allow_move=*/true, depth + 1);
+                    }
+                    return {TelosType::make_rwlock(canon_elem), false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::ArcNew>) {
+                    const TelosType canon_elem = canonicalize_local_type(node.elem_type);
+                    if (contains_slice_type(canon_elem)) {
+                        diags_.push_back(make_diag(
+                            "EscapingBorrow", path + ".elem_type",
+                            "arc_new cannot store borrowed slice type '" + type_to_string(node.elem_type) + "'",
+                            "owned or copy element type without slice", type_to_string(node.elem_type)));
+                    }
+                    if (node.value) {
+                        (void)check_expr(*node.value, path + ".value", scopes, /*allow_move=*/true, depth + 1);
+                    }
+                    return {TelosType::make_arc(canon_elem), false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::ArcClone>) {
+                    ExprCheckInfo ainfo;
+                    if (node.arc) {
+                        ainfo = check_expr(*node.arc, path + ".arc", scopes, /*allow_move=*/false, depth + 1);
+                    }
+                    if (ainfo.type.has_value()) {
+                        const TelosType* u = &(*ainfo.type);
+                        if ((u->kind == TypeKind::Ref || u->kind == TypeKind::Own) && u->elem) {
+                            u = u->elem.get();
+                        }
+                        if (u->kind == TypeKind::Arc && u->elem) {
+                            return {TelosType::make_arc(*u->elem), false, std::nullopt, {}};
+                        }
+                    }
+                    return {};
+                } else if constexpr (std::is_same_v<T, Expr::ArcDeref>) {
+                    ExprCheckInfo ainfo;
+                    std::optional<VarKey> root_key;
+                    if (node.arc) {
+                        root_key = resolve_root_var_key(*node.arc, scopes);
+                        ainfo = check_expr(*node.arc, path + ".arc", scopes, /*allow_move=*/false, depth + 1);
+                    }
+                    std::set<VarKey> pins = ainfo.spawn_pins;
+                    if (root_key.has_value()) {
+                        pins.insert(*root_key);
+                    }
+                    if (ainfo.type.has_value()) {
+                        const TelosType* u = &(*ainfo.type);
+                        if ((u->kind == TypeKind::Ref || u->kind == TypeKind::Own) && u->elem) {
+                            u = u->elem.get();
+                        }
+                        if (u->kind == TypeKind::Arc && u->elem) {
+                            return {TelosType::make_ref(*u->elem), /*rooted_in_borrow=*/true,
+                                    root_key.has_value() ? std::optional<std::string>(root_key->second)
+                                                         : ainfo.root_var,
+                                    std::move(pins)};
+                        }
+                    }
+                    return {};
+                } else if constexpr (std::is_same_v<T, Expr::ArcStrongCount>) {
+                    if (node.arc) {
+                        (void)check_expr(*node.arc, path + ".arc", scopes, /*allow_move=*/false, depth + 1);
+                    }
+                    return {TelosType{TypeKind::I64}, false, std::nullopt, {}};
+                } else if constexpr (std::is_same_v<T, Expr::ClockMonotonicNs> ||
+                                     std::is_same_v<T, Expr::ClockRealtimeNs>) {
+                    return {TelosType{TypeKind::I64}, false, std::nullopt, {}};
                 }
             },
             expr.node);

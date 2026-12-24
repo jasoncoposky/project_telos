@@ -12,8 +12,8 @@
 
 namespace telos {
 
-inline constexpr std::string_view kTelosVersion = "0.8.0";
-inline constexpr uint32_t kMaxIrVersion = 7;
+inline constexpr std::string_view kTelosVersion = "0.9.0";
+inline constexpr uint32_t kMaxIrVersion = 8;
 inline constexpr uint32_t kMaxTypeDepth = 16;
 
 enum class TypeKind : uint8_t {
@@ -45,14 +45,20 @@ enum class TypeKind : uint8_t {
     TypeApp,
     StackBuf,
     Arena,
+    FnPtr,
+    CondVar,
+    RwLock,
+    Arc,
 };
 
 struct TelosType {
     TypeKind kind = TypeKind::Void;
     std::string name;                    // Struct / Enum / Handle / TypeParam / TypeApp name
-    std::unique_ptr<TelosType> elem;     // Slice<T>, Own<T>, Ref<T>, MutRef<T>, StackBuf<T,N>, Result ok T
+    std::unique_ptr<TelosType> elem;     // Slice<T>, Own<T>, Ref<T>, MutRef<T>, StackBuf<T,N>, RwLock<T>, Arc<T>, FnPtr ret, Result ok T
     std::unique_ptr<TelosType> err_type; // Result err E
     std::vector<TelosType> type_args;    // TypeApp<T, U, ...>
+    std::vector<TelosType> fn_params;    // FnPtr parameter types
+    uint32_t fn_effects = 0;             // FnPtr effect upper-bound bitmask
     uint64_t array_len = 0;              // StackBuf<T, N> static length N
     bool is_linear = false;              // Linear must-consume Handle<Tag>
 
@@ -85,6 +91,12 @@ struct TelosType {
     static TelosType make_thread_handle(TelosType ret_t);
     static TelosType make_type_param(std::string n);
     static TelosType make_type_app(std::string n, std::vector<TelosType> args);
+    static TelosType make_fn_ptr(std::vector<TelosType> params,
+                                 TelosType ret_t,
+                                 uint32_t effects = 0);
+    static TelosType make_condvar();
+    static TelosType make_rwlock(TelosType elem_t);
+    static TelosType make_arc(TelosType elem_t);
 };
 
 enum class TaintRole : uint8_t {
@@ -507,6 +519,83 @@ struct Expr {
         bool operator==(const Join&) const = default;
     };
 
+    struct FnAddr {
+        std::string callee_id;
+
+        bool operator==(const FnAddr&) const = default;
+    };
+
+    struct FnPtrNull {
+        TelosType fn_ptr_type{};
+
+        bool operator==(const FnPtrNull&) const = default;
+    };
+
+    struct FnPtrIsNull {
+        std::unique_ptr<Expr> operand;
+
+        bool operator==(const FnPtrIsNull& other) const;
+    };
+
+    struct CallIndirect {
+        std::unique_ptr<Expr> callee;
+        std::vector<Expr> args;
+
+        bool operator==(const CallIndirect& other) const;
+    };
+
+    struct CondVarNew {
+        bool operator==(const CondVarNew&) const = default;
+    };
+
+    struct CondVarWaitTimeout {
+        std::unique_ptr<Expr> condvar;
+        std::unique_ptr<Expr> mutex;
+        std::unique_ptr<Expr> timeout_ns;
+
+        bool operator==(const CondVarWaitTimeout& other) const;
+    };
+
+    struct RwLockNew {
+        TelosType elem_type{};
+        std::unique_ptr<Expr> init;
+
+        bool operator==(const RwLockNew& other) const;
+    };
+
+    struct ArcNew {
+        TelosType elem_type{};
+        std::unique_ptr<Expr> value;
+
+        bool operator==(const ArcNew& other) const;
+    };
+
+    struct ArcClone {
+        std::unique_ptr<Expr> arc;
+
+        bool operator==(const ArcClone& other) const;
+    };
+
+    struct ArcDeref {
+        std::unique_ptr<Expr> arc;
+
+        bool operator==(const ArcDeref& other) const;
+    };
+
+    struct ArcStrongCount {
+        std::unique_ptr<Expr> arc;
+
+        bool operator==(const ArcStrongCount& other) const;
+    };
+
+    struct ClockMonotonicNs {
+        bool operator==(const ClockMonotonicNs&) const = default;
+    };
+
+    struct ClockRealtimeNs {
+        bool operator==(const ClockRealtimeNs&) const = default;
+    };
+
     using Variant = std::variant<
         LitBool,
         LitI32,
@@ -550,7 +639,20 @@ struct Expr {
         AtomicFetchAdd,
         AtomicCas,
         Spawn,
-        Join>;
+        Join,
+        FnAddr,
+        FnPtrNull,
+        FnPtrIsNull,
+        CallIndirect,
+        CondVarNew,
+        CondVarWaitTimeout,
+        RwLockNew,
+        ArcNew,
+        ArcClone,
+        ArcDeref,
+        ArcStrongCount,
+        ClockMonotonicNs,
+        ClockRealtimeNs>;
 
     Variant node = LitI32{0};
 
@@ -598,6 +700,19 @@ struct Expr {
     Expr(AtomicCas v);
     Expr(Spawn v);
     Expr(Join v);
+    Expr(FnAddr v);
+    Expr(FnPtrNull v);
+    Expr(FnPtrIsNull v);
+    Expr(CallIndirect v);
+    Expr(CondVarNew v);
+    Expr(CondVarWaitTimeout v);
+    Expr(RwLockNew v);
+    Expr(ArcNew v);
+    Expr(ArcClone v);
+    Expr(ArcDeref v);
+    Expr(ArcStrongCount v);
+    Expr(ClockMonotonicNs v);
+    Expr(ClockRealtimeNs v);
     explicit Expr(Variant v);
 
     Expr(const Expr& other);
@@ -665,6 +780,19 @@ struct Expr {
                                 MemoryOrder failure_order = MemoryOrder::Acquire);
     static Expr make_spawn(std::string callee_id, std::vector<Expr> args = {});
     static Expr make_join(std::string handle_var);
+    static Expr make_fn_addr(std::string callee_id);
+    static Expr make_fn_ptr_null(TelosType fn_ptr_type);
+    static Expr make_fn_ptr_is_null(Expr operand);
+    static Expr make_call_indirect(Expr callee, std::vector<Expr> args = {});
+    static Expr make_condvar_new();
+    static Expr make_condvar_wait_timeout(Expr condvar, Expr mutex, Expr timeout_ns);
+    static Expr make_rwlock_new(TelosType elem_type, Expr init);
+    static Expr make_arc_new(TelosType elem_type, Expr value);
+    static Expr make_arc_clone(Expr arc);
+    static Expr make_arc_deref(Expr arc);
+    static Expr make_arc_strong_count(Expr arc);
+    static Expr make_clock_monotonic_ns();
+    static Expr make_clock_realtime_ns();
 };
 
 struct Stmt;
@@ -803,6 +931,36 @@ struct Stmt {
         bool operator==(const ArenaReset&) const = default;
     };
 
+    struct CondVarWait {
+        Expr condvar;
+        Expr mutex;
+
+        bool operator==(const CondVarWait& other) const;
+    };
+
+    struct CondVarNotify {
+        Expr condvar;
+        bool all = false;
+
+        bool operator==(const CondVarNotify& other) const;
+    };
+
+    struct WithReadLock {
+        Expr rwlock_expr;
+        std::string guard_name;
+        std::vector<Stmt> body;
+
+        bool operator==(const WithReadLock& other) const;
+    };
+
+    struct WithWriteLock {
+        Expr rwlock_expr;
+        std::string guard_name;
+        std::vector<Stmt> body;
+
+        bool operator==(const WithWriteLock& other) const;
+    };
+
     using Variant = std::variant<
         Let,
         Assign,
@@ -818,7 +976,11 @@ struct Stmt {
         SliceStoreLe,
         AtomicStore,
         WithLock,
-        ArenaReset>;
+        ArenaReset,
+        CondVarWait,
+        CondVarNotify,
+        WithReadLock,
+        WithWriteLock>;
 
     Variant node = Return{std::nullopt};
 
@@ -838,6 +1000,10 @@ struct Stmt {
     Stmt(AtomicStore v);
     Stmt(WithLock v);
     Stmt(ArenaReset v);
+    Stmt(CondVarWait v);
+    Stmt(CondVarNotify v);
+    Stmt(WithReadLock v);
+    Stmt(WithWriteLock v);
     explicit Stmt(Variant v);
 
     Stmt(const Stmt& other);
@@ -867,6 +1033,14 @@ struct Stmt {
                                std::string guard_name,
                                std::vector<Stmt> body = {});
     static Stmt make_arena_reset(std::string var_name);
+    static Stmt make_condvar_wait(Expr condvar, Expr mutex);
+    static Stmt make_condvar_notify(Expr condvar, bool all);
+    static Stmt make_with_read_lock(Expr rwlock_expr,
+                                    std::string guard_name,
+                                    std::vector<Stmt> body = {});
+    static Stmt make_with_write_lock(Expr rwlock_expr,
+                                     std::string guard_name,
+                                     std::vector<Stmt> body = {});
 };
 
 struct GlobalDecl {
@@ -1012,6 +1186,7 @@ struct TelosPatch {
 [[nodiscard]] bool uses_v5_features(const TelosModule& mod) noexcept;
 [[nodiscard]] bool uses_v6_features(const TelosModule& mod) noexcept;
 [[nodiscard]] bool uses_v7_features(const TelosModule& mod) noexcept;
+[[nodiscard]] bool uses_v8_features(const TelosModule& mod) noexcept;
 
 [[nodiscard]] TelosModule make_hello_world_module();
 

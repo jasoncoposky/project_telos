@@ -2040,20 +2040,20 @@ void test_v2_while_extern_contracts_and_tests_bijection() {
         check_bijection(deep_while);
     }
 
-    // 5. Invalid ir_version (0, 8) & duplicate (ir_version ...) rejected
+    // 5. Invalid ir_version (0, 9) & duplicate (ir_version ...) rejected
     {
-        const auto rj = decode_json(R"({"ir_version":8,"module_name":"bad","externs":[],"functions":[]})");
+        const auto rj = decode_json(R"({"ir_version":9,"module_name":"bad","externs":[],"functions":[]})");
         CHECK(!rj.ok);
         CHECK(!rj.diagnostics.empty());
         if (!rj.diagnostics.empty()) {
             CHECK(rj.diagnostics[0].code == "UnsupportedIrVersion");
         }
 
-        const auto rs8 = decode_sexpr(R"lisp((module "bad" (ir_version 8)))lisp");
-        CHECK(!rs8.ok);
-        CHECK(!rs8.diagnostics.empty());
-        if (!rs8.diagnostics.empty()) {
-            CHECK(rs8.diagnostics[0].code == "UnsupportedIrVersion");
+        const auto rs9 = decode_sexpr(R"lisp((module "bad" (ir_version 9)))lisp");
+        CHECK(!rs9.ok);
+        CHECK(!rs9.diagnostics.empty());
+        if (!rs9.diagnostics.empty()) {
+            CHECK(rs9.diagnostics[0].code == "UnsupportedIrVersion");
         }
 
         const auto rs_dup = decode_sexpr(R"lisp((module "bad" (ir_version 2) (ir_version 2)))lisp");
@@ -6057,6 +6057,74 @@ void test_v6_review_owner_scoped_generics_and_limits() {
     }
 }
 
+void test_v8_ir_tri_format_bijection() {
+    using namespace telos;
+    const std::string src = R"lisp(
+(module "v8_roundtrip"
+  (ir_version 8)
+  (struct "VTable" (vis public)
+    (field cb (fn_ptr (params i64 i64) (ret i64) (effects pure))))
+  (fn "fn:add" (name "add") (export_c false) (vis public)
+    (params (a i64) (b i64))
+    (ret i64)
+    (effects pure)
+    (body (ret (add (var a) (var b)))))
+  (fn "fn:demo" (name "demo") (export_c true) (vis public)
+    (params)
+    (ret i64)
+    (effects read_mem write_mem alloc lock io)
+    (body
+      (let fp (fn_ptr (params i64 i64) (ret i64) (effects pure)) (fn_addr "fn:add"))
+      (let nf (fn_ptr (params i64 i64) (ret i64) (effects pure))
+        (fn_ptr_null (fn_ptr (params i64 i64) (ret i64) (effects pure))))
+      (let is_n bool (fn_ptr_is_null (var nf)))
+      (let sum i64 (call_indirect (var fp) (i64 20) (i64 22)))
+      (let cv condvar (condvar_new))
+      (let mtx (mutex i64) (mutex_new i64 (var sum)))
+      (let rw (rwlock i64) (rwlock_new i64 (i64 7)))
+      (let a (arc i64) (arc_new i64 (i64 99)))
+      (let a2 (arc i64) (arc_clone (var a)))
+      (let sc i64 (arc_strong_count (var a)))
+      (let r (ref i64) (arc_deref (var a2)))
+      (let t0 i64 (clock_monotonic_ns))
+      (let t1 i64 (clock_realtime_ns))
+      (with_lock (var mtx) g
+        (condvar_wait (var cv) (var mtx))
+        (let woken bool (condvar_wait_timeout (var cv) (var mtx) (i64 1000)))
+        (if (or (var is_n) (var woken)) (then) (else)))
+      (condvar_notify_one (var cv))
+      (condvar_notify_all (var cv))
+      (with_read_lock (var rw) rg
+        (let rv i64 (deref (var rg)))
+        (if (gt (var rv) (i64 0)) (then) (else)))
+      (with_write_lock (var rw) wg
+        (deref_set wg (i64 11)))
+      (ret (add (add (var sc) (deref (var r))) (sub (var t1) (var t0))))))
+)
+)lisp";
+
+    const auto d_s = decode_sexpr(src);
+    CHECK(d_s.ok);
+    CHECK(d_s.value.ir_version == 8);
+    CHECK(uses_v8_features(d_s.value));
+
+    const std::string re_sexpr = encode_sexpr(d_s.value);
+    const auto d_s2 = decode_sexpr(re_sexpr);
+    CHECK(d_s2.ok);
+    CHECK(d_s2.value == d_s.value);
+
+    const std::string j = encode_json(d_s.value);
+    const auto d_j = decode_json(j);
+    CHECK(d_j.ok);
+    CHECK(d_j.value == d_s.value);
+
+    const auto l3 = encode_lite3(d_s.value);
+    CHECK(l3.ok);
+    const auto d_l3 = decode_lite3(l3.value);
+    CHECK(d_l3.ok);
+    CHECK(d_l3.value == d_s.value);
+}
+
 }  // namespace
 
 int main() {
@@ -6096,6 +6164,7 @@ int main() {
     test_v5_byte_primitives_bijection_and_typecheck();
     test_v6_generics_bijection_and_monomorphization();
     test_v6_review_owner_scoped_generics_and_limits();
+    test_v8_ir_tri_format_bijection();
 
     std::cout << "test_telos_ir: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

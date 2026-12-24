@@ -452,6 +452,10 @@ public:
 
     [[nodiscard]] static WorkspaceOpenResult open(const std::filesystem::path& dir);
 
+    [[nodiscard]] static WorkspaceOpenResult open_with_store(
+        const std::filesystem::path& dir,
+        std::unique_ptr<IWorkspaceStore> store);
+
     [[nodiscard]] WorkspaceSyncResult sync(bool force_rebuild = false);
 
     [[nodiscard]] WorkspaceStatus status() const;

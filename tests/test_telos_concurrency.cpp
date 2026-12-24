@@ -1598,6 +1598,164 @@ void test_review_soundness_and_context_sensitivity() {
     }
 }
 
+void test_v8_condvar_and_rwlock_discipline() {
+    using namespace telos;
+    std::cout << "  [6] test_v8_condvar_and_rwlock_discipline...\n";
+
+    // 6a. condvar_wait outside with_lock -> MUST fail with CondVarWaitWithoutLock
+    {
+        TelosModule mod;
+        mod.ir_version = 8;
+        mod.module_name = "v8_cv_no_lock";
+        mod.globals.push_back(GlobalDecl{
+            "g:m", "g_m", TelosType::make_mutex(TelosType{TypeKind::I64}), Expr::make_i64(0)});
+        mod.globals.push_back(GlobalDecl{
+            "g:cv", "g_cv", TelosType::make_condvar(), Expr::make_condvar_new()});
+
+        FuncDecl fn;
+        fn.id = "fn:bad";
+        fn.name = "bad";
+        fn.export_c = true;
+        fn.visibility = Visibility::Public;
+        fn.effects = EffectBits::Lock;
+        fn.ret_type = TelosType{TypeKind::Void};
+        fn.body.push_back(Stmt::make_condvar_wait(Expr::make_var("g_cv"), Expr::make_var("g_m")));
+        mod.functions.push_back(std::move(fn));
+
+        const TelosVerifyOutcome out = TelosVerifier::verify(mod);
+        CHECK(!out.ok);
+        CHECK(out.report.concurrency_violations >= 1);
+        CHECK(has_diag_containing(out.diagnostics, "CondVarWaitWithoutLock", "with_lock"));
+    }
+
+    // 6b. condvar_wait_timeout holding wrong mutex -> MUST fail with CondVarWaitWithoutLock
+    {
+        TelosModule mod;
+        mod.ir_version = 8;
+        mod.module_name = "v8_cv_wrong_lock";
+        mod.globals.push_back(GlobalDecl{
+            "g:m1", "g_m1", TelosType::make_mutex(TelosType{TypeKind::I64}), Expr::make_i64(0)});
+        mod.globals.push_back(GlobalDecl{
+            "g:m2", "g_m2", TelosType::make_mutex(TelosType{TypeKind::I64}), Expr::make_i64(0)});
+        mod.globals.push_back(GlobalDecl{
+            "g:cv", "g_cv", TelosType::make_condvar(), Expr::make_condvar_new()});
+
+        FuncDecl fn;
+        fn.id = "fn:wrong";
+        fn.name = "wrong";
+        fn.export_c = true;
+        fn.visibility = Visibility::Public;
+        fn.effects = EffectBits::Lock;
+        fn.ret_type = TelosType{TypeKind::Bool};
+        fn.body.push_back(Stmt::Let{"w", TelosType{TypeKind::Bool}, Expr::make_bool(false)});
+        fn.body.push_back(Stmt::make_with_lock(
+            Expr::make_var("g_m1"), "g1",
+            {Stmt::Assign{"w", Expr::make_condvar_wait_timeout(
+                                   Expr::make_var("g_cv"),
+                                   Expr::make_var("g_m2"),
+                                   Expr::make_i64(1000))}}));
+        fn.body.push_back(Stmt::Return{Expr::make_var("w")});
+        mod.functions.push_back(std::move(fn));
+
+        const TelosVerifyOutcome out = TelosVerifier::verify(mod);
+        CHECK(!out.ok);
+        CHECK(out.report.concurrency_violations >= 1);
+        CHECK(has_diag_containing(out.diagnostics, "CondVarWaitWithoutLock", "with_lock"));
+    }
+
+    // 6c. condvar_wait inside matching with_lock through Arc<Mutex<i64>> -> PASSES!
+    {
+        TelosModule mod;
+        mod.ir_version = 8;
+        mod.module_name = "v8_cv_arc_ok";
+
+        FuncDecl fn;
+        fn.id = "fn:wait_ok";
+        fn.name = "wait_ok";
+        fn.export_c = true;
+        fn.visibility = Visibility::Public;
+        fn.effects = EffectBits::Lock | EffectBits::ReadMem;
+        fn.params = {
+            ParamDecl{"m", TelosType::make_arc(TelosType::make_mutex(TelosType{TypeKind::I64}))},
+            ParamDecl{"cv", TelosType::make_arc(TelosType::make_condvar())},
+        };
+        fn.ret_type = TelosType{TypeKind::Bool};
+        fn.body.push_back(Stmt::Let{"woke", TelosType{TypeKind::Bool}, Expr::make_bool(false)});
+        fn.body.push_back(Stmt::make_with_lock(
+            Expr::make_arc_deref(Expr::make_var("m")), "g",
+            {Stmt::make_condvar_wait(
+                 Expr::make_arc_deref(Expr::make_var("cv")),
+                 Expr::make_arc_deref(Expr::make_var("m"))),
+             Stmt::Assign{"woke", Expr::make_condvar_wait_timeout(
+                                      Expr::make_arc_deref(Expr::make_var("cv")),
+                                      Expr::make_arc_deref(Expr::make_var("m")),
+                                      Expr::make_i64(5000))}}));
+        fn.body.push_back(Stmt::Return{Expr::make_var("woke")});
+        mod.functions.push_back(std::move(fn));
+
+        const TelosVerifyOutcome out = TelosVerifier::verify(mod);
+        CHECK(out.ok);
+        CHECK(out.report.concurrency_violations == 0);
+    }
+
+    // 6d. RwLock read-to-write upgrade deadlock (`with_read_lock rw { with_write_lock rw { ... } }`) -> REJECTED!
+    {
+        TelosModule mod;
+        mod.ir_version = 8;
+        mod.module_name = "v8_rwlock_upgrade_deadlock";
+        mod.globals.push_back(GlobalDecl{
+            "g:rw", "g_rw", TelosType::make_rwlock(TelosType{TypeKind::I64}), Expr::make_i64(0)});
+
+        FuncDecl fn;
+        fn.id = "fn:upgrade";
+        fn.name = "upgrade";
+        fn.export_c = true;
+        fn.visibility = Visibility::Public;
+        fn.effects = EffectBits::Lock;
+        fn.ret_type = TelosType{TypeKind::Void};
+        fn.body.push_back(Stmt::make_with_read_lock(
+            Expr::make_var("g_rw"), "r",
+            {Stmt::make_with_write_lock(
+                Expr::make_var("g_rw"), "w",
+                {Stmt::make_deref_assign("w", Expr::make_i64(42))})}));
+        mod.functions.push_back(std::move(fn));
+
+        const TelosVerifyOutcome out = TelosVerifier::verify(mod);
+        CHECK(!out.ok);
+        CHECK(out.report.concurrency_violations >= 1 || !out.diagnostics.empty());
+    }
+
+    // 6e. Valid RwLock read and sequential write -> PASSES!
+    {
+        TelosModule mod;
+        mod.ir_version = 8;
+        mod.module_name = "v8_rwlock_ok";
+        mod.globals.push_back(GlobalDecl{
+            "g:rw", "g_rw", TelosType::make_rwlock(TelosType{TypeKind::I64}), Expr::make_i64(1)});
+
+        FuncDecl fn;
+        fn.id = "fn:rw_ok";
+        fn.name = "rw_ok";
+        fn.export_c = true;
+        fn.visibility = Visibility::Public;
+        fn.effects = EffectBits::Lock;
+        fn.ret_type = TelosType{TypeKind::I64};
+        fn.body.push_back(Stmt::Let{"v", TelosType{TypeKind::I64}, Expr::make_i64(0)});
+        fn.body.push_back(Stmt::make_with_read_lock(
+            Expr::make_var("g_rw"), "r",
+            {Stmt::Assign{"v", Expr::make_deref(Expr::make_var("r"))}}));
+        fn.body.push_back(Stmt::make_with_write_lock(
+            Expr::make_var("g_rw"), "w",
+            {Stmt::make_deref_assign("w", Expr::make_i64(99))}));
+        fn.body.push_back(Stmt::Return{Expr::make_var("v")});
+        mod.functions.push_back(std::move(fn));
+
+        const TelosVerifyOutcome out = TelosVerifier::verify(mod);
+        CHECK(out.ok);
+        CHECK(out.report.concurrency_violations == 0);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1606,6 +1764,7 @@ int main() {
     test_mut_slice_buf_and_box_vcs();
     test_concurrency_analyzer_deadlock_and_double_lock();
     test_review_soundness_and_context_sensitivity();
+    test_v8_condvar_and_rwlock_discipline();
 
     std::cout << "test_telos_concurrency: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

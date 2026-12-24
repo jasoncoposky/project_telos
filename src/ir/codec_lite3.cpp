@@ -103,6 +103,7 @@ bool is_primitive_kind(TypeKind k) noexcept {
         case TypeKind::F32:
         case TypeKind::F64:
         case TypeKind::Arena:
+        case TypeKind::CondVar:
             return true;
         default:
             return false;
@@ -295,8 +296,24 @@ OrderedJson encode_type_json(const TelosType& t) {
         case TypeKind::Mutex:
         case TypeKind::Atomic:
         case TypeKind::ThreadHandle:
+        case TypeKind::RwLock:
+        case TypeKind::Arc:
             obj["elem"] = t.elem ? encode_type_json(*t.elem) : OrderedJson("void");
             break;
+        case TypeKind::FnPtr: {
+            OrderedJson params = OrderedJson::array();
+            for (const auto& pt : t.fn_params) {
+                params.push_back(encode_type_json(pt));
+            }
+            obj["params"] = std::move(params);
+            obj["ret"] = t.elem ? encode_type_json(*t.elem) : OrderedJson("void");
+            OrderedJson effs = OrderedJson::array();
+            for (const auto& ename : effects_to_names(t.fn_effects)) {
+                effs.push_back(ename);
+            }
+            obj["effects"] = std::move(effs);
+            break;
+        }
         default:
             break;
     }
@@ -584,6 +601,51 @@ OrderedJson encode_expr_json(const Expr& expr) {
             } else if constexpr (std::is_same_v<T, Expr::Join>) {
                 obj["kind"] = "join";
                 obj["handle_var"] = node.handle_var;
+            } else if constexpr (std::is_same_v<T, Expr::FnAddr>) {
+                obj["kind"] = "fn_addr";
+                obj["callee_id"] = node.callee_id;
+            } else if constexpr (std::is_same_v<T, Expr::FnPtrNull>) {
+                obj["kind"] = "fn_ptr_null";
+                obj["fn_ptr_type"] = encode_type_json(node.fn_ptr_type);
+            } else if constexpr (std::is_same_v<T, Expr::FnPtrIsNull>) {
+                obj["kind"] = "fn_ptr_is_null";
+                obj["operand"] = node.operand ? encode_expr_json(*node.operand) : OrderedJson(nullptr);
+            } else if constexpr (std::is_same_v<T, Expr::CallIndirect>) {
+                obj["kind"] = "call_indirect";
+                obj["callee"] = node.callee ? encode_expr_json(*node.callee) : OrderedJson(nullptr);
+                OrderedJson args = OrderedJson::array();
+                for (const auto& arg : node.args) {
+                    args.push_back(encode_expr_json(arg));
+                }
+                obj["args"] = std::move(args);
+            } else if constexpr (std::is_same_v<T, Expr::CondVarNew>) {
+                obj["kind"] = "condvar_new";
+            } else if constexpr (std::is_same_v<T, Expr::CondVarWaitTimeout>) {
+                obj["kind"] = "condvar_wait_timeout";
+                obj["condvar"] = node.condvar ? encode_expr_json(*node.condvar) : OrderedJson(nullptr);
+                obj["mutex"] = node.mutex ? encode_expr_json(*node.mutex) : OrderedJson(nullptr);
+                obj["timeout_ns"] = node.timeout_ns ? encode_expr_json(*node.timeout_ns) : OrderedJson(nullptr);
+            } else if constexpr (std::is_same_v<T, Expr::RwLockNew>) {
+                obj["kind"] = "rwlock_new";
+                obj["elem_type"] = encode_type_json(node.elem_type);
+                obj["init"] = node.init ? encode_expr_json(*node.init) : OrderedJson(nullptr);
+            } else if constexpr (std::is_same_v<T, Expr::ArcNew>) {
+                obj["kind"] = "arc_new";
+                obj["elem_type"] = encode_type_json(node.elem_type);
+                obj["value"] = node.value ? encode_expr_json(*node.value) : OrderedJson(nullptr);
+            } else if constexpr (std::is_same_v<T, Expr::ArcClone>) {
+                obj["kind"] = "arc_clone";
+                obj["arc"] = node.arc ? encode_expr_json(*node.arc) : OrderedJson(nullptr);
+            } else if constexpr (std::is_same_v<T, Expr::ArcDeref>) {
+                obj["kind"] = "arc_deref";
+                obj["arc"] = node.arc ? encode_expr_json(*node.arc) : OrderedJson(nullptr);
+            } else if constexpr (std::is_same_v<T, Expr::ArcStrongCount>) {
+                obj["kind"] = "arc_strong_count";
+                obj["arc"] = node.arc ? encode_expr_json(*node.arc) : OrderedJson(nullptr);
+            } else if constexpr (std::is_same_v<T, Expr::ClockMonotonicNs>) {
+                obj["kind"] = "clock_monotonic_ns";
+            } else if constexpr (std::is_same_v<T, Expr::ClockRealtimeNs>) {
+                obj["kind"] = "clock_realtime_ns";
             }
             return obj;
         },
@@ -705,6 +767,31 @@ OrderedJson encode_stmt_json(const Stmt& stmt) {
             } else if constexpr (std::is_same_v<T, Stmt::ArenaReset>) {
                 obj["kind"] = "arena_reset";
                 obj["var_name"] = node.var_name;
+            } else if constexpr (std::is_same_v<T, Stmt::CondVarWait>) {
+                obj["kind"] = "condvar_wait";
+                obj["condvar"] = encode_expr_json(node.condvar);
+                obj["mutex"] = encode_expr_json(node.mutex);
+            } else if constexpr (std::is_same_v<T, Stmt::CondVarNotify>) {
+                obj["kind"] = node.all ? "condvar_notify_all" : "condvar_notify_one";
+                obj["condvar"] = encode_expr_json(node.condvar);
+            } else if constexpr (std::is_same_v<T, Stmt::WithReadLock>) {
+                obj["kind"] = "with_read_lock";
+                obj["rwlock_expr"] = encode_expr_json(node.rwlock_expr);
+                obj["guard_name"] = node.guard_name;
+                OrderedJson body_arr = OrderedJson::array();
+                for (const auto& s : node.body) {
+                    body_arr.push_back(encode_stmt_json(s));
+                }
+                obj["body"] = std::move(body_arr);
+            } else if constexpr (std::is_same_v<T, Stmt::WithWriteLock>) {
+                obj["kind"] = "with_write_lock";
+                obj["rwlock_expr"] = encode_expr_json(node.rwlock_expr);
+                obj["guard_name"] = node.guard_name;
+                OrderedJson body_arr = OrderedJson::array();
+                for (const auto& s : node.body) {
+                    body_arr.push_back(encode_stmt_json(s));
+                }
+                obj["body"] = std::move(body_arr);
             }
             return obj;
         },
@@ -1047,7 +1134,7 @@ bool decode_type_value(const Json& val,
     }
     if (kind == "slice" || kind == "own" || kind == "ref" || kind == "mut_ref" ||
         kind == "mut_slice" || kind == "box" || kind == "buf" || kind == "mutex" ||
-        kind == "atomic" || kind == "thread_handle") {
+        kind == "atomic" || kind == "thread_handle" || kind == "rwlock" || kind == "arc") {
         static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "elem"}};
         bool ok = reject_unknown_keys(val, kKeys, path, diags);
         auto it = val.find("elem");
@@ -1080,9 +1167,62 @@ bool decode_type_value(const Json& val,
             out = TelosType::make_mutex(std::move(elem));
         } else if (kind == "atomic") {
             out = TelosType::make_atomic(std::move(elem));
+        } else if (kind == "rwlock") {
+            out = TelosType::make_rwlock(std::move(elem));
+        } else if (kind == "arc") {
+            out = TelosType::make_arc(std::move(elem));
         } else {
             out = TelosType::make_thread_handle(std::move(elem));
         }
+        return true;
+    }
+    if (kind == "fn_ptr") {
+        static constexpr std::array<std::string_view, 4> kKeys = {{"kind", "params", "ret", "effects"}};
+        bool ok = reject_unknown_keys(val, kKeys, path, diags);
+        std::vector<TelosType> fparams;
+        if (auto pit = val.find("params"); pit != val.end()) {
+            if (!pit->is_array()) {
+                diags.push_back(make_diag(ErrorCode::AttrTypeMismatch, "TypeMismatch", path + ".params",
+                                          "fn_ptr 'params' must be an array", "array", pit->type_name()));
+                ok = false;
+            } else {
+                for (size_t i = 0; i < pit->size(); ++i) {
+                    TelosType pt;
+                    if (decode_type_value((*pit)[i], path + ".params[" + std::to_string(i) + "]", pt, diags, type_depth + 1)) {
+                        fparams.push_back(std::move(pt));
+                    } else {
+                        ok = false;
+                    }
+                }
+            }
+        }
+        TelosType fret{TypeKind::Void};
+        if (auto rit = val.find("ret"); rit != val.end()) {
+            ok = decode_type_value(*rit, path + ".ret", fret, diags, type_depth + 1) && ok;
+        }
+        uint32_t feffects = EffectBits::Pure;
+        if (auto eit = val.find("effects"); eit != val.end()) {
+            if (!eit->is_array()) {
+                diags.push_back(make_diag(ErrorCode::AttrTypeMismatch, "TypeMismatch", path + ".effects",
+                                          "fn_ptr 'effects' must be an array", "array", eit->type_name()));
+                ok = false;
+            } else {
+                for (const auto& e : *eit) {
+                    if (!e.is_string()) {
+                        ok = false;
+                        continue;
+                    }
+                    const auto bit = name_to_effect_bit(e.get<std::string>());
+                    if (!bit.has_value()) {
+                        ok = false;
+                    } else {
+                        feffects |= *bit;
+                    }
+                }
+            }
+        }
+        if (!ok) return false;
+        out = TelosType::make_fn_ptr(std::move(fparams), std::move(fret), feffects);
         return true;
     }
     if (kind == "result") {
@@ -2743,6 +2883,161 @@ bool decode_expr_json(const Json& j,
         return keys_ok;
     }
 
+    if (kind == "fn_addr") {
+        static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "callee_id"}};
+        bool ok = reject_unknown_keys(j, kKeys, path, diags);
+        std::string callee_id;
+        ok = decode_required_string(j, "callee_id", path, callee_id, diags) && ok;
+        if (!ok) return false;
+        out = Expr::make_fn_addr(std::move(callee_id));
+        return true;
+    }
+
+    if (kind == "fn_ptr_null") {
+        static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "fn_ptr_type"}};
+        bool ok = reject_unknown_keys(j, kKeys, path, diags);
+        TelosType fp_t;
+        auto it = j.find("fn_ptr_type");
+        if (it == j.end()) {
+            diags.push_back(make_diag(ErrorCode::MissingRequiredAttr, "MissingField", path + ".fn_ptr_type",
+                                      "fn_ptr_null requires 'fn_ptr_type'", "TelosType"));
+            return false;
+        }
+        ok = decode_type_value(*it, path + ".fn_ptr_type", fp_t, diags) && ok;
+        if (!ok) return false;
+        out = Expr::make_fn_ptr_null(std::move(fp_t));
+        return true;
+    }
+
+    if (kind == "fn_ptr_is_null") {
+        static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "operand"}};
+        bool ok = reject_unknown_keys(j, kKeys, path, diags);
+        Expr op;
+        auto it = j.find("operand");
+        if (it == j.end()) {
+            diags.push_back(make_diag(ErrorCode::MissingRequiredAttr, "MissingField", path + ".operand",
+                                      "fn_ptr_is_null requires 'operand'", "Expr"));
+            return false;
+        }
+        ok = decode_expr_json(*it, path + ".operand", depth + 1, op, diags) && ok;
+        if (!ok) return false;
+        out = Expr::make_fn_ptr_is_null(std::move(op));
+        return true;
+    }
+
+    if (kind == "call_indirect") {
+        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "callee", "args"}};
+        bool ok = reject_unknown_keys(j, kKeys, path, diags);
+        Expr callee;
+        auto cit = j.find("callee");
+        if (cit == j.end()) {
+            diags.push_back(make_diag(ErrorCode::MissingRequiredAttr, "MissingField", path + ".callee",
+                                      "call_indirect requires 'callee'", "Expr"));
+            ok = false;
+        } else {
+            ok = decode_expr_json(*cit, path + ".callee", depth + 1, callee, diags) && ok;
+        }
+        std::vector<Expr> args;
+        if (auto ait = j.find("args"); ait != j.end()) {
+            if (!ait->is_array()) {
+                ok = false;
+            } else {
+                for (size_t i = 0; i < ait->size(); ++i) {
+                    Expr a;
+                    if (decode_expr_json((*ait)[i], path + ".args[" + std::to_string(i) + "]", depth + 1, a, diags)) {
+                        args.push_back(std::move(a));
+                    } else {
+                        ok = false;
+                    }
+                }
+            }
+        }
+        if (!ok) return false;
+        out = Expr::make_call_indirect(std::move(callee), std::move(args));
+        return true;
+    }
+
+    if (kind == "condvar_new") {
+        static constexpr std::array<std::string_view, 1> kKeys = {{"kind"}};
+        if (!reject_unknown_keys(j, kKeys, path, diags)) return false;
+        out = Expr::make_condvar_new();
+        return true;
+    }
+
+    if (kind == "condvar_wait_timeout") {
+        static constexpr std::array<std::string_view, 4> kKeys = {{"kind", "condvar", "mutex", "timeout_ns"}};
+        bool ok = reject_unknown_keys(j, kKeys, path, diags);
+        Expr cv, mtx, tns;
+        auto cv_it = j.find("condvar");
+        auto m_it = j.find("mutex");
+        auto t_it = j.find("timeout_ns");
+        if (cv_it == j.end() || m_it == j.end() || t_it == j.end()) return false;
+        ok = decode_expr_json(*cv_it, path + ".condvar", depth + 1, cv, diags) && ok;
+        ok = decode_expr_json(*m_it, path + ".mutex", depth + 1, mtx, diags) && ok;
+        ok = decode_expr_json(*t_it, path + ".timeout_ns", depth + 1, tns, diags) && ok;
+        if (!ok) return false;
+        out = Expr::make_condvar_wait_timeout(std::move(cv), std::move(mtx), std::move(tns));
+        return true;
+    }
+
+    if (kind == "rwlock_new") {
+        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "elem_type", "init"}};
+        bool ok = reject_unknown_keys(j, kKeys, path, diags);
+        TelosType et;
+        Expr init_e;
+        auto et_it = j.find("elem_type");
+        auto in_it = j.find("init");
+        if (et_it == j.end() || in_it == j.end()) return false;
+        ok = decode_type_value(*et_it, path + ".elem_type", et, diags) && ok;
+        ok = decode_expr_json(*in_it, path + ".init", depth + 1, init_e, diags) && ok;
+        if (!ok) return false;
+        out = Expr::make_rwlock_new(std::move(et), std::move(init_e));
+        return true;
+    }
+
+    if (kind == "arc_new") {
+        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "elem_type", "value"}};
+        bool ok = reject_unknown_keys(j, kKeys, path, diags);
+        TelosType et;
+        Expr val_e;
+        auto et_it = j.find("elem_type");
+        auto v_it = j.find("value");
+        if (et_it == j.end() || v_it == j.end()) return false;
+        ok = decode_type_value(*et_it, path + ".elem_type", et, diags) && ok;
+        ok = decode_expr_json(*v_it, path + ".value", depth + 1, val_e, diags) && ok;
+        if (!ok) return false;
+        out = Expr::make_arc_new(std::move(et), std::move(val_e));
+        return true;
+    }
+
+    if (kind == "arc_clone" || kind == "arc_deref" || kind == "arc_strong_count") {
+        static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "arc"}};
+        bool ok = reject_unknown_keys(j, kKeys, path, diags);
+        Expr a;
+        auto a_it = j.find("arc");
+        if (a_it == j.end()) return false;
+        ok = decode_expr_json(*a_it, path + ".arc", depth + 1, a, diags) && ok;
+        if (!ok) return false;
+        if (kind == "arc_clone") out = Expr::make_arc_clone(std::move(a));
+        else if (kind == "arc_deref") out = Expr::make_arc_deref(std::move(a));
+        else out = Expr::make_arc_strong_count(std::move(a));
+        return true;
+    }
+
+    if (kind == "clock_monotonic_ns") {
+        static constexpr std::array<std::string_view, 1> kKeys = {{"kind"}};
+        if (!reject_unknown_keys(j, kKeys, path, diags)) return false;
+        out = Expr::make_clock_monotonic_ns();
+        return true;
+    }
+
+    if (kind == "clock_realtime_ns") {
+        static constexpr std::array<std::string_view, 1> kKeys = {{"kind"}};
+        if (!reject_unknown_keys(j, kKeys, path, diags)) return false;
+        out = Expr::make_clock_realtime_ns();
+        return true;
+    }
+
     diags.push_back(make_diag(
         ErrorCode::UnknownOp,
         "UnknownExprKind",
@@ -3298,6 +3593,60 @@ bool decode_stmt_json(const Json& j,
         return true;
     }
 
+    if (kind == "condvar_wait") {
+        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "condvar", "mutex"}};
+        bool ok = reject_unknown_keys(j, kKeys, path, diags);
+        Expr cv, mtx;
+        auto cv_it = j.find("condvar");
+        auto m_it = j.find("mutex");
+        if (cv_it == j.end() || m_it == j.end()) return false;
+        ok = decode_expr_json(*cv_it, path + ".condvar", depth + 1, cv, diags) && ok;
+        ok = decode_expr_json(*m_it, path + ".mutex", depth + 1, mtx, diags) && ok;
+        if (!ok) return false;
+        out = Stmt::make_condvar_wait(std::move(cv), std::move(mtx));
+        return true;
+    }
+
+    if (kind == "condvar_notify_one" || kind == "condvar_notify_all") {
+        static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "condvar"}};
+        bool ok = reject_unknown_keys(j, kKeys, path, diags);
+        Expr cv;
+        auto cv_it = j.find("condvar");
+        if (cv_it == j.end()) return false;
+        ok = decode_expr_json(*cv_it, path + ".condvar", depth + 1, cv, diags) && ok;
+        if (!ok) return false;
+        out = Stmt::make_condvar_notify(std::move(cv), kind == "condvar_notify_all");
+        return true;
+    }
+
+    if (kind == "with_read_lock" || kind == "with_write_lock") {
+        static constexpr std::array<std::string_view, 4> kKeys = {
+            {"kind", "rwlock_expr", "guard_name", "body"}};
+        bool ok = reject_unknown_keys(j, kKeys, path, diags);
+        Expr rw_expr;
+        std::string guard_name;
+        std::vector<Stmt> body;
+        auto r_it = j.find("rwlock_expr");
+        if (r_it == j.end()) return false;
+        ok = decode_expr_json(*r_it, path + ".rwlock_expr", depth + 1, rw_expr, diags) && ok;
+        ok = decode_required_string(j, "guard_name", path, guard_name, diags) && ok;
+        auto b_it = j.find("body");
+        if (b_it == j.end() || !b_it->is_array()) return false;
+        for (size_t i = 0; i < b_it->size(); ++i) {
+            Stmt s;
+            if (decode_stmt_json((*b_it)[i], path + ".body[" + std::to_string(i) + "]", depth + 1, s, diags)) {
+                body.push_back(std::move(s));
+            } else {
+                ok = false;
+            }
+        }
+        if (!ok) return false;
+        out = (kind == "with_read_lock")
+                  ? Stmt::make_with_read_lock(std::move(rw_expr), std::move(guard_name), std::move(body))
+                  : Stmt::make_with_write_lock(std::move(rw_expr), std::move(guard_name), std::move(body));
+        return true;
+    }
+
     if (kind == "with_lock") {
         static constexpr std::array<std::string_view, 4> kKeys = {
             {"kind", "mutex_expr", "guard_name", "body"}};
@@ -3785,6 +4134,14 @@ inline constexpr lite3cpp::HashedKey kL3Offset("offset");
 inline constexpr lite3cpp::HashedKey kL3ValueType("value_type");
 inline constexpr lite3cpp::HashedKey kL3Cap("cap");
 inline constexpr lite3cpp::HashedKey kL3Arena("arena");
+inline constexpr lite3cpp::HashedKey kL3FnPtrType("fn_ptr_type");
+inline constexpr lite3cpp::HashedKey kL3Callee("callee");
+inline constexpr lite3cpp::HashedKey kL3CondVar("condvar");
+inline constexpr lite3cpp::HashedKey kL3Mutex("mutex");
+inline constexpr lite3cpp::HashedKey kL3TimeoutNs("timeout_ns");
+inline constexpr lite3cpp::HashedKey kL3Arc("arc");
+inline constexpr lite3cpp::HashedKey kL3RwLockExpr("rwlock_expr");
+inline constexpr lite3cpp::HashedKey kL3Ret("ret");
 
 std::string_view l3_type_name(lite3cpp::Type t) noexcept {
     switch (t) {
@@ -3899,10 +4256,37 @@ bool encode_compound_type_l3(lite3cpp::Buffer& buf,
         case TypeKind::Buf:
         case TypeKind::Mutex:
         case TypeKind::Atomic:
-        case TypeKind::ThreadHandle: {
+        case TypeKind::ThreadHandle:
+        case TypeKind::RwLock:
+        case TypeKind::Arc: {
             const TelosType default_void{TypeKind::Void};
             return encode_type_l3(buf, t_ofs, kL3Elem, t.elem ? *t.elem : default_void,
                                   path + ".elem", type_depth + 1, diags);
+        }
+        case TypeKind::FnPtr: {
+            const size_t p_arr = buf.set_arr(t_ofs, kL3Params);
+            for (size_t i = 0; i < t.fn_params.size(); ++i) {
+                const auto& pt = t.fn_params[i];
+                if (is_primitive_kind(pt.kind)) {
+                    buf.arr_append_str(p_arr, primitive_type_to_string(pt.kind));
+                } else {
+                    const size_t pt_ofs = buf.arr_append_obj(p_arr);
+                    if (!encode_type_l3(buf, pt_ofs, kL3Elem, pt, path + ".params[" + std::to_string(i) + "]",
+                                        type_depth + 1, diags)) {
+                        return false;
+                    }
+                }
+            }
+            const TelosType default_void{TypeKind::Void};
+            if (!encode_type_l3(buf, t_ofs, kL3Ret, t.elem ? *t.elem : default_void,
+                                path + ".ret", type_depth + 1, diags)) {
+                return false;
+            }
+            const size_t e_arr = buf.set_arr(t_ofs, kL3Effects);
+            for (const auto& ename : effects_to_names(t.fn_effects)) {
+                buf.arr_append_str(e_arr, ename);
+            }
+            return true;
         }
         default:
             return true;
@@ -4594,6 +4978,76 @@ bool encode_expr_l3(lite3cpp::Buffer& buf,
                 buf.set_str(obj_ofs, kL3Kind, "join");
                 buf.set_str(obj_ofs, kL3HandleVar, node.handle_var);
                 return check_encode_size_l3(buf, 0, path, diags);
+            } else if constexpr (std::is_same_v<T, Expr::FnAddr>) {
+                buf.set_str(obj_ofs, kL3Kind, "fn_addr");
+                buf.set_str(obj_ofs, kL3CalleeId, node.callee_id);
+                return check_encode_size_l3(buf, 0, path, diags);
+            } else if constexpr (std::is_same_v<T, Expr::FnPtrNull>) {
+                buf.set_str(obj_ofs, kL3Kind, "fn_ptr_null");
+                return encode_type_l3(buf, obj_ofs, kL3FnPtrType, node.fn_ptr_type, path + ".fn_ptr_type", 0, diags);
+            } else if constexpr (std::is_same_v<T, Expr::FnPtrIsNull>) {
+                if (!node.operand) return false;
+                buf.set_str(obj_ofs, kL3Kind, "fn_ptr_is_null");
+                const size_t op_ofs = buf.set_obj(obj_ofs, kL3Operand);
+                return encode_expr_l3(buf, op_ofs, *node.operand, path + ".operand", depth + 1, diags);
+            } else if constexpr (std::is_same_v<T, Expr::CallIndirect>) {
+                if (!node.callee) return false;
+                buf.set_str(obj_ofs, kL3Kind, "call_indirect");
+                const size_t c_ofs = buf.set_obj(obj_ofs, kL3Callee);
+                if (!encode_expr_l3(buf, c_ofs, *node.callee, path + ".callee", depth + 1, diags)) return false;
+                const size_t a_ofs = buf.set_arr(obj_ofs, kL3Args);
+                for (size_t i = 0; i < node.args.size(); ++i) {
+                    const size_t item_ofs = buf.arr_append_obj(a_ofs);
+                    if (!encode_expr_l3(buf, item_ofs, node.args[i], path + ".args[" + std::to_string(i) + "]", depth + 1, diags)) {
+                        return false;
+                    }
+                }
+                return check_encode_size_l3(buf, 0, path, diags);
+            } else if constexpr (std::is_same_v<T, Expr::CondVarNew>) {
+                buf.set_str(obj_ofs, kL3Kind, "condvar_new");
+                return check_encode_size_l3(buf, 0, path, diags);
+            } else if constexpr (std::is_same_v<T, Expr::CondVarWaitTimeout>) {
+                if (!node.condvar || !node.mutex || !node.timeout_ns) return false;
+                buf.set_str(obj_ofs, kL3Kind, "condvar_wait_timeout");
+                const size_t cv_ofs = buf.set_obj(obj_ofs, kL3CondVar);
+                if (!encode_expr_l3(buf, cv_ofs, *node.condvar, path + ".condvar", depth + 1, diags)) return false;
+                const size_t m_ofs = buf.set_obj(obj_ofs, kL3Mutex);
+                if (!encode_expr_l3(buf, m_ofs, *node.mutex, path + ".mutex", depth + 1, diags)) return false;
+                const size_t t_ofs = buf.set_obj(obj_ofs, kL3TimeoutNs);
+                return encode_expr_l3(buf, t_ofs, *node.timeout_ns, path + ".timeout_ns", depth + 1, diags);
+            } else if constexpr (std::is_same_v<T, Expr::RwLockNew>) {
+                if (!node.init) return false;
+                buf.set_str(obj_ofs, kL3Kind, "rwlock_new");
+                if (!encode_type_l3(buf, obj_ofs, kL3ElemType, node.elem_type, path + ".elem_type", 0, diags)) return false;
+                const size_t i_ofs = buf.set_obj(obj_ofs, kL3Init);
+                return encode_expr_l3(buf, i_ofs, *node.init, path + ".init", depth + 1, diags);
+            } else if constexpr (std::is_same_v<T, Expr::ArcNew>) {
+                if (!node.value) return false;
+                buf.set_str(obj_ofs, kL3Kind, "arc_new");
+                if (!encode_type_l3(buf, obj_ofs, kL3ElemType, node.elem_type, path + ".elem_type", 0, diags)) return false;
+                const size_t v_ofs = buf.set_obj(obj_ofs, kL3Value);
+                return encode_expr_l3(buf, v_ofs, *node.value, path + ".value", depth + 1, diags);
+            } else if constexpr (std::is_same_v<T, Expr::ArcClone>) {
+                if (!node.arc) return false;
+                buf.set_str(obj_ofs, kL3Kind, "arc_clone");
+                const size_t a_ofs = buf.set_obj(obj_ofs, kL3Arc);
+                return encode_expr_l3(buf, a_ofs, *node.arc, path + ".arc", depth + 1, diags);
+            } else if constexpr (std::is_same_v<T, Expr::ArcDeref>) {
+                if (!node.arc) return false;
+                buf.set_str(obj_ofs, kL3Kind, "arc_deref");
+                const size_t a_ofs = buf.set_obj(obj_ofs, kL3Arc);
+                return encode_expr_l3(buf, a_ofs, *node.arc, path + ".arc", depth + 1, diags);
+            } else if constexpr (std::is_same_v<T, Expr::ArcStrongCount>) {
+                if (!node.arc) return false;
+                buf.set_str(obj_ofs, kL3Kind, "arc_strong_count");
+                const size_t a_ofs = buf.set_obj(obj_ofs, kL3Arc);
+                return encode_expr_l3(buf, a_ofs, *node.arc, path + ".arc", depth + 1, diags);
+            } else if constexpr (std::is_same_v<T, Expr::ClockMonotonicNs>) {
+                buf.set_str(obj_ofs, kL3Kind, "clock_monotonic_ns");
+                return check_encode_size_l3(buf, 0, path, diags);
+            } else if constexpr (std::is_same_v<T, Expr::ClockRealtimeNs>) {
+                buf.set_str(obj_ofs, kL3Kind, "clock_realtime_ns");
+                return check_encode_size_l3(buf, 0, path, diags);
             }
         },
         expr.node);
@@ -4850,6 +5304,42 @@ bool encode_stmt_l3(lite3cpp::Buffer& buf,
                 }
                 buf.set_str(obj_ofs, kL3Kind, "arena_reset");
                 buf.set_str(obj_ofs, kL3VarName, node.var_name);
+                return check_encode_size_l3(buf, 0, path, diags);
+            } else if constexpr (std::is_same_v<T, Stmt::CondVarWait>) {
+                buf.set_str(obj_ofs, kL3Kind, "condvar_wait");
+                const size_t cv_ofs = buf.set_obj(obj_ofs, kL3CondVar);
+                if (!encode_expr_l3(buf, cv_ofs, node.condvar, path + ".condvar", depth + 1, diags)) return false;
+                const size_t m_ofs = buf.set_obj(obj_ofs, kL3Mutex);
+                return encode_expr_l3(buf, m_ofs, node.mutex, path + ".mutex", depth + 1, diags);
+            } else if constexpr (std::is_same_v<T, Stmt::CondVarNotify>) {
+                buf.set_str(obj_ofs, kL3Kind, node.all ? "condvar_notify_all" : "condvar_notify_one");
+                const size_t cv_ofs = buf.set_obj(obj_ofs, kL3CondVar);
+                return encode_expr_l3(buf, cv_ofs, node.condvar, path + ".condvar", depth + 1, diags);
+            } else if constexpr (std::is_same_v<T, Stmt::WithReadLock>) {
+                buf.set_str(obj_ofs, kL3Kind, "with_read_lock");
+                const size_t rw_ofs = buf.set_obj(obj_ofs, kL3RwLockExpr);
+                if (!encode_expr_l3(buf, rw_ofs, node.rwlock_expr, path + ".rwlock_expr", depth + 1, diags)) return false;
+                buf.set_str(obj_ofs, kL3GuardName, node.guard_name);
+                const size_t body_ofs = buf.set_arr(obj_ofs, kL3Body);
+                for (size_t i = 0; i < node.body.size(); ++i) {
+                    const size_t s_ofs = buf.arr_append_obj(body_ofs);
+                    if (!encode_stmt_l3(buf, s_ofs, node.body[i], path + ".body[" + std::to_string(i) + "]", depth + 1, diags)) {
+                        return false;
+                    }
+                }
+                return check_encode_size_l3(buf, 0, path, diags);
+            } else if constexpr (std::is_same_v<T, Stmt::WithWriteLock>) {
+                buf.set_str(obj_ofs, kL3Kind, "with_write_lock");
+                const size_t rw_ofs = buf.set_obj(obj_ofs, kL3RwLockExpr);
+                if (!encode_expr_l3(buf, rw_ofs, node.rwlock_expr, path + ".rwlock_expr", depth + 1, diags)) return false;
+                buf.set_str(obj_ofs, kL3GuardName, node.guard_name);
+                const size_t body_ofs = buf.set_arr(obj_ofs, kL3Body);
+                for (size_t i = 0; i < node.body.size(); ++i) {
+                    const size_t s_ofs = buf.arr_append_obj(body_ofs);
+                    if (!encode_stmt_l3(buf, s_ofs, node.body[i], path + ".body[" + std::to_string(i) + "]", depth + 1, diags)) {
+                        return false;
+                    }
+                }
                 return check_encode_size_l3(buf, 0, path, diags);
             }
         },
@@ -5294,7 +5784,7 @@ bool decode_compound_type_l3(Lite3DecodeCtx& ctx,
     }
     if (kind == "slice" || kind == "own" || kind == "ref" || kind == "mut_ref" ||
         kind == "mut_slice" || kind == "box" || kind == "buf" || kind == "mutex" ||
-        kind == "atomic" || kind == "thread_handle") {
+        kind == "atomic" || kind == "thread_handle" || kind == "rwlock" || kind == "arc") {
         static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "elem"}};
         bool ok = reject_unknown_keys_l3(view, t_ofs, kKeys, field_path, diags);
         TelosType elem;
@@ -5318,9 +5808,61 @@ bool decode_compound_type_l3(Lite3DecodeCtx& ctx,
             out = TelosType::make_mutex(std::move(elem));
         } else if (kind == "atomic") {
             out = TelosType::make_atomic(std::move(elem));
+        } else if (kind == "rwlock") {
+            out = TelosType::make_rwlock(std::move(elem));
+        } else if (kind == "arc") {
+            out = TelosType::make_arc(std::move(elem));
         } else {
             out = TelosType::make_thread_handle(std::move(elem));
         }
+        return true;
+    }
+    if (kind == "fn_ptr") {
+        static constexpr std::array<std::string_view, 4> kKeys = {{"kind", "params", "ret", "effects"}};
+        bool ok = reject_unknown_keys_l3(view, t_ofs, kKeys, field_path, diags);
+        std::vector<TelosType> fparams;
+        if (const auto p_arr = view.try_get_arr(t_ofs, kL3Params); p_arr.has_value()) {
+            const uint32_t plen = view.arr_size(*p_arr);
+            for (uint32_t i = 0; i < plen; ++i) {
+                if (const auto sv = view.arr_try_get_str(*p_arr, i); sv.has_value()) {
+                    const auto parsed = string_to_type(*sv);
+                    if (!parsed.has_value()) {
+                        ok = false;
+                    } else {
+                        fparams.push_back(*parsed);
+                    }
+                } else if (const auto po = view.arr_try_get_obj(*p_arr, i); po.has_value()) {
+                    TelosType pt;
+                    if (decode_type_field_l3(ctx, *po, kL3Elem, field_path + ".params[" + std::to_string(i) + "]",
+                                             pt, type_depth + 1)) {
+                        fparams.push_back(std::move(pt));
+                    } else {
+                        ok = false;
+                    }
+                } else {
+                    ok = false;
+                }
+            }
+        }
+        TelosType fret{TypeKind::Void};
+        if (view.get_type_noexcept(t_ofs, kL3Ret) != lite3cpp::Type::Invalid) {
+            ok = decode_type_field_l3(ctx, t_ofs, kL3Ret, field_path, fret, type_depth + 1) && ok;
+        }
+        uint32_t feffects = EffectBits::Pure;
+        if (const auto e_arr = view.try_get_arr(t_ofs, kL3Effects); e_arr.has_value()) {
+            const uint32_t elen = view.arr_size(*e_arr);
+            for (uint32_t i = 0; i < elen; ++i) {
+                const auto sv = view.arr_try_get_str(*e_arr, i);
+                const auto bit = sv.has_value() ? name_to_effect_bit(*sv) : std::nullopt;
+                if (!bit.has_value()) {
+                    ok = false;
+                } else {
+                    feffects |= *bit;
+                }
+            }
+        }
+        if (!ok) return false;
+        out = TelosType::make_fn_ptr(std::move(fparams), std::move(fret), feffects);
         return true;
     }
     if (kind == "result") {
@@ -6973,6 +7515,143 @@ bool decode_expr_l3(Lite3DecodeCtx& ctx,
         return keys_ok;
     }
 
+    if (kind == "fn_addr") {
+        static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "callee_id"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        std::string callee_id;
+        ok = decode_required_string_l3(view, obj_ofs, kL3CalleeId, path, callee_id, diags) && ok;
+        if (!ok) return false;
+        out = Expr::make_fn_addr(std::move(callee_id));
+        return true;
+    }
+
+    if (kind == "fn_ptr_null") {
+        static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "fn_ptr_type"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        TelosType fp_t;
+        ok = decode_type_field_l3(ctx, obj_ofs, kL3FnPtrType, path, fp_t) && ok;
+        if (!ok) return false;
+        out = Expr::make_fn_ptr_null(std::move(fp_t));
+        return true;
+    }
+
+    if (kind == "fn_ptr_is_null") {
+        static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "operand"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        const auto op_ofs = view.try_get_obj(obj_ofs, kL3Operand);
+        if (!op_ofs.has_value()) return false;
+        Expr op;
+        ok = decode_expr_l3(ctx, *op_ofs, path + ".operand", depth + 1, op) && ok;
+        if (!ok) return false;
+        out = Expr::make_fn_ptr_is_null(std::move(op));
+        return true;
+    }
+
+    if (kind == "call_indirect") {
+        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "callee", "args"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        const auto c_ofs = view.try_get_obj(obj_ofs, kL3Callee);
+        if (!c_ofs.has_value()) return false;
+        Expr callee;
+        ok = decode_expr_l3(ctx, *c_ofs, path + ".callee", depth + 1, callee) && ok;
+        std::vector<Expr> args;
+        if (const auto a_ofs = view.try_get_arr(obj_ofs, kL3Args); a_ofs.has_value()) {
+            const uint32_t alen = view.arr_size(*a_ofs);
+            for (uint32_t i = 0; i < alen; ++i) {
+                const auto item_ofs = view.arr_try_get_obj(*a_ofs, i);
+                Expr a;
+                if (item_ofs.has_value() &&
+                    decode_expr_l3(ctx, *item_ofs, path + ".args[" + std::to_string(i) + "]", depth + 1, a)) {
+                    args.push_back(std::move(a));
+                } else {
+                    ok = false;
+                }
+            }
+        }
+        if (!ok) return false;
+        out = Expr::make_call_indirect(std::move(callee), std::move(args));
+        return true;
+    }
+
+    if (kind == "condvar_new") {
+        static constexpr std::array<std::string_view, 1> kKeys = {{"kind"}};
+        if (!reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags)) return false;
+        out = Expr::make_condvar_new();
+        return true;
+    }
+
+    if (kind == "condvar_wait_timeout") {
+        static constexpr std::array<std::string_view, 4> kKeys = {{"kind", "condvar", "mutex", "timeout_ns"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        const auto cv_ofs = view.try_get_obj(obj_ofs, kL3CondVar);
+        const auto m_ofs = view.try_get_obj(obj_ofs, kL3Mutex);
+        const auto t_ofs = view.try_get_obj(obj_ofs, kL3TimeoutNs);
+        if (!cv_ofs.has_value() || !m_ofs.has_value() || !t_ofs.has_value()) return false;
+        Expr cv, mtx, tns;
+        ok = decode_expr_l3(ctx, *cv_ofs, path + ".condvar", depth + 1, cv) && ok;
+        ok = decode_expr_l3(ctx, *m_ofs, path + ".mutex", depth + 1, mtx) && ok;
+        ok = decode_expr_l3(ctx, *t_ofs, path + ".timeout_ns", depth + 1, tns) && ok;
+        if (!ok) return false;
+        out = Expr::make_condvar_wait_timeout(std::move(cv), std::move(mtx), std::move(tns));
+        return true;
+    }
+
+    if (kind == "rwlock_new") {
+        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "elem_type", "init"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        TelosType et;
+        ok = decode_type_field_l3(ctx, obj_ofs, kL3ElemType, path, et) && ok;
+        const auto i_ofs = view.try_get_obj(obj_ofs, kL3Init);
+        if (!i_ofs.has_value()) return false;
+        Expr init_e;
+        ok = decode_expr_l3(ctx, *i_ofs, path + ".init", depth + 1, init_e) && ok;
+        if (!ok) return false;
+        out = Expr::make_rwlock_new(std::move(et), std::move(init_e));
+        return true;
+    }
+
+    if (kind == "arc_new") {
+        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "elem_type", "value"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        TelosType et;
+        ok = decode_type_field_l3(ctx, obj_ofs, kL3ElemType, path, et) && ok;
+        const auto v_ofs = view.try_get_obj(obj_ofs, kL3Value);
+        if (!v_ofs.has_value()) return false;
+        Expr val_e;
+        ok = decode_expr_l3(ctx, *v_ofs, path + ".value", depth + 1, val_e) && ok;
+        if (!ok) return false;
+        out = Expr::make_arc_new(std::move(et), std::move(val_e));
+        return true;
+    }
+
+    if (kind == "arc_clone" || kind == "arc_deref" || kind == "arc_strong_count") {
+        static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "arc"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        const auto a_ofs = view.try_get_obj(obj_ofs, kL3Arc);
+        if (!a_ofs.has_value()) return false;
+        Expr a;
+        ok = decode_expr_l3(ctx, *a_ofs, path + ".arc", depth + 1, a) && ok;
+        if (!ok) return false;
+        if (kind == "arc_clone") out = Expr::make_arc_clone(std::move(a));
+        else if (kind == "arc_deref") out = Expr::make_arc_deref(std::move(a));
+        else out = Expr::make_arc_strong_count(std::move(a));
+        return true;
+    }
+
+    if (kind == "clock_monotonic_ns") {
+        static constexpr std::array<std::string_view, 1> kKeys = {{"kind"}};
+        if (!reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags)) return false;
+        out = Expr::make_clock_monotonic_ns();
+        return true;
+    }
+
+    if (kind == "clock_realtime_ns") {
+        static constexpr std::array<std::string_view, 1> kKeys = {{"kind"}};
+        if (!reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags)) return false;
+        out = Expr::make_clock_realtime_ns();
+        return true;
+    }
+
     diags.push_back(make_diag(
         ErrorCode::UnknownOp, "UnknownExprKind", path + ".kind",
         "Unknown expression kind '" + kind + "'", "valid Expr kind", kind, kExprKindVocab));
@@ -7599,6 +8278,63 @@ bool decode_stmt_l3(Lite3DecodeCtx& ctx,
         ok = decode_required_string_l3(view, obj_ofs, kL3VarName, path, var_name, diags) && ok;
         if (!ok) return false;
         out = Stmt::make_arena_reset(std::move(var_name));
+        return true;
+    }
+
+    if (kind == "condvar_wait") {
+        static constexpr std::array<std::string_view, 3> kKeys = {{"kind", "condvar", "mutex"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        const auto cv_ofs = view.try_get_obj(obj_ofs, kL3CondVar);
+        const auto m_ofs = view.try_get_obj(obj_ofs, kL3Mutex);
+        if (!cv_ofs.has_value() || !m_ofs.has_value()) return false;
+        Expr cv, mtx;
+        ok = decode_expr_l3(ctx, *cv_ofs, path + ".condvar", depth + 1, cv) && ok;
+        ok = decode_expr_l3(ctx, *m_ofs, path + ".mutex", depth + 1, mtx) && ok;
+        if (!ok) return false;
+        out = Stmt::make_condvar_wait(std::move(cv), std::move(mtx));
+        return true;
+    }
+
+    if (kind == "condvar_notify_one" || kind == "condvar_notify_all") {
+        static constexpr std::array<std::string_view, 2> kKeys = {{"kind", "condvar"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        const auto cv_ofs = view.try_get_obj(obj_ofs, kL3CondVar);
+        if (!cv_ofs.has_value()) return false;
+        Expr cv;
+        ok = decode_expr_l3(ctx, *cv_ofs, path + ".condvar", depth + 1, cv) && ok;
+        if (!ok) return false;
+        out = Stmt::make_condvar_notify(std::move(cv), kind == "condvar_notify_all");
+        return true;
+    }
+
+    if (kind == "with_read_lock" || kind == "with_write_lock") {
+        static constexpr std::array<std::string_view, 4> kKeys = {
+            {"kind", "rwlock_expr", "guard_name", "body"}};
+        bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
+        std::string guard_name;
+        ok = decode_required_string_l3(view, obj_ofs, kL3GuardName, path, guard_name, diags) && ok;
+        const auto r_ofs = view.try_get_obj(obj_ofs, kL3RwLockExpr);
+        if (!r_ofs.has_value()) return false;
+        Expr rw_expr;
+        ok = decode_expr_l3(ctx, *r_ofs, path + ".rwlock_expr", depth + 1, rw_expr) && ok;
+        std::vector<Stmt> body;
+        const auto b_ofs = view.try_get_arr(obj_ofs, kL3Body);
+        if (!b_ofs.has_value()) return false;
+        const uint32_t blen = view.arr_size(*b_ofs);
+        for (uint32_t i = 0; i < blen; ++i) {
+            const auto s_ofs = view.arr_try_get_obj(*b_ofs, i);
+            Stmt s;
+            if (s_ofs.has_value() &&
+                decode_stmt_l3(ctx, *s_ofs, path + ".body[" + std::to_string(i) + "]", depth + 1, s)) {
+                body.push_back(std::move(s));
+            } else {
+                ok = false;
+            }
+        }
+        if (!ok) return false;
+        out = (kind == "with_read_lock")
+                  ? Stmt::make_with_read_lock(std::move(rw_expr), std::move(guard_name), std::move(body))
+                  : Stmt::make_with_write_lock(std::move(rw_expr), std::move(guard_name), std::move(body));
         return true;
     }
 
@@ -8410,13 +9146,15 @@ CodecResult<TelosModule> decode_json(std::string_view json) {
             res.value.ir_version = 6U;
         } else if (check_ver(7)) {
             res.value.ir_version = 7U;
+        } else if (check_ver(8)) {
+            res.value.ir_version = 8U;
         } else {
             res.diagnostics.push_back(make_diag(
                 ErrorCode::EnumConstraintViolation,
                 "UnsupportedIrVersion",
                 "$.ir_version",
-                "Unsupported TelosIR version; expected 1..7",
-                "1 | 2 | 3 | 4 | 5 | 6 | 7",
+                "Unsupported TelosIR version; expected 1..8",
+                "1 | 2 | 3 | 4 | 5 | 6 | 7 | 8",
                 ver_it->dump()));
         }
     }

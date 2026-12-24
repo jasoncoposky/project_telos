@@ -846,6 +846,188 @@ void run_concurrency_pass(
     }
 }
 
+std::string canonical_sync_target_key(const Expr& expr, uint32_t depth = 0) {
+    if (depth > 128u) return {};
+    return std::visit(
+        [&](const auto& node) -> std::string {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, Expr::Var>) {
+                return node.name;
+            } else if constexpr (std::is_same_v<T, Expr::Borrow> || std::is_same_v<T, Expr::BorrowMut>) {
+                return node.var_name;
+            } else if constexpr (std::is_same_v<T, Expr::Deref>) {
+                return node.operand ? canonical_sync_target_key(*node.operand, depth + 1) : std::string{};
+            } else if constexpr (std::is_same_v<T, Expr::ArcDeref>) {
+                return node.arc ? canonical_sync_target_key(*node.arc, depth + 1) : std::string{};
+            } else if constexpr (std::is_same_v<T, Expr::FieldGet>) {
+                const std::string base = node.base ? canonical_sync_target_key(*node.base, depth + 1) : std::string{};
+                return base.empty() ? node.field_name : (base + "." + node.field_name);
+            } else {
+                return {};
+            }
+        },
+        expr.node);
+}
+
+void check_m9_expr_lock_discipline(
+    const Expr& expr,
+    const std::string& path,
+    const std::vector<std::string>& held_mutexes,
+    const TelosVerifyOptions& opts,
+    TelosVerificationReport& report,
+    std::vector<RepairDiagnostic>& diagnostics,
+    uint32_t depth = 0) {
+    if (depth > 128u) return;
+    std::visit(
+        [&](const auto& node) {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, Expr::CondVarWaitTimeout>) {
+                const std::string mkey = node.mutex ? canonical_sync_target_key(*node.mutex) : std::string{};
+                const bool held = !mkey.empty() &&
+                                  std::find(held_mutexes.begin(), held_mutexes.end(), mkey) != held_mutexes.end();
+                if (!held) {
+                    ++report.concurrency_violations;
+                    if (opts.strict_concurrency) {
+                        diagnostics.push_back(make_diag(
+                            SynthStage::Validate,
+                            ErrorCode::DomainValidationFailed,
+                            "CondVarWaitWithoutLock",
+                            path,
+                            "condvar_wait_timeout must be called lexically inside with_lock holding the same mutex ('" + mkey + "')",
+                            "enclosing with_lock on matching mutex",
+                            mkey));
+                    }
+                }
+                if (node.condvar) check_m9_expr_lock_discipline(*node.condvar, path + ".condvar", held_mutexes, opts, report, diagnostics, depth + 1);
+                if (node.mutex) check_m9_expr_lock_discipline(*node.mutex, path + ".mutex", held_mutexes, opts, report, diagnostics, depth + 1);
+                if (node.timeout_ns) check_m9_expr_lock_discipline(*node.timeout_ns, path + ".timeout_ns", held_mutexes, opts, report, diagnostics, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::Unary> || std::is_same_v<T, Expr::Deref> ||
+                                 std::is_same_v<T, Expr::Cast> || std::is_same_v<T, Expr::BitCast> ||
+                                 std::is_same_v<T, Expr::FnPtrIsNull>) {
+                if (node.operand) check_m9_expr_lock_discipline(*node.operand, path, held_mutexes, opts, report, diagnostics, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::Binary>) {
+                if (node.lhs) check_m9_expr_lock_discipline(*node.lhs, path, held_mutexes, opts, report, diagnostics, depth + 1);
+                if (node.rhs) check_m9_expr_lock_discipline(*node.rhs, path, held_mutexes, opts, report, diagnostics, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::Call> || std::is_same_v<T, Expr::Spawn>) {
+                for (const auto& a : node.args) check_m9_expr_lock_discipline(a, path, held_mutexes, opts, report, diagnostics, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::CallIndirect>) {
+                if (node.callee) check_m9_expr_lock_discipline(*node.callee, path, held_mutexes, opts, report, diagnostics, depth + 1);
+                for (const auto& a : node.args) check_m9_expr_lock_discipline(a, path, held_mutexes, opts, report, diagnostics, depth + 1);
+            }
+        },
+        expr.node);
+}
+
+void check_m9_stmts_lock_discipline(
+    const std::vector<Stmt>& stmts,
+    const std::string& path,
+    std::vector<std::string>& held_mutexes,
+    std::vector<std::pair<std::string, bool>>& held_rwlocks,
+    const TelosVerifyOptions& opts,
+    TelosVerificationReport& report,
+    std::vector<RepairDiagnostic>& diagnostics,
+    uint32_t depth = 0) {
+    if (depth > 128u) return;
+    for (size_t i = 0; i < stmts.size(); ++i) {
+        const std::string spath = path + "[" + std::to_string(i) + "]";
+        std::visit(
+            [&](const auto& node) {
+                using T = std::decay_t<decltype(node)>;
+                if constexpr (std::is_same_v<T, Stmt::Let>) {
+                    if (node.init.has_value()) {
+                        check_m9_expr_lock_discipline(*node.init, spath + ".init", held_mutexes, opts, report, diagnostics);
+                    }
+                } else if constexpr (std::is_same_v<T, Stmt::Assign> || std::is_same_v<T, Stmt::FieldSet> ||
+                                     std::is_same_v<T, Stmt::DerefAssign>) {
+                    check_m9_expr_lock_discipline(node.value, spath + ".value", held_mutexes, opts, report, diagnostics);
+                } else if constexpr (std::is_same_v<T, Stmt::ExprStmt>) {
+                    check_m9_expr_lock_discipline(node.expr, spath + ".expr", held_mutexes, opts, report, diagnostics);
+                } else if constexpr (std::is_same_v<T, Stmt::Return>) {
+                    if (node.value.has_value()) {
+                        check_m9_expr_lock_discipline(*node.value, spath + ".value", held_mutexes, opts, report, diagnostics);
+                    }
+                } else if constexpr (std::is_same_v<T, Stmt::If>) {
+                    check_m9_expr_lock_discipline(node.cond, spath + ".cond", held_mutexes, opts, report, diagnostics);
+                    check_m9_stmts_lock_discipline(node.then_body, spath + ".then_body", held_mutexes, held_rwlocks, opts, report, diagnostics, depth + 1);
+                    check_m9_stmts_lock_discipline(node.else_body, spath + ".else_body", held_mutexes, held_rwlocks, opts, report, diagnostics, depth + 1);
+                } else if constexpr (std::is_same_v<T, Stmt::While>) {
+                    check_m9_expr_lock_discipline(node.cond, spath + ".cond", held_mutexes, opts, report, diagnostics);
+                    check_m9_stmts_lock_discipline(node.body, spath + ".body", held_mutexes, held_rwlocks, opts, report, diagnostics, depth + 1);
+                } else if constexpr (std::is_same_v<T, Stmt::Match>) {
+                    check_m9_expr_lock_discipline(node.scrutinee, spath + ".scrutinee", held_mutexes, opts, report, diagnostics);
+                    for (size_t j = 0; j < node.arms.size(); ++j) {
+                        check_m9_stmts_lock_discipline(node.arms[j].body, spath + ".arms[" + std::to_string(j) + "].body",
+                                                       held_mutexes, held_rwlocks, opts, report, diagnostics, depth + 1);
+                    }
+                } else if constexpr (std::is_same_v<T, Stmt::WithLock>) {
+                    const std::string mkey = canonical_sync_target_key(node.mutex_expr);
+                    held_mutexes.push_back(mkey);
+                    check_m9_stmts_lock_discipline(node.body, spath + ".body", held_mutexes, held_rwlocks, opts, report, diagnostics, depth + 1);
+                    held_mutexes.pop_back();
+                } else if constexpr (std::is_same_v<T, Stmt::CondVarWait>) {
+                    const std::string mkey = canonical_sync_target_key(node.mutex);
+                    const bool held = !mkey.empty() &&
+                                      std::find(held_mutexes.begin(), held_mutexes.end(), mkey) != held_mutexes.end();
+                    if (!held) {
+                        ++report.concurrency_violations;
+                        if (opts.strict_concurrency) {
+                            diagnostics.push_back(make_diag(
+                                SynthStage::Validate,
+                                ErrorCode::DomainValidationFailed,
+                                "CondVarWaitWithoutLock",
+                                spath,
+                                "condvar_wait must be called lexically inside with_lock holding the same mutex ('" + mkey + "')",
+                                "enclosing with_lock on matching mutex",
+                                mkey));
+                        }
+                    }
+                } else if constexpr (std::is_same_v<T, Stmt::WithReadLock> || std::is_same_v<T, Stmt::WithWriteLock>) {
+                    constexpr bool is_write = std::is_same_v<T, Stmt::WithWriteLock>;
+                    const std::string rkey = canonical_sync_target_key(node.rwlock_expr);
+                    if (!rkey.empty()) {
+                        for (const auto& [hk, hwrite] : held_rwlocks) {
+                            if (hk == rkey && (is_write || hwrite)) {
+                                ++report.concurrency_violations;
+                                if (opts.strict_concurrency) {
+                                    diagnostics.push_back(make_diag(
+                                        SynthStage::Validate,
+                                        ErrorCode::DomainValidationFailed,
+                                        "ConcurrencyViolation",
+                                        spath,
+                                        std::string(is_write ? "RwLock self-deadlock/upgrade deadlock acquiring write lock on '"
+                                                             : "RwLock self-deadlock acquiring read lock while holding write lock on '") +
+                                            rkey + "'",
+                                        "deadlock-free rwlock discipline",
+                                        rkey));
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    held_rwlocks.emplace_back(rkey, is_write);
+                    check_m9_stmts_lock_discipline(node.body, spath + ".body", held_mutexes, held_rwlocks, opts, report, diagnostics, depth + 1);
+                    held_rwlocks.pop_back();
+                }
+            },
+            stmts[i].node);
+    }
+}
+
+void run_m9_concurrency_rules_for_module(
+    const TelosModule& mod,
+    const std::string& prefix,
+    const TelosVerifyOptions& opts,
+    TelosVerificationReport& report,
+    std::vector<RepairDiagnostic>& diagnostics) {
+    for (size_t i = 0; i < mod.functions.size(); ++i) {
+        std::vector<std::string> held_mutexes;
+        std::vector<std::pair<std::string, bool>> held_rwlocks;
+        const std::string fpath = prefix + "$.functions[" + std::to_string(i) + "].body";
+        check_m9_stmts_lock_discipline(
+            mod.functions[i].body, fpath, held_mutexes, held_rwlocks, opts, report, diagnostics);
+    }
+}
+
 void run_smt_branch_pass(
     const insight::InsightGraph& graph,
     const insight::InterproceduralCFG& icfg,
@@ -1091,6 +1273,8 @@ TelosVerifyOutcome TelosVerifier::verify_with_imports(const TelosModule& mod,
     run_concurrency_pass(
         lowered.graph, icfg, lowered.node_id_to_json_path, opts, outcome.report,
         outcome.diagnostics);
+    run_m9_concurrency_rules_for_module(
+        concrete_mod, "", opts, outcome.report, outcome.diagnostics);
 
     // Stage 4: Z3 SMT Branch Feasibility Proof Gate
     VerificationCertificate cert;
@@ -1464,6 +1648,10 @@ WorkspaceVerifyOutcome TelosVerifier::verify_workspace(const std::vector<TelosMo
     run_concurrency_pass(
         ws_lowered.graph, icfg, ws_lowered.node_id_to_json_path, opts, outcome.report,
         outcome.diagnostics);
+    for (const auto& cm : ordered_mods) {
+        run_m9_concurrency_rules_for_module(
+            cm, cm.module_name + ":", opts, outcome.report, outcome.diagnostics);
+    }
 
     // 9. Stage 4: Per-Module Z3 SMT Branch Feasibility Gate (over stitched workspace graph)
     {

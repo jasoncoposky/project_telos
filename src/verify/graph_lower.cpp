@@ -101,8 +101,27 @@ std::optional<TelosType> infer_smt_expr_type(const Expr& expr,
                 return TelosType::make_result(TelosType::make_mut_slice(node.elem_type),
                                               TelosType{TypeKind::I32});
             } else if constexpr (std::is_same_v<T, Expr::ArenaUsed> ||
-                                 std::is_same_v<T, Expr::ArenaCap>) {
+                                 std::is_same_v<T, Expr::ArenaCap> ||
+                                 std::is_same_v<T, Expr::ArcStrongCount> ||
+                                 std::is_same_v<T, Expr::ClockMonotonicNs> ||
+                                 std::is_same_v<T, Expr::ClockRealtimeNs>) {
                 return TelosType{TypeKind::I64};
+            } else if constexpr (std::is_same_v<T, Expr::FnPtrIsNull> ||
+                                 std::is_same_v<T, Expr::CondVarWaitTimeout>) {
+                return TelosType{TypeKind::Bool};
+            } else if constexpr (std::is_same_v<T, Expr::CondVarNew>) {
+                return TelosType::make_condvar();
+            } else if constexpr (std::is_same_v<T, Expr::RwLockNew>) {
+                return TelosType::make_rwlock(node.elem_type);
+            } else if constexpr (std::is_same_v<T, Expr::ArcNew>) {
+                return TelosType::make_arc(node.elem_type);
+            } else if constexpr (std::is_same_v<T, Expr::ArcDeref>) {
+                if (!node.arc) return std::nullopt;
+                auto inner = infer_smt_expr_type(*node.arc, type_resolver, structs, depth + 1);
+                if (inner.has_value() && inner->elem != nullptr && inner->kind == TypeKind::Arc) {
+                    return TelosType::make_ref(*inner->elem);
+                }
+                return std::nullopt;
             } else if constexpr (std::is_same_v<T, Expr::Deref>) {
                 if (!node.operand) return std::nullopt;
                 auto inner = infer_smt_expr_type(*node.operand, type_resolver, structs, depth + 1);
@@ -1502,13 +1521,62 @@ private:
                         lower_expr_anf(*node.buf, pred_bb, fn_sym, stmt_path, scopes, depth + 1);
                     return LoweredExpr{sub.tail_bb, sub.value_node, std::move(sub.deps), false, false, false};
                 } else if constexpr (std::is_same_v<T, Expr::MutexNew> ||
-                                     std::is_same_v<T, Expr::AtomicNew>) {
+                                     std::is_same_v<T, Expr::AtomicNew> ||
+                                     std::is_same_v<T, Expr::RwLockNew>) {
                     if (!node.init) {
                         return LoweredExpr{pred_bb, 0, {}, false, false, false};
                     }
                     LoweredExpr sub =
                         lower_expr_anf(*node.init, pred_bb, fn_sym, stmt_path, scopes, depth + 1);
                     return LoweredExpr{sub.tail_bb, sub.value_node, std::move(sub.deps), false, false, false};
+                } else if constexpr (std::is_same_v<T, Expr::ArcNew>) {
+                    if (!node.value) return LoweredExpr{pred_bb, 0, {}, false, false, false};
+                    LoweredExpr sub =
+                        lower_expr_anf(*node.value, pred_bb, fn_sym, stmt_path, scopes, depth + 1);
+                    return LoweredExpr{sub.tail_bb, sub.value_node, std::move(sub.deps), false, false, false};
+                } else if constexpr (std::is_same_v<T, Expr::ArcClone> ||
+                                     std::is_same_v<T, Expr::ArcDeref> ||
+                                     std::is_same_v<T, Expr::ArcStrongCount>) {
+                    if (!node.arc) return LoweredExpr{pred_bb, 0, {}, false, false, false};
+                    LoweredExpr sub =
+                        lower_expr_anf(*node.arc, pred_bb, fn_sym, stmt_path, scopes, depth + 1);
+                    return LoweredExpr{sub.tail_bb, sub.value_node, std::move(sub.deps), false, false, false};
+                } else if constexpr (std::is_same_v<T, Expr::FnPtrIsNull>) {
+                    if (!node.operand) return LoweredExpr{pred_bb, 0, {}, false, false, false};
+                    LoweredExpr sub =
+                        lower_expr_anf(*node.operand, pred_bb, fn_sym, stmt_path, scopes, depth + 1);
+                    return LoweredExpr{sub.tail_bb, sub.value_node, std::move(sub.deps), false, false, false};
+                } else if constexpr (std::is_same_v<T, Expr::CallIndirect>) {
+                    insight::NodeId cur_bb = pred_bb;
+                    std::vector<insight::NodeId> deps;
+                    if (node.callee) {
+                        LoweredExpr c = lower_expr_anf(*node.callee, cur_bb, fn_sym, stmt_path, scopes, depth + 1);
+                        cur_bb = c.tail_bb;
+                        if (c.value_node != 0) deps.push_back(c.value_node);
+                    }
+                    for (const auto& a : node.args) {
+                        LoweredExpr ar = lower_expr_anf(a, cur_bb, fn_sym, stmt_path, scopes, depth + 1);
+                        cur_bb = ar.tail_bb;
+                        if (ar.value_node != 0) deps.push_back(ar.value_node);
+                    }
+                    return LoweredExpr{cur_bb, 0, std::move(deps), false, false, false};
+                } else if constexpr (std::is_same_v<T, Expr::CondVarWaitTimeout>) {
+                    insight::NodeId cur_bb = pred_bb;
+                    if (node.condvar) cur_bb = lower_expr_anf(*node.condvar, cur_bb, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                    if (node.mutex) cur_bb = lower_expr_anf(*node.mutex, cur_bb, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                    if (node.timeout_ns) cur_bb = lower_expr_anf(*node.timeout_ns, cur_bb, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                    return LoweredExpr{cur_bb, 0, {}, false, false, false};
+                } else if constexpr (std::is_same_v<T, Expr::FnAddr>) {
+                    if (auto it = cur_mod().sym_nodes.find(node.callee_id);
+                        it != cur_mod().sym_nodes.end()) {
+                        ws_out_.graph.add_edge(pred_bb, it->second, insight::EdgeKind::USES);
+                    }
+                    return LoweredExpr{pred_bb, 0, {}, false, false, false};
+                } else if constexpr (std::is_same_v<T, Expr::FnPtrNull> ||
+                                     std::is_same_v<T, Expr::CondVarNew> ||
+                                     std::is_same_v<T, Expr::ClockMonotonicNs> ||
+                                     std::is_same_v<T, Expr::ClockRealtimeNs>) {
+                    return LoweredExpr{pred_bb, 0, {}, false, false, false};
                 } else if constexpr (std::is_same_v<T, Expr::AtomicLoad>) {
                     if (!node.target) {
                         return LoweredExpr{pred_bb, 0, {}, false, false, false};
@@ -3056,6 +3124,90 @@ private:
                             if (mutex_node != 0) {
                                 add_bb_use(unlock_bb, mutex_node);
                                 insight::Edge pb(unlock_bb, mutex_node, insight::EdgeKind::PARAM_BINDING);
+                                pb.set_attribute("arg_index", "0");
+                                ws_out_.graph.add_edge(pb);
+                            }
+                            curr_tail = unlock_bb;
+                        } else {
+                            curr_tail = std::nullopt;
+                        }
+                    } else if constexpr (std::is_same_v<T, Stmt::CondVarWait>) {
+                        const LoweredExpr cv_res = lower_expr_anf(node.condvar, *curr_tail, fn_sym, stmt_path, scopes, depth + 1);
+                        const LoweredExpr m_res = lower_expr_anf(node.mutex, cv_res.tail_bb, fn_sym, stmt_path, scopes, depth + 1);
+                        curr_tail = m_res.tail_bb;
+                    } else if constexpr (std::is_same_v<T, Stmt::CondVarNotify>) {
+                        const LoweredExpr cv_res = lower_expr_anf(node.condvar, *curr_tail, fn_sym, stmt_path, scopes, depth + 1);
+                        curr_tail = cv_res.tail_bb;
+                    } else if constexpr (std::is_same_v<T, Stmt::WithReadLock> ||
+                                         std::is_same_v<T, Stmt::WithWriteLock>) {
+                        constexpr bool is_write = std::is_same_v<T, Stmt::WithWriteLock>;
+                        const insight::NodeId eval_bb = add_bb(
+                            fn_sym, "rwlock_eval_" + std::to_string(block_counter_++), stmt_path);
+                        ws_out_.graph.add_edge(*curr_tail, eval_bb, insight::EdgeKind::FLOWS_TO);
+                        const LoweredExpr rw_res = lower_expr_anf(
+                            node.rwlock_expr, eval_bb, fn_sym, stmt_path, scopes, depth + 1);
+                        const insight::NodeId rw_node = rw_res.value_node;
+
+                        const insight::NodeId lock_bb = add_bb(
+                            fn_sym, "rwlock_acq_" + std::to_string(block_counter_++), stmt_path);
+                        ws_out_.graph.add_edge(rw_res.tail_bb, lock_bb, insight::EdgeKind::FLOWS_TO);
+                        ws_out_.graph.set_node_property(lock_bb, "callee_name", "pthread_mutex_lock");
+                        ws_out_.graph.set_node_property(lock_bb, "is_call_site", "true");
+                        if (rw_node != 0) {
+                            add_bb_use(lock_bb, rw_node);
+                            insight::Edge pb(lock_bb, rw_node, insight::EdgeKind::PARAM_BINDING);
+                            pb.set_attribute("arg_index", "0");
+                            ws_out_.graph.add_edge(pb);
+                        }
+
+                        const insight::NodeId guard_id =
+                            add_data_node(insight::DataKind::Variable, node.guard_name);
+                        ws_out_.graph.set_node_property(guard_id, "var_name", node.guard_name);
+                        ws_out_.graph.set_node_property(guard_id, "type", is_write ? "guard_ref" : "guard_ro_ref");
+                        ws_out_.graph.set_node_property(guard_id, "has_init", "true");
+                        if (rw_node != 0) {
+                            if (auto vit = var_node_types_.find(rw_node); vit != var_node_types_.end()) {
+                                const TelosType* ru = &vit->second;
+                                while ((ru->kind == TypeKind::Ref || ru->kind == TypeKind::Own ||
+                                        ru->kind == TypeKind::Box || ru->kind == TypeKind::Arc) &&
+                                       ru->elem != nullptr) {
+                                    ru = ru->elem.get();
+                                }
+                                if (ru->kind == TypeKind::RwLock && ru->elem != nullptr) {
+                                    var_node_types_[guard_id] =
+                                        is_write ? TelosType::make_mut_ref(*ru->elem)
+                                                 : TelosType::make_ref(*ru->elem);
+                                }
+                            }
+                        }
+                        ws_out_.graph.add_edge(fn_sym, guard_id, insight::EdgeKind::CONTAINS);
+                        ws_out_.graph.add_edge(lock_bb, guard_id, insight::EdgeKind::DECLARES);
+                        ws_out_.graph.add_edge(lock_bb, guard_id, insight::EdgeKind::DEFINES);
+                        if (rw_node != 0) {
+                            ws_out_.graph.add_edge(rw_node, guard_id, insight::EdgeKind::DFG);
+                        }
+                        ws_out_.node_id_to_json_path[guard_id] = format_node_json_path(stmt_path);
+                        var_ssa_version_[guard_id] = 0;
+                        var_next_version_[guard_id] = 1;
+
+                        active_locks_.push_back(rw_node);
+                        scopes.emplace_back();
+                        scopes.back()[node.guard_name] = guard_id;
+                        const auto body_tail = lower_stmt_list(
+                            node.body, stmt_path + ".body", lock_bb, fn, fn_sym, fn_entry, fn_exit,
+                            scopes, depth + 1);
+                        scopes.pop_back();
+                        active_locks_.pop_back();
+
+                        if (body_tail.has_value()) {
+                            const insight::NodeId unlock_bb = add_bb(
+                                fn_sym, "rwlock_rel_" + std::to_string(block_counter_++), stmt_path);
+                            ws_out_.graph.add_edge(*body_tail, unlock_bb, insight::EdgeKind::FLOWS_TO);
+                            ws_out_.graph.set_node_property(unlock_bb, "callee_name", "pthread_mutex_unlock");
+                            ws_out_.graph.set_node_property(unlock_bb, "is_call_site", "true");
+                            if (rw_node != 0) {
+                                add_bb_use(unlock_bb, rw_node);
+                                insight::Edge pb(unlock_bb, rw_node, insight::EdgeKind::PARAM_BINDING);
                                 pb.set_attribute("arg_index", "0");
                                 ws_out_.graph.add_edge(pb);
                             }

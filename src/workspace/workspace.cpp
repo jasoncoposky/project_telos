@@ -456,11 +456,18 @@ std::optional<OrderedLoweredWorkspace> try_lower_workspace_for_slicing(
     return OrderedLoweredWorkspace{std::move(ordered), std::move(lowered)};
 }
 
+uint32_t min_ir_version_for_hash(const TelosModule& m) noexcept {
+    if (uses_v8_features(m)) return 8U;
+    if (uses_v7_features(m)) return 7U;
+    if (uses_v6_features(m)) return 6U;
+    return 5U;
+}
+
 std::string hash_fn_body(const FuncDecl& fn) {
     TelosModule single;
     single.module_name = "_sym_hash";
     single.functions.push_back(fn);
-    single.ir_version = uses_v6_features(single) ? 6U : 5U;
+    single.ir_version = min_ir_version_for_hash(single);
     return compute_module_sha256(single);
 }
 
@@ -468,7 +475,7 @@ std::string hash_global_decl(const GlobalDecl& g) {
     TelosModule single;
     single.module_name = "_sym_hash";
     single.globals.push_back(g);
-    single.ir_version = uses_v6_features(single) ? 6U : 5U;
+    single.ir_version = min_ir_version_for_hash(single);
     return compute_module_sha256(single);
 }
 
@@ -476,7 +483,7 @@ std::string hash_struct_decl(const StructDecl& s) {
     TelosModule single;
     single.module_name = "_sym_hash";
     single.structs.push_back(s);
-    single.ir_version = uses_v6_features(single) ? 6U : 5U;
+    single.ir_version = min_ir_version_for_hash(single);
     return compute_module_sha256(single);
 }
 
@@ -484,7 +491,7 @@ std::string hash_enum_decl(const EnumDecl& e) {
     TelosModule single;
     single.module_name = "_sym_hash";
     single.enums.push_back(e);
-    single.ir_version = uses_v6_features(single) ? 6U : 5U;
+    single.ir_version = min_ir_version_for_hash(single);
     return compute_module_sha256(single);
 }
 
@@ -492,8 +499,142 @@ std::string hash_extern_decl(const ExternFuncDecl& ext) {
     TelosModule single;
     single.module_name = "_sym_hash";
     single.externs.push_back(ext);
-    single.ir_version = uses_v6_features(single) ? 6U : 5U;
+    single.ir_version = min_ir_version_for_hash(single);
     return compute_module_sha256(single);
+}
+
+void collect_cdc_callees_expr(const Expr& expr, std::vector<std::string>& out, uint32_t depth = 0) {
+    if (depth > kMaxIrDepth) return;
+    std::visit(
+        [&](const auto& node) {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, Expr::Call> || std::is_same_v<T, Expr::Spawn>) {
+                out.push_back(node.callee_id);
+                for (const auto& a : node.args) collect_cdc_callees_expr(a, out, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::FnAddr>) {
+                out.push_back(node.callee_id);
+            } else if constexpr (std::is_same_v<T, Expr::CallIndirect>) {
+                if (node.callee) collect_cdc_callees_expr(*node.callee, out, depth + 1);
+                for (const auto& a : node.args) collect_cdc_callees_expr(a, out, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::Unary> || std::is_same_v<T, Expr::Deref> ||
+                                 std::is_same_v<T, Expr::Cast> || std::is_same_v<T, Expr::BitCast> ||
+                                 std::is_same_v<T, Expr::FnPtrIsNull>) {
+                if (node.operand) collect_cdc_callees_expr(*node.operand, out, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::Binary>) {
+                if (node.lhs) collect_cdc_callees_expr(*node.lhs, out, depth + 1);
+                if (node.rhs) collect_cdc_callees_expr(*node.rhs, out, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::StructInit>) {
+                for (const auto& fv : node.field_values) collect_cdc_callees_expr(fv, out, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::FieldGet>) {
+                if (node.base) collect_cdc_callees_expr(*node.base, out, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::EnumInit>) {
+                if (node.payload) collect_cdc_callees_expr(*node.payload, out, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::OkExpr> || std::is_same_v<T, Expr::ErrExpr> ||
+                                 std::is_same_v<T, Expr::BoxNew> || std::is_same_v<T, Expr::ArcNew>) {
+                if (node.value) collect_cdc_callees_expr(*node.value, out, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::SliceLen>) {
+                if (node.slice) collect_cdc_callees_expr(*node.slice, out, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
+                if (node.buf) collect_cdc_callees_expr(*node.buf, out, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
+                if (node.slice) collect_cdc_callees_expr(*node.slice, out, depth + 1);
+                if (node.index) collect_cdc_callees_expr(*node.index, out, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::SliceLoadLe>) {
+                if (node.slice) collect_cdc_callees_expr(*node.slice, out, depth + 1);
+                if (node.offset) collect_cdc_callees_expr(*node.offset, out, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
+                if (node.slice) collect_cdc_callees_expr(*node.slice, out, depth + 1);
+                if (node.start) collect_cdc_callees_expr(*node.start, out, depth + 1);
+                if (node.len) collect_cdc_callees_expr(*node.len, out, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::BufAlloc> || std::is_same_v<T, Expr::ArenaAlloc>) {
+                if (node.len) collect_cdc_callees_expr(*node.len, out, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::ArenaCreate>) {
+                if (node.cap) collect_cdc_callees_expr(*node.cap, out, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::ArenaUsed> || std::is_same_v<T, Expr::ArenaCap>) {
+                if (node.arena) collect_cdc_callees_expr(*node.arena, out, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::MutexNew> || std::is_same_v<T, Expr::RwLockNew> ||
+                                 std::is_same_v<T, Expr::AtomicNew>) {
+                if (node.init) collect_cdc_callees_expr(*node.init, out, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::AtomicLoad>) {
+                if (node.target) collect_cdc_callees_expr(*node.target, out, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::AtomicFetchAdd>) {
+                if (node.target) collect_cdc_callees_expr(*node.target, out, depth + 1);
+                if (node.delta) collect_cdc_callees_expr(*node.delta, out, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::AtomicCas>) {
+                if (node.target) collect_cdc_callees_expr(*node.target, out, depth + 1);
+                if (node.expected) collect_cdc_callees_expr(*node.expected, out, depth + 1);
+                if (node.desired) collect_cdc_callees_expr(*node.desired, out, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::CondVarWaitTimeout>) {
+                if (node.condvar) collect_cdc_callees_expr(*node.condvar, out, depth + 1);
+                if (node.mutex) collect_cdc_callees_expr(*node.mutex, out, depth + 1);
+                if (node.timeout_ns) collect_cdc_callees_expr(*node.timeout_ns, out, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::ArcClone> || std::is_same_v<T, Expr::ArcDeref> ||
+                                 std::is_same_v<T, Expr::ArcStrongCount>) {
+                if (node.arc) collect_cdc_callees_expr(*node.arc, out, depth + 1);
+            }
+        },
+        expr.node);
+}
+
+void collect_cdc_callees_stmts(const std::vector<Stmt>& stmts, std::vector<std::string>& out, uint32_t depth = 0) {
+    if (depth > kMaxIrDepth) return;
+    for (const auto& s : stmts) {
+        std::visit(
+            [&](const auto& node) {
+                using T = std::decay_t<decltype(node)>;
+                if constexpr (std::is_same_v<T, Stmt::Let>) {
+                    if (node.init.has_value()) collect_cdc_callees_expr(*node.init, out, depth + 1);
+                } else if constexpr (std::is_same_v<T, Stmt::Assign> ||
+                                     std::is_same_v<T, Stmt::FieldSet> ||
+                                     std::is_same_v<T, Stmt::DerefAssign>) {
+                    collect_cdc_callees_expr(node.value, out, depth + 1);
+                } else if constexpr (std::is_same_v<T, Stmt::SliceSet>) {
+                    collect_cdc_callees_expr(node.index, out, depth + 1);
+                    collect_cdc_callees_expr(node.value, out, depth + 1);
+                } else if constexpr (std::is_same_v<T, Stmt::SliceStoreLe>) {
+                    collect_cdc_callees_expr(node.offset, out, depth + 1);
+                    collect_cdc_callees_expr(node.value, out, depth + 1);
+                } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
+                    collect_cdc_callees_expr(node.dst, out, depth + 1);
+                    collect_cdc_callees_expr(node.dst_ofs, out, depth + 1);
+                    collect_cdc_callees_expr(node.src, out, depth + 1);
+                    collect_cdc_callees_expr(node.src_ofs, out, depth + 1);
+                    collect_cdc_callees_expr(node.len, out, depth + 1);
+                } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
+                    collect_cdc_callees_expr(node.target, out, depth + 1);
+                    collect_cdc_callees_expr(node.value, out, depth + 1);
+                } else if constexpr (std::is_same_v<T, Stmt::If>) {
+                    collect_cdc_callees_expr(node.cond, out, depth + 1);
+                    collect_cdc_callees_stmts(node.then_body, out, depth + 1);
+                    collect_cdc_callees_stmts(node.else_body, out, depth + 1);
+                } else if constexpr (std::is_same_v<T, Stmt::While>) {
+                    collect_cdc_callees_expr(node.cond, out, depth + 1);
+                    collect_cdc_callees_stmts(node.body, out, depth + 1);
+                } else if constexpr (std::is_same_v<T, Stmt::Match>) {
+                    collect_cdc_callees_expr(node.scrutinee, out, depth + 1);
+                    for (const auto& arm : node.arms) {
+                        collect_cdc_callees_stmts(arm.body, out, depth + 1);
+                    }
+                } else if constexpr (std::is_same_v<T, Stmt::WithLock>) {
+                    collect_cdc_callees_expr(node.mutex_expr, out, depth + 1);
+                    collect_cdc_callees_stmts(node.body, out, depth + 1);
+                } else if constexpr (std::is_same_v<T, Stmt::WithReadLock> ||
+                                     std::is_same_v<T, Stmt::WithWriteLock>) {
+                    collect_cdc_callees_expr(node.rwlock_expr, out, depth + 1);
+                    collect_cdc_callees_stmts(node.body, out, depth + 1);
+                } else if constexpr (std::is_same_v<T, Stmt::CondVarWait>) {
+                    collect_cdc_callees_expr(node.condvar, out, depth + 1);
+                    collect_cdc_callees_expr(node.mutex, out, depth + 1);
+                } else if constexpr (std::is_same_v<T, Stmt::CondVarNotify>) {
+                    collect_cdc_callees_expr(node.condvar, out, depth + 1);
+                } else if constexpr (std::is_same_v<T, Stmt::Return>) {
+                    if (node.value.has_value()) collect_cdc_callees_expr(*node.value, out, depth + 1);
+                } else if constexpr (std::is_same_v<T, Stmt::ExprStmt>) {
+                    collect_cdc_callees_expr(node.expr, out, depth + 1);
+                }
+            },
+            s.node);
+    }
 }
 
 }  // namespace
@@ -625,8 +766,43 @@ WorkspaceOpenResult TelosWorkspace::open(const std::filesystem::path& dir) {
         return res;
     }
 
+    return open_with_store(dir, std::move(store_res.store));
+}
+
+WorkspaceOpenResult TelosWorkspace::open_with_store(const std::filesystem::path& dir,
+                                                    std::unique_ptr<IWorkspaceStore> store) {
+    WorkspaceOpenResult res;
+    if (!store) {
+        res.error = "Null workspace store passed to open_with_store";
+        return res;
+    }
+    auto man_res = load_workspace_manifest(dir);
+    if (!man_res.ok) {
+        res.error = man_res.error;
+        res.diagnostics = std::move(man_res.diagnostics);
+        return res;
+    }
+
+    std::error_code ec;
+    std::filesystem::path root = dir;
+    if (std::filesystem::is_regular_file(dir, ec) &&
+        dir.filename() == kWorkspaceManifestFilename) {
+        root = dir.parent_path();
+        if (root.empty()) {
+            root = std::filesystem::current_path(ec);
+        }
+    }
+    root = std::filesystem::weakly_canonical(root, ec);
+    if (ec) {
+        res.error = "Failed to canonicalize workspace directory: " + ec.message();
+        return res;
+    }
+
+    const std::filesystem::path ws_state_dir = root / kWorkspaceStateDirName;
+    std::filesystem::create_directories(ws_state_dir / "obj", ec);
+
     auto ws = std::unique_ptr<TelosWorkspace>(
-        new TelosWorkspace(root, std::move(man_res.manifest), std::move(store_res.store)));
+        new TelosWorkspace(root, std::move(man_res.manifest), std::move(store)));
 
     auto sync_res = ws->sync(/*force_rebuild=*/false);
     if (!sync_res.ok) {
@@ -1345,6 +1521,23 @@ void TelosWorkspace::publish_workspace_cdc_topology(const std::vector<TelosModul
         return;
     }
 
+    // 1. Emit session boundary KV so Prisma Live Studio resets any prior/sample graph.
+    {
+        std::string sess = "{";
+        sess += "\"workspace\":\"" + json_escape_str(manifest_.workspace_name) + "\",";
+        sess += "\"status\":\"" + json_escape_str(status) + "\",";
+        sess += "\"agent\":\"" + json_escape_str(agent) + "\",";
+        sess += "\"reset\":true,";
+        sess += "\"modules\":[";
+        for (size_t i = 0; i < mods.size(); ++i) {
+            if (i > 0) sess += ",";
+            sess += "\"" + json_escape_str(mods[i].module_name) + "\"";
+        }
+        sess += "]}";
+        store_->publish_cdc_kv("telos:ws:session", sess);
+    }
+
+    std::unordered_map<std::string, std::string> fn_key_to_node_id;
     for (const auto& mod : mods) {
         WorkspaceCdcNode mnode;
         mnode.id = "mod:" + mod.module_name;
@@ -1387,10 +1580,12 @@ void TelosWorkspace::publish_workspace_cdc_topology(const std::vector<TelosModul
                     "ENSURES", "#10b981",
                     {std::to_string(fn.ensures_exprs.size()) + " postcondition(s)"}});
             }
+            fn_key_to_node_id.emplace(mod.module_name + "::" + fn.id, fnode.id);
             store_->publish_cdc_node(fnode);
         }
     }
 
+    // 2. Emit Level-0 module IMPORTS edges.
     for (const auto& mod : mods) {
         const std::string dst_id = "mod:" + mod.module_name;
         for (const auto& imp : mod.imports) {
@@ -1403,6 +1598,49 @@ void TelosWorkspace::publish_workspace_cdc_topology(const std::vector<TelosModul
             edge.dst_id = cdc_fnv1a64(dst_id);
             edge.label = "IMPORTS";
             store_->publish_cdc_edge(edge);
+        }
+    }
+
+    // 3. Emit Level-1 intra-module and cross-module function CALLS edges.
+    std::unordered_set<std::string> emitted_calls;
+    for (const auto& mod : mods) {
+        std::unordered_map<std::string, std::string> alias_to_mod;
+        for (const auto& imp : mod.imports) {
+            const std::string alias = imp.alias.empty() ? imp.module_name : imp.alias;
+            alias_to_mod.emplace(alias, imp.module_name);
+        }
+        for (const auto& fn : mod.functions) {
+            const std::string src_fn_id = "fn:" + mod.module_name + ":" + fn.id;
+            std::vector<std::string> raw_callees;
+            collect_cdc_callees_stmts(fn.body, raw_callees);
+            for (const auto& raw : raw_callees) {
+                std::string lookup_key;
+                if (const auto q = split_qualified_name(raw); q.has_value()) {
+                    auto ait = alias_to_mod.find(std::string(q->alias));
+                    const std::string target_mod =
+                        (ait != alias_to_mod.end()) ? ait->second : std::string(q->alias);
+                    lookup_key = target_mod + "::" + std::string(q->local);
+                } else {
+                    lookup_key = mod.module_name + "::" + raw;
+                }
+                auto fit = fn_key_to_node_id.find(lookup_key);
+                if (fit == fn_key_to_node_id.end()) {
+                    continue;  // Ignore externs or unresolved references
+                }
+                const std::string& dst_fn_id = fit->second;
+                const std::string edge_id = "call:" + src_fn_id + "->" + dst_fn_id;
+                if (!emitted_calls.insert(edge_id).second) {
+                    continue;
+                }
+                WorkspaceCdcEdge edge;
+                edge.id = edge_id;
+                edge.source = src_fn_id;
+                edge.target = dst_fn_id;
+                edge.src_id = cdc_fnv1a64(src_fn_id);
+                edge.dst_id = cdc_fnv1a64(dst_fn_id);
+                edge.label = "CALLS";
+                store_->publish_cdc_edge(edge);
+            }
         }
     }
 }

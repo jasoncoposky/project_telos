@@ -86,7 +86,10 @@ bool is_const_global_init_expr(const Expr& expr, uint32_t depth = 0) noexcept {
                           std::is_same_v<T, Expr::LitU64> ||
                           std::is_same_v<T, Expr::LitF32> ||
                           std::is_same_v<T, Expr::LitF64> ||
-                          std::is_same_v<T, Expr::LitStrZ>) {
+                          std::is_same_v<T, Expr::LitStrZ> ||
+                          std::is_same_v<T, Expr::CondVarNew> ||
+                          std::is_same_v<T, Expr::FnPtrNull> ||
+                          std::is_same_v<T, Expr::FnAddr>) {
                 return true;
             } else if constexpr (std::is_same_v<T, Expr::Unary>) {
                 return node.operand && is_const_global_init_expr(*node.operand, depth + 1);
@@ -213,6 +216,12 @@ bool stmt_definitely_returns(const Stmt& stmt, uint32_t depth) {
     if (const auto* lock_s = std::get_if<Stmt::WithLock>(&stmt.node)) {
         return block_definitely_returns(lock_s->body, depth + 1);
     }
+    if (const auto* rlock_s = std::get_if<Stmt::WithReadLock>(&stmt.node)) {
+        return block_definitely_returns(rlock_s->body, depth + 1);
+    }
+    if (const auto* wlock_s = std::get_if<Stmt::WithWriteLock>(&stmt.node)) {
+        return block_definitely_returns(wlock_s->body, depth + 1);
+    }
     // Stmt::While may execute 0 times, so it conservatively does not definitely return.
     return false;
 }
@@ -301,7 +310,22 @@ private:
             out.err_type =
                 std::make_unique<TelosType>(canonicalize_local_type(*out.err_type, depth + 1));
         }
+        for (auto& fp : out.fn_params) {
+            fp = canonicalize_local_type(fp, depth + 1);
+        }
         return out;
+    }
+
+    static bool types_assignable(const TelosType& actual, const TelosType& expected) {
+        if (actual == expected) return true;
+        if (actual.kind == TypeKind::FnPtr && expected.kind == TypeKind::FnPtr) {
+            if (actual.fn_params != expected.fn_params) return false;
+            const bool ret_eq = (!actual.elem && !expected.elem) ||
+                                (actual.elem && expected.elem && *actual.elem == *expected.elem);
+            if (!ret_eq) return false;
+            return (actual.fn_effects & ~expected.fn_effects) == 0;
+        }
+        return false;
     }
 
     std::vector<ParamDecl> canonicalize_local_params(const std::vector<ParamDecl>& params) const {
@@ -330,6 +354,7 @@ private:
             case TypeKind::F64:
             case TypeKind::StrZ:
             case TypeKind::Arena:
+            case TypeKind::CondVar:
                 return true;
             case TypeKind::Struct:
                 return !t.name.empty() && direct_structs_.contains(t.name);
@@ -347,10 +372,21 @@ private:
             case TypeKind::Buf:
             case TypeKind::StackBuf:
             case TypeKind::Mutex:
+            case TypeKind::RwLock:
+            case TypeKind::Arc:
             case TypeKind::Own:
             case TypeKind::Ref:
             case TypeKind::MutRef:
                 return t.elem && is_type_well_formed(*t.elem, false, depth + 1);
+            case TypeKind::FnPtr: {
+                if (!t.elem || !is_type_well_formed(*t.elem, /*allow_void=*/true, depth + 1)) {
+                    return false;
+                }
+                for (const auto& pt : t.fn_params) {
+                    if (!is_type_well_formed(pt, false, depth + 1)) return false;
+                }
+                return true;
+            }
             case TypeKind::Atomic:
                 return t.elem && is_atomic_elem(t.elem->kind);
             case TypeKind::ThreadHandle:
@@ -381,6 +417,7 @@ private:
             case TypeKind::F64:
             case TypeKind::StrZ:
             case TypeKind::Arena:
+            case TypeKind::CondVar:
                 return true;
             case TypeKind::Struct:
                 return !t.name.empty() && canonical_structs_.contains(t.name);
@@ -398,10 +435,21 @@ private:
             case TypeKind::Buf:
             case TypeKind::StackBuf:
             case TypeKind::Mutex:
+            case TypeKind::RwLock:
+            case TypeKind::Arc:
             case TypeKind::Own:
             case TypeKind::Ref:
             case TypeKind::MutRef:
                 return t.elem && is_canonical_type_well_formed(*t.elem, false, depth + 1);
+            case TypeKind::FnPtr: {
+                if (!t.elem || !is_canonical_type_well_formed(*t.elem, /*allow_void=*/true, depth + 1)) {
+                    return false;
+                }
+                for (const auto& pt : t.fn_params) {
+                    if (!is_canonical_type_well_formed(pt, false, depth + 1)) return false;
+                }
+                return true;
+            }
             case TypeKind::Atomic:
                 return t.elem && is_atomic_elem(t.elem->kind);
             case TypeKind::ThreadHandle:
@@ -461,6 +509,8 @@ private:
                 case TypeKind::Handle:
                 case TypeKind::Atomic:
                 case TypeKind::Arena:
+                case TypeKind::CondVar:
+                case TypeKind::FnPtr:
                     break;
                 case TypeKind::Own:
                 case TypeKind::Ref:
@@ -470,6 +520,8 @@ private:
                 case TypeKind::Buf:
                 case TypeKind::StackBuf:
                 case TypeKind::Mutex:
+                case TypeKind::RwLock:
+                case TypeKind::Arc:
                 case TypeKind::ThreadHandle:
                     if (t.elem) {
                         stack.push_back(WorkItem{t.elem.get(), cur.type_depth + 1});
@@ -563,6 +615,7 @@ private:
             case TypeKind::F64:
             case TypeKind::StrZ:
             case TypeKind::Arena:
+            case TypeKind::CondVar:
                 return true;
             case TypeKind::Struct: {
                 if (t.name.empty() || !direct_structs_.contains(t.name)) {
@@ -637,7 +690,9 @@ private:
                 return validate_type(*t.elem, path + ".elem", false, true, depth + 1, "BorrowInAggregate", true);
             case TypeKind::Box:
             case TypeKind::Buf:
-            case TypeKind::Mutex: {
+            case TypeKind::Mutex:
+            case TypeKind::RwLock:
+            case TypeKind::Arc: {
                 if (!t.elem) {
                     diags_.push_back(make_diag(
                         ErrorCode::DomainValidationFailed, "InvalidType", path + ".elem",
@@ -658,6 +713,23 @@ private:
                     return false;
                 }
                 return elem_ok;
+            }
+            case TypeKind::FnPtr: {
+                bool ok = true;
+                for (size_t i = 0; i < t.fn_params.size(); ++i) {
+                    ok = validate_type(t.fn_params[i], path + ".params[" + std::to_string(i) + "]",
+                                       /*allow_void=*/false, /*forbid_borrow=*/false, depth + 1,
+                                       "InvalidFnPtrParam", /*forbid_thread_handle=*/true) && ok;
+                }
+                if (!t.elem) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::DomainValidationFailed, "InvalidType", path + ".ret",
+                        "FnPtr missing return type", "TelosType", "null"));
+                    return false;
+                }
+                ok = validate_type(*t.elem, path + ".ret", /*allow_void=*/true,
+                                   /*forbid_borrow=*/true, depth + 1, "EscapingBorrow", true) && ok;
+                return ok;
             }
             case TypeKind::StackBuf: {
                 bool ok = true;
@@ -826,6 +898,7 @@ private:
                 break;
             case TypeKind::Own:
             case TypeKind::Mutex:
+            case TypeKind::RwLock:
             case TypeKind::Atomic:
             case TypeKind::StackBuf:
                 if (t.elem) collect_value_type_deps(*t.elem, deps, depth + 1);
@@ -835,6 +908,9 @@ private:
             case TypeKind::Box:
             case TypeKind::Buf:
             case TypeKind::Arena:
+            case TypeKind::CondVar:
+            case TypeKind::Arc:
+            case TypeKind::FnPtr:
             case TypeKind::ThreadHandle:
             case TypeKind::Ref:
             case TypeKind::MutRef:
@@ -1680,11 +1756,12 @@ private:
             }
 
             bool type_ok = false;
-            if (g.type.kind != TypeKind::Mutex && g.type.kind != TypeKind::Atomic) {
+            if (g.type.kind != TypeKind::Mutex && g.type.kind != TypeKind::Atomic &&
+                g.type.kind != TypeKind::RwLock && g.type.kind != TypeKind::CondVar) {
                 diags_.push_back(make_diag(
                     ErrorCode::DomainValidationFailed, "InvalidGlobalType", path + ".type",
-                    "Global variable '" + g.name + "' must have type mutex<T> or atomic<T> (bare mutable globals are forbidden)",
-                    "mutex<T> | atomic<T>", type_to_string(g.type)));
+                    "Global variable '" + g.name + "' must have type mutex<T>, rwlock<T>, condvar, or atomic<T> (bare mutable globals are forbidden)",
+                    "mutex<T> | rwlock<T> | condvar | atomic<T>", type_to_string(g.type)));
             } else {
                 type_ok = validate_type(g.type, path + ".type", /*allow_void=*/false,
                                         /*forbid_borrow=*/true, 0, "BorrowInAggregate", true);
@@ -1700,9 +1777,16 @@ private:
                 push_scope();
                 const auto init_ty = check_expr(g.init, path + ".init", 1, EffectBits::Pure);
                 clear_scopes();
-                if (type_ok && g.type.elem && init_ty.has_value()) {
+                if (type_ok && g.type.kind == TypeKind::CondVar && init_ty.has_value()) {
+                    if (init_ty->kind != TypeKind::CondVar) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::TypeMismatch, "TypeMismatch", path + ".init",
+                            "Global condvar '" + g.name + "' initializer must be (condvar_new)",
+                            "condvar", type_to_string(*init_ty)));
+                    }
+                } else if (type_ok && g.type.elem && init_ty.has_value()) {
                     const TelosType canon_elem = canonicalize_local_type(*g.type.elem);
-                    if (*init_ty != canon_elem) {
+                    if (!types_assignable(*init_ty, canon_elem)) {
                         diags_.push_back(make_diag(
                             ErrorCode::TypeMismatch, "TypeMismatch", path + ".init",
                             "Global '" + g.name + "' initializer type does not match inner type",
@@ -2405,7 +2489,7 @@ private:
                     if (node.init.has_value()) {
                         const auto init_ty =
                             check_expr(*node.init, path + ".init", depth + 1, allowed_effects);
-                        if (init_ty.has_value() && valid_var_type && *init_ty != canon_var_type) {
+                        if (init_ty.has_value() && valid_var_type && !types_assignable(*init_ty, canon_var_type)) {
                             diags_.push_back(make_diag(
                                 ErrorCode::TypeMismatch,
                                 "TypeMismatch",
@@ -2478,7 +2562,7 @@ private:
                                 "' directly; use with_lock or atomic operations",
                             "local variable",
                             node.name));
-                    } else if (val_ty.has_value() && *val_ty != *var_ty) {
+                    } else if (val_ty.has_value() && !types_assignable(*val_ty, *var_ty)) {
                         diags_.push_back(make_diag(
                             ErrorCode::TypeMismatch,
                             "TypeMismatch",
@@ -2600,7 +2684,7 @@ private:
                             const auto val_ty =
                                 check_expr(*node.value, path + ".value", depth + 1, allowed_effects);
                             const TelosType canon_ret = canonicalize_local_type(fn.ret_type);
-                            if (val_ty.has_value() && *val_ty != canon_ret) {
+                            if (val_ty.has_value() && !types_assignable(*val_ty, canon_ret)) {
                                 diags_.push_back(make_diag(
                                     ErrorCode::TypeMismatch,
                                     "TypeMismatch",
@@ -3120,15 +3204,16 @@ private:
                     std::optional<TelosType> inner_ty;
                     if (mtx_ty.has_value()) {
                         const TelosType* unwrapped = &(*mtx_ty);
-                        if ((unwrapped->kind == TypeKind::Ref || unwrapped->kind == TypeKind::Own) &&
-                            unwrapped->elem) {
+                        while ((unwrapped->kind == TypeKind::Ref || unwrapped->kind == TypeKind::Own ||
+                                unwrapped->kind == TypeKind::Arc) &&
+                               unwrapped->elem) {
                             unwrapped = unwrapped->elem.get();
                         }
                         if (unwrapped->kind != TypeKind::Mutex || !unwrapped->elem) {
                             diags_.push_back(make_diag(
                                 ErrorCode::TypeMismatch, "TypeMismatch", path + ".mutex_expr",
-                                "with_lock target must have type 'mutex<T>' or 'ref<mutex<T>>'",
-                                "mutex<T> | ref<mutex<T>>", type_to_string(*mtx_ty)));
+                                "with_lock target must have type 'mutex<T>', 'ref<mutex<T>>', or 'arc<mutex<T>>'",
+                                "mutex<T> | ref<mutex<T>> | arc<mutex<T>>", type_to_string(*mtx_ty)));
                         } else {
                             inner_ty = *unwrapped->elem;
                         }
@@ -3153,6 +3238,100 @@ private:
                         check_stmt(node.body[k],
                                    path + ".body[" + std::to_string(k) + "]",
                                    depth + 1, fn, allowed_effects);
+                    }
+                    pop_scope();
+                } else if constexpr (std::is_same_v<T, Stmt::CondVarWait>) {
+                    if ((allowed_effects & EffectBits::Lock) == 0) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "condvar_wait requires effect 'lock'",
+                            "lock", format_effects(allowed_effects)));
+                    }
+                    const auto cv_ty = check_expr(node.condvar, path + ".condvar", depth + 1, allowed_effects);
+                    if (cv_ty.has_value()) {
+                        const TelosType* u = &(*cv_ty);
+                        while ((u->kind == TypeKind::Ref || u->kind == TypeKind::Own || u->kind == TypeKind::Arc) && u->elem) {
+                            u = u->elem.get();
+                        }
+                        if (u->kind != TypeKind::CondVar) {
+                            diags_.push_back(make_diag(
+                                ErrorCode::TypeMismatch, "TypeMismatch", path + ".condvar",
+                                "condvar_wait condvar target must have type 'condvar', 'ref<condvar>', or 'arc<condvar>'",
+                                "condvar", type_to_string(*cv_ty)));
+                        }
+                    }
+                    const auto mtx_ty = check_expr(node.mutex, path + ".mutex", depth + 1, allowed_effects);
+                    if (mtx_ty.has_value()) {
+                        const TelosType* u = &(*mtx_ty);
+                        while ((u->kind == TypeKind::Ref || u->kind == TypeKind::Own || u->kind == TypeKind::Arc) && u->elem) {
+                            u = u->elem.get();
+                        }
+                        if (u->kind != TypeKind::Mutex) {
+                            diags_.push_back(make_diag(
+                                ErrorCode::TypeMismatch, "TypeMismatch", path + ".mutex",
+                                "condvar_wait mutex target must have type 'mutex<T>', 'ref<mutex<T>>', or 'arc<mutex<T>>'",
+                                "mutex<T>", type_to_string(*mtx_ty)));
+                        }
+                    }
+                } else if constexpr (std::is_same_v<T, Stmt::CondVarNotify>) {
+                    if ((allowed_effects & EffectBits::Lock) == 0) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "condvar_notify requires effect 'lock'",
+                            "lock", format_effects(allowed_effects)));
+                    }
+                    const auto cv_ty = check_expr(node.condvar, path + ".condvar", depth + 1, allowed_effects);
+                    if (cv_ty.has_value()) {
+                        const TelosType* u = &(*cv_ty);
+                        while ((u->kind == TypeKind::Ref || u->kind == TypeKind::Own || u->kind == TypeKind::Arc) && u->elem) {
+                            u = u->elem.get();
+                        }
+                        if (u->kind != TypeKind::CondVar) {
+                            diags_.push_back(make_diag(
+                                ErrorCode::TypeMismatch, "TypeMismatch", path + ".condvar",
+                                "condvar_notify target must have type 'condvar', 'ref<condvar>', or 'arc<condvar>'",
+                                "condvar", type_to_string(*cv_ty)));
+                        }
+                    }
+                } else if constexpr (std::is_same_v<T, Stmt::WithReadLock> ||
+                                     std::is_same_v<T, Stmt::WithWriteLock>) {
+                    constexpr bool is_write = std::is_same_v<T, Stmt::WithWriteLock>;
+                    if ((allowed_effects & EffectBits::Lock) == 0) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            std::string(is_write ? "with_write_lock" : "with_read_lock") + " requires effect 'lock'",
+                            "lock", format_effects(allowed_effects)));
+                    }
+                    const auto rw_ty = check_expr(node.rwlock_expr, path + ".rwlock_expr", depth + 1, allowed_effects);
+                    std::optional<TelosType> inner_ty;
+                    if (rw_ty.has_value()) {
+                        const TelosType* u = &(*rw_ty);
+                        while ((u->kind == TypeKind::Ref || u->kind == TypeKind::Own || u->kind == TypeKind::Arc) && u->elem) {
+                            u = u->elem.get();
+                        }
+                        if (u->kind != TypeKind::RwLock || !u->elem) {
+                            diags_.push_back(make_diag(
+                                ErrorCode::TypeMismatch, "TypeMismatch", path + ".rwlock_expr",
+                                "with_read_lock/with_write_lock target must have type 'rwlock<T>'",
+                                "rwlock<T>", type_to_string(*rw_ty)));
+                        } else {
+                            inner_ty = *u->elem;
+                        }
+                    }
+                    if (node.guard_name.empty() || !is_valid_identifier(node.guard_name)) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "InvalidIdentifier", path + ".guard_name",
+                            "rwlock guard_name must be a valid identifier", "[A-Za-z_][A-Za-z0-9_]*", node.guard_name));
+                    }
+                    push_scope();
+                    if (inner_ty.has_value() && !node.guard_name.empty() && is_valid_identifier(node.guard_name)) {
+                        scopes_.back().emplace(
+                            node.guard_name,
+                            is_write ? TelosType::make_mut_ref(*inner_ty) : TelosType::make_ref(*inner_ty));
+                        lock_guard_scopes_.back().insert(node.guard_name);
+                    }
+                    for (size_t k = 0; k < node.body.size(); ++k) {
+                        check_stmt(node.body[k], path + ".body[" + std::to_string(k) + "]", depth + 1, fn, allowed_effects);
                     }
                     pop_scope();
                 }
@@ -4841,6 +5020,227 @@ private:
                         return std::nullopt;
                     }
                     return *var_ty->elem;
+                } else if constexpr (std::is_same_v<T, Expr::FnAddr>) {
+                    const auto sym_it = symbols_.find(node.callee_id);
+                    if (sym_it == symbols_.end()) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::UnknownOp, "UnknownCallee", path + ".callee_id",
+                            "fn_addr references undeclared function '" + node.callee_id + "'",
+                            "declared function id", node.callee_id));
+                        return std::nullopt;
+                    }
+                    const SymbolInfo& callee = sym_it->second;
+                    if (callee.is_imported && callee.visibility != Visibility::Public) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "VisibilityViolation", path + ".callee_id",
+                            "Cannot take fn_addr of private imported function '" + node.callee_id + "'",
+                            "public function", node.callee_id));
+                        return std::nullopt;
+                    }
+                    std::vector<TelosType> ptypes;
+                    ptypes.reserve(callee.params.size());
+                    for (const auto& p : callee.params) {
+                        ptypes.push_back(p.type);
+                    }
+                    return TelosType::make_fn_ptr(std::move(ptypes), callee.ret_type, callee.effects);
+                } else if constexpr (std::is_same_v<T, Expr::FnPtrNull>) {
+                    if (node.fn_ptr_type.kind != TypeKind::FnPtr) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::TypeMismatch, "TypeMismatch", path + ".fn_ptr_type",
+                            "fn_ptr_null requires a fn_ptr type", "fn_ptr", type_to_string(node.fn_ptr_type)));
+                        return std::nullopt;
+                    }
+                    if (!validate_type(node.fn_ptr_type, path + ".fn_ptr_type", false, false, 0, "InvalidType", true)) {
+                        return std::nullopt;
+                    }
+                    return canonicalize_local_type(node.fn_ptr_type);
+                } else if constexpr (std::is_same_v<T, Expr::FnPtrIsNull>) {
+                    if (node.operand) {
+                        const auto op_ty = check_expr(*node.operand, path + ".operand", depth + 1, allowed_effects);
+                        if (op_ty.has_value() && op_ty->kind != TypeKind::FnPtr) {
+                            diags_.push_back(make_diag(
+                                ErrorCode::TypeMismatch, "TypeMismatch", path + ".operand",
+                                "fn_ptr_is_null requires a fn_ptr operand", "fn_ptr", type_to_string(*op_ty)));
+                        }
+                    }
+                    return TelosType{TypeKind::Bool};
+                } else if constexpr (std::is_same_v<T, Expr::CallIndirect>) {
+                    std::optional<TelosType> fp_ty;
+                    if (node.callee) {
+                        fp_ty = check_expr(*node.callee, path + ".callee", depth + 1, allowed_effects);
+                    }
+                    std::vector<std::optional<TelosType>> arg_types;
+                    arg_types.reserve(node.args.size());
+                    for (size_t i = 0; i < node.args.size(); ++i) {
+                        arg_types.push_back(check_expr(
+                            node.args[i], path + ".args[" + std::to_string(i) + "]",
+                            depth + 1, allowed_effects, /*allow_buf_as_slice=*/true));
+                    }
+                    if (!fp_ty.has_value()) return std::nullopt;
+                    if (fp_ty->kind != TypeKind::FnPtr || !fp_ty->elem) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::TypeMismatch, "TypeMismatch", path + ".callee",
+                            "call_indirect callee must have fn_ptr type", "fn_ptr", type_to_string(*fp_ty)));
+                        return std::nullopt;
+                    }
+                    const uint32_t missing_eff = fp_ty->fn_effects & ~allowed_effects;
+                    if (missing_eff != 0) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "EffectViolation", path,
+                            "call_indirect requires effect(s) [" + format_effects(missing_eff) +
+                                "] not permitted by caller effects [" + format_effects(allowed_effects) + "]",
+                            "subset of [" + format_effects(allowed_effects) + "]", format_effects(missing_eff)));
+                    }
+                    if (node.args.size() != fp_ty->fn_params.size()) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::ArityMismatch, "ArgCountMismatch", path + ".args",
+                            "call_indirect expects " + std::to_string(fp_ty->fn_params.size()) +
+                                " argument(s), got " + std::to_string(node.args.size()),
+                            std::to_string(fp_ty->fn_params.size()), std::to_string(node.args.size())));
+                    }
+                    const size_t ncheck = std::min(node.args.size(), fp_ty->fn_params.size());
+                    for (size_t i = 0; i < ncheck; ++i) {
+                        if (arg_types[i].has_value() && !types_assignable(*arg_types[i], fp_ty->fn_params[i])) {
+                            diags_.push_back(make_diag(
+                                ErrorCode::TypeMismatch, "TypeMismatch",
+                                path + ".args[" + std::to_string(i) + "]",
+                                "call_indirect argument " + std::to_string(i) + " type mismatch",
+                                type_to_string(fp_ty->fn_params[i]), type_to_string(*arg_types[i])));
+                        }
+                    }
+                    return *fp_ty->elem;
+                } else if constexpr (std::is_same_v<T, Expr::CondVarNew>) {
+                    return TelosType::make_condvar();
+                } else if constexpr (std::is_same_v<T, Expr::CondVarWaitTimeout>) {
+                    if ((allowed_effects & EffectBits::Lock) == 0) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "condvar_wait_timeout requires effect 'lock'",
+                            "lock", format_effects(allowed_effects)));
+                    }
+                    if (node.condvar) {
+                        const auto cv_ty = check_expr(*node.condvar, path + ".condvar", depth + 1, allowed_effects);
+                        if (cv_ty.has_value()) {
+                            const TelosType* u = &(*cv_ty);
+                            while ((u->kind == TypeKind::Ref || u->kind == TypeKind::Own || u->kind == TypeKind::Arc) && u->elem) u = u->elem.get();
+                            if (u->kind != TypeKind::CondVar) {
+                                diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".condvar",
+                                    "condvar_wait_timeout condvar target must have type 'condvar'", "condvar", type_to_string(*cv_ty)));
+                            }
+                        }
+                    }
+                    if (node.mutex) {
+                        const auto mtx_ty = check_expr(*node.mutex, path + ".mutex", depth + 1, allowed_effects);
+                        if (mtx_ty.has_value()) {
+                            const TelosType* u = &(*mtx_ty);
+                            while ((u->kind == TypeKind::Ref || u->kind == TypeKind::Own || u->kind == TypeKind::Arc) && u->elem) u = u->elem.get();
+                            if (u->kind != TypeKind::Mutex) {
+                                diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".mutex",
+                                    "condvar_wait_timeout mutex target must have type 'mutex<T>'", "mutex<T>", type_to_string(*mtx_ty)));
+                            }
+                        }
+                    }
+                    if (node.timeout_ns) {
+                        const auto t_ty = check_expr(*node.timeout_ns, path + ".timeout_ns", depth + 1, allowed_effects);
+                        if (t_ty.has_value() && t_ty->kind != TypeKind::I64) {
+                            diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".timeout_ns",
+                                "condvar_wait_timeout timeout_ns must have type 'i64'", "i64", type_to_string(*t_ty)));
+                        }
+                    }
+                    return TelosType{TypeKind::Bool};
+                } else if constexpr (std::is_same_v<T, Expr::RwLockNew>) {
+                    const bool elem_ok = validate_type(node.elem_type, path + ".elem_type", false, true, 0, "BorrowInAggregate", true);
+                    const TelosType canon_elem = canonicalize_local_type(node.elem_type);
+                    if (node.init) {
+                        const auto init_ty = check_expr(*node.init, path + ".init", depth + 1, allowed_effects);
+                        if (elem_ok && init_ty.has_value() && !types_assignable(*init_ty, canon_elem)) {
+                            diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".init",
+                                "rwlock_new initializer type mismatch", type_to_string(canon_elem), type_to_string(*init_ty)));
+                        }
+                    }
+                    return TelosType::make_rwlock(canon_elem);
+                } else if constexpr (std::is_same_v<T, Expr::ArcNew>) {
+                    if ((allowed_effects & EffectBits::Alloc) == 0) {
+                        diags_.push_back(make_diag(ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "arc_new requires effect 'alloc'", "alloc", format_effects(allowed_effects)));
+                    }
+                    const bool elem_ok = validate_type(node.elem_type, path + ".elem_type", false, true, 0, "BorrowInAggregate", true);
+                    const TelosType canon_elem = canonicalize_local_type(node.elem_type);
+                    if (elem_ok && contains_slice_type_canonical(canon_elem)) {
+                        diags_.push_back(make_diag(
+                            ErrorCode::DomainValidationFailed, "EscapingBorrow", path + ".elem_type",
+                            "arc_new cannot store borrowed slice type '" +
+                                type_to_string(node.elem_type) + "'",
+                            "owned or copy element type without slice",
+                            type_to_string(node.elem_type)));
+                        return std::nullopt;
+                    }
+                    if (node.value) {
+                        const auto val_ty = check_expr(*node.value, path + ".value", depth + 1, allowed_effects);
+                        if (elem_ok && val_ty.has_value() && !types_assignable(*val_ty, canon_elem)) {
+                            diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".value",
+                                "arc_new value type mismatch", type_to_string(canon_elem), type_to_string(*val_ty)));
+                        }
+                    }
+                    if (!elem_ok) return std::nullopt;
+                    return TelosType::make_result(TelosType::make_arc(canon_elem),
+                                                  TelosType{TypeKind::I32});
+                } else if constexpr (std::is_same_v<T, Expr::ArcClone>) {
+                    if ((allowed_effects & EffectBits::ReadMem) == 0 || (allowed_effects & EffectBits::Lock) == 0) {
+                        diags_.push_back(make_diag(ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "arc_clone requires effects 'read_mem' and 'lock'", "read_mem, lock", format_effects(allowed_effects)));
+                    }
+                    if (!node.arc) return std::nullopt;
+                    const auto a_ty = check_expr(*node.arc, path + ".arc", depth + 1, allowed_effects);
+                    if (!a_ty.has_value()) return std::nullopt;
+                    const TelosType* u = &(*a_ty);
+                    if ((u->kind == TypeKind::Ref || u->kind == TypeKind::Own) && u->elem) u = u->elem.get();
+                    if (u->kind != TypeKind::Arc || !u->elem) {
+                        diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".arc",
+                            "arc_clone requires 'arc<T>' or 'ref<arc<T>>'", "arc<T>", type_to_string(*a_ty)));
+                        return std::nullopt;
+                    }
+                    return TelosType::make_arc(*u->elem);
+                } else if constexpr (std::is_same_v<T, Expr::ArcDeref>) {
+                    if ((allowed_effects & EffectBits::ReadMem) == 0) {
+                        diags_.push_back(make_diag(ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "arc_deref requires effect 'read_mem'", "read_mem", format_effects(allowed_effects)));
+                    }
+                    if (!node.arc) return std::nullopt;
+                    const auto a_ty = check_expr(*node.arc, path + ".arc", depth + 1, allowed_effects);
+                    if (!a_ty.has_value()) return std::nullopt;
+                    const TelosType* u = &(*a_ty);
+                    if ((u->kind == TypeKind::Ref || u->kind == TypeKind::Own) && u->elem) u = u->elem.get();
+                    if (u->kind != TypeKind::Arc || !u->elem) {
+                        diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".arc",
+                            "arc_deref requires 'arc<T>' or 'ref<arc<T>>'", "arc<T>", type_to_string(*a_ty)));
+                        return std::nullopt;
+                    }
+                    return TelosType::make_ref(*u->elem);
+                } else if constexpr (std::is_same_v<T, Expr::ArcStrongCount>) {
+                    if ((allowed_effects & EffectBits::ReadMem) == 0 || (allowed_effects & EffectBits::Lock) == 0) {
+                        diags_.push_back(make_diag(ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "arc_strong_count requires effects 'read_mem' and 'lock'", "read_mem, lock", format_effects(allowed_effects)));
+                    }
+                    if (node.arc) {
+                        const auto a_ty = check_expr(*node.arc, path + ".arc", depth + 1, allowed_effects);
+                        if (a_ty.has_value()) {
+                            const TelosType* u = &(*a_ty);
+                            if ((u->kind == TypeKind::Ref || u->kind == TypeKind::Own) && u->elem) u = u->elem.get();
+                            if (u->kind != TypeKind::Arc) {
+                                diags_.push_back(make_diag(ErrorCode::TypeMismatch, "TypeMismatch", path + ".arc",
+                                    "arc_strong_count requires 'arc<T>'", "arc<T>", type_to_string(*a_ty)));
+                            }
+                        }
+                    }
+                    return TelosType{TypeKind::I64};
+                } else if constexpr (std::is_same_v<T, Expr::ClockMonotonicNs> ||
+                                     std::is_same_v<T, Expr::ClockRealtimeNs>) {
+                    if ((allowed_effects & EffectBits::Io) == 0) {
+                        diags_.push_back(make_diag(ErrorCode::DomainValidationFailed, "MissingEffect", path,
+                            "clock intrinsic requires effect 'io'", "io", format_effects(allowed_effects)));
+                    }
+                    return TelosType{TypeKind::I64};
                 }
             },
             expr.node);

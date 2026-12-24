@@ -98,6 +98,9 @@ void collect_type_aliases(const TelosType& t,
     for (const auto& ta : t.type_args) {
         collect_type_aliases(ta, aliases, depth + 1);
     }
+    for (const auto& fp : t.fn_params) {
+        collect_type_aliases(fp, aliases, depth + 1);
+    }
 }
 
 void collect_expr_aliases(const Expr& expr,
@@ -208,6 +211,29 @@ void collect_expr_aliases(const Expr& expr,
                 if (node.target) collect_expr_aliases(*node.target, aliases, depth + 1);
                 if (node.expected) collect_expr_aliases(*node.expected, aliases, depth + 1);
                 if (node.desired) collect_expr_aliases(*node.desired, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::FnAddr>) {
+                maybe_record(node.callee_id);
+            } else if constexpr (std::is_same_v<T, Expr::FnPtrNull>) {
+                collect_type_aliases(node.fn_ptr_type, aliases);
+            } else if constexpr (std::is_same_v<T, Expr::FnPtrIsNull>) {
+                if (node.operand) collect_expr_aliases(*node.operand, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::CallIndirect>) {
+                if (node.callee) collect_expr_aliases(*node.callee, aliases, depth + 1);
+                for (const auto& a : node.args) collect_expr_aliases(a, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::CondVarWaitTimeout>) {
+                if (node.condvar) collect_expr_aliases(*node.condvar, aliases, depth + 1);
+                if (node.mutex) collect_expr_aliases(*node.mutex, aliases, depth + 1);
+                if (node.timeout_ns) collect_expr_aliases(*node.timeout_ns, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::RwLockNew>) {
+                collect_type_aliases(node.elem_type, aliases);
+                if (node.init) collect_expr_aliases(*node.init, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::ArcNew>) {
+                collect_type_aliases(node.elem_type, aliases);
+                if (node.value) collect_expr_aliases(*node.value, aliases, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::ArcClone> ||
+                                 std::is_same_v<T, Expr::ArcDeref> ||
+                                 std::is_same_v<T, Expr::ArcStrongCount>) {
+                if (node.arc) collect_expr_aliases(*node.arc, aliases, depth + 1);
             }
         },
         expr.node);
@@ -277,6 +303,15 @@ void collect_stmts_aliases(const std::vector<Stmt>& stmts,
                     collect_expr_aliases(node.value, aliases);
                 } else if constexpr (std::is_same_v<T, Stmt::WithLock>) {
                     collect_expr_aliases(node.mutex_expr, aliases);
+                    collect_stmts_aliases(node.body, aliases, depth + 1);
+                } else if constexpr (std::is_same_v<T, Stmt::CondVarWait>) {
+                    collect_expr_aliases(node.condvar, aliases);
+                    collect_expr_aliases(node.mutex, aliases);
+                } else if constexpr (std::is_same_v<T, Stmt::CondVarNotify>) {
+                    collect_expr_aliases(node.condvar, aliases);
+                } else if constexpr (std::is_same_v<T, Stmt::WithReadLock> ||
+                                     std::is_same_v<T, Stmt::WithWriteLock>) {
+                    collect_expr_aliases(node.rwlock_expr, aliases);
                     collect_stmts_aliases(node.body, aliases, depth + 1);
                 }
             },

@@ -51,7 +51,9 @@ size_t count_while_in_stmts(const std::vector<Stmt>& stmts) {
                     for (const auto& arm : node.arms) {
                         count += count_while_in_stmts(arm.body);
                     }
-                } else if constexpr (std::is_same_v<T, Stmt::WithLock>) {
+                } else if constexpr (std::is_same_v<T, Stmt::WithLock> ||
+                                     std::is_same_v<T, Stmt::WithReadLock> ||
+                                     std::is_same_v<T, Stmt::WithWriteLock>) {
                     count += count_while_in_stmts(node.body);
                 }
             },
@@ -126,6 +128,27 @@ void collect_callees_in_expr(const Expr& expr, std::unordered_set<std::string>& 
                 if (node.target) collect_callees_in_expr(*node.target, out);
                 if (node.expected) collect_callees_in_expr(*node.expected, out);
                 if (node.desired) collect_callees_in_expr(*node.desired, out);
+            } else if constexpr (std::is_same_v<T, Expr::FnAddr>) {
+                out.insert(node.callee_id);
+            } else if constexpr (std::is_same_v<T, Expr::FnPtrIsNull>) {
+                if (node.operand) collect_callees_in_expr(*node.operand, out);
+            } else if constexpr (std::is_same_v<T, Expr::CallIndirect>) {
+                if (node.callee) collect_callees_in_expr(*node.callee, out);
+                for (const auto& arg : node.args) {
+                    collect_callees_in_expr(arg, out);
+                }
+            } else if constexpr (std::is_same_v<T, Expr::CondVarWaitTimeout>) {
+                if (node.condvar) collect_callees_in_expr(*node.condvar, out);
+                if (node.mutex) collect_callees_in_expr(*node.mutex, out);
+                if (node.timeout_ns) collect_callees_in_expr(*node.timeout_ns, out);
+            } else if constexpr (std::is_same_v<T, Expr::RwLockNew>) {
+                if (node.init) collect_callees_in_expr(*node.init, out);
+            } else if constexpr (std::is_same_v<T, Expr::ArcNew>) {
+                if (node.value) collect_callees_in_expr(*node.value, out);
+            } else if constexpr (std::is_same_v<T, Expr::ArcClone> ||
+                                 std::is_same_v<T, Expr::ArcDeref> ||
+                                 std::is_same_v<T, Expr::ArcStrongCount>) {
+                if (node.arc) collect_callees_in_expr(*node.arc, out);
             }
         },
         expr.node);
@@ -173,6 +196,15 @@ void collect_callees_in_stmts(const std::vector<Stmt>& stmts,
                 } else if constexpr (std::is_same_v<T, Stmt::WithLock>) {
                     collect_callees_in_expr(node.mutex_expr, out);
                     collect_callees_in_stmts(node.body, out);
+                } else if constexpr (std::is_same_v<T, Stmt::WithReadLock> ||
+                                     std::is_same_v<T, Stmt::WithWriteLock>) {
+                    collect_callees_in_expr(node.rwlock_expr, out);
+                    collect_callees_in_stmts(node.body, out);
+                } else if constexpr (std::is_same_v<T, Stmt::CondVarWait>) {
+                    collect_callees_in_expr(node.condvar, out);
+                    collect_callees_in_expr(node.mutex, out);
+                } else if constexpr (std::is_same_v<T, Stmt::CondVarNotify>) {
+                    collect_callees_in_expr(node.condvar, out);
                 } else if constexpr (std::is_same_v<T, Stmt::Match>) {
                     collect_callees_in_expr(node.scrutinee, out);
                     for (const auto& arm : node.arms) {
@@ -190,6 +222,9 @@ bool type_contains_mutex_impl(const TelosType& t,
                               std::unordered_set<std::string>& visited) {
     switch (t.kind) {
         case TypeKind::Mutex:
+        case TypeKind::CondVar:
+        case TypeKind::RwLock:
+        case TypeKind::Arc:
             return true;
         case TypeKind::Own:
         case TypeKind::Box:
@@ -254,7 +289,17 @@ bool expr_touches_mutex(const Expr& expr,
     return std::visit(
         [&](const auto& node) -> bool {
             using T = std::decay_t<decltype(node)>;
-            if constexpr (std::is_same_v<T, Expr::MutexNew>) {
+            if constexpr (std::is_same_v<T, Expr::MutexNew> ||
+                          std::is_same_v<T, Expr::CondVarNew> ||
+                          std::is_same_v<T, Expr::CondVarWaitTimeout> ||
+                          std::is_same_v<T, Expr::RwLockNew> ||
+                          std::is_same_v<T, Expr::ArcNew> ||
+                          std::is_same_v<T, Expr::ArcClone> ||
+                          std::is_same_v<T, Expr::ArcDeref> ||
+                          std::is_same_v<T, Expr::ArcStrongCount> ||
+                          std::is_same_v<T, Expr::CallIndirect> ||
+                          std::is_same_v<T, Expr::ClockMonotonicNs> ||
+                          std::is_same_v<T, Expr::ClockRealtimeNs>) {
                 return true;
             } else if constexpr (std::is_same_v<T, Expr::Unary> ||
                                  std::is_same_v<T, Expr::Deref> ||
@@ -328,7 +373,11 @@ bool stmts_touch_mutex(const std::vector<Stmt>& stmts,
         const bool hit = std::visit(
             [&](const auto& node) -> bool {
                 using T = std::decay_t<decltype(node)>;
-                if constexpr (std::is_same_v<T, Stmt::WithLock>) {
+                if constexpr (std::is_same_v<T, Stmt::WithLock> ||
+                              std::is_same_v<T, Stmt::WithReadLock> ||
+                              std::is_same_v<T, Stmt::WithWriteLock> ||
+                              std::is_same_v<T, Stmt::CondVarWait> ||
+                              std::is_same_v<T, Stmt::CondVarNotify>) {
                     return true;
                 } else if constexpr (std::is_same_v<T, Stmt::Let>) {
                     return type_contains_mutex(node.type, structs, enums) ||
@@ -697,8 +746,8 @@ ModuleLowerer::ModuleLowerer(
 
 ModuleLowerer::LowerResult ModuleLowerer::run() {
     LowerResult res;
-    if (!lower_declared_types() || !declare_globals() || !declare_externs() ||
-        !declare_functions() || !lower_function_bodies() || !emit_test_thunks()) {
+    if (!lower_declared_types() || !declare_externs() || !declare_functions() ||
+        !declare_globals() || !lower_function_bodies() || !emit_test_thunks()) {
         res.error = error_;
         return res;
     }
@@ -748,15 +797,6 @@ bool ModuleLowerer::declare_globals() {
     const llvm::DataLayout& dl = llvm_mod_->getDataLayout();
     const bool multi = is_multimodule_mode();
     for (const auto& g : mod_ir_.globals) {
-        if (!g.type.elem) {
-            set_error("Global '" + g.name + "' missing element type");
-            return false;
-        }
-        const TelosType& inner_ty = *g.type.elem;
-        llvm::Constant* init_mem = lower_const_init(g.init, inner_ty);
-        if (init_mem == nullptr) {
-            return false;
-        }
         const std::string llvm_name =
             multi ? mangle_module_global_name(mod_ir_.module_name, g.name)
                   : ("__telos_global_" + g.name);
@@ -771,6 +811,32 @@ bool ModuleLowerer::declare_globals() {
         const auto linkage = (multi && g.visibility == Visibility::Public)
                                  ? llvm::GlobalValue::ExternalLinkage
                                  : llvm::GlobalValue::InternalLinkage;
+        if (g.type.kind == TypeKind::CondVar) {
+            llvm::ArrayType* cv_ty = lower_condvar_type();
+            if (cv_ty == nullptr) {
+                return false;
+            }
+            llvm::Constant* zero_cv = llvm::ConstantAggregateZero::get(cv_ty);
+            auto* gv = new llvm::GlobalVariable(
+                *llvm_mod_,
+                cv_ty,
+                /*isConstant=*/false,
+                linkage,
+                zero_cv,
+                llvm_name);
+            gv->setAlignment(llvm::Align(8));
+            global_ptrs_.emplace(g.name, GlobalSlot{gv, cv_ty, g.type});
+            continue;
+        }
+        if (!g.type.elem) {
+            set_error("Global '" + g.name + "' missing element type");
+            return false;
+        }
+        const TelosType& inner_ty = *g.type.elem;
+        llvm::Constant* init_mem = lower_const_init(g.init, inner_ty);
+        if (init_mem == nullptr) {
+            return false;
+        }
         if (g.type.kind == TypeKind::Mutex) {
             llvm::StructType* mty = lower_mutex_type(inner_ty);
             if (mty == nullptr) {
@@ -790,6 +856,25 @@ bool ModuleLowerer::declare_globals() {
                 {8u, dl.getABITypeAlign(mty).value(), effective_type_align(inner_ty)});
             gv->setAlignment(llvm::Align(align_bytes));
             global_ptrs_.emplace(g.name, GlobalSlot{gv, mty, g.type});
+        } else if (g.type.kind == TypeKind::RwLock) {
+            llvm::StructType* rty = lower_rwlock_type(inner_ty);
+            if (rty == nullptr) {
+                return false;
+            }
+            llvm::Type* rw_arr_ty = llvm::ArrayType::get(llvm::Type::getInt64Ty(ctx_), 7);
+            llvm::Constant* zero_rw = llvm::ConstantAggregateZero::get(rw_arr_ty);
+            llvm::Constant* gv_init = llvm::ConstantStruct::get(rty, {zero_rw, init_mem});
+            auto* gv = new llvm::GlobalVariable(
+                *llvm_mod_,
+                rty,
+                /*isConstant=*/false,
+                linkage,
+                gv_init,
+                llvm_name);
+            const uint64_t align_bytes = std::max<uint64_t>(
+                {8u, dl.getABITypeAlign(rty).value(), effective_type_align(inner_ty)});
+            gv->setAlignment(llvm::Align(align_bytes));
+            global_ptrs_.emplace(g.name, GlobalSlot{gv, rty, g.type});
         } else if (g.type.kind == TypeKind::Atomic) {
             llvm::Type* aty = lower_mem_type(inner_ty);
             if (aty == nullptr) {
@@ -806,7 +891,7 @@ bool ModuleLowerer::declare_globals() {
             gv->setAlignment(llvm::Align(sz));
             global_ptrs_.emplace(g.name, GlobalSlot{gv, aty, g.type});
         } else {
-            set_error("Global '" + g.name + "' must have Mutex<T> or Atomic<T> type");
+            set_error("Global '" + g.name + "' must have Mutex<T>, RwLock<T>, CondVar, or Atomic<T> type");
             return false;
         }
     }
@@ -825,11 +910,10 @@ bool ModuleLowerer::declare_globals() {
                 if (g.visibility != Visibility::Public) {
                     continue;
                 }
-                if (!g.type.elem) {
+                if (g.type.kind != TypeKind::CondVar && !g.type.elem) {
                     set_error("Imported global '" + alias + "::" + g.name + "' missing element type");
                     return false;
                 }
-                const TelosType& inner_ty = *g.type.elem;
                 const std::string llvm_name =
                     !g.linkage_name.empty()
                         ? g.linkage_name
@@ -837,14 +921,33 @@ bool ModuleLowerer::declare_globals() {
 
                 llvm::Type* gv_ty = nullptr;
                 uint64_t align_bytes = 8u;
-                if (g.type.kind == TypeKind::Mutex) {
+                if (g.type.kind == TypeKind::CondVar) {
+                    llvm::ArrayType* cv_ty = lower_condvar_type();
+                    if (cv_ty == nullptr) {
+                        return false;
+                    }
+                    gv_ty = cv_ty;
+                    align_bytes = 8u;
+                } else if (g.type.kind == TypeKind::Mutex) {
+                    const TelosType& inner_ty = *g.type.elem;
                     llvm::StructType* mty = lower_mutex_type(inner_ty);
                     if (mty == nullptr) {
                         return false;
                     }
                     gv_ty = mty;
-                    align_bytes = std::max<uint64_t>(8u, dl.getABITypeAlign(mty).value());
+                    align_bytes = std::max<uint64_t>(
+                        {8u, dl.getABITypeAlign(mty).value(), effective_type_align(inner_ty)});
+                } else if (g.type.kind == TypeKind::RwLock) {
+                    const TelosType& inner_ty = *g.type.elem;
+                    llvm::StructType* rty = lower_rwlock_type(inner_ty);
+                    if (rty == nullptr) {
+                        return false;
+                    }
+                    gv_ty = rty;
+                    align_bytes = std::max<uint64_t>(
+                        {8u, dl.getABITypeAlign(rty).value(), effective_type_align(inner_ty)});
                 } else if (g.type.kind == TypeKind::Atomic) {
+                    const TelosType& inner_ty = *g.type.elem;
                     llvm::Type* aty = lower_mem_type(inner_ty);
                     if (aty == nullptr) {
                         return false;
@@ -853,7 +956,7 @@ bool ModuleLowerer::declare_globals() {
                     align_bytes = std::max<uint64_t>(1u, dl.getTypeAllocSize(aty));
                 } else {
                     set_error("Imported global '" + alias + "::" + g.name +
-                              "' must have Mutex<T> or Atomic<T> type");
+                              "' must have Mutex<T>, RwLock<T>, CondVar, or Atomic<T> type");
                     return false;
                 }
 
@@ -1231,6 +1334,49 @@ llvm::Function* ModuleLowerer::get_or_declare_pthread_mutex_op(const char* name)
     return fn;
 }
 
+llvm::Function* ModuleLowerer::get_or_declare_pthread_cond_wait() {
+    if (auto* existing = llvm_mod_->getFunction("pthread_cond_wait")) {
+        return existing;
+    }
+    llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(ctx_);
+    auto* fty = llvm::FunctionType::get(
+        llvm::Type::getInt32Ty(ctx_), {ptr_ty, ptr_ty}, /*isVarArg=*/false);
+    auto* fn = llvm::Function::Create(
+        fty, llvm::Function::ExternalLinkage, "pthread_cond_wait", llvm_mod_.get());
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr("target-cpu", cpu_);
+    return fn;
+}
+
+llvm::Function* ModuleLowerer::get_or_declare_pthread_cond_timedwait() {
+    if (auto* existing = llvm_mod_->getFunction("pthread_cond_timedwait")) {
+        return existing;
+    }
+    llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(ctx_);
+    auto* fty = llvm::FunctionType::get(
+        llvm::Type::getInt32Ty(ctx_), {ptr_ty, ptr_ty, ptr_ty}, /*isVarArg=*/false);
+    auto* fn = llvm::Function::Create(
+        fty, llvm::Function::ExternalLinkage, "pthread_cond_timedwait", llvm_mod_.get());
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr("target-cpu", cpu_);
+    return fn;
+}
+
+llvm::Function* ModuleLowerer::get_or_declare_clock_gettime() {
+    if (auto* existing = llvm_mod_->getFunction("clock_gettime")) {
+        return existing;
+    }
+    auto* fty = llvm::FunctionType::get(
+        llvm::Type::getInt32Ty(ctx_),
+        {llvm::Type::getInt32Ty(ctx_), llvm::PointerType::getUnqual(ctx_)},
+        /*isVarArg=*/false);
+    auto* fn = llvm::Function::Create(
+        fty, llvm::Function::ExternalLinkage, "clock_gettime", llvm_mod_.get());
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr("target-cpu", cpu_);
+    return fn;
+}
+
 llvm::Function* ModuleLowerer::get_or_declare_pthread_create() {
     if (auto* existing = llvm_mod_->getFunction("pthread_create")) {
         return existing;
@@ -1547,6 +1693,64 @@ void ModuleLowerer::emit_drop_value_inline(llvm::Value* val_ptr,
                 get_or_declare_pthread_mutex_op("pthread_mutex_destroy"), {val_ptr}));
             return;
         }
+        case TypeKind::RwLock: {
+            if (!u.elem || !require_x86_64_linux("RwLock<T> drop")) {
+                return;
+            }
+            llvm::StructType* rty = lower_rwlock_type(*u.elem);
+            if (rty == nullptr) {
+                return;
+            }
+            if (type_needs_drop(*u.elem)) {
+                llvm::Value* payload_ptr =
+                    tag(builder_.CreateStructGEP(rty, val_ptr, 1, "drop.rwlock.payload"));
+                emit_drop_value(payload_ptr, *u.elem, cur_fn, depth + 1);
+            }
+            tag(builder_.CreateCall(
+                get_or_declare_pthread_mutex_op("pthread_rwlock_destroy"), {val_ptr}));
+            return;
+        }
+        case TypeKind::Arc: {
+            llvm::Value* ctrl_ptr = tag(builder_.CreateLoad(ptr_ty, val_ptr, "drop.arc.ctrl"));
+            llvm::Value* nonnull = tag(builder_.CreateICmpNE(
+                ctrl_ptr, llvm::ConstantPointerNull::get(ptr_ty), "drop.arc.nonnull"));
+            llvm::BasicBlock* dec_bb =
+                llvm::BasicBlock::Create(ctx_, "drop.arc.dec", cur_fn);
+            llvm::BasicBlock* free_bb =
+                llvm::BasicBlock::Create(ctx_, "drop.arc.free", cur_fn);
+            llvm::BasicBlock* done_bb =
+                llvm::BasicBlock::Create(ctx_, "drop.arc.done", cur_fn);
+            tag(builder_.CreateCondBr(nonnull, dec_bb, done_bb));
+
+            builder_.SetInsertPoint(dec_bb);
+            llvm::AtomicRMWInst* prev = builder_.CreateAtomicRMW(
+                llvm::AtomicRMWInst::Sub,
+                ctrl_ptr,
+                llvm::ConstantInt::get(i64_ty, 1),
+                llvm::Align(8),
+                llvm::AtomicOrdering::Release);
+            prev->setName("drop.arc.prev");
+            tag(prev);
+            llvm::Value* is_last = tag(builder_.CreateICmpEQ(
+                prev, llvm::ConstantInt::get(i64_ty, 1), "drop.arc.is_last"));
+            tag(builder_.CreateCondBr(is_last, free_bb, done_bb));
+
+            builder_.SetInsertPoint(free_bb);
+            tag(builder_.CreateFence(llvm::AtomicOrdering::Acquire));
+            if (u.elem && type_needs_drop(*u.elem)) {
+                ArcCtrlLayout layout = lower_arc_ctrl_type(*u.elem);
+                if (layout.ctrl_ty != nullptr) {
+                    llvm::Value* payload_ptr = tag(builder_.CreateStructGEP(
+                        layout.ctrl_ty, ctrl_ptr, layout.payload_idx, "drop.arc.payload"));
+                    emit_drop_value(payload_ptr, *u.elem, cur_fn, depth + 1);
+                }
+            }
+            tag(builder_.CreateCall(get_or_declare_free(), {ctrl_ptr}));
+            tag(builder_.CreateBr(done_bb));
+
+            builder_.SetInsertPoint(done_bb);
+            return;
+        }
         default:
             return;
     }
@@ -1624,8 +1828,11 @@ void ModuleLowerer::emit_return_cleanup(llvm::Function* cur_fn, size_t num_scope
         }
         for (size_t i = active_unlocks_.size(); i-- > 0;) {
             if (active_unlocks_[i].scope_depth == d) {
+                const char* fn_name =
+                    active_unlocks_[i].unlock_fn != nullptr ? active_unlocks_[i].unlock_fn
+                                                            : "pthread_mutex_unlock";
                 tag(builder_.CreateCall(
-                    get_or_declare_pthread_mutex_op("pthread_mutex_unlock"),
+                    get_or_declare_pthread_mutex_op(fn_name),
                     {active_unlocks_[i].mtx_ptr}));
             }
         }
@@ -1829,7 +2036,8 @@ bool ModuleLowerer::is_addressable_place_expr(const Expr& e, uint32_t depth) noe
     if (std::holds_alternative<Expr::Var>(e.node) ||
         std::holds_alternative<Expr::Borrow>(e.node) ||
         std::holds_alternative<Expr::BorrowMut>(e.node) ||
-        std::holds_alternative<Expr::SliceIndex>(e.node)) {
+        std::holds_alternative<Expr::SliceIndex>(e.node) ||
+        std::holds_alternative<Expr::ArcDeref>(e.node)) {
         return true;
     }
     if (const auto* fg = std::get_if<Expr::FieldGet>(&e.node)) {
@@ -1910,16 +2118,26 @@ ModuleLowerer::PlacePtr ModuleLowerer::lower_place_ptr(const Expr& expr,
         while ((bp.pointee_type.kind == TypeKind::Own ||
                 bp.pointee_type.kind == TypeKind::Ref ||
                 bp.pointee_type.kind == TypeKind::MutRef ||
-                bp.pointee_type.kind == TypeKind::Box) &&
+                bp.pointee_type.kind == TypeKind::Box ||
+                bp.pointee_type.kind == TypeKind::Arc) &&
                bp.pointee_type.elem) {
             if (bp.pointee_type.kind == TypeKind::Ref ||
-                bp.pointee_type.kind == TypeKind::MutRef) {
+                bp.pointee_type.kind == TypeKind::MutRef ||
+                bp.pointee_type.kind == TypeKind::Arc) {
                 bp.rooted_in_borrow = true;
                 bp.owner_alloca = nullptr;
                 bp.owner_live_flag = nullptr;
                 bp.owner_type = TelosType{};
             }
-            if (bp.pointee_type.kind != TypeKind::Own) {
+            if (bp.pointee_type.kind == TypeKind::Arc) {
+                llvm::Value* ctrl_ptr = tag(builder_.CreateLoad(ptr_ty, bp.ptr, "place.arc.ctrl"));
+                ArcCtrlLayout layout = lower_arc_ctrl_type(*bp.pointee_type.elem);
+                if (layout.ctrl_ty == nullptr) {
+                    return {};
+                }
+                bp.ptr = tag(builder_.CreateStructGEP(
+                    layout.ctrl_ty, ctrl_ptr, layout.payload_idx, "place.arc.payload"));
+            } else if (bp.pointee_type.kind != TypeKind::Own) {
                 bp.ptr = tag(builder_.CreateLoad(ptr_ty, bp.ptr, "place.deref"));
             }
             bp.pointee_type = *bp.pointee_type.elem;
@@ -2021,6 +2239,37 @@ ModuleLowerer::PlacePtr ModuleLowerer::lower_place_ptr(const Expr& expr,
         return PlacePtr{
             elem_ptr, *elem_ty, nullptr, nullptr, TelosType{}, /*rooted_in_borrow=*/true};
     }
+    if (const auto* ad = std::get_if<Expr::ArcDeref>(&expr.node)) {
+        if (!ad->arc) {
+            set_error("Null arc operand in ArcDeref place expression");
+            return {};
+        }
+        TypedValue av = lower_expr(*ad->arc, cur_fn, scopes, depth + 1, /*allow_move=*/false);
+        if (av.val == nullptr) {
+            return {};
+        }
+        llvm::Value* ctrl_ptr = av.val;
+        const TelosType* cur_ty = &av.type;
+        while ((cur_ty->kind == TypeKind::Own || cur_ty->kind == TypeKind::Ref ||
+                cur_ty->kind == TypeKind::MutRef) && cur_ty->elem) {
+            if (cur_ty->kind == TypeKind::Ref || cur_ty->kind == TypeKind::MutRef) {
+                ctrl_ptr = tag(builder_.CreateLoad(ptr_ty, ctrl_ptr, "place.arc_ref.ctrl"));
+            }
+            cur_ty = cur_ty->elem.get();
+        }
+        if (cur_ty->kind != TypeKind::Arc || !cur_ty->elem) {
+            set_error("ArcDeref place expression on non-Arc type: " + type_to_string(av.type));
+            return {};
+        }
+        ArcCtrlLayout layout = lower_arc_ctrl_type(*cur_ty->elem);
+        if (layout.ctrl_ty == nullptr) {
+            return {};
+        }
+        llvm::Value* payload_ptr = tag(builder_.CreateStructGEP(
+            layout.ctrl_ty, ctrl_ptr, layout.payload_idx, "place.arc_deref.payload"));
+        return PlacePtr{
+            payload_ptr, *cur_ty->elem, nullptr, nullptr, TelosType{}, /*rooted_in_borrow=*/true};
+    }
     // Fallback for rvalue expressions: check `tv.place_ptr` FIRST so temp-backed rvalues
     // (such as Box<T> materialized by finalize_rvalue) preserve `pointee_type == typeof(expr)`.
     TypedValue tv = lower_expr(expr, cur_fn, scopes, depth + 1, /*allow_move=*/false);
@@ -2058,9 +2307,18 @@ ModuleLowerer::SyncTarget ModuleLowerer::lower_sync_target_ptr(const Expr& expr,
     while ((p.pointee_type.kind == TypeKind::Own ||
             p.pointee_type.kind == TypeKind::Ref ||
             p.pointee_type.kind == TypeKind::MutRef ||
-            p.pointee_type.kind == TypeKind::Box) &&
+            p.pointee_type.kind == TypeKind::Box ||
+            p.pointee_type.kind == TypeKind::Arc) &&
            p.pointee_type.elem) {
-        if (p.pointee_type.kind != TypeKind::Own) {
+        if (p.pointee_type.kind == TypeKind::Arc) {
+            llvm::Value* ctrl_ptr = tag(builder_.CreateLoad(ptr_ty, p.ptr, "sync.arc.ctrl"));
+            ArcCtrlLayout layout = lower_arc_ctrl_type(*p.pointee_type.elem);
+            if (layout.ctrl_ty == nullptr) {
+                return {};
+            }
+            p.ptr = tag(builder_.CreateStructGEP(
+                layout.ctrl_ty, ctrl_ptr, layout.payload_idx, "sync.arc.payload"));
+        } else if (p.pointee_type.kind != TypeKind::Own) {
             p.ptr = tag(builder_.CreateLoad(ptr_ty, p.ptr, "sync.deref"));
         }
         p.pointee_type = *p.pointee_type.elem;
@@ -2078,6 +2336,48 @@ ModuleLowerer::SyncTarget ModuleLowerer::lower_mutex_ptr(const Expr& expr,
                            const ScopeStack& scopes,
                            uint32_t depth) {
     return lower_sync_target_ptr(expr, TypeKind::Mutex, "WithLock", cur_fn, scopes, depth);
+}
+
+ModuleLowerer::SyncTarget ModuleLowerer::lower_rwlock_ptr(const Expr& expr,
+                            llvm::Function* cur_fn,
+                            const ScopeStack& scopes,
+                            uint32_t depth) {
+    return lower_sync_target_ptr(expr, TypeKind::RwLock, "WithRwLock", cur_fn, scopes, depth);
+}
+
+llvm::Value* ModuleLowerer::lower_condvar_ptr(const Expr& expr,
+                                              llvm::Function* cur_fn,
+                                              const ScopeStack& scopes,
+                                              uint32_t depth) {
+    PlacePtr p = lower_place_ptr(expr, cur_fn, scopes, depth);
+    if (p.ptr == nullptr) {
+        return nullptr;
+    }
+    llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(ctx_);
+    while ((p.pointee_type.kind == TypeKind::Own ||
+            p.pointee_type.kind == TypeKind::Ref ||
+            p.pointee_type.kind == TypeKind::MutRef ||
+            p.pointee_type.kind == TypeKind::Box ||
+            p.pointee_type.kind == TypeKind::Arc) &&
+           p.pointee_type.elem) {
+        if (p.pointee_type.kind == TypeKind::Arc) {
+            llvm::Value* ctrl_ptr = tag(builder_.CreateLoad(ptr_ty, p.ptr, "cv.arc.ctrl"));
+            ArcCtrlLayout layout = lower_arc_ctrl_type(*p.pointee_type.elem);
+            if (layout.ctrl_ty == nullptr) {
+                return nullptr;
+            }
+            p.ptr = tag(builder_.CreateStructGEP(
+                layout.ctrl_ty, ctrl_ptr, layout.payload_idx, "cv.arc.payload"));
+        } else if (p.pointee_type.kind != TypeKind::Own) {
+            p.ptr = tag(builder_.CreateLoad(ptr_ty, p.ptr, "cv.deref"));
+        }
+        p.pointee_type = *p.pointee_type.elem;
+    }
+    if (p.pointee_type.kind != TypeKind::CondVar) {
+        set_error("CondVar target has unexpected type: " + type_to_string(p.pointee_type));
+        return nullptr;
+    }
+    return p.ptr;
 }
 
 ModuleLowerer::SyncTarget ModuleLowerer::lower_atomic_ptr(const Expr& expr,
@@ -2612,16 +2912,27 @@ ModuleLowerer::TypedValue ModuleLowerer::lower_expr(const Expr& expr,
                     while ((bp.pointee_type.kind == TypeKind::Own ||
                             bp.pointee_type.kind == TypeKind::Ref ||
                             bp.pointee_type.kind == TypeKind::MutRef ||
-                            bp.pointee_type.kind == TypeKind::Box) &&
+                            bp.pointee_type.kind == TypeKind::Box ||
+                            bp.pointee_type.kind == TypeKind::Arc) &&
                            bp.pointee_type.elem) {
                         if (bp.pointee_type.kind == TypeKind::Ref ||
-                            bp.pointee_type.kind == TypeKind::MutRef) {
+                            bp.pointee_type.kind == TypeKind::MutRef ||
+                            bp.pointee_type.kind == TypeKind::Arc) {
                             bp.rooted_in_borrow = true;
                             bp.owner_alloca = nullptr;
                             bp.owner_live_flag = nullptr;
                             bp.owner_type = TelosType{};
                         }
-                        if (bp.pointee_type.kind != TypeKind::Own) {
+                        if (bp.pointee_type.kind == TypeKind::Arc) {
+                            llvm::Value* ctrl_ptr =
+                                tag(builder_.CreateLoad(ptr_ty, bp.ptr, "field.arc.ctrl"));
+                            ArcCtrlLayout layout = lower_arc_ctrl_type(*bp.pointee_type.elem);
+                            if (layout.ctrl_ty == nullptr) {
+                                return {};
+                            }
+                            bp.ptr = tag(builder_.CreateStructGEP(
+                                layout.ctrl_ty, ctrl_ptr, layout.payload_idx, "field.arc.payload"));
+                        } else if (bp.pointee_type.kind != TypeKind::Own) {
                             bp.ptr = tag(builder_.CreateLoad(ptr_ty, bp.ptr, "field.deref"));
                         }
                         bp.pointee_type = *bp.pointee_type.elem;
@@ -4017,6 +4328,435 @@ ModuleLowerer::TypedValue ModuleLowerer::lower_expr(const Expr& expr,
                 return finalize_rvalue(
                     from_mem_value(mem_res, ret_ty), ret_ty, cur_fn, allow_move, "join.res",
                     scopes.size() - 1);
+            } else if constexpr (std::is_same_v<T, Expr::FnAddr>) {
+                auto it = callee_map_.find(node.callee_id);
+                auto abi_it = callee_abi_.find(node.callee_id);
+                if (it == callee_map_.end() || abi_it == callee_abi_.end()) {
+                    set_error("Unknown callee_id in FnAddr during LLVM lowering: " +
+                              node.callee_id);
+                    return {};
+                }
+                std::vector<TelosType> ptys;
+                ptys.reserve(abi_it->second.params.size());
+                for (const auto& p : abi_it->second.params) {
+                    ptys.push_back(p.telos_type);
+                }
+                return TypedValue{
+                    it->second,
+                    TelosType::make_fn_ptr(std::move(ptys), abi_it->second.ret.telos_type)};
+            } else if constexpr (std::is_same_v<T, Expr::FnPtrNull>) {
+                return TypedValue{
+                    llvm::ConstantPointerNull::get(llvm::PointerType::getUnqual(ctx_)),
+                    node.fn_ptr_type};
+            } else if constexpr (std::is_same_v<T, Expr::FnPtrIsNull>) {
+                if (!node.operand) {
+                    set_error("Null operand in FnPtrIsNull during LLVM lowering");
+                    return {};
+                }
+                TypedValue ov =
+                    lower_expr(*node.operand, cur_fn, scopes, depth + 1, /*allow_move=*/false);
+                if (ov.val == nullptr) {
+                    return {};
+                }
+                llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(ctx_);
+                llvm::Value* is_null = tag(builder_.CreateICmpEQ(
+                    ov.val, llvm::ConstantPointerNull::get(ptr_ty), "fn_ptr.is_null"));
+                return TypedValue{is_null, TelosType{TypeKind::Bool}};
+            } else if constexpr (std::is_same_v<T, Expr::CallIndirect>) {
+                if (!node.callee) {
+                    set_error("Null callee in CallIndirect during LLVM lowering");
+                    return {};
+                }
+                TypedValue fv =
+                    lower_expr(*node.callee, cur_fn, scopes, depth + 1, /*allow_move=*/false);
+                if (fv.val == nullptr) {
+                    return {};
+                }
+                const TelosType& fn_ty = unwrap_own(fv.type);
+                if (fn_ty.kind != TypeKind::FnPtr || !fn_ty.elem) {
+                    set_error("CallIndirect callee is not FnPtr during LLVM lowering: " +
+                              type_to_string(fv.type));
+                    return {};
+                }
+                if (node.args.size() != fn_ty.fn_params.size()) {
+                    set_error("Argument count mismatch in CallIndirect");
+                    return {};
+                }
+                std::vector<ParamDecl> synth_params;
+                synth_params.reserve(fn_ty.fn_params.size());
+                for (size_t k = 0; k < fn_ty.fn_params.size(); ++k) {
+                    synth_params.push_back(ParamDecl{"p" + std::to_string(k), fn_ty.fn_params[k]});
+                }
+                auto abi_opt = compute_fn_abi(
+                    synth_params, *fn_ty.elem, /*is_c_abi_boundary=*/true, "call_indirect");
+                if (!abi_opt.has_value()) {
+                    return {};
+                }
+                const FnAbi& abi = *abi_opt;
+                llvm::FunctionType* llvm_fty = make_llvm_fn_type(abi);
+
+                std::vector<llvm::Value*> call_args;
+                call_args.reserve(node.args.size() + (abi.ret.kind == AbiKind::SRet ? 1 : 0));
+                llvm::AllocaInst* sret_alloca = nullptr;
+                if (abi.ret.kind == AbiKind::SRet) {
+                    sret_alloca = create_entry_alloca(cur_fn, abi.ret.mem_ty, "icall.sret");
+                    sret_alloca->setAlignment(abi.ret.align);
+                    call_args.push_back(sret_alloca);
+                }
+                for (size_t k = 0; k < node.args.size(); ++k) {
+                    TypedValue av =
+                        lower_expr(node.args[k], cur_fn, scopes, depth + 1, /*allow_move=*/true);
+                    if (av.val == nullptr) {
+                        return {};
+                    }
+                    llvm::Value* packed = pack_value_for_abi(
+                        av.val, abi.params[k], cur_fn, "iarg" + std::to_string(k));
+                    call_args.push_back(packed);
+                }
+                llvm::CallInst* ci = llvm_fty->getReturnType()->isVoidTy()
+                                         ? tag(builder_.CreateCall(llvm_fty, fv.val, call_args))
+                                         : tag(builder_.CreateCall(llvm_fty, fv.val, call_args, "icall"));
+                unsigned llvm_arg_idx = 0;
+                if (abi.ret.kind == AbiKind::SRet) {
+                    ci->addParamAttr(
+                        0, llvm::Attribute::getWithStructRetType(ctx_, abi.ret.mem_ty));
+                    ci->addParamAttr(0, llvm::Attribute::getWithAlignment(ctx_, abi.ret.align));
+                    llvm_arg_idx = 1;
+                } else if (abi.ret.kind == AbiKind::Direct &&
+                           needs_zext_abi(unwrap_own(abi.ret.telos_type).kind)) {
+                    ci->addRetAttr(llvm::Attribute::ZExt);
+                }
+                for (size_t k = 0; k < abi.params.size(); ++k, ++llvm_arg_idx) {
+                    if (abi.params[k].kind == AbiKind::ByVal) {
+                        ci->addParamAttr(
+                            llvm_arg_idx,
+                            llvm::Attribute::getWithByValType(ctx_, abi.params[k].mem_ty));
+                        ci->addParamAttr(
+                            llvm_arg_idx,
+                            llvm::Attribute::getWithAlignment(ctx_, abi.params[k].align));
+                    } else if (abi.params[k].kind == AbiKind::Direct &&
+                               needs_zext_abi(unwrap_own(abi.params[k].telos_type).kind)) {
+                        ci->addParamAttr(llvm_arg_idx, llvm::Attribute::ZExt);
+                    }
+                }
+                if (abi.ret.kind == AbiKind::SRet) {
+                    llvm::Value* loaded = tag(builder_.CreateAlignedLoad(
+                        abi.ret.mem_ty, sret_alloca, abi.ret.align, "icall.sret.val"));
+                    return finalize_rvalue(
+                        loaded, abi.ret.telos_type, cur_fn, allow_move, "icall.sret",
+                        scopes.size() - 1);
+                }
+                if (abi.ret.telos_type.kind == TypeKind::Void) {
+                    return {ci, TelosType{TypeKind::Void}};
+                }
+                llvm::Value* unpacked =
+                    unpack_value_from_abi(ci, abi.ret, cur_fn, "icall.ret");
+                return finalize_rvalue(
+                    unpacked, abi.ret.telos_type, cur_fn, allow_move, "icall.ret",
+                    scopes.size() - 1);
+            } else if constexpr (std::is_same_v<T, Expr::CondVarNew>) {
+                llvm::ArrayType* cv_ty = lower_condvar_type();
+                if (cv_ty == nullptr) {
+                    return {};
+                }
+                return TypedValue{llvm::ConstantAggregateZero::get(cv_ty),
+                                  TelosType::make_condvar()};
+            } else if constexpr (std::is_same_v<T, Expr::CondVarWaitTimeout>) {
+                if (!require_x86_64_linux("CondVarWaitTimeout")) {
+                    return {};
+                }
+                if (!node.condvar || !node.mutex || !node.timeout_ns) {
+                    set_error("Null operand in CondVarWaitTimeout during LLVM lowering");
+                    return {};
+                }
+                llvm::Value* cv_ptr =
+                    lower_condvar_ptr(*node.condvar, cur_fn, scopes, depth + 1);
+                if (cv_ptr == nullptr) {
+                    return {};
+                }
+                SyncTarget mtx = lower_mutex_ptr(*node.mutex, cur_fn, scopes, depth + 1);
+                if (mtx.ptr == nullptr) {
+                    return {};
+                }
+                TypedValue tv =
+                    lower_expr(*node.timeout_ns, cur_fn, scopes, depth + 1, /*allow_move=*/true);
+                if (tv.val == nullptr) {
+                    return {};
+                }
+                llvm::Type* i32_ty = llvm::Type::getInt32Ty(ctx_);
+                llvm::Type* i64_ty = llvm::Type::getInt64Ty(ctx_);
+                llvm::StructType* ts_ty = llvm::StructType::get(ctx_, {i64_ty, i64_ty});
+                llvm::AllocaInst* ts_alloca =
+                    create_entry_alloca(cur_fn, ts_ty, "cv.timedwait.ts");
+                ts_alloca->setAlignment(llvm::Align(8));
+                // PTHREAD_COND_INITIALIZER uses CLOCK_REALTIME (0) on Linux glibc.
+                tag(builder_.CreateCall(
+                    get_or_declare_clock_gettime(),
+                    {llvm::ConstantInt::getSigned(i32_ty, 0), ts_alloca}));
+                llvm::Value* sec_ptr =
+                    tag(builder_.CreateStructGEP(ts_ty, ts_alloca, 0, "ts.sec.ptr"));
+                llvm::Value* nsec_ptr =
+                    tag(builder_.CreateStructGEP(ts_ty, ts_alloca, 1, "ts.nsec.ptr"));
+                llvm::Value* cur_sec = tag(builder_.CreateLoad(i64_ty, sec_ptr, "ts.sec"));
+                llvm::Value* cur_nsec = tag(builder_.CreateLoad(i64_ty, nsec_ptr, "ts.nsec"));
+                llvm::Constant* billion = llvm::ConstantInt::getSigned(i64_ty, 1000000000LL);
+                llvm::Value* add_sec =
+                    tag(builder_.CreateSDiv(tv.val, billion, "cv.add_sec"));
+                llvm::Value* add_nsec =
+                    tag(builder_.CreateSRem(tv.val, billion, "cv.add_nsec"));
+                llvm::Value* sum_nsec =
+                    tag(builder_.CreateAdd(cur_nsec, add_nsec, "cv.sum_nsec"));
+                llvm::Value* overflow =
+                    tag(builder_.CreateICmpSGE(sum_nsec, billion, "cv.nsec_ov"));
+                llvm::Value* carry = tag(builder_.CreateSelect(
+                    overflow,
+                    llvm::ConstantInt::getSigned(i64_ty, 1),
+                    llvm::ConstantInt::getSigned(i64_ty, 0),
+                    "cv.carry"));
+                llvm::Value* final_nsec = tag(builder_.CreateSelect(
+                    overflow,
+                    tag(builder_.CreateSub(sum_nsec, billion, "cv.wrap_nsec")),
+                    sum_nsec,
+                    "cv.final_nsec"));
+                llvm::Value* final_sec = tag(builder_.CreateAdd(
+                    tag(builder_.CreateAdd(cur_sec, add_sec, "cv.sec_tmp")),
+                    carry,
+                    "cv.final_sec"));
+                tag(builder_.CreateStore(final_sec, sec_ptr));
+                tag(builder_.CreateStore(final_nsec, nsec_ptr));
+                llvm::Value* rc = tag(builder_.CreateCall(
+                    get_or_declare_pthread_cond_timedwait(),
+                    {cv_ptr, mtx.ptr, ts_alloca},
+                    "cv.timedwait.rc"));
+                // ETIMEDOUT == 110 on Linux x86-64 -> returns true iff woken before timeout.
+                llvm::Value* woke = tag(builder_.CreateICmpNE(
+                    rc, llvm::ConstantInt::getSigned(i32_ty, 110), "cv.woke"));
+                return TypedValue{woke, TelosType{TypeKind::Bool}};
+            } else if constexpr (std::is_same_v<T, Expr::RwLockNew>) {
+                if (!require_x86_64_linux("RwLockNew")) {
+                    return {};
+                }
+                if (!node.init) {
+                    set_error("Null init in RwLockNew during LLVM lowering");
+                    return {};
+                }
+                TypedValue iv =
+                    lower_expr(*node.init, cur_fn, scopes, depth + 1, /*allow_move=*/true);
+                if (iv.val == nullptr) {
+                    return {};
+                }
+                llvm::StructType* rty = lower_rwlock_type(node.elem_type);
+                if (rty == nullptr) {
+                    return {};
+                }
+                llvm::AllocaInst* tmp = create_entry_alloca(cur_fn, rty, "rwlock_new");
+                const llvm::DataLayout& dl = llvm_mod_->getDataLayout();
+                tmp->setAlignment(llvm::Align(std::max<uint64_t>(
+                    {8u, dl.getABITypeAlign(rty).value(), effective_type_align(node.elem_type)})));
+                tag(builder_.CreateStore(llvm::ConstantAggregateZero::get(rty), tmp));
+                llvm::Value* data_ptr =
+                    tag(builder_.CreateStructGEP(rty, tmp, 1, "rwlock_new.data"));
+                tag(builder_.CreateStore(to_mem_value(iv.val, node.elem_type), data_ptr));
+                return finalize_rvalue(
+                    tag(builder_.CreateLoad(rty, tmp, "rwlock_new.val")),
+                    TelosType::make_rwlock(node.elem_type),
+                    cur_fn,
+                    allow_move,
+                    "rwlock_new",
+                    scopes.size() - 1);
+            } else if constexpr (std::is_same_v<T, Expr::ArcNew>) {
+                if (!node.value) {
+                    set_error("Null value in ArcNew during LLVM lowering");
+                    return {};
+                }
+                TypedValue vv =
+                    lower_expr(*node.value, cur_fn, scopes, depth + 1, /*allow_move=*/true);
+                if (vv.val == nullptr) {
+                    return {};
+                }
+                ArcCtrlLayout layout = lower_arc_ctrl_type(node.elem_type);
+                if (layout.ctrl_ty == nullptr) {
+                    return {};
+                }
+                const TelosType arc_ty = TelosType::make_arc(node.elem_type);
+                const TelosType err_ty{TypeKind::I32};
+                llvm::StructType* rty = lower_result_type(arc_ty, err_ty);
+                if (rty == nullptr) {
+                    return {};
+                }
+                const llvm::DataLayout& dl = llvm_mod_->getDataLayout();
+                const uint64_t alloc_bytes =
+                    std::max<uint64_t>(16u, dl.getTypeAllocSize(layout.ctrl_ty));
+                llvm::Type* i64_ty = llvm::Type::getInt64Ty(ctx_);
+                llvm::Type* i32_ty = llvm::Type::getInt32Ty(ctx_);
+                llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(ctx_);
+                llvm::Value* mem_val = to_mem_value(vv.val, node.elem_type);
+
+                llvm::Value* ctrl_ptr = nullptr;
+                llvm::Value* alloc_failed = nullptr;
+                if (layout.align > 16u) {
+                    llvm::AllocaInst* out_slot =
+                        create_entry_alloca(cur_fn, ptr_ty, "arc.aligned_out");
+                    tag(builder_.CreateStore(llvm::ConstantPointerNull::get(ptr_ty), out_slot));
+                    llvm::Value* rc = tag(builder_.CreateCall(
+                        get_or_declare_posix_memalign(),
+                        {out_slot,
+                         llvm::ConstantInt::get(i64_ty, layout.align),
+                         llvm::ConstantInt::get(i64_ty, alloc_bytes)},
+                        "arc.memalign"));
+                    ctrl_ptr = tag(builder_.CreateLoad(ptr_ty, out_slot, "arc.ctrl"));
+                    llvm::Value* bad_rc = tag(builder_.CreateICmpNE(
+                        rc, llvm::ConstantInt::getSigned(i32_ty, 0), "arc.rc.err"));
+                    llvm::Value* is_null = tag(builder_.CreateICmpEQ(
+                        ctrl_ptr, llvm::ConstantPointerNull::get(ptr_ty), "arc.isnull"));
+                    alloc_failed = tag(builder_.CreateOr(bad_rc, is_null, "arc.fail"));
+                } else {
+                    ctrl_ptr = tag(builder_.CreateCall(
+                        get_or_declare_malloc(),
+                        {llvm::ConstantInt::get(i64_ty, alloc_bytes)},
+                        "arc.ctrl"));
+                    alloc_failed = tag(builder_.CreateICmpEQ(
+                        ctrl_ptr, llvm::ConstantPointerNull::get(ptr_ty), "arc.isnull"));
+                }
+
+                llvm::AllocaInst* res_alloca =
+                    create_entry_alloca(cur_fn, rty, "arc_new.res");
+                tag(builder_.CreateStore(llvm::ConstantAggregateZero::get(rty), res_alloca));
+
+                llvm::BasicBlock* ok_bb = llvm::BasicBlock::Create(ctx_, "arc.ok", cur_fn);
+                llvm::BasicBlock* err_bb = llvm::BasicBlock::Create(ctx_, "arc.err", cur_fn);
+                llvm::BasicBlock* done_bb = llvm::BasicBlock::Create(ctx_, "arc.done", cur_fn);
+                tag(builder_.CreateCondBr(alloc_failed, err_bb, ok_bb));
+
+                builder_.SetInsertPoint(ok_bb);
+                llvm::Value* cnt_ptr =
+                    tag(builder_.CreateStructGEP(layout.ctrl_ty, ctrl_ptr, 0, "arc.cnt.ptr"));
+                tag(builder_.CreateStore(llvm::ConstantInt::get(i64_ty, 1), cnt_ptr));
+                llvm::Value* pay_ptr = tag(builder_.CreateStructGEP(
+                    layout.ctrl_ty, ctrl_ptr, layout.payload_idx, "arc.payload.ptr"));
+                tag(builder_.CreateStore(mem_val, pay_ptr));
+                llvm::Value* ok_tag_ptr =
+                    tag(builder_.CreateStructGEP(rty, res_alloca, 0, "arc.ok.tag"));
+                tag(builder_.CreateStore(llvm::ConstantInt::getSigned(i32_ty, 0), ok_tag_ptr));
+                llvm::Value* ok_pay_ptr =
+                    tag(builder_.CreateStructGEP(rty, res_alloca, 1, "arc.ok.payload"));
+                tag(builder_.CreateStore(ctrl_ptr, ok_pay_ptr));
+                tag(builder_.CreateBr(done_bb));
+
+                builder_.SetInsertPoint(err_bb);
+                if (type_needs_drop(node.elem_type)) {
+                    llvm::AllocaInst* drop_tmp = create_entry_alloca(
+                        cur_fn, lower_mem_type(node.elem_type), "arc.oom.drop");
+                    tag(builder_.CreateStore(mem_val, drop_tmp));
+                    emit_drop_value(drop_tmp, node.elem_type, cur_fn, 0);
+                }
+                llvm::Value* err_tag_ptr =
+                    tag(builder_.CreateStructGEP(rty, res_alloca, 0, "arc.err.tag"));
+                tag(builder_.CreateStore(llvm::ConstantInt::getSigned(i32_ty, 1), err_tag_ptr));
+                llvm::Value* err_pay_ptr =
+                    tag(builder_.CreateStructGEP(rty, res_alloca, 1, "arc.err.payload"));
+                tag(builder_.CreateStore(llvm::ConstantInt::getSigned(i32_ty, -12), err_pay_ptr));
+                tag(builder_.CreateBr(done_bb));
+
+                builder_.SetInsertPoint(done_bb);
+                return finalize_rvalue(
+                    tag(builder_.CreateLoad(rty, res_alloca, "arc_new")),
+                    TelosType::make_result(arc_ty, err_ty),
+                    cur_fn,
+                    allow_move,
+                    "arc_new",
+                    scopes.size() - 1);
+            } else if constexpr (std::is_same_v<T, Expr::ArcClone> ||
+                                 std::is_same_v<T, Expr::ArcDeref> ||
+                                 std::is_same_v<T, Expr::ArcStrongCount>) {
+                if (!node.arc) {
+                    set_error("Null arc operand during LLVM lowering");
+                    return {};
+                }
+                TypedValue av =
+                    lower_expr(*node.arc, cur_fn, scopes, depth + 1, /*allow_move=*/false);
+                if (av.val == nullptr) {
+                    return {};
+                }
+                llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(ctx_);
+                llvm::Type* i64_ty = llvm::Type::getInt64Ty(ctx_);
+                llvm::Value* ctrl_ptr = av.val;
+                const TelosType* cur_ty = &av.type;
+                while ((cur_ty->kind == TypeKind::Own || cur_ty->kind == TypeKind::Ref ||
+                        cur_ty->kind == TypeKind::MutRef) && cur_ty->elem) {
+                    if (cur_ty->kind == TypeKind::Ref || cur_ty->kind == TypeKind::MutRef) {
+                        ctrl_ptr = tag(builder_.CreateLoad(ptr_ty, ctrl_ptr, "arc.ref.ctrl"));
+                    }
+                    cur_ty = cur_ty->elem.get();
+                }
+                if (cur_ty->kind != TypeKind::Arc || !cur_ty->elem) {
+                    set_error("Arc operation on non-Arc type during LLVM lowering: " +
+                              type_to_string(av.type));
+                    return {};
+                }
+                const TelosType elem_ty = *cur_ty->elem;
+                if constexpr (std::is_same_v<T, Expr::ArcClone>) {
+                    llvm::AtomicRMWInst* rmw = builder_.CreateAtomicRMW(
+                        llvm::AtomicRMWInst::Add,
+                        ctrl_ptr,
+                        llvm::ConstantInt::get(i64_ty, 1),
+                        llvm::Align(8),
+                        llvm::AtomicOrdering::Monotonic);
+                    rmw->setName("arc.clone.prev");
+                    tag(rmw);
+                    return finalize_rvalue(
+                        ctrl_ptr,
+                        TelosType::make_arc(elem_ty),
+                        cur_fn,
+                        allow_move,
+                        "arc_clone",
+                        scopes.size() - 1);
+                } else if constexpr (std::is_same_v<T, Expr::ArcDeref>) {
+                    ArcCtrlLayout layout = lower_arc_ctrl_type(elem_ty);
+                    if (layout.ctrl_ty == nullptr) {
+                        return {};
+                    }
+                    llvm::Value* pay_ptr = tag(builder_.CreateStructGEP(
+                        layout.ctrl_ty, ctrl_ptr, layout.payload_idx, "arc.deref.ptr"));
+                    TypedValue tv;
+                    tv.val = pay_ptr;
+                    tv.type = TelosType::make_ref(elem_ty);
+                    tv.place_ptr = pay_ptr;
+                    tv.rooted_in_borrow = true;
+                    return tv;
+                } else {
+                    llvm::LoadInst* ld = builder_.CreateLoad(i64_ty, ctrl_ptr, "arc.strong_count");
+                    ld->setAtomic(llvm::AtomicOrdering::Acquire);
+                    ld->setAlignment(llvm::Align(8));
+                    tag(ld);
+                    return TypedValue{ld, TelosType{TypeKind::I64}};
+                }
+            } else if constexpr (std::is_same_v<T, Expr::ClockMonotonicNs> ||
+                                 std::is_same_v<T, Expr::ClockRealtimeNs>) {
+                constexpr bool is_mono = std::is_same_v<T, Expr::ClockMonotonicNs>;
+                if (!require_x86_64_linux(is_mono ? "ClockMonotonicNs" : "ClockRealtimeNs")) {
+                    return {};
+                }
+                llvm::Type* i32_ty = llvm::Type::getInt32Ty(ctx_);
+                llvm::Type* i64_ty = llvm::Type::getInt64Ty(ctx_);
+                llvm::StructType* ts_ty = llvm::StructType::get(ctx_, {i64_ty, i64_ty});
+                llvm::AllocaInst* ts_alloca =
+                    create_entry_alloca(cur_fn, ts_ty, is_mono ? "clk.mono.ts" : "clk.real.ts");
+                ts_alloca->setAlignment(llvm::Align(8));
+                // Linux x86-64: CLOCK_REALTIME = 0, CLOCK_MONOTONIC = 1
+                tag(builder_.CreateCall(
+                    get_or_declare_clock_gettime(),
+                    {llvm::ConstantInt::getSigned(i32_ty, is_mono ? 1 : 0), ts_alloca}));
+                llvm::Value* sec_ptr =
+                    tag(builder_.CreateStructGEP(ts_ty, ts_alloca, 0, "clk.sec.ptr"));
+                llvm::Value* nsec_ptr =
+                    tag(builder_.CreateStructGEP(ts_ty, ts_alloca, 1, "clk.nsec.ptr"));
+                llvm::Value* sec = tag(builder_.CreateLoad(i64_ty, sec_ptr, "clk.sec"));
+                llvm::Value* nsec = tag(builder_.CreateLoad(i64_ty, nsec_ptr, "clk.nsec"));
+                llvm::Value* sec_ns = tag(builder_.CreateMul(
+                    sec, llvm::ConstantInt::getSigned(i64_ty, 1000000000LL), "clk.sec_ns"));
+                llvm::Value* total_ns = tag(builder_.CreateAdd(sec_ns, nsec, "clk.ns"));
+                return TypedValue{total_ns, TelosType{TypeKind::I64}};
             } else {
                 set_error("Unsupported v0.4 expression in LLVM lowering");
                 return {};
@@ -4096,7 +4836,9 @@ bool ModuleLowerer::lower_stmt_list(const std::vector<Stmt>& stmts,
                         const uint64_t sz = std::max<uint64_t>(
                             1u, llvm_mod_->getDataLayout().getTypeAllocSize(var_ty));
                         let_align = std::max<uint64_t>(let_align, sz);
-                    } else if (unwrapped_let_k == TypeKind::Mutex) {
+                    } else if (unwrapped_let_k == TypeKind::Mutex ||
+                               unwrapped_let_k == TypeKind::RwLock ||
+                               unwrapped_let_k == TypeKind::CondVar) {
                         const uint64_t al = std::max<uint64_t>(
                             8u, llvm_mod_->getDataLayout().getABITypeAlign(var_ty).value());
                         let_align = std::max<uint64_t>(let_align, al);
@@ -5009,6 +5751,102 @@ bool ModuleLowerer::lower_stmt_list(const std::vector<Stmt>& stmts,
                     } else {
                         temp_drops_.resize(temp_mark);
                     }
+                    return true;
+                } else if constexpr (std::is_same_v<T, Stmt::WithReadLock> ||
+                                     std::is_same_v<T, Stmt::WithWriteLock>) {
+                    constexpr bool is_write = std::is_same_v<T, Stmt::WithWriteLock>;
+                    if (!require_x86_64_linux(is_write ? "WithWriteLock" : "WithReadLock")) {
+                        return false;
+                    }
+                    const size_t temp_mark = temp_drops_.size();
+                    SyncTarget tgt =
+                        lower_rwlock_ptr(node.rwlock_expr, cur_fn, scopes, depth + 1);
+                    if (tgt.ptr == nullptr) {
+                        temp_drops_.resize(temp_mark);
+                        return false;
+                    }
+                    llvm::StructType* rty = lower_rwlock_type(tgt.elem_type);
+                    if (rty == nullptr) {
+                        temp_drops_.resize(temp_mark);
+                        return false;
+                    }
+                    tag(builder_.CreateCall(
+                        get_or_declare_pthread_mutex_op(
+                            is_write ? "pthread_rwlock_wrlock" : "pthread_rwlock_rdlock"),
+                        {tgt.ptr}));
+
+                    scopes.emplace_back();
+                    const size_t lock_depth = scopes.size() - 1;
+                    active_unlocks_.push_back(
+                        ActiveUnlock{tgt.ptr, lock_depth, "pthread_rwlock_unlock"});
+
+                    llvm::PointerType* ptr_ty = llvm::PointerType::getUnqual(ctx_);
+                    llvm::Value* data_ptr =
+                        tag(builder_.CreateStructGEP(rty, tgt.ptr, 1, "rwlock_data"));
+                    llvm::AllocaInst* guard_alloca =
+                        create_entry_alloca(cur_fn, ptr_ty, node.guard_name);
+                    tag(builder_.CreateStore(data_ptr, guard_alloca));
+                    scopes.back()[node.guard_name] = VarSlot{
+                        guard_alloca,
+                        ptr_ty,
+                        is_write ? TelosType::make_mut_ref(tgt.elem_type)
+                                 : TelosType::make_ref(tgt.elem_type),
+                        nullptr};
+
+                    const bool body_ok = lower_stmt_list(
+                        node.body, stmt_path + ".body", cur_fn, fn_md, scopes, depth + 1);
+                    emit_scope_drops(lock_depth, cur_fn, /*pop_slots=*/true);
+                    scopes.pop_back();
+                    active_unlocks_.pop_back();
+                    if (!body_ok) {
+                        temp_drops_.resize(temp_mark);
+                        return false;
+                    }
+                    if (builder_.GetInsertBlock()->getTerminator() == nullptr) {
+                        tag(builder_.CreateCall(
+                            get_or_declare_pthread_mutex_op("pthread_rwlock_unlock"),
+                            {tgt.ptr}));
+                        flush_temp_drops(temp_mark, cur_fn);
+                    } else {
+                        temp_drops_.resize(temp_mark);
+                    }
+                    return true;
+                } else if constexpr (std::is_same_v<T, Stmt::CondVarWait>) {
+                    if (!require_x86_64_linux("CondVarWait")) {
+                        return false;
+                    }
+                    const size_t temp_mark = temp_drops_.size();
+                    llvm::Value* cv_ptr =
+                        lower_condvar_ptr(node.condvar, cur_fn, scopes, depth + 1);
+                    if (cv_ptr == nullptr) {
+                        temp_drops_.resize(temp_mark);
+                        return false;
+                    }
+                    SyncTarget mtx = lower_mutex_ptr(node.mutex, cur_fn, scopes, depth + 1);
+                    if (mtx.ptr == nullptr) {
+                        temp_drops_.resize(temp_mark);
+                        return false;
+                    }
+                    tag(builder_.CreateCall(
+                        get_or_declare_pthread_cond_wait(), {cv_ptr, mtx.ptr}));
+                    flush_temp_drops(temp_mark, cur_fn);
+                    return true;
+                } else if constexpr (std::is_same_v<T, Stmt::CondVarNotify>) {
+                    if (!require_x86_64_linux("CondVarNotify")) {
+                        return false;
+                    }
+                    const size_t temp_mark = temp_drops_.size();
+                    llvm::Value* cv_ptr =
+                        lower_condvar_ptr(node.condvar, cur_fn, scopes, depth + 1);
+                    if (cv_ptr == nullptr) {
+                        temp_drops_.resize(temp_mark);
+                        return false;
+                    }
+                    tag(builder_.CreateCall(
+                        get_or_declare_pthread_mutex_op(
+                            node.all ? "pthread_cond_broadcast" : "pthread_cond_signal"),
+                        {cv_ptr}));
+                    flush_temp_drops(temp_mark, cur_fn);
                     return true;
                 } else if constexpr (std::is_same_v<T, Stmt::ExprStmt>) {
                     const size_t temp_mark = temp_drops_.size();

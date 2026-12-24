@@ -2045,6 +2045,134 @@ void test_v6_cross_module_generics_and_cache_invalidation() {
     CHECK(v_bug.report.vc_checks_failed > 0);
 }
 
+void test_cdc_session_reset_and_calls_edges() {
+    using namespace telos;
+    TempDir tmp("cdc_session_calls");
+
+    struct CapturingStore final : public IWorkspaceStore {
+        std::unique_ptr<IWorkspaceStore> inner;
+        std::vector<std::pair<std::string, std::string>> kvs;
+        std::vector<WorkspaceCdcNode> nodes;
+        std::vector<WorkspaceCdcEdge> edges;
+
+        explicit CapturingStore(std::unique_ptr<IWorkspaceStore> s) : inner(std::move(s)) {}
+        std::string backend_name() const override { return inner->backend_name(); }
+        std::optional<FnProofCacheEntry> lookup(std::string_view key) const override {
+            return inner->lookup(key);
+        }
+        void store(std::string_view key, const FnProofCacheEntry& entry) override {
+            inner->store(key, entry);
+        }
+        std::optional<StoredWorkspaceMeta> load_meta() const override { return inner->load_meta(); }
+        void save_meta(const StoredWorkspaceMeta& m) override { inner->save_meta(m); }
+        std::optional<StoredModuleRecord> load_module(std::string_view n) const override {
+            return inner->load_module(n);
+        }
+        std::vector<StoredModuleRecord> list_modules() const override {
+            return inner->list_modules();
+        }
+        void save_module(const StoredModuleRecord& r) override { inner->save_module(r); }
+        void remove_module(std::string_view n) override { inner->remove_module(n); }
+        std::vector<StoredSymbolRecord> list_symbols() const override {
+            return inner->list_symbols();
+        }
+        void replace_module_symbols(std::string_view n,
+                                    const std::vector<StoredSymbolRecord>& s) override {
+            inner->replace_module_symbols(n, s);
+        }
+        void remove_module_symbols(std::string_view n) override { inner->remove_module_symbols(n); }
+        size_t count_proof_entries() const override { return inner->count_proof_entries(); }
+        std::optional<StoredObjCacheRecord> load_obj_cache(std::string_view n) const override {
+            return inner->load_obj_cache(n);
+        }
+        void save_obj_cache(const StoredObjCacheRecord& r) override { inner->save_obj_cache(r); }
+        void remove_obj_cache(std::string_view n) override { inner->remove_obj_cache(n); }
+        size_t count_obj_entries() const override { return inner->count_obj_entries(); }
+        void replace_graph(const std::vector<StoredGraphNode>& n,
+                           const std::vector<StoredGraphEdge>& e) override {
+            inner->replace_graph(n, e);
+        }
+        size_t graph_node_count() const override { return inner->graph_node_count(); }
+        size_t graph_edge_count() const override { return inner->graph_edge_count(); }
+        bool is_cdc_enabled() const override { return true; }
+        std::string cdc_endpoint() const override { return "inproc://test"; }
+        void publish_cdc_node(const WorkspaceCdcNode& node) override { nodes.push_back(node); }
+        void publish_cdc_edge(const WorkspaceCdcEdge& edge) override { edges.push_back(edge); }
+        void publish_cdc_kv(std::string_view k, std::string_view p) override {
+            kvs.emplace_back(std::string(k), std::string(p));
+        }
+        void flush() override { inner->flush(); }
+    };
+
+    const std::string kCoreSrc = R"sexpr((module "core"
+  (fn "fn:leaf" (name "leaf") (export_c false) (vis private) (params (x i64)) (ret i64) (effects pure)
+    (body (ret (var x))))
+  (fn "fn:api" (name "api") (export_c true) (vis public) (params (x i64)) (ret i64) (effects pure)
+    (body (ret (call "fn:leaf" (var x))))))
+)sexpr";
+
+    const std::string kAppSrc = R"sexpr((module "app"
+  (import "core")
+  (fn "fn:main" (name "main") (export_c true) (vis public) (params) (ret i64) (effects pure)
+    (body (ret (call "core::fn:api" (i64 42))))))
+)sexpr";
+
+    auto init_res = TelosWorkspace::init(tmp.path, "cdc_ws", "sexpr");
+    CHECK(init_res.ok);
+    CHECK(write_file_atomic(tmp.path / "modules" / "core.telos", kCoreSrc).ok);
+    CHECK(write_file_atomic(tmp.path / "modules" / "app.telos", kAppSrc).ok);
+    WorkspaceManifest m;
+    m.schema_version = 1;
+    m.workspace_name = "cdc_ws";
+    m.default_format = "sexpr";
+    m.modules = {
+        WorkspaceModuleEntry{"core", "modules/core.telos"},
+        WorkspaceModuleEntry{"app", "modules/app.telos"},
+    };
+    CHECK(save_workspace_manifest_atomic(tmp.path, m).ok);
+
+    auto raw_store = make_l3kvg_workspace_store(tmp.path / ".telos_ws" / "l3kvg");
+    CHECK(raw_store.ok && raw_store.store != nullptr);
+    auto cap = std::make_unique<CapturingStore>(std::move(raw_store.store));
+    auto* cap_ptr = cap.get();
+
+    auto open_res = TelosWorkspace::open_with_store(tmp.path, std::move(cap));
+    CHECK(open_res.ok && open_res.workspace != nullptr);
+    if (!open_res.ok) return;
+
+    const auto ver = open_res.workspace->verify(strict_vc_opts());
+    CHECK(ver.ok);
+
+    // Must emit telos:ws:session with reset:true and workspace name
+    bool saw_session = false;
+    for (const auto& [k, v] : cap_ptr->kvs) {
+        if (k == "telos:ws:session" && v.find("\"workspace\":\"cdc_ws\"") != std::string::npos &&
+            v.find("\"reset\":true") != std::string::npos) {
+            saw_session = true;
+        }
+    }
+    CHECK(saw_session);
+
+    // Must emit Level-0 IMPORTS edge and Level-1 intra-module + cross-module CALLS edges
+    bool saw_imports = false;
+    bool saw_intra_call = false;
+    bool saw_cross_call = false;
+    for (const auto& e : cap_ptr->edges) {
+        if (e.label == "IMPORTS" && e.source == "mod:core" && e.target == "mod:app") {
+            saw_imports = true;
+        }
+        if (e.label == "CALLS" && e.source == "fn:core:fn:api" && e.target == "fn:core:fn:leaf") {
+            saw_intra_call = true;
+        }
+        if (e.label == "CALLS" && e.source == "fn:app:fn:main" && e.target == "fn:core:fn:api") {
+            saw_cross_call = true;
+        }
+    }
+    CHECK(saw_imports);
+    CHECK(saw_intra_call);
+    CHECK(saw_cross_call);
+}
+
 }  // namespace
 
 int main() {
@@ -2059,6 +2187,7 @@ int main() {
     test_stage2_hardening_regressions();
     test_cross_workspace_dependencies_and_lockfile();
     test_v6_cross_module_generics_and_cache_invalidation();
+    test_cdc_session_reset_and_calls_edges();
 
     std::cout << "test_telos_workspace: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

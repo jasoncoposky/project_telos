@@ -160,6 +160,8 @@ const char* wrapper_mangle_code(TypeKind k) noexcept {
         case TypeKind::Mutex:        return "Mtx_";
         case TypeKind::Atomic:       return "Atm_";
         case TypeKind::ThreadHandle: return "Thr_";
+        case TypeKind::RwLock:       return "Rwl_";
+        case TypeKind::Arc:          return "Arc_";
         case TypeKind::Own:          return "Own_";
         case TypeKind::Ref:          return "Ref_";
         case TypeKind::MutRef:       return "MRef_";
@@ -698,7 +700,16 @@ private:
             case TypeKind::Mutex:
             case TypeKind::Atomic:
             case TypeKind::ThreadHandle:
+            case TypeKind::RwLock:
+            case TypeKind::Arc:
                 if (t.elem) validate_type_refs(*t.elem, scope, ctx, path + ".elem", depth + 1);
+                return;
+            case TypeKind::FnPtr:
+                for (size_t i = 0; i < t.fn_params.size(); ++i) {
+                    validate_type_refs(t.fn_params[i], scope, ctx,
+                                       path + ".params[" + std::to_string(i) + "]", depth + 1);
+                }
+                if (t.elem) validate_type_refs(*t.elem, scope, ctx, path + ".ret", depth + 1);
                 return;
             default:
                 return;
@@ -867,6 +878,30 @@ private:
                     if (node.target) validate_expr_refs(*node.target, scope, ctx, path + ".target", depth + 1);
                     if (node.expected) validate_expr_refs(*node.expected, scope, ctx, path + ".expected", depth + 1);
                     if (node.desired) validate_expr_refs(*node.desired, scope, ctx, path + ".desired", depth + 1);
+                } else if constexpr (std::is_same_v<T, Expr::FnPtrNull>) {
+                    validate_type_refs(node.fn_ptr_type, scope, ctx, path + ".fn_ptr_type");
+                } else if constexpr (std::is_same_v<T, Expr::FnPtrIsNull>) {
+                    if (node.operand) validate_expr_refs(*node.operand, scope, ctx, path + ".operand", depth + 1);
+                } else if constexpr (std::is_same_v<T, Expr::CallIndirect>) {
+                    if (node.callee) validate_expr_refs(*node.callee, scope, ctx, path + ".callee", depth + 1);
+                    for (size_t j = 0; j < node.args.size(); ++j) {
+                        validate_expr_refs(node.args[j], scope, ctx,
+                                           path + ".args[" + std::to_string(j) + "]", depth + 1);
+                    }
+                } else if constexpr (std::is_same_v<T, Expr::CondVarWaitTimeout>) {
+                    if (node.condvar) validate_expr_refs(*node.condvar, scope, ctx, path + ".condvar", depth + 1);
+                    if (node.mutex) validate_expr_refs(*node.mutex, scope, ctx, path + ".mutex", depth + 1);
+                    if (node.timeout_ns) validate_expr_refs(*node.timeout_ns, scope, ctx, path + ".timeout_ns", depth + 1);
+                } else if constexpr (std::is_same_v<T, Expr::RwLockNew>) {
+                    validate_type_refs(node.elem_type, scope, ctx, path + ".elem_type");
+                    if (node.init) validate_expr_refs(*node.init, scope, ctx, path + ".init", depth + 1);
+                } else if constexpr (std::is_same_v<T, Expr::ArcNew>) {
+                    validate_type_refs(node.elem_type, scope, ctx, path + ".elem_type");
+                    if (node.value) validate_expr_refs(*node.value, scope, ctx, path + ".value", depth + 1);
+                } else if constexpr (std::is_same_v<T, Expr::ArcClone> ||
+                                     std::is_same_v<T, Expr::ArcDeref> ||
+                                     std::is_same_v<T, Expr::ArcStrongCount>) {
+                    if (node.arc) validate_expr_refs(*node.arc, scope, ctx, path + ".arc", depth + 1);
                 }
             },
             expr.node);
@@ -941,6 +976,15 @@ private:
                         validate_expr_refs(node.value, scope, ctx, spath + ".value");
                     } else if constexpr (std::is_same_v<T, Stmt::WithLock>) {
                         validate_expr_refs(node.mutex_expr, scope, ctx, spath + ".mutex_expr");
+                        validate_stmts_refs(node.body, scope, ctx, spath + ".body", depth + 1);
+                    } else if constexpr (std::is_same_v<T, Stmt::CondVarWait>) {
+                        validate_expr_refs(node.condvar, scope, ctx, spath + ".condvar");
+                        validate_expr_refs(node.mutex, scope, ctx, spath + ".mutex");
+                    } else if constexpr (std::is_same_v<T, Stmt::CondVarNotify>) {
+                        validate_expr_refs(node.condvar, scope, ctx, spath + ".condvar");
+                    } else if constexpr (std::is_same_v<T, Stmt::WithReadLock> ||
+                                         std::is_same_v<T, Stmt::WithWriteLock>) {
+                        validate_expr_refs(node.rwlock_expr, scope, ctx, spath + ".rwlock_expr");
                         validate_stmts_refs(node.body, scope, ctx, spath + ".body", depth + 1);
                     }
                 },
@@ -1131,6 +1175,30 @@ private:
                 case TypeKind::Arena:
                     out.append("arena");
                     break;
+                case TypeKind::CondVar:
+                    out.append("condvar");
+                    break;
+                case TypeKind::FnPtr: {
+                    out.append("Fn_");
+                    out.append(std::to_string(t.fn_params.size()));
+                    for (const auto& pt : t.fn_params) {
+                        out.push_back('_');
+                        if (const auto st = append_canonical_type(out, pt, depth + 1); st != MangleStatus::Ok) {
+                            return st;
+                        }
+                    }
+                    out.append("_R_");
+                    if (t.elem) {
+                        if (const auto st = append_canonical_type(out, *t.elem, depth + 1); st != MangleStatus::Ok) {
+                            return st;
+                        }
+                    } else {
+                        out.append("void");
+                    }
+                    out.append("_E");
+                    out.append(std::to_string(t.fn_effects));
+                    break;
+                }
                 case TypeKind::Result: {
                     out.append("Res_");
                     for (const auto* part : {t.elem.get(), t.err_type.get()}) {
@@ -1756,11 +1824,26 @@ private:
             case TypeKind::StackBuf:
             case TypeKind::Mutex:
             case TypeKind::Atomic:
-            case TypeKind::ThreadHandle: {
+            case TypeKind::ThreadHandle:
+            case TypeKind::RwLock:
+            case TypeKind::Arc: {
                 TelosType out = t;
                 if (out.elem) {
                     out.elem = std::make_unique<TelosType>(substitute_type(
                         *out.elem, subst, ctx, path + ".elem", type_depth + 1, mono_depth));
+                }
+                return out;
+            }
+            case TypeKind::FnPtr: {
+                TelosType out = t;
+                for (size_t i = 0; i < out.fn_params.size(); ++i) {
+                    out.fn_params[i] = substitute_type(
+                        out.fn_params[i], subst, ctx, path + ".params[" + std::to_string(i) + "]",
+                        type_depth + 1, mono_depth);
+                }
+                if (out.elem) {
+                    out.elem = std::make_unique<TelosType>(substitute_type(
+                        *out.elem, subst, ctx, path + ".ret", type_depth + 1, mono_depth));
                 }
                 return out;
             }
@@ -2108,6 +2191,51 @@ private:
                     T copy = node;
                     copy.handle_var = resolve_var_name(node.handle_var, ctx, path + ".handle_var");
                     return Expr(std::move(copy));
+                } else if constexpr (std::is_same_v<T, Expr::FnAddr>) {
+                    return Expr::make_fn_addr(
+                        resolve_in_owner(node.callee_id, OwnerSymKind::Func, ctx, path + ".callee_id"));
+                } else if constexpr (std::is_same_v<T, Expr::FnPtrNull>) {
+                    return Expr::make_fn_ptr_null(
+                        substitute_type(node.fn_ptr_type, subst, ctx, path + ".fn_ptr_type", 0, mono_depth));
+                } else if constexpr (std::is_same_v<T, Expr::FnPtrIsNull>) {
+                    return Expr::make_fn_ptr_is_null(
+                        node.operand ? substitute_expr(*node.operand, subst, ctx, path + ".operand", expr_depth + 1, mono_depth)
+                                     : Expr::make_i32(0));
+                } else if constexpr (std::is_same_v<T, Expr::CallIndirect>) {
+                    Expr callee = node.callee ? substitute_expr(*node.callee, subst, ctx, path + ".callee", expr_depth + 1, mono_depth)
+                                              : Expr::make_i32(0);
+                    std::vector<Expr> new_args;
+                    new_args.reserve(node.args.size());
+                    for (size_t i = 0; i < node.args.size(); ++i) {
+                        new_args.push_back(substitute_expr(
+                            node.args[i], subst, ctx, path + ".args[" + std::to_string(i) + "]",
+                            expr_depth + 1, mono_depth));
+                    }
+                    return Expr::make_call_indirect(std::move(callee), std::move(new_args));
+                } else if constexpr (std::is_same_v<T, Expr::CondVarWaitTimeout>) {
+                    return Expr::make_condvar_wait_timeout(
+                        node.condvar ? substitute_expr(*node.condvar, subst, ctx, path + ".condvar", expr_depth + 1, mono_depth) : Expr::make_i32(0),
+                        node.mutex ? substitute_expr(*node.mutex, subst, ctx, path + ".mutex", expr_depth + 1, mono_depth) : Expr::make_i32(0),
+                        node.timeout_ns ? substitute_expr(*node.timeout_ns, subst, ctx, path + ".timeout_ns", expr_depth + 1, mono_depth) : Expr::make_i64(0));
+                } else if constexpr (std::is_same_v<T, Expr::RwLockNew>) {
+                    TelosType et = substitute_type(node.elem_type, subst, ctx, path + ".elem_type", 0, mono_depth);
+                    Expr init = node.init ? substitute_expr(*node.init, subst, ctx, path + ".init", expr_depth + 1, mono_depth)
+                                          : Expr::make_i32(0);
+                    return Expr::make_rwlock_new(std::move(et), std::move(init));
+                } else if constexpr (std::is_same_v<T, Expr::ArcNew>) {
+                    TelosType et = substitute_type(node.elem_type, subst, ctx, path + ".elem_type", 0, mono_depth);
+                    Expr val = node.value ? substitute_expr(*node.value, subst, ctx, path + ".value", expr_depth + 1, mono_depth)
+                                          : Expr::make_i32(0);
+                    return Expr::make_arc_new(std::move(et), std::move(val));
+                } else if constexpr (std::is_same_v<T, Expr::ArcClone>) {
+                    return Expr::make_arc_clone(
+                        node.arc ? substitute_expr(*node.arc, subst, ctx, path + ".arc", expr_depth + 1, mono_depth) : Expr::make_i32(0));
+                } else if constexpr (std::is_same_v<T, Expr::ArcDeref>) {
+                    return Expr::make_arc_deref(
+                        node.arc ? substitute_expr(*node.arc, subst, ctx, path + ".arc", expr_depth + 1, mono_depth) : Expr::make_i32(0));
+                } else if constexpr (std::is_same_v<T, Expr::ArcStrongCount>) {
+                    return Expr::make_arc_strong_count(
+                        node.arc ? substitute_expr(*node.arc, subst, ctx, path + ".arc", expr_depth + 1, mono_depth) : Expr::make_i32(0));
                 } else {
                     return Expr(node);
                 }
@@ -2238,6 +2366,28 @@ private:
                             node.order);
                     } else if constexpr (std::is_same_v<T, Stmt::ArenaReset>) {
                         return Stmt::make_arena_reset(node.var_name);
+                    } else if constexpr (std::is_same_v<T, Stmt::CondVarWait>) {
+                        return Stmt::make_condvar_wait(
+                            substitute_expr(node.condvar, subst, ctx, spath + ".condvar", 0, mono_depth),
+                            substitute_expr(node.mutex, subst, ctx, spath + ".mutex", 0, mono_depth));
+                    } else if constexpr (std::is_same_v<T, Stmt::CondVarNotify>) {
+                        return Stmt::make_condvar_notify(
+                            substitute_expr(node.condvar, subst, ctx, spath + ".condvar", 0, mono_depth),
+                            node.all);
+                    } else if constexpr (std::is_same_v<T, Stmt::WithReadLock>) {
+                        Expr rw_expr = substitute_expr(node.rwlock_expr, subst, ctx, spath + ".rwlock_expr", 0, mono_depth);
+                        LocalScopeGuard guard_scope(local_scopes_, !ctx.is_local);
+                        guard_scope.bind(node.guard_name);
+                        return Stmt::make_with_read_lock(
+                            std::move(rw_expr), node.guard_name,
+                            substitute_stmts(node.body, subst, ctx, spath + ".body", stmt_depth + 1, mono_depth));
+                    } else if constexpr (std::is_same_v<T, Stmt::WithWriteLock>) {
+                        Expr rw_expr = substitute_expr(node.rwlock_expr, subst, ctx, spath + ".rwlock_expr", 0, mono_depth);
+                        LocalScopeGuard guard_scope(local_scopes_, !ctx.is_local);
+                        guard_scope.bind(node.guard_name);
+                        return Stmt::make_with_write_lock(
+                            std::move(rw_expr), node.guard_name,
+                            substitute_stmts(node.body, subst, ctx, spath + ".body", stmt_depth + 1, mono_depth));
                     } else {
                         // Stmt::WithLock
                         Expr mutex_expr = substitute_expr(

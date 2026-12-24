@@ -2760,6 +2760,165 @@ void test_vc_v5_byte_primitives_bitcast_subslice_slice_copy() {
     }
 }
 
+void test_vc_v8_fn_ptr_condvar_timeout_arc_clocks() {
+    using namespace telos;
+    std::cout << "  [11] test_vc_v8_fn_ptr_condvar_timeout_arc_clocks...\n";
+
+    // Helper pure function target for fn_addr
+    auto make_double_fn = []() {
+        FuncDecl fn;
+        fn.id = "fn:double_it";
+        fn.name = "double_it";
+        fn.params = {ParamDecl{"v", TelosType{TypeKind::I64}}};
+        fn.ret_type = TelosType{TypeKind::I64};
+        fn.requires_exprs.push_back(Expr::make_binary(
+            BinaryOp::And,
+            Expr::make_binary(BinaryOp::Gte, Expr::make_var("v"), Expr::make_i64(-1000000)),
+            Expr::make_binary(BinaryOp::Lte, Expr::make_var("v"), Expr::make_i64(1000000))));
+        fn.body.push_back(Stmt::Return{
+            Expr::make_binary(BinaryOp::Add, Expr::make_var("v"), Expr::make_var("v"))});
+        return fn;
+    };
+
+    const TelosType cb_ty = TelosType::make_fn_ptr(
+        {TelosType{TypeKind::I64}}, TelosType{TypeKind::I64}, EffectBits::Pure);
+
+    // 11a. Unguarded call_indirect on parameter fn_ptr -> MUST fail with NullFnPtrCall
+    {
+        TelosModule mod;
+        mod.ir_version = 8;
+        mod.module_name = "vc_v8_null_fn_ptr_unguarded";
+
+        FuncDecl fn;
+        fn.id = "fn:invoke_raw";
+        fn.name = "invoke_raw";
+        fn.export_c = true;
+        fn.visibility = Visibility::Public;
+        fn.params = {ParamDecl{"cb", cb_ty}, ParamDecl{"x", TelosType{TypeKind::I64}}};
+        fn.ret_type = TelosType{TypeKind::I64};
+        fn.body.push_back(Stmt::Return{
+            Expr::make_call_indirect(Expr::make_var("cb"), {Expr::make_var("x")})});
+        mod.functions.push_back(std::move(fn));
+
+        const TelosVerifyOutcome out = TelosVerifier::verify(mod);
+        CHECK(!out.ok);
+        CHECK(find_diag(out.diagnostics, "NullFnPtrCall") != nullptr);
+    }
+
+    // 11b. Guarded call_indirect (`if (!fn_ptr_is_null(cb))`) AND direct `fn_addr` -> MUST PASS!
+    {
+        TelosModule mod;
+        mod.ir_version = 8;
+        mod.module_name = "vc_v8_fn_ptr_guarded";
+        mod.functions.push_back(make_double_fn());
+
+        FuncDecl guarded;
+        guarded.id = "fn:invoke_guarded";
+        guarded.name = "invoke_guarded";
+        guarded.export_c = true;
+        guarded.visibility = Visibility::Public;
+        guarded.params = {ParamDecl{"cb", cb_ty}, ParamDecl{"x", TelosType{TypeKind::I64}}};
+        guarded.ret_type = TelosType{TypeKind::I64};
+        {
+            Stmt::If guard_if;
+            guard_if.cond = Expr::make_unary(UnaryOp::Not, Expr::make_fn_ptr_is_null(Expr::make_var("cb")));
+            guard_if.then_body.push_back(Stmt::Return{
+                Expr::make_call_indirect(Expr::make_var("cb"), {Expr::make_var("x")})});
+            guarded.body.push_back(std::move(guard_if));
+        }
+        guarded.body.push_back(Stmt::Return{Expr::make_i64(-1)});
+        mod.functions.push_back(std::move(guarded));
+
+        FuncDecl from_addr;
+        from_addr.id = "fn:invoke_addr";
+        from_addr.name = "invoke_addr";
+        from_addr.export_c = true;
+        from_addr.visibility = Visibility::Public;
+        from_addr.params = {ParamDecl{"x", TelosType{TypeKind::I64}}};
+        from_addr.ret_type = TelosType{TypeKind::I64};
+        from_addr.body.push_back(Stmt::Let{"f", cb_ty, Expr::make_fn_addr("fn:double_it")});
+        from_addr.body.push_back(Stmt::Return{
+            Expr::make_call_indirect(Expr::make_var("f"), {Expr::make_var("x")})});
+        mod.functions.push_back(std::move(from_addr));
+
+        const TelosVerifyOutcome out = TelosVerifier::verify(mod);
+        CHECK(out.ok);
+        CHECK(out.report.vc_checks_failed == 0);
+    }
+
+    // 11c. condvar_wait_timeout with potentially negative timeout_ns -> MUST FAIL
+    {
+        TelosModule mod;
+        mod.ir_version = 8;
+        mod.module_name = "vc_v8_condvar_neg_timeout";
+        mod.globals.push_back(GlobalDecl{
+            "g:mtx", "g_mtx", TelosType::make_mutex(TelosType{TypeKind::I64}), Expr::make_i64(0)});
+        mod.globals.push_back(GlobalDecl{
+            "g:cv", "g_cv", TelosType::make_condvar(), Expr::make_condvar_new()});
+
+        FuncDecl fn;
+        fn.id = "fn:bad_wait";
+        fn.name = "bad_wait";
+        fn.export_c = true;
+        fn.visibility = Visibility::Public;
+        fn.effects = EffectBits::Lock;
+        fn.params = {ParamDecl{"ns", TelosType{TypeKind::I64}}};
+        fn.ret_type = TelosType{TypeKind::Bool};
+        fn.body.push_back(Stmt::Let{"woke", TelosType{TypeKind::Bool}, Expr::make_bool(false)});
+        fn.body.push_back(Stmt::make_with_lock(
+            Expr::make_var("g_mtx"), "g",
+            {Stmt::Assign{"woke", Expr::make_condvar_wait_timeout(
+                                      Expr::make_var("g_cv"),
+                                      Expr::make_var("g_mtx"),
+                                      Expr::make_var("ns"))}}));
+        fn.body.push_back(Stmt::Return{Expr::make_var("woke")});
+        mod.functions.push_back(std::move(fn));
+
+        const TelosVerifyOutcome out = TelosVerifier::verify(mod);
+        CHECK(!out.ok);
+        CHECK(find_diag(out.diagnostics, "NegativeTimeout") != nullptr ||
+              find_diag(out.diagnostics, "PreconditionNotMet") != nullptr ||
+              out.report.vc_checks_failed > 0);
+    }
+
+    // 11d. clock_monotonic_ns / clock_realtime_ns >= 0 and arc_strong_count >= 1 -> PROVED
+    {
+        TelosModule mod;
+        mod.ir_version = 8;
+        mod.module_name = "vc_v8_clock_and_arc_bounds";
+
+        FuncDecl fn;
+        fn.id = "fn:clock_and_arc";
+        fn.name = "clock_and_arc";
+        fn.export_c = true;
+        fn.visibility = Visibility::Public;
+        fn.effects = EffectBits::Alloc | EffectBits::Io | EffectBits::ReadMem | EffectBits::Lock;
+        fn.params = {ParamDecl{"a", TelosType::make_ref(TelosType::make_arc(TelosType{TypeKind::I64}))}};
+        fn.ret_type = TelosType{TypeKind::I64};
+        fn.ensures_exprs.push_back(Expr::make_binary(
+            BinaryOp::Gte, Expr::make_var("result"), Expr::make_i64(1)));
+        fn.body.push_back(Stmt::Let{"t1", TelosType{TypeKind::I64}, Expr::make_clock_monotonic_ns()});
+        fn.body.push_back(Stmt::Let{"t2", TelosType{TypeKind::I64}, Expr::make_clock_realtime_ns()});
+        fn.body.push_back(Stmt::Let{
+            "cnt", TelosType{TypeKind::I64}, Expr::make_arc_strong_count(Expr::make_var("a"))});
+        {
+            Stmt::If chk;
+            chk.cond = Expr::make_binary(
+                BinaryOp::And,
+                Expr::make_binary(BinaryOp::Gte, Expr::make_var("t1"), Expr::make_i64(0)),
+                Expr::make_binary(BinaryOp::Gte, Expr::make_var("t2"), Expr::make_i64(0)));
+            chk.then_body.push_back(Stmt::Return{Expr::make_var("cnt")});
+            fn.body.push_back(std::move(chk));
+        }
+        fn.body.push_back(Stmt::Return{Expr::make_i64(0)});  // Unreachable because t1 >= 0 && t2 >= 0!
+        mod.functions.push_back(std::move(fn));
+
+        const TelosVerifyOutcome out = TelosVerifier::verify(mod);
+        CHECK(out.ok);
+        CHECK(out.report.vc_checks_failed == 0);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2773,6 +2932,7 @@ int main() {
     test_vc_cross_module_contracts_and_proof_cache();
     test_vc_stage2_hardening_regressions();
     test_vc_v5_byte_primitives_bitcast_subslice_slice_copy();
+    test_vc_v8_fn_ptr_condvar_timeout_arc_clocks();
 
     std::cout << "test_telos_vc: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

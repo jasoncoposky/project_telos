@@ -21,7 +21,9 @@ inline bool is_aggregate_telos_type(const TelosType& t) noexcept {
     return k == TypeKind::Struct || k == TypeKind::Enum ||
            k == TypeKind::Result || k == TypeKind::Slice ||
            k == TypeKind::MutSlice || k == TypeKind::Buf ||
-           k == TypeKind::StackBuf || k == TypeKind::Arena || k == TypeKind::Mutex;
+           k == TypeKind::StackBuf || k == TypeKind::Arena ||
+           k == TypeKind::Mutex || k == TypeKind::CondVar ||
+           k == TypeKind::RwLock;
 }
 
 // Strictly injective, prefix-free type mangling yielding valid C/C++ identifiers.
@@ -77,6 +79,23 @@ inline std::string mangle_type_injective(const TelosType& t, uint32_t depth = 0)
             return "F_" + (t.elem ? mangle_type_injective(*t.elem, depth + 1) : std::string("void"));
         case TypeKind::Mutex:
             return "X_" + (t.elem ? mangle_type_injective(*t.elem, depth + 1) : std::string("void"));
+        case TypeKind::CondVar:
+            return "CV";
+        case TypeKind::RwLock:
+            return "RW_" + (t.elem ? mangle_type_injective(*t.elem, depth + 1) : std::string("void"));
+        case TypeKind::Arc:
+            return "AC_" + (t.elem ? mangle_type_injective(*t.elem, depth + 1) : std::string("void"));
+        case TypeKind::FnPtr: {
+            std::string s = "FP" + std::to_string(t.fn_params.size()) + "_";
+            for (const auto& p : t.fn_params) {
+                s += mangle_type_injective(p, depth + 1);
+                s.push_back('_');
+            }
+            s += "R_";
+            s += (t.elem ? mangle_type_injective(*t.elem, depth + 1) : std::string("void"));
+            s += "_E" + std::to_string(static_cast<uint32_t>(t.fn_effects));
+            return s;
+        }
         case TypeKind::Atomic:
             return "A_" + (t.elem ? mangle_type_injective(*t.elem, depth + 1) : std::string("void"));
         case TypeKind::ThreadHandle:
