@@ -637,6 +637,383 @@ void collect_cdc_callees_stmts(const std::vector<Stmt>& stmts, std::vector<std::
     }
 }
 
+std::string format_cdc_binop(BinaryOp op) {
+    switch (op) {
+        case BinaryOp::Add: return "+";
+        case BinaryOp::Sub: return "-";
+        case BinaryOp::Mul: return "*";
+        case BinaryOp::Div: return "/";
+        case BinaryOp::Rem: return "%";
+        case BinaryOp::BitAnd: return "&";
+        case BinaryOp::BitOr: return "|";
+        case BinaryOp::BitXor: return "^";
+        case BinaryOp::Shl: return "<<";
+        case BinaryOp::Shr: return ">>";
+        case BinaryOp::Eq: return "==";
+        case BinaryOp::Neq: return "!=";
+        case BinaryOp::Lt: return "<";
+        case BinaryOp::Lte: return "<=";
+        case BinaryOp::Gt: return ">";
+        case BinaryOp::Gte: return ">=";
+        case BinaryOp::And: return "&&";
+        case BinaryOp::Or: return "||";
+    }
+    return std::string(binary_op_to_string(op));
+}
+
+std::string strip_fn_prefix(std::string_view raw) {
+    if (const auto q = split_qualified_name(raw); q.has_value()) {
+        std::string_view loc = q->local;
+        if (loc.starts_with("fn:")) loc.remove_prefix(3);
+        return std::string(q->alias) + "::" + std::string(loc);
+    }
+    if (raw.starts_with("fn:")) raw.remove_prefix(3);
+    return std::string(raw);
+}
+
+std::string format_cdc_expr(const Expr& expr, uint32_t depth = 0) {
+    if (depth > 14) return "...";
+    auto join_args = [&](const std::vector<Expr>& args) {
+        std::string out;
+        for (size_t i = 0; i < args.size(); ++i) {
+            if (i > 0) out += ", ";
+            out += format_cdc_expr(args[i], depth + 1);
+        }
+        return out;
+    };
+    return std::visit(
+        [&](const auto& node) -> std::string {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, Expr::LitBool>) {
+                return node.value ? "true" : "false";
+            } else if constexpr (std::is_same_v<T, Expr::LitI32>) {
+                return std::to_string(node.value);
+            } else if constexpr (std::is_same_v<T, Expr::LitI64>) {
+                return std::to_string(node.value);
+            } else if constexpr (std::is_same_v<T, Expr::LitU32>) {
+                return std::to_string(node.value);
+            } else if constexpr (std::is_same_v<T, Expr::LitU64>) {
+                return std::to_string(node.value);
+            } else if constexpr (std::is_same_v<T, Expr::LitF32>) {
+                return std::to_string(node.value);
+            } else if constexpr (std::is_same_v<T, Expr::LitF64>) {
+                return std::to_string(node.value);
+            } else if constexpr (std::is_same_v<T, Expr::LitStrZ>) {
+                return "\"" + node.value + "\"";
+            } else if constexpr (std::is_same_v<T, Expr::Var>) {
+                return node.name;
+            } else if constexpr (std::is_same_v<T, Expr::Unary>) {
+                const char* op = (node.op == UnaryOp::Neg) ? "-"
+                               : (node.op == UnaryOp::Not) ? "!"
+                                                           : "~";
+                return std::string(op) + (node.operand ? format_cdc_expr(*node.operand, depth + 1) : "?");
+            } else if constexpr (std::is_same_v<T, Expr::Binary>) {
+                const std::string l = node.lhs ? format_cdc_expr(*node.lhs, depth + 1) : "?";
+                const std::string r = node.rhs ? format_cdc_expr(*node.rhs, depth + 1) : "?";
+                std::string s = l + " " + format_cdc_binop(node.op) + " " + r;
+                return depth > 0 ? ("(" + s + ")") : s;
+            } else if constexpr (std::is_same_v<T, Expr::Call>) {
+                return strip_fn_prefix(node.callee_id) + "(" + join_args(node.args) + ")";
+            } else if constexpr (std::is_same_v<T, Expr::CallIndirect>) {
+                const std::string c = node.callee ? format_cdc_expr(*node.callee, depth + 1) : "?";
+                return "(*" + c + ")(" + join_args(node.args) + ")";
+            } else if constexpr (std::is_same_v<T, Expr::StructInit>) {
+                return node.type_name + "{" + join_args(node.field_values) + "}";
+            } else if constexpr (std::is_same_v<T, Expr::FieldGet>) {
+                const std::string b = node.base ? format_cdc_expr(*node.base, depth + 1) : "?";
+                return b + "." + node.field_name;
+            } else if constexpr (std::is_same_v<T, Expr::EnumInit>) {
+                std::string s = node.enum_name + "::" + node.variant_name;
+                if (node.payload) s += "(" + format_cdc_expr(*node.payload, depth + 1) + ")";
+                return s;
+            } else if constexpr (std::is_same_v<T, Expr::OkExpr>) {
+                return "Ok(" + (node.value ? format_cdc_expr(*node.value, depth + 1) : "") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::ErrExpr>) {
+                return "Err(" + (node.value ? format_cdc_expr(*node.value, depth + 1) : "") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::SliceLen>) {
+                return "len(" + (node.slice ? format_cdc_expr(*node.slice, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
+                return (node.slice ? format_cdc_expr(*node.slice, depth + 1) : "?") + "[" +
+                       (node.index ? format_cdc_expr(*node.index, depth + 1) : "?") + "]";
+            } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
+                return (node.slice ? format_cdc_expr(*node.slice, depth + 1) : "?") + "[" +
+                       (node.start ? format_cdc_expr(*node.start, depth + 1) : "0") + ".." +
+                       (node.len ? format_cdc_expr(*node.len, depth + 1) : "?") + "]";
+            } else if constexpr (std::is_same_v<T, Expr::SliceLoadLe>) {
+                return "load_le<" + type_to_string(node.target_type) + ">(" +
+                       (node.slice ? format_cdc_expr(*node.slice, depth + 1) : "?") + ", " +
+                       (node.offset ? format_cdc_expr(*node.offset, depth + 1) : "0") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::Borrow>) {
+                return "&" + node.var_name;
+            } else if constexpr (std::is_same_v<T, Expr::BorrowMut>) {
+                return "&mut " + node.var_name;
+            } else if constexpr (std::is_same_v<T, Expr::Deref>) {
+                return "*" + (node.operand ? format_cdc_expr(*node.operand, depth + 1) : "?");
+            } else if constexpr (std::is_same_v<T, Expr::Cast>) {
+                return "(" + type_to_string(node.target_type) + ")(" +
+                       (node.operand ? format_cdc_expr(*node.operand, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::BitCast>) {
+                return "bitcast<" + type_to_string(node.target_type) + ">(" +
+                       (node.operand ? format_cdc_expr(*node.operand, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::BoxNew>) {
+                return "box_new<" + type_to_string(node.elem_type) + ">(" +
+                       (node.value ? format_cdc_expr(*node.value, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::BufAlloc>) {
+                return "buf_alloc<" + type_to_string(node.elem_type) + ">(" +
+                       (node.len ? format_cdc_expr(*node.len, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::StackBufZero>) {
+                return "stack_buf_zero<" + type_to_string(node.elem_type) + ", " +
+                       std::to_string(node.len) + ">()";
+            } else if constexpr (std::is_same_v<T, Expr::ArenaCreate>) {
+                return "arena_create(" + (node.cap ? format_cdc_expr(*node.cap, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::ArenaAlloc>) {
+                std::string s = "arena_alloc(" + node.var_name + ", " +
+                                type_to_string(node.elem_type) + ", " +
+                                (node.len ? format_cdc_expr(*node.len, depth + 1) : "?");
+                if (node.align_bytes > 0) s += ", align=" + std::to_string(node.align_bytes);
+                return s + ")";
+            } else if constexpr (std::is_same_v<T, Expr::ArenaUsed>) {
+                return "arena_used(" + (node.arena ? format_cdc_expr(*node.arena, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::ArenaCap>) {
+                return "arena_cap(" + (node.arena ? format_cdc_expr(*node.arena, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
+                return "buf_len(" + (node.buf ? format_cdc_expr(*node.buf, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::BufAsSlice>) {
+                return "as_slice(" + node.var_name + ")";
+            } else if constexpr (std::is_same_v<T, Expr::BufAsMutSlice>) {
+                return "as_mut_slice(" + node.var_name + ")";
+            } else if constexpr (std::is_same_v<T, Expr::MutexNew>) {
+                return "mutex_new(" + (node.init ? format_cdc_expr(*node.init, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::RwLockNew>) {
+                return "rwlock_new(" + (node.init ? format_cdc_expr(*node.init, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::AtomicNew>) {
+                return "atomic_new(" + (node.init ? format_cdc_expr(*node.init, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::AtomicLoad>) {
+                return "atomic_load(" + (node.target ? format_cdc_expr(*node.target, depth + 1) : "?") +
+                       ", " + std::string(memory_order_to_string(node.order)) + ")";
+            } else if constexpr (std::is_same_v<T, Expr::AtomicFetchAdd>) {
+                return "atomic_fetch_add(" +
+                       (node.target ? format_cdc_expr(*node.target, depth + 1) : "?") + ", " +
+                       (node.delta ? format_cdc_expr(*node.delta, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::AtomicCas>) {
+                return "atomic_cas(" +
+                       (node.target ? format_cdc_expr(*node.target, depth + 1) : "?") + ", " +
+                       (node.expected ? format_cdc_expr(*node.expected, depth + 1) : "?") + " -> " +
+                       (node.desired ? format_cdc_expr(*node.desired, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::Spawn>) {
+                return "spawn(" + strip_fn_prefix(node.callee_id) + ", " + join_args(node.args) + ")";
+            } else if constexpr (std::is_same_v<T, Expr::Join>) {
+                return "join(" + node.handle_var + ")";
+            } else if constexpr (std::is_same_v<T, Expr::FnAddr>) {
+                return "&" + strip_fn_prefix(node.callee_id);
+            } else if constexpr (std::is_same_v<T, Expr::FnPtrNull>) {
+                return "null<" + type_to_string(node.fn_ptr_type) + ">";
+            } else if constexpr (std::is_same_v<T, Expr::FnPtrIsNull>) {
+                return "is_null(" + (node.operand ? format_cdc_expr(*node.operand, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::CondVarNew>) {
+                return "condvar_new()";
+            } else if constexpr (std::is_same_v<T, Expr::CondVarWaitTimeout>) {
+                return "condvar_wait_timeout(" +
+                       (node.condvar ? format_cdc_expr(*node.condvar, depth + 1) : "?") + ", " +
+                       (node.mutex ? format_cdc_expr(*node.mutex, depth + 1) : "?") + ", " +
+                       (node.timeout_ns ? format_cdc_expr(*node.timeout_ns, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::ArcNew>) {
+                return "arc_new(" + (node.value ? format_cdc_expr(*node.value, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::ArcClone>) {
+                return "arc_clone(" + (node.arc ? format_cdc_expr(*node.arc, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::ArcDeref>) {
+                return "arc_deref(" + (node.arc ? format_cdc_expr(*node.arc, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::ArcStrongCount>) {
+                return "arc_strong_count(" + (node.arc ? format_cdc_expr(*node.arc, depth + 1) : "?") + ")";
+            } else if constexpr (std::is_same_v<T, Expr::ClockMonotonicNs>) {
+                return "clock_monotonic_ns()";
+            } else if constexpr (std::is_same_v<T, Expr::ClockRealtimeNs>) {
+                return "clock_realtime_ns()";
+            }
+        },
+        expr.node);
+}
+
+constexpr size_t kMaxCdcAstBlocks = 64;
+
+void emit_cdc_stmt_blocks(const std::vector<Stmt>& stmts,
+                          std::vector<WorkspaceCdcBlock>& out,
+                          int indent = 0) {
+    for (const auto& s : stmts) {
+        if (out.size() >= kMaxCdcAstBlocks) {
+            if (out.back().op != "TRUNCATED") {
+                out.push_back(WorkspaceCdcBlock{"TRUNCATED", "#64748b", {"additional statements omitted"}, indent});
+            }
+            return;
+        }
+        std::visit(
+            [&](const auto& node) {
+                using T = std::decay_t<decltype(node)>;
+                if constexpr (std::is_same_v<T, Stmt::Let>) {
+                    std::vector<std::string> args = {node.name + ": " + type_to_string(node.type)};
+                    if (node.init.has_value()) {
+                        args.push_back("= " + format_cdc_expr(*node.init));
+                    }
+                    out.push_back(WorkspaceCdcBlock{"LET", "#38bdf8", std::move(args), indent});
+                } else if constexpr (std::is_same_v<T, Stmt::Assign>) {
+                    out.push_back(WorkspaceCdcBlock{
+                        "SET", "#38bdf8", {node.name, "= " + format_cdc_expr(node.value)}, indent});
+                } else if constexpr (std::is_same_v<T, Stmt::FieldSet>) {
+                    out.push_back(WorkspaceCdcBlock{
+                        "FIELD_SET",
+                        "#38bdf8",
+                        {node.var_name + "." + node.field_name, "= " + format_cdc_expr(node.value)},
+                        indent});
+                } else if constexpr (std::is_same_v<T, Stmt::DerefAssign>) {
+                    out.push_back(WorkspaceCdcBlock{
+                        "DEREF_SET",
+                        "#38bdf8",
+                        {"*" + node.var_name, "= " + format_cdc_expr(node.value)},
+                        indent});
+                } else if constexpr (std::is_same_v<T, Stmt::If>) {
+                    out.push_back(WorkspaceCdcBlock{
+                        "IF", "#8b5cf6", {format_cdc_expr(node.cond)}, indent});
+                    emit_cdc_stmt_blocks(node.then_body, out, indent + 1);
+                    if (!node.else_body.empty() && out.size() < kMaxCdcAstBlocks) {
+                        out.push_back(WorkspaceCdcBlock{"ELSE", "#8b5cf6", {}, indent});
+                        emit_cdc_stmt_blocks(node.else_body, out, indent + 1);
+                    }
+                } else if constexpr (std::is_same_v<T, Stmt::While>) {
+                    out.push_back(WorkspaceCdcBlock{
+                        "WHILE", "#8b5cf6", {format_cdc_expr(node.cond)}, indent});
+                    for (const auto& inv : node.invariants) {
+                        if (out.size() < kMaxCdcAstBlocks) {
+                            out.push_back(WorkspaceCdcBlock{
+                                "INVARIANT", "#f59e0b", {format_cdc_expr(inv)}, indent + 1});
+                        }
+                    }
+                    if (node.decreases.has_value() && out.size() < kMaxCdcAstBlocks) {
+                        out.push_back(WorkspaceCdcBlock{
+                            "DECREASES", "#f59e0b", {format_cdc_expr(*node.decreases)}, indent + 1});
+                    }
+                    emit_cdc_stmt_blocks(node.body, out, indent + 1);
+                } else if constexpr (std::is_same_v<T, Stmt::Match>) {
+                    out.push_back(WorkspaceCdcBlock{
+                        "MATCH", "#8b5cf6", {format_cdc_expr(node.scrutinee)}, indent});
+                    for (const auto& arm : node.arms) {
+                        if (out.size() >= kMaxCdcAstBlocks) break;
+                        std::string pat = arm.variant_name;
+                        if (arm.bind_name.has_value()) pat += "(" + *arm.bind_name + ")";
+                        out.push_back(WorkspaceCdcBlock{"ARM", "#a855f7", {pat}, indent + 1});
+                        emit_cdc_stmt_blocks(arm.body, out, indent + 2);
+                    }
+                } else if constexpr (std::is_same_v<T, Stmt::SliceSet>) {
+                    out.push_back(WorkspaceCdcBlock{
+                        "SLICE_SET",
+                        "#06b6d4",
+                        {node.var_name + "[" + format_cdc_expr(node.index) + "]",
+                         "= " + format_cdc_expr(node.value)},
+                        indent});
+                } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
+                    out.push_back(WorkspaceCdcBlock{
+                        "SLICE_COPY",
+                        "#06b6d4",
+                        {format_cdc_expr(node.dst) + "@" + format_cdc_expr(node.dst_ofs),
+                         "<- " + format_cdc_expr(node.src) + "@" + format_cdc_expr(node.src_ofs),
+                         "len=" + format_cdc_expr(node.len)},
+                        indent});
+                } else if constexpr (std::is_same_v<T, Stmt::SliceStoreLe>) {
+                    out.push_back(WorkspaceCdcBlock{
+                        "SLICE_STORE_" + type_to_string(node.value_type),
+                        "#06b6d4",
+                        {node.var_name + "@" + format_cdc_expr(node.offset),
+                         format_cdc_expr(node.value)},
+                        indent});
+                } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
+                    out.push_back(WorkspaceCdcBlock{
+                        "ATOMIC_STORE",
+                        "#ec4899",
+                        {format_cdc_expr(node.target), format_cdc_expr(node.value),
+                         std::string(memory_order_to_string(node.order))},
+                        indent});
+                } else if constexpr (std::is_same_v<T, Stmt::WithLock>) {
+                    out.push_back(WorkspaceCdcBlock{
+                        "WITH_LOCK",
+                        "#ec4899",
+                        {format_cdc_expr(node.mutex_expr), "as " + node.guard_name},
+                        indent});
+                    emit_cdc_stmt_blocks(node.body, out, indent + 1);
+                } else if constexpr (std::is_same_v<T, Stmt::WithReadLock>) {
+                    out.push_back(WorkspaceCdcBlock{
+                        "WITH_RLOCK",
+                        "#ec4899",
+                        {format_cdc_expr(node.rwlock_expr), "as " + node.guard_name},
+                        indent});
+                    emit_cdc_stmt_blocks(node.body, out, indent + 1);
+                } else if constexpr (std::is_same_v<T, Stmt::WithWriteLock>) {
+                    out.push_back(WorkspaceCdcBlock{
+                        "WITH_WLOCK",
+                        "#ec4899",
+                        {format_cdc_expr(node.rwlock_expr), "as " + node.guard_name},
+                        indent});
+                    emit_cdc_stmt_blocks(node.body, out, indent + 1);
+                } else if constexpr (std::is_same_v<T, Stmt::ArenaReset>) {
+                    out.push_back(WorkspaceCdcBlock{
+                        "ARENA_RESET", "#06b6d4", {node.var_name}, indent});
+                } else if constexpr (std::is_same_v<T, Stmt::CondVarWait>) {
+                    out.push_back(WorkspaceCdcBlock{
+                        "CONDVAR_WAIT",
+                        "#ec4899",
+                        {format_cdc_expr(node.condvar), format_cdc_expr(node.mutex)},
+                        indent});
+                } else if constexpr (std::is_same_v<T, Stmt::CondVarNotify>) {
+                    out.push_back(WorkspaceCdcBlock{
+                        node.all ? "CONDVAR_NOTIFY_ALL" : "CONDVAR_NOTIFY_ONE",
+                        "#ec4899",
+                        {format_cdc_expr(node.condvar)},
+                        indent});
+                } else if constexpr (std::is_same_v<T, Stmt::Return>) {
+                    std::vector<std::string> args;
+                    if (node.value.has_value()) {
+                        args.push_back(format_cdc_expr(*node.value));
+                    }
+                    out.push_back(WorkspaceCdcBlock{"RET", "#10b981", std::move(args), indent});
+                } else if constexpr (std::is_same_v<T, Stmt::ExprStmt>) {
+                    const bool is_call = std::holds_alternative<Expr::Call>(node.expr.node) ||
+                                         std::holds_alternative<Expr::CallIndirect>(node.expr.node);
+                    out.push_back(WorkspaceCdcBlock{
+                        is_call ? "CALL" : "EXPR",
+                        is_call ? "#6366f1" : "#64748b",
+                        {format_cdc_expr(node.expr)},
+                        indent});
+                }
+            },
+            s.node);
+    }
+}
+
+void collect_cdc_type_refs(const TelosType& t,
+                           bool is_mut,
+                           std::vector<std::pair<std::string, bool>>& out,
+                           uint32_t depth = 0) {
+    if (depth > kMaxTypeDepth) return;
+    if (t.kind == TypeKind::Struct || t.kind == TypeKind::Enum || t.kind == TypeKind::TypeApp) {
+        if (!t.name.empty()) {
+            out.emplace_back(t.name, is_mut);
+        }
+    }
+    const bool child_mut = is_mut || (t.kind == TypeKind::MutRef);
+    if (t.elem) collect_cdc_type_refs(*t.elem, child_mut, out, depth + 1);
+    if (t.err_type) collect_cdc_type_refs(*t.err_type, false, out, depth + 1);
+    for (const auto& a : t.type_args) collect_cdc_type_refs(a, false, out, depth + 1);
+    for (const auto& p : t.fn_params) collect_cdc_type_refs(p, false, out, depth + 1);
+}
+
+std::string format_fn_signature(const FuncDecl& fn) {
+    std::string sig = "(";
+    for (size_t i = 0; i < fn.params.size(); ++i) {
+        if (i > 0) sig += ", ";
+        sig += fn.params[i].name + ": " + type_to_string(fn.params[i].type);
+    }
+    sig += ") -> " + type_to_string(fn.ret_type);
+    return sig;
+}
+
 }  // namespace
 
 TelosWorkspace::TelosWorkspace(std::filesystem::path root_dir,
@@ -1538,21 +1915,87 @@ void TelosWorkspace::publish_workspace_cdc_topology(const std::vector<TelosModul
     }
 
     std::unordered_map<std::string, std::string> fn_key_to_node_id;
+    std::unordered_map<std::string, std::string> type_key_to_node_id;
+    std::unordered_set<std::string> linear_struct_keys;
+
     for (const auto& mod : mods) {
+        const size_t type_count = mod.structs.size() + mod.enums.size();
         WorkspaceCdcNode mnode;
         mnode.id = "mod:" + mod.module_name;
         mnode.node_id = cdc_fnv1a64(mnode.id);
         mnode.level = 0;
         mnode.kind = "module";
         mnode.title = mod.module_name;
-        mnode.subtitle = std::to_string(mod.functions.size()) + " fns · IR v" +
-                         std::to_string(mod.ir_version);
+        mnode.subtitle = std::to_string(mod.functions.size()) + " fns" +
+                         (type_count > 0 ? (" · " + std::to_string(type_count) + " types") : "") +
+                         " · IR v" + std::to_string(mod.ir_version);
         mnode.status = std::string(status);
         mnode.agent = std::string(agent);
         mnode.badges.push_back("IR v" + std::to_string(mod.ir_version));
         mnode.badges.push_back(std::to_string(mod.functions.size()) + " fns");
+        if (type_count > 0) {
+            mnode.badges.push_back(std::to_string(type_count) + " types");
+        }
+        mnode.props.emplace_back("irVersion", std::to_string(mod.ir_version));
         store_->publish_cdc_node(mnode);
 
+        // Emit Level-1 Struct nodes with field schema blocks
+        for (const auto& s : mod.structs) {
+            WorkspaceCdcNode snode;
+            snode.id = "type:" + mod.module_name + ":" + s.name;
+            snode.node_id = cdc_fnv1a64(snode.id);
+            snode.parent_id = mnode.id;
+            snode.level = 1;
+            snode.kind = "struct";
+            snode.title = s.name;
+            snode.subtitle = std::to_string(s.fields.size()) + " fields" +
+                             (s.is_linear ? " · linear must-consume" : "");
+            snode.status = std::string(status);
+            snode.agent = std::string(agent);
+            snode.badges.push_back(s.is_linear ? "LINEAR STRUCT" : "STRUCT");
+            if (s.visibility == Visibility::Public) snode.badges.push_back("PUBLIC");
+            if (s.align_bytes > 0) snode.badges.push_back("ALIGN " + std::to_string(s.align_bytes));
+            snode.inputs.push_back(WorkspaceCdcPort{"in", "init", s.name});
+            snode.outputs.push_back(WorkspaceCdcPort{"out", s.name, s.name});
+            for (const auto& f : s.fields) {
+                snode.blocks.push_back(WorkspaceCdcBlock{
+                    "FIELD", "#06b6d4", {f.name, type_to_string(f.type)}, 0});
+            }
+            snode.props.emplace_back("irVersion", std::to_string(mod.ir_version));
+            snode.props.emplace_back("effects", s.is_linear ? "linear type" : "value struct");
+            const std::string tkey = mod.module_name + "::" + s.name;
+            type_key_to_node_id.emplace(tkey, snode.id);
+            if (s.is_linear) linear_struct_keys.insert(tkey);
+            store_->publish_cdc_node(snode);
+        }
+
+        // Emit Level-1 Enum nodes with variant schema blocks
+        for (const auto& e : mod.enums) {
+            WorkspaceCdcNode enode;
+            enode.id = "type:" + mod.module_name + ":" + e.name;
+            enode.node_id = cdc_fnv1a64(enode.id);
+            enode.parent_id = mnode.id;
+            enode.level = 1;
+            enode.kind = "enum";
+            enode.title = e.name;
+            enode.subtitle = std::to_string(e.variants.size()) + " variants";
+            enode.status = std::string(status);
+            enode.agent = std::string(agent);
+            enode.badges.push_back("ENUM");
+            if (e.visibility == Visibility::Public) enode.badges.push_back("PUBLIC");
+            enode.inputs.push_back(WorkspaceCdcPort{"in", "tag", e.name});
+            enode.outputs.push_back(WorkspaceCdcPort{"out", e.name, e.name});
+            for (const auto& v : e.variants) {
+                std::vector<std::string> args = {v.name};
+                if (v.payload.has_value()) args.push_back(type_to_string(*v.payload));
+                enode.blocks.push_back(WorkspaceCdcBlock{"VARIANT", "#a855f7", std::move(args), 0});
+            }
+            enode.props.emplace_back("irVersion", std::to_string(mod.ir_version));
+            type_key_to_node_id.emplace(mod.module_name + "::" + e.name, enode.id);
+            store_->publish_cdc_node(enode);
+        }
+
+        // Emit Level-1 Function nodes with real typed ports and full Level-2 AST blocks
         for (const auto& fn : mod.functions) {
             WorkspaceCdcNode fnode;
             fnode.id = "fn:" + mod.module_name + ":" + fn.id;
@@ -1561,25 +2004,62 @@ void TelosWorkspace::publish_workspace_cdc_topology(const std::vector<TelosModul
             fnode.level = 1;
             fnode.kind = fn.type_params.empty() ? "function" : "generic_fn";
             fnode.title = fn.name.empty() ? fn.id : fn.name;
-            fnode.subtitle = format_effects_summary(fn.effects);
+            const std::string effects_str = format_effects_summary(fn.effects);
+            const std::string sig_str = format_fn_signature(fn);
+            fnode.subtitle = sig_str;
             fnode.status = std::string(status);
             fnode.agent = std::string(agent);
             if (fn.export_c) fnode.badges.push_back("EXPORT_C");
             if (!fn.type_params.empty()) fnode.badges.push_back("GENERIC");
-            fnode.badges.push_back(format_effects_summary(fn.effects));
+            fnode.badges.push_back(effects_str);
 
-            if (!fn.requires_exprs.empty()) {
-                fnode.blocks.push_back(WorkspaceCdcBlock{
-                    "REQUIRES", "#f59e0b",
-                    {std::to_string(fn.requires_exprs.size()) + " precondition(s)"}});
+            // Typed input ports from function parameters
+            if (fn.params.empty()) {
+                fnode.inputs.push_back(WorkspaceCdcPort{"call", "call", "void"});
+            } else {
+                for (const auto& p : fn.params) {
+                    fnode.inputs.push_back(WorkspaceCdcPort{p.name, p.name, type_to_string(p.type)});
+                }
+            }
+            fnode.outputs.push_back(WorkspaceCdcPort{"ret", "ret", type_to_string(fn.ret_type)});
+
+            // Structured Level-2 Blockly AST: signature + contracts + real body statements
+            if (!fn.params.empty()) {
+                std::vector<std::string> pargs;
+                pargs.reserve(fn.params.size());
+                for (const auto& p : fn.params) {
+                    pargs.push_back(p.name + ": " + type_to_string(p.type));
+                }
+                fnode.blocks.push_back(WorkspaceCdcBlock{"PARAMS", "#475569", std::move(pargs), 0});
             }
             fnode.blocks.push_back(WorkspaceCdcBlock{
-                "EFFECTS", "#38bdf8", {format_effects_summary(fn.effects)}});
-            if (!fn.ensures_exprs.empty()) {
-                fnode.blocks.push_back(WorkspaceCdcBlock{
-                    "ENSURES", "#10b981",
-                    {std::to_string(fn.ensures_exprs.size()) + " postcondition(s)"}});
+                "SIGNATURE", "#475569", {"-> " + type_to_string(fn.ret_type), "effects: " + effects_str}, 0});
+
+            std::string req_summary;
+            for (const auto& req : fn.requires_exprs) {
+                const std::string expr_s = format_cdc_expr(req);
+                if (!req_summary.empty()) req_summary += " && ";
+                req_summary += expr_s;
+                fnode.blocks.push_back(WorkspaceCdcBlock{"REQUIRES", "#f59e0b", {expr_s}, 0});
             }
+
+            emit_cdc_stmt_blocks(fn.body, fnode.blocks, 0);
+
+            std::string ens_summary;
+            for (const auto& ens : fn.ensures_exprs) {
+                const std::string expr_s = format_cdc_expr(ens);
+                if (!ens_summary.empty()) ens_summary += " && ";
+                ens_summary += expr_s;
+                fnode.blocks.push_back(WorkspaceCdcBlock{"ENSURES", "#10b981", {expr_s}, 0});
+            }
+
+            fnode.props.emplace_back("irVersion", std::to_string(mod.ir_version));
+            fnode.props.emplace_back("signature", sig_str);
+            fnode.props.emplace_back("effects", effects_str);
+            if (!req_summary.empty()) fnode.props.emplace_back("requires", req_summary);
+            if (!ens_summary.empty()) fnode.props.emplace_back("ensures", ens_summary);
+            if (fn.export_c) fnode.props.emplace_back("exportC", "true");
+
             fn_key_to_node_id.emplace(mod.module_name + "::" + fn.id, fnode.id);
             store_->publish_cdc_node(fnode);
         }
@@ -1597,20 +2077,83 @@ void TelosWorkspace::publish_workspace_cdc_topology(const std::vector<TelosModul
             edge.src_id = cdc_fnv1a64(src_id);
             edge.dst_id = cdc_fnv1a64(dst_id);
             edge.label = "IMPORTS";
+            edge.kind = "import";
             store_->publish_cdc_edge(edge);
         }
     }
 
-    // 3. Emit Level-1 intra-module and cross-module function CALLS edges.
-    std::unordered_set<std::string> emitted_calls;
+    // 3. Emit Level-1 type relationship edges (struct/enum <-> function) and CALLS edges.
+    std::unordered_set<std::string> emitted_edges;
     for (const auto& mod : mods) {
         std::unordered_map<std::string, std::string> alias_to_mod;
         for (const auto& imp : mod.imports) {
             const std::string alias = imp.alias.empty() ? imp.module_name : imp.alias;
             alias_to_mod.emplace(alias, imp.module_name);
         }
+        auto resolve_type_key = [&](std::string_view raw) -> std::string {
+            if (const auto q = split_qualified_name(raw); q.has_value()) {
+                auto ait = alias_to_mod.find(std::string(q->alias));
+                const std::string target_mod =
+                    (ait != alias_to_mod.end()) ? ait->second : std::string(q->alias);
+                return target_mod + "::" + std::string(q->local);
+            }
+            return mod.module_name + "::" + std::string(raw);
+        };
+
         for (const auto& fn : mod.functions) {
             const std::string src_fn_id = "fn:" + mod.module_name + ":" + fn.id;
+
+            // Parameter struct/enum references: type -> fn (MUTATES / CONSUMES / USES)
+            for (const auto& param : fn.params) {
+                std::vector<std::pair<std::string, bool>> refs;
+                collect_cdc_type_refs(param.type, false, refs);
+                for (const auto& [raw_t, is_mut] : refs) {
+                    const std::string tkey = resolve_type_key(raw_t);
+                    auto tit = type_key_to_node_id.find(tkey);
+                    if (tit == type_key_to_node_id.end()) continue;
+                    const std::string& type_node_id = tit->second;
+                    const bool is_linear_by_val = !is_mut &&
+                                                  param.type.kind == TypeKind::Struct &&
+                                                  linear_struct_keys.contains(tkey);
+                    const std::string lbl = is_mut ? "MUTATES" : (is_linear_by_val ? "CONSUMES" : "USES");
+                    const std::string eid = "tref:" + type_node_id + "->" + src_fn_id + ":" + lbl;
+                    if (!emitted_edges.insert(eid).second) continue;
+                    WorkspaceCdcEdge edge;
+                    edge.id = eid;
+                    edge.source = type_node_id;
+                    edge.target = src_fn_id;
+                    edge.src_id = cdc_fnv1a64(type_node_id);
+                    edge.dst_id = cdc_fnv1a64(src_fn_id);
+                    edge.label = lbl;
+                    edge.kind = "type_ref";
+                    store_->publish_cdc_edge(edge);
+                }
+            }
+
+            // Return struct/enum references: fn -> type (RETURNS)
+            {
+                std::vector<std::pair<std::string, bool>> ret_refs;
+                collect_cdc_type_refs(fn.ret_type, false, ret_refs);
+                for (const auto& [raw_t, _] : ret_refs) {
+                    const std::string tkey = resolve_type_key(raw_t);
+                    auto tit = type_key_to_node_id.find(tkey);
+                    if (tit == type_key_to_node_id.end()) continue;
+                    const std::string& type_node_id = tit->second;
+                    const std::string eid = "tret:" + src_fn_id + "->" + type_node_id;
+                    if (!emitted_edges.insert(eid).second) continue;
+                    WorkspaceCdcEdge edge;
+                    edge.id = eid;
+                    edge.source = src_fn_id;
+                    edge.target = type_node_id;
+                    edge.src_id = cdc_fnv1a64(src_fn_id);
+                    edge.dst_id = cdc_fnv1a64(type_node_id);
+                    edge.label = "RETURNS";
+                    edge.kind = "type_ref";
+                    store_->publish_cdc_edge(edge);
+                }
+            }
+
+            // Intra-module and cross-module function CALLS edges
             std::vector<std::string> raw_callees;
             collect_cdc_callees_stmts(fn.body, raw_callees);
             for (const auto& raw : raw_callees) {
@@ -1629,7 +2172,7 @@ void TelosWorkspace::publish_workspace_cdc_topology(const std::vector<TelosModul
                 }
                 const std::string& dst_fn_id = fit->second;
                 const std::string edge_id = "call:" + src_fn_id + "->" + dst_fn_id;
-                if (!emitted_calls.insert(edge_id).second) {
+                if (!emitted_edges.insert(edge_id).second) {
                     continue;
                 }
                 WorkspaceCdcEdge edge;
@@ -1639,6 +2182,7 @@ void TelosWorkspace::publish_workspace_cdc_topology(const std::vector<TelosModul
                 edge.src_id = cdc_fnv1a64(src_fn_id);
                 edge.dst_id = cdc_fnv1a64(dst_fn_id);
                 edge.label = "CALLS";
+                edge.kind = "call";
                 store_->publish_cdc_edge(edge);
             }
         }
@@ -1667,12 +2211,14 @@ void TelosWorkspace::publish_verified_cdc_results(const VerifiedWorkspace& verif
         payload += "\"summary\":\"" + json_escape_str(mod.module_name + ": " + subtitle) + "\",";
         payload += "\"badges\":[\"Z3 Verified\",\"" + std::to_string(rep.vc_checks_passed) +
                    " VCs\",\"" + std::to_string(rep.loops_proved) + " loops\"],";
+        payload += "\"vcCount\":" + std::to_string(rep.vc_checks_passed) + ",";
         payload += "\"vcs_passed\":" + std::to_string(rep.vc_checks_passed) + ",";
         payload += "\"vcs_failed\":" + std::to_string(rep.vc_checks_failed) + ",";
         payload += "\"loops_proved\":" + std::to_string(rep.loops_proved) + ",";
         payload += "\"slice_bounds_proved\":" + std::to_string(rep.slice_bounds_proved) + ",";
         payload += "\"proof_cache_hits\":" + std::to_string(cache_hits) + ",";
-        payload += "\"proof_cache_misses\":" + std::to_string(cache_misses);
+        payload += "\"proof_cache_misses\":" + std::to_string(cache_misses) + ",";
+        payload += "\"propagateChildren\":true";
         payload += "}";
         store_->publish_cdc_kv("telos:z3:result:" + mod.module_name, payload);
     }

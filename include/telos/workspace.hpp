@@ -341,10 +341,17 @@ struct StoredGraphEdge {
     double weight = 1.0;
 };
 
+struct WorkspaceCdcPort {
+    std::string id;
+    std::string label;
+    std::string data_type;
+};
+
 struct WorkspaceCdcBlock {
     std::string op;
     std::string color;
     std::vector<std::string> args;
+    int depth = 0;
 };
 
 struct WorkspaceCdcNode {
@@ -358,7 +365,10 @@ struct WorkspaceCdcNode {
     std::string status;
     std::string agent;
     std::vector<std::string> badges;
+    std::vector<WorkspaceCdcPort> inputs;
+    std::vector<WorkspaceCdcPort> outputs;
     std::vector<WorkspaceCdcBlock> blocks;
+    std::vector<std::pair<std::string, std::string>> props;
 };
 
 struct WorkspaceCdcEdge {
@@ -368,6 +378,7 @@ struct WorkspaceCdcEdge {
     std::string source;
     std::string target;
     std::string label;
+    std::string kind;
 };
 
 class IWorkspaceStore : public IVcProofCache {

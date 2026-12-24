@@ -482,7 +482,7 @@ public:
 
     void publish_cdc_node(const WorkspaceCdcNode& node) override {
         if (!is_cdc_enabled()) return;
-        lite3cpp::Buffer buf(1024);
+        lite3cpp::Buffer buf(4096);
         buf.init_object();
         buf.set_str(0, lite3cpp::HashedKey("id"), node.id);
         if (!node.parent_id.empty()) {
@@ -506,6 +506,26 @@ public:
                 buf.arr_append_str(arr, b);
             }
         }
+        if (!node.inputs.empty()) {
+            const size_t in_arr = buf.set_arr(0, lite3cpp::HashedKey("inputs"));
+            for (const auto& p : node.inputs) {
+                const size_t obj_ofs = buf.arr_append_obj(in_arr);
+                buf.set_str(obj_ofs, lite3cpp::HashedKey("id"), p.id);
+                buf.set_str(obj_ofs, lite3cpp::HashedKey("label"), p.label);
+                buf.set_str(obj_ofs, lite3cpp::HashedKey("dir"), "in");
+                buf.set_str(obj_ofs, lite3cpp::HashedKey("dataType"), p.data_type);
+            }
+        }
+        if (!node.outputs.empty()) {
+            const size_t out_arr = buf.set_arr(0, lite3cpp::HashedKey("outputs"));
+            for (const auto& p : node.outputs) {
+                const size_t obj_ofs = buf.arr_append_obj(out_arr);
+                buf.set_str(obj_ofs, lite3cpp::HashedKey("id"), p.id);
+                buf.set_str(obj_ofs, lite3cpp::HashedKey("label"), p.label);
+                buf.set_str(obj_ofs, lite3cpp::HashedKey("dir"), "out");
+                buf.set_str(obj_ofs, lite3cpp::HashedKey("dataType"), p.data_type);
+            }
+        }
         if (!node.blocks.empty()) {
             const size_t blk_arr = buf.set_arr(0, lite3cpp::HashedKey("blocks"));
             for (const auto& blk : node.blocks) {
@@ -514,10 +534,18 @@ public:
                 if (!blk.color.empty()) {
                     buf.set_str(obj_ofs, lite3cpp::HashedKey("color"), blk.color);
                 }
+                if (blk.depth > 0) {
+                    buf.set_i64(obj_ofs, lite3cpp::HashedKey("depth"), blk.depth);
+                }
                 const size_t args_arr = buf.set_arr(obj_ofs, lite3cpp::HashedKey("args"));
                 for (const auto& a : blk.args) {
                     buf.arr_append_str(args_arr, a);
                 }
+            }
+        }
+        for (const auto& [k, v] : node.props) {
+            if (!k.empty()) {
+                buf.set_str(0, lite3cpp::HashedKey(k.c_str()), v);
             }
         }
 
@@ -553,6 +581,9 @@ public:
         buf.set_str(0, lite3cpp::HashedKey("source"), edge.source);
         buf.set_str(0, lite3cpp::HashedKey("target"), edge.target);
         buf.set_str(0, lite3cpp::HashedKey("label"), edge.label);
+        if (!edge.kind.empty()) {
+            buf.set_str(0, lite3cpp::HashedKey("kind"), edge.kind);
+        }
 
         l3kvg::GraphCdcEvent ev;
         ev.op = l3kvg::GraphCdcOp::EDGE_PUT;
