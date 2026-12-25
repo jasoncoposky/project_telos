@@ -46,7 +46,7 @@ Project Telos is part of a unified zero-copy data, compute, verification, and vi
 | **Lithos** | `project_lithos` | Split-plane data management control plane with Merkle dataset versioning, POSIX/S3/iRODS access & policy sets |
 | **Telos** | `project_telos` (**v1.0.0 GA**) | Proof-carrying AST-to-LLVM 18 synthesis compiler, Z3/IFDS/borrow verification engine, verified `stdlib/`, external C-library linker & `--emit-shared` (zero Clang dependency) |
 | **Prisma** | `project_prisma` | Standalone ESM multi-lens `<prisma-canvas>` Web Component & Interactive Visual Programming Studio (L0 Workspace -> L1 Module -> L2 Nested Blockly) with live MorpheKVG CDC & real `telos` Z3 verification |
-| **Conveyor** | `libconveyor` (`telos` branch) | Zero-copy asynchronous I/O buffering library — **100% pure-Telos runtime (9 Z3-verified modules, zero C++ core)** with C11/C++20 ABI parity |
+| **Conveyor** | `libconveyor` (`main`, legacy C++ on `cpp`) | Zero-copy asynchronous I/O buffering library — **100% pure-Telos runtime (9 Z3-verified modules, zero C++ core, 11/11 CTests)** with C11/C++20 ABI parity |
 
 ---
 
