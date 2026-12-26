@@ -6,6 +6,7 @@
 #include <llvm/ExecutionEngine/Orc/ExecutionUtils.h>
 #include <llvm/ExecutionEngine/Orc/LLJIT.h>
 #include <llvm/ExecutionEngine/Orc/ThreadSafeModule.h>
+#include <llvm/IR/Instructions.h>
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Module.h>
@@ -24,6 +25,7 @@
 #include <llvm/Target/TargetOptions.h>
 #include <llvm/TargetParser/Host.h>
 #include <llvm/TargetParser/Triple.h>
+#include <llvm/Transforms/Utils/Cloning.h>
 
 #include <algorithm>
 #include <bit>
@@ -904,6 +906,51 @@ CodegenResult TelosLlvmBackend::emit_workspace_lto_object(
         }
     }
 
+    // For any export_c function called internally by other functions in the same LTO workspace,
+    // clone its body into an InternalLinkage + dso_local helper and redirect intra-workspace
+    // direct calls to the clone. Under ELF PIC, external definitions are interposable (PLT) and
+    // cannot be inlined by LLVM; redirecting intra-workspace callers to the internal clone
+    // eliminates PLT overhead and enables full cross-module LTO inlining while preserving
+    // standard ELF symbol interposition for external C callers.
+    if (opts.opt_level == OptLevel::O2 || opts.opt_level == OptLevel::O3) {
+        std::vector<llvm::Function*> to_clone;
+        for (llvm::Function& fn : *merged) {
+            if (fn.isDeclaration() || !exported_c_symbols.contains(fn.getName().str())) {
+                continue;
+            }
+            bool has_internal_direct_call = false;
+            for (llvm::User* u : fn.users()) {
+                if (auto* cb = llvm::dyn_cast<llvm::CallBase>(u)) {
+                    if (cb->getCalledFunction() == &fn && cb->getFunction() != &fn) {
+                        has_internal_direct_call = true;
+                        break;
+                    }
+                }
+            }
+            if (has_internal_direct_call) {
+                to_clone.push_back(&fn);
+            }
+        }
+        for (llvm::Function* fn : to_clone) {
+            llvm::ValueToValueMapTy vmap;
+            llvm::Function* clone = llvm::CloneFunction(fn, vmap);
+            clone->setName(fn->getName() + ".__telos_local");
+            clone->setLinkage(llvm::GlobalValue::InternalLinkage);
+            clone->setDSOLocal(true);
+            std::vector<llvm::CallBase*> calls;
+            for (llvm::User* u : fn->users()) {
+                if (auto* cb = llvm::dyn_cast<llvm::CallBase>(u)) {
+                    if (cb->getCalledFunction() == fn && cb->getFunction() != fn) {
+                        calls.push_back(cb);
+                    }
+                }
+            }
+            for (llvm::CallBase* cb : calls) {
+                cb->setCalledFunction(clone);
+            }
+        }
+    }
+
     // Internalize all cross-module non-export_c definitions so LLVM's optimizer can inline
     // and eliminate cross-module helper calls across the entire workspace.
     for (llvm::Function& fn : *merged) {
@@ -921,23 +968,72 @@ CodegenResult TelosLlvmBackend::emit_workspace_lto_object(
             //    typed export_c entrypoints) to eliminate multi-arg / sret stack frames.
             if (opts.opt_level == OptLevel::O3 &&
                 !fn.hasFnAttribute(llvm::Attribute::NoInline)) {
-                const unsigned icount = fn.getInstructionCount();
-                size_t call_uses = 0;
-                bool self_recursive = false;
-                for (const llvm::User* u : fn.users()) {
-                    ++call_uses;
-                    if (const auto* inst = llvm::dyn_cast<llvm::Instruction>(u)) {
-                        if (inst->getFunction() == &fn) {
-                            self_recursive = true;
-                            break;
+                const llvm::StringRef fname = fn.getName();
+                if (fname.ends_with("_slow") || fname.ends_with("_cold")) {
+                    fn.addFnAttr(llvm::Attribute::NoInline);
+                    fn.addFnAttr(llvm::Attribute::Cold);
+                } else {
+                    const unsigned icount = fn.getInstructionCount();
+                    // Detect whether fn contains any CFG cycle (loop) via 3-color DFS.
+                    bool has_loop = false;
+                    {
+                        std::unordered_map<const llvm::BasicBlock*, uint8_t> color;
+                        std::vector<std::pair<const llvm::BasicBlock*, llvm::const_succ_iterator>> stk;
+                        if (!fn.empty()) {
+                            const llvm::BasicBlock* entry = &fn.getEntryBlock();
+                            color[entry] = 1;
+                            stk.emplace_back(entry, llvm::succ_begin(entry));
+                            while (!stk.empty() && !has_loop) {
+                                auto& [bb, it] = stk.back();
+                                if (it == llvm::succ_end(bb)) {
+                                    color[bb] = 2;
+                                    stk.pop_back();
+                                    continue;
+                                }
+                                const llvm::BasicBlock* succ = *it;
+                                ++it;
+                                const uint8_t c = color[succ];
+                                if (c == 1) {
+                                    has_loop = true;
+                                } else if (c == 0) {
+                                    color[succ] = 1;
+                                    stk.emplace_back(succ, llvm::succ_begin(succ));
+                                }
+                            }
                         }
                     }
-                }
-                if (!self_recursive &&
-                    (call_uses >= 1 && call_uses <= 4 && icount <= 1200)) {
-                    fn.addFnAttr(llvm::Attribute::AlwaysInline);
-                } else if (icount <= 1600) {
-                    fn.addFnAttr(llvm::Attribute::InlineHint);
+                    size_t call_uses = 0;
+                    bool self_recursive = false;
+                    bool all_callers_thin = true;
+                    for (const llvm::User* u : fn.users()) {
+                        ++call_uses;
+                        if (const auto* inst = llvm::dyn_cast<llvm::Instruction>(u)) {
+                            const llvm::Function* caller = inst->getFunction();
+                            if (caller == &fn) {
+                                self_recursive = true;
+                                break;
+                            }
+                            if (caller != nullptr && caller->getInstructionCount() > 220) {
+                                all_callers_thin = false;
+                            }
+                        } else {
+                            all_callers_thin = false;
+                        }
+                    }
+                    // AlwaysInline:
+                    //  1) small helpers (<= 180 pre-SROA insts),
+                    //  2) loop-free helpers (<= 600 pre-SROA insts, e.g. leaf-commit / decode stages),
+                    //  3) medium looping cores (<= 1200 insts) called only from thin wrappers (<= 220 insts).
+                    // Never force-inline large looping helpers (e.g. cold B-tree split / collision loops)
+                    // into already-large hot loops — keeps hot loops small and spill-free.
+                    if (!self_recursive && call_uses >= 1 &&
+                        (icount <= 180 ||
+                         (!has_loop && icount <= 600) ||
+                         (all_callers_thin && call_uses <= 8 && icount <= 1200))) {
+                        fn.addFnAttr(llvm::Attribute::AlwaysInline);
+                    } else if (!self_recursive && icount <= 600) {
+                        fn.addFnAttr(llvm::Attribute::InlineHint);
+                    }
                 }
             }
         }

@@ -473,13 +473,19 @@ private:
                 break;
             case TypeKind::CondVar: {
                 if (emitted_.insert("condvar:telos_condvar").second) {
-                    defs_ << "typedef struct telos_condvar { uint64_t _opaque[6]; } telos_condvar;\n";
+                    defs_ << "#ifndef TELOS_TYPE_telos_condvar_DEFINED\n"
+                          << "#define TELOS_TYPE_telos_condvar_DEFINED\n"
+                          << "typedef struct telos_condvar { uint64_t _opaque[6]; } telos_condvar;\n"
+                          << "#endif\n";
                 }
                 break;
             }
             case TypeKind::Vec: {
                 if (emitted_.insert("vec:telos_vec").second) {
-                    defs_ << "typedef struct telos_vec { void* data; int64_t len; int64_t cap; } telos_vec;\n";
+                    defs_ << "#ifndef TELOS_TYPE_telos_vec_DEFINED\n"
+                          << "#define TELOS_TYPE_telos_vec_DEFINED\n"
+                          << "typedef struct telos_vec { void* data; int64_t len; int64_t cap; } telos_vec;\n"
+                          << "#endif\n";
                 }
                 break;
             }
@@ -497,7 +503,9 @@ private:
                 if (emitted_.insert("fnptr:" + fname).second) {
                     const std::string ret_s =
                         t.elem ? c_type_name(*t.elem, /*elaborated_agg=*/false) : std::string("void");
-                    defs_ << "typedef " << ret_s << " (*" << fname << ")(";
+                    defs_ << "#ifndef TELOS_TYPE_" << fname << "_DEFINED\n"
+                          << "#define TELOS_TYPE_" << fname << "_DEFINED\n"
+                          << "typedef " << ret_s << " (*" << fname << ")(";
                     if (t.fn_params.empty()) {
                         defs_ << "void";
                     } else {
@@ -508,20 +516,26 @@ private:
                             defs_ << c_param_type_name(t.fn_params[i]);
                         }
                     }
-                    defs_ << ");\n";
+                    defs_ << ");\n#endif\n";
                 }
                 break;
             }
             case TypeKind::Handle: {
                 const std::string hname = c_handle_name(t.name);
                 if (emitted_.insert("handle:" + hname).second) {
-                    defs_ << "typedef void* " << hname << ";\n";
+                    defs_ << "#ifndef TELOS_TYPE_" << hname << "_DEFINED\n"
+                          << "#define TELOS_TYPE_" << hname << "_DEFINED\n"
+                          << "typedef void* " << hname << ";\n"
+                          << "#endif\n";
                 }
                 break;
             }
             case TypeKind::Arena: {
                 if (emitted_.insert("arena:telos_arena").second) {
-                    defs_ << "typedef struct telos_arena { uint8_t* base; int64_t cap; int64_t offset; } telos_arena;\n";
+                    defs_ << "#ifndef TELOS_TYPE_telos_arena_DEFINED\n"
+                          << "#define TELOS_TYPE_telos_arena_DEFINED\n"
+                          << "typedef struct telos_arena { uint8_t* base; int64_t cap; int64_t offset; } telos_arena;\n"
+                          << "#endif\n";
                 }
                 break;
             }
@@ -549,6 +563,8 @@ private:
                     emit_pointer_pointee_deps(*t.elem, depth);
                     if (emitted_.insert("slice:" + sname).second) {
                         const std::string ptr_ty = c_const_ptr_to(*t.elem, /*elaborated_agg=*/true);
+                        defs_ << "#ifndef TELOS_TYPE_" << sname << "_DEFINED\n"
+                              << "#define TELOS_TYPE_" << sname << "_DEFINED\n";
                         if (forward_declared_slices_.contains(sname)) {
                             defs_ << "struct " << sname << " { " << ptr_ty
                                   << " data; int64_t len; };\n";
@@ -556,6 +572,7 @@ private:
                             defs_ << "typedef struct " << sname << " { " << ptr_ty
                                   << " data; int64_t len; } " << sname << ";\n";
                         }
+                        defs_ << "#endif\n";
                     }
                 }
                 break;
@@ -568,6 +585,8 @@ private:
                     emit_pointer_pointee_deps(*t.elem, depth);
                     if (emitted_.insert("mut_slice:" + sname).second) {
                         const std::string ptr_ty = c_mut_ptr_to(*t.elem, /*elaborated_agg=*/true);
+                        defs_ << "#ifndef TELOS_TYPE_" << sname << "_DEFINED\n"
+                              << "#define TELOS_TYPE_" << sname << "_DEFINED\n";
                         if (forward_declared_mut_slices_.contains(sname)) {
                             defs_ << "struct " << sname << " { " << ptr_ty
                                   << " data; int64_t len; };\n";
@@ -575,6 +594,7 @@ private:
                             defs_ << "typedef struct " << sname << " { " << ptr_ty
                                   << " data; int64_t len; } " << sname << ";\n";
                         }
+                        defs_ << "#endif\n";
                     }
                 }
                 break;
@@ -587,6 +607,8 @@ private:
                     emit_pointer_pointee_deps(*t.elem, depth);
                     if (emitted_.insert("buf:" + bname).second) {
                         const std::string ptr_ty = c_mut_ptr_to(*t.elem, /*elaborated_agg=*/true);
+                        defs_ << "#ifndef TELOS_TYPE_" << bname << "_DEFINED\n"
+                              << "#define TELOS_TYPE_" << bname << "_DEFINED\n";
                         if (forward_declared_bufs_.contains(bname)) {
                             defs_ << "struct " << bname << " { " << ptr_ty
                                   << " data; int64_t len; };\n";
@@ -594,6 +616,7 @@ private:
                             defs_ << "typedef struct " << bname << " { " << ptr_ty
                                   << " data; int64_t len; } " << bname << ";\n";
                         }
+                        defs_ << "#endif\n";
                     }
                 }
                 break;
@@ -607,6 +630,8 @@ private:
                     emit_type_deps(*t.err_type, depth + 1);
                     if (emitted_.insert("result:" + rname).second) {
                         const bool was_fwd = forward_declared_results_.contains(rname);
+                        defs_ << "#ifndef TELOS_TYPE_" << rname << "_DEFINED\n"
+                              << "#define TELOS_TYPE_" << rname << "_DEFINED\n";
                         if (was_fwd) {
                             defs_ << "struct " << rname << " {\n";
                         } else {
@@ -624,6 +649,7 @@ private:
                         } else {
                             defs_ << "} " << rname << ";\n";
                         }
+                        defs_ << "#endif\n";
                     }
                 }
                 break;
