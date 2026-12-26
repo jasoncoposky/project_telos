@@ -182,7 +182,7 @@ void test_init_and_gitignore() {
     CHECK(st.workspace_name == "demo_ws");
     CHECK(st.default_format == "sexpr");
     CHECK(st.epoch == 0);
-    CHECK(st.store_backend == "l3kvg");
+    CHECK(st.store_backend == "morphekvg");
 
     // Re-init on existing workspace fails closed
     auto dup_init = telos::TelosWorkspace::init(tmp.path, "other", "sexpr");
@@ -229,7 +229,7 @@ void test_patch_commit_and_reopen_persistence() {
 
         auto st = ws.status();
         CHECK(st.epoch == 1);
-        CHECK(st.store_backend == "l3kvg");
+        CHECK(st.store_backend == "morphekvg");
         CHECK(st.topological_order.size() == 2);
         CHECK(st.topological_order[0] == "core");
         CHECK(st.topological_order[1] == "app");
@@ -252,7 +252,7 @@ void test_patch_commit_and_reopen_persistence() {
 
         auto st_before = ws.status();
         CHECK(st_before.epoch == 1);
-        CHECK(st_before.store_backend == "l3kvg");
+        CHECK(st_before.store_backend == "morphekvg");
         CHECK(st_before.proof_cache_entries >= 2);
         CHECK(st_before.symbol_count == persisted_symbol_count);
         CHECK(ws.stored_symbols() == persisted_symbols);
@@ -319,7 +319,7 @@ void test_cold_start_git_rebuild() {
     {
         auto st = ws.status();
         CHECK(std::filesystem::is_directory(tmp.path / ".telos_ws" / "l3kvg"));
-        CHECK(st.store_backend == "l3kvg");
+        CHECK(st.store_backend == "morphekvg");
         CHECK(st.module_interface_hashes.at("core") == core_iface_before);
         CHECK(st.module_interface_hashes.at("app") == app_iface_before);
         CHECK(st.topological_order.size() == 2);

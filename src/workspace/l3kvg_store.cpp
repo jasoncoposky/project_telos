@@ -1,10 +1,10 @@
 #include "telos/workspace.hpp"
 
-#if defined(TELOS_HAS_L3KVG)
-#include "L3KVG/CdcBus.hpp"
-#include "L3KVG/Engine.hpp"
-#include "engine/store.hpp"
-#include "buffer.hpp"
+#if defined(TELOS_HAS_L3KVG) || defined(TELOS_HAS_MORPHEKVG)
+#include <morphekvg/cdc_bus.hpp>
+#include <morphekvg/engine.hpp>
+#include <morphekv/store.hpp>
+#include <morphe/morphe.hpp>
 #endif
 
 #include <atomic>
@@ -22,13 +22,14 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
 namespace telos {
 
-#if defined(TELOS_HAS_L3KVG)
+#if defined(TELOS_HAS_L3KVG) || defined(TELOS_HAS_MORPHEKVG)
 
 namespace {
 
@@ -68,13 +69,13 @@ uint32_t float_weight_bits(double w) noexcept {
     return std::bit_cast<uint32_t>(fw == 0.0f ? 0.0f : fw);
 }
 
-class L3KVGWorkspaceStore final : public IWorkspaceStore {
+class MorpheKVGWorkspaceStore final : public IWorkspaceStore {
 public:
-    explicit L3KVGWorkspaceStore(std::unique_ptr<l3kvg::Engine> engine,
-                                 std::unique_ptr<l3kvg::CdcBus> cdc_bus = nullptr)
+    explicit MorpheKVGWorkspaceStore(std::unique_ptr<morphekvg::Engine> engine,
+                                     std::unique_ptr<morphekvg::CdcBus> cdc_bus = nullptr)
         : engine_(std::move(engine)), cdc_bus_(std::move(cdc_bus)) {}
 
-    ~L3KVGWorkspaceStore() override {
+    ~MorpheKVGWorkspaceStore() override {
         if (cdc_bus_) {
             try {
                 cdc_bus_->stop();
@@ -91,7 +92,7 @@ public:
         }
     }
 
-    std::string backend_name() const override { return "l3kvg"; }
+    std::string backend_name() const override { return "morphekvg"; }
 
     // ------------------------------------------------------------------------
     // meta:workspace
@@ -432,7 +433,7 @@ public:
                 stale_edges.reserve(count);
                 active_set.reserve(count);
             },
-            [&](uint64_t src_id, const l3kvg::PackedEdge& pe) {
+            [&](uint64_t src_id, const morphekvg::PackedEdge& pe) {
                 std::string label(label_reg.get_label(pe.label_id));
                 auto tup = std::make_tuple(
                     src_id, pe.target_id, label, float_weight_bits(static_cast<double>(pe.weight)));
@@ -549,8 +550,8 @@ public:
             }
         }
 
-        l3kvg::GraphCdcEvent ev;
-        ev.op = l3kvg::GraphCdcOp::NODE_PUT;
+        morphekvg::GraphCdcEvent ev;
+        ev.op = morphekvg::GraphCdcOp::NODE_PUT;
         ev.hlc = next_hlc();
         ev.node_id = node.node_id;
         ev.key = node.id;
@@ -564,8 +565,8 @@ public:
         buf.init_object();
         buf.set_str(0, lite3cpp::HashedKey("id"), id);
 
-        l3kvg::GraphCdcEvent ev;
-        ev.op = l3kvg::GraphCdcOp::NODE_DEL;
+        morphekvg::GraphCdcEvent ev;
+        ev.op = morphekvg::GraphCdcOp::NODE_DEL;
         ev.hlc = next_hlc();
         ev.node_id = node_id;
         ev.key = std::string(id);
@@ -585,8 +586,8 @@ public:
             buf.set_str(0, lite3cpp::HashedKey("kind"), edge.kind);
         }
 
-        l3kvg::GraphCdcEvent ev;
-        ev.op = l3kvg::GraphCdcOp::EDGE_PUT;
+        morphekvg::GraphCdcEvent ev;
+        ev.op = morphekvg::GraphCdcOp::EDGE_PUT;
         ev.hlc = next_hlc();
         ev.src_id = edge.src_id;
         ev.dst_id = edge.dst_id;
@@ -598,12 +599,12 @@ public:
 
     void publish_cdc_kv(std::string_view key, std::string_view json_payload) override {
         if (!is_cdc_enabled()) return;
-        l3kvg::GraphCdcEvent ev;
-        ev.op = l3kvg::GraphCdcOp::KV_PUT;
+        morphekvg::GraphCdcEvent ev;
+        ev.op = morphekvg::GraphCdcOp::KV_PUT;
         ev.hlc = next_hlc();
         ev.key = std::string(key);
         try {
-            lite3cpp::Buffer buf = lite3cpp::lite3_json::from_json_string(std::string(json_payload));
+            morphe::Buffer buf = morphe::json::from_json_string(json_payload);
             ev.payload = buf.move_to_string();
         } catch (...) {
             ev.payload = std::string(json_payload);
@@ -618,13 +619,13 @@ public:
     }
 
 private:
-    l3kvg::HLCTimestamp next_hlc() noexcept {
+    morphekvg::HLCTimestamp next_hlc() noexcept {
         const uint64_t now_ms = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::system_clock::now().time_since_epoch())
                 .count());
         const uint16_t logical = hlc_logical_.fetch_add(1, std::memory_order_relaxed);
-        return l3kvg::HLCTimestamp{now_ms, logical, /*node_id=*/1};
+        return morphekvg::HLCTimestamp{now_ms, logical, /*node_id=*/1};
     }
     static std::optional<StoredModuleRecord> decode_module_record(const lite3cpp::Buffer& buf) {
         if (buf.size() < lite3cpp::config::node_size) {
@@ -687,8 +688,8 @@ private:
         return rec;
     }
 
-    std::unique_ptr<l3kvg::Engine> engine_;
-    std::unique_ptr<l3kvg::CdcBus> cdc_bus_;
+    std::unique_ptr<morphekvg::Engine> engine_;
+    std::unique_ptr<morphekvg::CdcBus> cdc_bus_;
     std::atomic<uint16_t> hlc_logical_{0};
 };
 
@@ -701,16 +702,16 @@ WorkspaceStoreOpenResult make_l3kvg_workspace_store(const std::filesystem::path&
         std::error_code ec;
         std::filesystem::create_directories(db_dir, ec);
         if (ec) {
-            res.error = "Failed to create l3kvg store directory '" + db_dir.string() +
+            res.error = "Failed to create morphekvg store directory '" + db_dir.string() +
                         "': " + ec.message();
             return res;
         }
 
-        l3kvg::Settings settings;
+        morphekvg::Settings settings;
         settings.prefix_scan_limit = kScanLimit;
         settings.fallback_to_full_scan_on_index_miss = true;
 
-        auto engine = std::make_unique<l3kvg::Engine>(
+        auto engine = std::make_unique<morphekvg::Engine>(
             db_dir.string(), /*node_id=*/1, /*ring=*/nullptr, /*thread_pool_size=*/2, settings);
 
         std::string resolved_cdc_ep(cdc_pub_endpoint);
@@ -720,9 +721,9 @@ WorkspaceStoreOpenResult make_l3kvg_workspace_store(const std::filesystem::path&
                 resolved_cdc_ep = env_ep;
             }
         }
-        std::unique_ptr<l3kvg::CdcBus> cdc_bus;
+        std::unique_ptr<morphekvg::CdcBus> cdc_bus;
         if (!resolved_cdc_ep.empty()) {
-            auto bus = std::make_unique<l3kvg::CdcBus>();
+            auto bus = std::make_unique<morphekvg::CdcBus>();
             if (bus->start(resolved_cdc_ep)) {
                 cdc_bus = std::move(bus);
             } else {
@@ -731,27 +732,125 @@ WorkspaceStoreOpenResult make_l3kvg_workspace_store(const std::filesystem::path&
             }
         }
 
-        res.store = std::make_unique<L3KVGWorkspaceStore>(std::move(engine), std::move(cdc_bus));
+        res.store =
+            std::make_unique<MorpheKVGWorkspaceStore>(std::move(engine), std::move(cdc_bus));
         res.ok = true;
     } catch (const std::exception& e) {
-        res.error = std::string("Failed to initialize l3kvg::Engine at '") + db_dir.string() +
+        res.error = std::string("Failed to initialize morphekvg::Engine at '") + db_dir.string() +
                     "': " + e.what();
     } catch (...) {
-        res.error = "Unknown error initializing l3kvg::Engine at '" + db_dir.string() + "'";
+        res.error = "Unknown error initializing morphekvg::Engine at '" + db_dir.string() + "'";
     }
     return res;
 }
 
 #else
 
+namespace {
+
+// Stage-0 cold-bootstrap in-memory store used when TELOS_ENABLE_MORPHEKVG=OFF so
+// `telos ws build` can compile project_morphe / project_morphekv / project_morphekvg
+// from scratch before Stage-1 links persistent MorpheKVG into `telos`.
+class BootstrapMemoryWorkspaceStore final : public IWorkspaceStore {
+public:
+    std::string backend_name() const override { return "memory-bootstrap"; }
+
+    std::optional<StoredWorkspaceMeta> load_meta() const override { return meta_; }
+    void save_meta(const StoredWorkspaceMeta& meta) override { meta_ = meta; }
+
+    std::optional<StoredModuleRecord> load_module(std::string_view module_name) const override {
+        auto it = modules_.find(std::string(module_name));
+        if (it == modules_.end()) return std::nullopt;
+        return it->second;
+    }
+
+    std::vector<StoredModuleRecord> list_modules() const override {
+        std::vector<StoredModuleRecord> out;
+        out.reserve(modules_.size());
+        for (const auto& [_, rec] : modules_) {
+            out.push_back(rec);
+        }
+        return out;
+    }
+
+    void save_module(const StoredModuleRecord& rec) override { modules_[rec.module_name] = rec; }
+    void remove_module(std::string_view module_name) override {
+        modules_.erase(std::string(module_name));
+    }
+
+    std::vector<StoredSymbolRecord> list_symbols() const override {
+        std::vector<StoredSymbolRecord> out;
+        for (const auto& [_, syms] : symbols_by_module_) {
+            out.insert(out.end(), syms.begin(), syms.end());
+        }
+        return out;
+    }
+
+    void replace_module_symbols(std::string_view module_name,
+                                const std::vector<StoredSymbolRecord>& symbols) override {
+        symbols_by_module_[std::string(module_name)] = symbols;
+    }
+
+    void remove_module_symbols(std::string_view module_name) override {
+        symbols_by_module_.erase(std::string(module_name));
+    }
+
+    std::optional<FnProofCacheEntry> lookup(std::string_view key) const override {
+        auto it = proofs_.find(std::string(key));
+        if (it == proofs_.end()) return std::nullopt;
+        return it->second;
+    }
+
+    void store(std::string_view key, const FnProofCacheEntry& entry) override {
+        proofs_[std::string(key)] = entry;
+    }
+
+    size_t count_proof_entries() const override { return proofs_.size(); }
+
+    std::optional<StoredObjCacheRecord> load_obj_cache(
+        std::string_view module_name) const override {
+        auto it = objs_.find(std::string(module_name));
+        if (it == objs_.end()) return std::nullopt;
+        return it->second;
+    }
+
+    void save_obj_cache(const StoredObjCacheRecord& rec) override { objs_[rec.module_name] = rec; }
+    void remove_obj_cache(std::string_view module_name) override {
+        objs_.erase(std::string(module_name));
+    }
+    size_t count_obj_entries() const override { return objs_.size(); }
+
+    void replace_graph(const std::vector<StoredGraphNode>& nodes,
+                       const std::vector<StoredGraphEdge>& edges) override {
+        node_count_ = nodes.size();
+        edge_count_ = edges.size();
+    }
+
+    size_t graph_node_count() const override { return node_count_; }
+    size_t graph_edge_count() const override { return edge_count_; }
+
+    void flush() override {}
+
+private:
+    std::optional<StoredWorkspaceMeta> meta_;
+    std::unordered_map<std::string, StoredModuleRecord> modules_;
+    std::unordered_map<std::string, std::vector<StoredSymbolRecord>> symbols_by_module_;
+    std::unordered_map<std::string, FnProofCacheEntry> proofs_;
+    std::unordered_map<std::string, StoredObjCacheRecord> objs_;
+    size_t node_count_ = 0;
+    size_t edge_count_ = 0;
+};
+
+}  // namespace
+
 WorkspaceStoreOpenResult make_l3kvg_workspace_store(const std::filesystem::path& db_dir,
                                                     std::string_view cdc_pub_endpoint) {
-    (void)db_dir;
     (void)cdc_pub_endpoint;
     WorkspaceStoreOpenResult res;
-    res.ok = false;
-    res.error =
-        "telos_workspace was compiled without native L3KVG support (TELOS_HAS_L3KVG not enabled)";
+    std::error_code ec;
+    std::filesystem::create_directories(db_dir, ec);
+    res.store = std::make_unique<BootstrapMemoryWorkspaceStore>();
+    res.ok = true;
     return res;
 }
 

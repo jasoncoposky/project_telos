@@ -114,7 +114,7 @@ target_link_libraries(test_telos_refactor PRIVATE telos_refactor)
 target_compile_options(test_telos_refactor PRIVATE -Wall -Wextra)
 add_test(NAME test_telos_refactor COMMAND test_telos_refactor)
 
-# Persistent l3kvg workspace engine (ZERO LLVM, ZERO Clang!)
+# Persistent MorpheKVG workspace engine (ZERO LLVM, ZERO Clang!)
 add_library(telos_workspace STATIC
     src/workspace/manifest.cpp
     src/workspace/l3kvg_store.cpp
@@ -129,96 +129,112 @@ target_compile_definitions(telos_workspace PRIVATE
     TELOS_BUNDLED_STDLIB_DIR="${CMAKE_CURRENT_SOURCE_DIR}/stdlib"
 )
 
-if(DEFINED ENV{L3KVG_ROOT})
-    set(DEFAULT_L3KVG_ROOT "$ENV{L3KVG_ROOT}")
-elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../l3kvg")
-    set(DEFAULT_L3KVG_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../l3kvg")
+# Bootstrap-safe MorpheKVG toggle:
+#   AUTO (default): link pre-built project_morphekvg Telos archives if present;
+#                   otherwise build Stage-0 bootstrap telos (in-memory workspace store)
+#                   so project_morphe / project_morphekv / project_morphekvg can be built first.
+#   ON:             require pre-built project_morphekvg Telos archives.
+#   OFF:            force Stage-0 bootstrap build (zero MorpheKVG dependency).
+set(TELOS_ENABLE_MORPHEKVG "AUTO" CACHE STRING
+    "Link persistent MorpheKVG workspace store (AUTO|ON|OFF)")
+set_property(CACHE TELOS_ENABLE_MORPHEKVG PROPERTY STRINGS AUTO ON OFF)
+
+if(DEFINED ENV{MORPHEKVG_ROOT} AND NOT "$ENV{MORPHEKVG_ROOT}" STREQUAL "")
+    set(DEFAULT_MORPHEKVG_ROOT "$ENV{MORPHEKVG_ROOT}")
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../project_morphekvg")
+    set(DEFAULT_MORPHEKVG_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../project_morphekvg")
 else()
-    set(DEFAULT_L3KVG_ROOT "")
+    set(DEFAULT_MORPHEKVG_ROOT "")
 endif()
-set(L3KVG_ROOT "${DEFAULT_L3KVG_ROOT}" CACHE PATH "Path to L3KVG installation/repository")
+set(MORPHEKVG_ROOT "${DEFAULT_MORPHEKVG_ROOT}" CACHE PATH "Path to project_morphekvg repository")
 
-if(EXISTS "${L3KVG_ROOT}/include/L3KVG/Engine.hpp"
-   AND EXISTS "${L3KVG_ROOT}/build/libl3kvg_engine.a"
-   AND EXISTS "${L3KVG_ROOT}/build/L3KV/libl3kv_engine.a")
-    message(STATUS "Telos found native L3KVG at ${L3KVG_ROOT}")
-    target_compile_definitions(telos_workspace PRIVATE TELOS_HAS_L3KVG=1)
-    target_include_directories(telos_workspace SYSTEM PRIVATE
-        "${L3KVG_ROOT}/include"
-        "${L3KVG_ROOT}/../L3KV/src"
-        "${L3KVG_ROOT}/build/_deps/concurrentqueue-src"
-        "${L3KVG_ROOT}/../L3KV/lib/concurrentqueue"
-        "${L3KVG_ROOT}/../lib/liblite3client/external"
-        "${L3KVG_ROOT}/build/_deps/citor-src/single_include"
-        "${L3KVG_ROOT}/build/_deps/citor-src/include"
-    )
-    if(EXISTS "${L3KVG_ROOT}/../lib/boost_1_89_0")
-        target_include_directories(telos_workspace SYSTEM PRIVATE "${L3KVG_ROOT}/../lib/boost_1_89_0")
+if(DEFINED ENV{MORPHEKV_ROOT} AND NOT "$ENV{MORPHEKV_ROOT}" STREQUAL "")
+    set(DEFAULT_MORPHEKV_ROOT "$ENV{MORPHEKV_ROOT}")
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../project_morphekv")
+    set(DEFAULT_MORPHEKV_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../project_morphekv")
+else()
+    set(DEFAULT_MORPHEKV_ROOT "")
+endif()
+set(MORPHEKV_ROOT "${DEFAULT_MORPHEKV_ROOT}" CACHE PATH "Path to project_morphekv repository")
+
+string(TOUPPER "${TELOS_ENABLE_MORPHEKVG}" _telos_morphekvg_mode)
+if(_telos_morphekvg_mode STREQUAL "OFF" OR _telos_morphekvg_mode STREQUAL "FALSE" OR _telos_morphekvg_mode STREQUAL "0" OR _telos_morphekvg_mode STREQUAL "NO")
+    message(STATUS "Telos: TELOS_ENABLE_MORPHEKVG=OFF — building Stage-0 bootstrap telos (in-memory workspace store)")
+elseif(_telos_morphekvg_mode STREQUAL "ON" OR _telos_morphekvg_mode STREQUAL "TRUE" OR _telos_morphekvg_mode STREQUAL "1" OR _telos_morphekvg_mode STREQUAL "YES" OR _telos_morphekvg_mode STREQUAL "AUTO")
+    set(_morphekvg_telos_dir "${MORPHEKVG_ROOT}/build/telos_out/morphekvg_telos")
+    if(EXISTS "${MORPHEKVG_ROOT}/build/project_morphekv/telos_out/morphekv_telos/libmorphekv_telos.a")
+        set(_morphekv_telos_dir "${MORPHEKVG_ROOT}/build/project_morphekv/telos_out/morphekv_telos")
+    elseif(EXISTS "${MORPHEKV_ROOT}/build/telos_out/morphekv_telos/libmorphekv_telos.a")
+        set(_morphekv_telos_dir "${MORPHEKV_ROOT}/build/telos_out/morphekv_telos")
+    else()
+        set(_morphekv_telos_dir "")
     endif()
-    if(EXISTS "${L3KVG_ROOT}/../lib/lite3-cpp/include")
-        target_include_directories(telos_workspace SYSTEM PRIVATE
-            "${L3KVG_ROOT}/../lib/lite3-cpp/include"
-            "${L3KVG_ROOT}/../lib/lite3-cpp/include/utils"
+
+    set(_morphe_xxhash_inc "")
+    set(_morphe_xxhash_lib "")
+    if(EXISTS "${MORPHEKVG_ROOT}/build/_deps/xxhash-src/xxhash.h"
+       AND EXISTS "${MORPHEKVG_ROOT}/build/_deps/xxhash-build/libxxhash.a")
+        set(_morphe_xxhash_inc "${MORPHEKVG_ROOT}/build/_deps/xxhash-src")
+        set(_morphe_xxhash_lib "${MORPHEKVG_ROOT}/build/_deps/xxhash-build/libxxhash.a")
+    elseif(EXISTS "${MORPHEKV_ROOT}/build/_deps/xxhash-src/xxhash.h"
+           AND EXISTS "${MORPHEKV_ROOT}/build/_deps/xxhash-build/libxxhash.a")
+        set(_morphe_xxhash_inc "${MORPHEKV_ROOT}/build/_deps/xxhash-src")
+        set(_morphe_xxhash_lib "${MORPHEKV_ROOT}/build/_deps/xxhash-build/libxxhash.a")
+    else()
+        find_path(_sys_xxhash_inc NAMES xxhash.h)
+        find_library(_sys_xxhash_lib NAMES xxhash)
+        if(_sys_xxhash_inc AND _sys_xxhash_lib)
+            set(_morphe_xxhash_inc "${_sys_xxhash_inc}")
+            set(_morphe_xxhash_lib "${_sys_xxhash_lib}")
+        endif()
+    endif()
+
+    if(EXISTS "${MORPHEKVG_ROOT}/include/morphekvg/engine.hpp"
+       AND EXISTS "${MORPHEKV_ROOT}/include/morphekv/store.hpp"
+       AND EXISTS "${_morphekvg_telos_dir}/libmorphekvg_telos.a"
+       AND EXISTS "${_morphekvg_telos_dir}/morphekvg_telos.h"
+       AND NOT "${_morphekv_telos_dir}" STREQUAL ""
+       AND EXISTS "${_morphekv_telos_dir}/libmorphekv_telos.a"
+       AND EXISTS "${_morphekv_telos_dir}/morphekv_telos.h"
+       AND NOT "${_morphe_xxhash_inc}" STREQUAL ""
+       AND NOT "${_morphe_xxhash_lib}" STREQUAL "")
+        find_package(PkgConfig REQUIRED)
+        pkg_check_modules(TELOS_ZSTD REQUIRED IMPORTED_TARGET libzstd)
+        pkg_check_modules(TELOS_ZMQ REQUIRED IMPORTED_TARGET libzmq)
+
+        message(STATUS "Telos found native MorpheKVG at ${MORPHEKVG_ROOT}")
+        target_compile_definitions(telos_workspace PRIVATE
+            TELOS_HAS_L3KVG=1
+            TELOS_HAS_MORPHEKVG=1
         )
+        target_include_directories(telos_workspace SYSTEM PRIVATE
+            "${MORPHEKVG_ROOT}/include"
+            "${MORPHEKV_ROOT}/include"
+            "${_morphekvg_telos_dir}"
+            "${_morphekv_telos_dir}"
+            "${_morphe_xxhash_inc}"
+        )
+        target_link_libraries(telos_workspace PRIVATE
+            "${_morphekvg_telos_dir}/libmorphekvg_telos.a"
+            "${_morphekv_telos_dir}/libmorphekv_telos.a"
+            dendron_lens_lite3
+            dendron_active_lite3
+            dendron_synth
+            lite3-cpp
+            "${_morphe_xxhash_lib}"
+            PkgConfig::TELOS_ZSTD
+            PkgConfig::TELOS_ZMQ
+            Threads::Threads
+        )
+    elseif(_telos_morphekvg_mode STREQUAL "AUTO")
+        message(STATUS "Telos: pre-built MorpheKVG Telos archives not found in '${MORPHEKVG_ROOT}/build' — building Stage-0 bootstrap telos (in-memory workspace store). Build project_morphekvg and reconfigure project_telos for persistent MorpheKVG storage.")
+    else()
+        message(FATAL_ERROR
+            "TELOS_ENABLE_MORPHEKVG=ON requires pre-built project_morphekvg Telos archives under '${MORPHEKVG_ROOT}/build'. "
+            "On a cold machine, bootstrap first with -DTELOS_ENABLE_MORPHEKVG=OFF, build project_morphekvg, then reconfigure project_telos.")
     endif()
-    if(EXISTS "${L3KVG_ROOT}/../libconveyor/include")
-        target_include_directories(telos_workspace SYSTEM PRIVATE "${L3KVG_ROOT}/../libconveyor/include")
-    endif()
-    if(EXISTS "${L3KVG_ROOT}/../yyjson/src")
-        target_include_directories(telos_workspace SYSTEM PRIVATE "${L3KVG_ROOT}/../yyjson/src")
-    endif()
-    if(EXISTS "${L3KVG_ROOT}/build/_deps/cppzmq-src")
-        target_include_directories(telos_workspace SYSTEM PRIVATE "${L3KVG_ROOT}/build/_deps/cppzmq-src")
-    elseif(EXISTS "${L3KVG_ROOT}/../L3KV/build/_deps/cppzmq-src")
-        target_include_directories(telos_workspace SYSTEM PRIVATE "${L3KVG_ROOT}/../L3KV/build/_deps/cppzmq-src")
-    endif()
-    if(EXISTS "${L3KVG_ROOT}/build/_deps/xxhash-src")
-        target_include_directories(telos_workspace SYSTEM PRIVATE "${L3KVG_ROOT}/build/_deps/xxhash-src")
-    elseif(EXISTS "${L3KVG_ROOT}/../L3KV/build/_deps/xxhash-src")
-        target_include_directories(telos_workspace SYSTEM PRIVATE "${L3KVG_ROOT}/../L3KV/build/_deps/xxhash-src")
-    endif()
-    if(EXISTS "${L3KVG_ROOT}/build/_deps/zstd-src/lib")
-        target_include_directories(telos_workspace SYSTEM PRIVATE "${L3KVG_ROOT}/build/_deps/zstd-src/lib")
-    elseif(EXISTS "${L3KVG_ROOT}/../L3KV/build/_deps/zstd-src/lib")
-        target_include_directories(telos_workspace SYSTEM PRIVATE "${L3KVG_ROOT}/../L3KV/build/_deps/zstd-src/lib")
-    endif()
-
-    if(EXISTS "${L3KVG_ROOT}/build/L3KV/libconveyor/libconveyor.a")
-        set(L3KVG_CONVEYOR_LIB "${L3KVG_ROOT}/build/L3KV/libconveyor/libconveyor.a")
-    elseif(EXISTS "${L3KVG_ROOT}/../libconveyor/build/libconveyor.a")
-        set(L3KVG_CONVEYOR_LIB "${L3KVG_ROOT}/../libconveyor/build/libconveyor.a")
-    endif()
-
-    if(EXISTS "${L3KVG_ROOT}/build/_deps/xxhash-build/libxxhash.a")
-        set(L3KVG_XXHASH_LIB "${L3KVG_ROOT}/build/_deps/xxhash-build/libxxhash.a")
-    elseif(EXISTS "${L3KVG_ROOT}/../L3KV/build/_deps/xxhash-build/libxxhash.a")
-        set(L3KVG_XXHASH_LIB "${L3KVG_ROOT}/../L3KV/build/_deps/xxhash-build/libxxhash.a")
-    endif()
-
-    if(EXISTS "${L3KVG_ROOT}/build/_deps/zstd-build/lib/libzstd.a")
-        set(L3KVG_ZSTD_LIB "${L3KVG_ROOT}/build/_deps/zstd-build/lib/libzstd.a")
-    elseif(EXISTS "${L3KVG_ROOT}/../L3KV/build/_deps/zstd-build/lib/libzstd.a")
-        set(L3KVG_ZSTD_LIB "${L3KVG_ROOT}/../L3KV/build/_deps/zstd-build/lib/libzstd.a")
-    endif()
-
-    if(EXISTS "${L3KVG_ROOT}/build/L3KV/liblite3client/liblite3client.a")
-        set(L3KVG_LITE3CLIENT_LIB "${L3KVG_ROOT}/build/L3KV/liblite3client/liblite3client.a")
-    endif()
-
-    target_link_libraries(telos_workspace PRIVATE
-        "${L3KVG_ROOT}/build/libl3kvg_engine.a"
-        "${L3KVG_ROOT}/build/L3KV/libl3kv_engine.a"
-        dendron_lens_lite3
-        dendron_active_lite3
-        dendron_synth
-        lite3-cpp
-        ${L3KVG_CONVEYOR_LIB}
-        ${L3KVG_XXHASH_LIB}
-        ${L3KVG_ZSTD_LIB}
-        ${L3KVG_LITE3CLIENT_LIB}
-        zmq
-        Threads::Threads
-    )
+else()
+    message(FATAL_ERROR "Invalid TELOS_ENABLE_MORPHEKVG='${TELOS_ENABLE_MORPHEKVG}'; expected AUTO, ON, or OFF.")
 endif()
 
 add_executable(test_telos_workspace tests/test_telos_workspace.cpp)
