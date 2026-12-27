@@ -1,6 +1,7 @@
 #include "telos/vc_prover.hpp"
 
 #include "telos/codec.hpp"
+#include "telos/graph_gates.hpp"
 #include "telos/invariant_synth.hpp"
 #include "z3_common.hpp"
 
@@ -763,6 +764,46 @@ struct SymEnv {
     }
 };
 
+const std::unordered_set<std::string>* lookup_non_aliased_locals(
+    const GraphGateVcHints* vc_hints,
+    const std::string& mod_name,
+    const std::string& fn_id) {
+    if (vc_hints == nullptr) {
+        return nullptr;
+    }
+    if (!mod_name.empty()) {
+        if (const auto it = vc_hints->vc_non_aliased_locals.find(mod_name + "::" + fn_id);
+            it != vc_hints->vc_non_aliased_locals.end()) {
+            return &it->second;
+        }
+    }
+    if (const auto it = vc_hints->vc_non_aliased_locals.find(fn_id);
+        it != vc_hints->vc_non_aliased_locals.end()) {
+        return &it->second;
+    }
+    return nullptr;
+}
+
+const std::unordered_map<std::string, const FuncDecl*>* lookup_mutual_peers(
+    const GraphGateVcHints* vc_hints,
+    const std::string& mod_name,
+    const std::string& fn_id) {
+    if (vc_hints == nullptr) {
+        return nullptr;
+    }
+    if (!mod_name.empty()) {
+        if (const auto it = vc_hints->mutual_recursion_peers.find(mod_name + "::" + fn_id);
+            it != vc_hints->mutual_recursion_peers.end()) {
+            return &it->second;
+        }
+    }
+    if (const auto it = vc_hints->mutual_recursion_peers.find(fn_id);
+        it != vc_hints->mutual_recursion_peers.end()) {
+        return &it->second;
+    }
+    return nullptr;
+}
+
 class FunctionVcProver {
 public:
     FunctionVcProver(const TelosModule& mod,
@@ -773,7 +814,8 @@ public:
                      const std::unordered_map<std::string, int>& bounded_scc_by_id,
                      const VcProofOptions& opts,
                      VcProofSummary& summary,
-                     const ImportedSymbolTable* imports = nullptr)
+                     const ImportedSymbolTable* imports = nullptr,
+                     const GraphGateVcHints* vc_hints = nullptr)
         : mod_(mod),
           fn_(fn),
           fn_idx_(fn_idx),
@@ -784,6 +826,9 @@ public:
           opts_(opts),
           summary_(summary),
           imports_(imports),
+          vc_hints_(vc_hints),
+          non_aliased_locals_(lookup_non_aliased_locals(vc_hints, mod.module_name, fn.id)),
+          mutual_peers_(lookup_mutual_peers(vc_hints, mod.module_name, fn.id)),
           ctx_(),
           solver_(ctx_),
           check_fn_overflow_(opts.check_overflow &&
@@ -2800,14 +2845,41 @@ private:
                             }
                         }
 
-                        if (check_safety && my_bounded_scc_ >= 0) {
-                            if (auto csit = bounded_scc_by_id_.find(callee.id);
-                                csit != bounded_scc_by_id_.end() && csit->second == my_bounded_scc_) {
-                                if (callee.decreases_expr != nullptr && entry_decreases_.has_value()) {
+                        if (check_safety) {
+                            const FuncDecl* hint_peer_fn = nullptr;
+                            bool is_scc_peer = false;
+                            if (my_bounded_scc_ >= 0) {
+                                if (auto csit = bounded_scc_by_id_.find(callee.id);
+                                    csit != bounded_scc_by_id_.end() &&
+                                    csit->second == my_bounded_scc_) {
+                                    is_scc_peer = true;
+                                }
+                            }
+                            if (mutual_peers_ != nullptr) {
+                                if (auto pit = mutual_peers_->find(callee.id);
+                                    pit != mutual_peers_->end()) {
+                                    is_scc_peer = true;
+                                    hint_peer_fn = pit->second;
+                                } else if (!callee.owner_module.empty()) {
+                                    if (auto qit = mutual_peers_->find(
+                                            callee.owner_module + "::" + callee.id);
+                                        qit != mutual_peers_->end()) {
+                                        is_scc_peer = true;
+                                        hint_peer_fn = qit->second;
+                                    }
+                                }
+                            }
+                            if (is_scc_peer) {
+                                const Expr* peer_dec = callee.decreases_expr;
+                                if (peer_dec == nullptr && hint_peer_fn != nullptr &&
+                                    hint_peer_fn->decreases_expr.has_value()) {
+                                    peer_dec = &(*hint_peer_fn->decreases_expr);
+                                }
+                                if (peer_dec != nullptr && entry_decreases_.has_value()) {
                                     z3::expr dec_eval_pc = pc;
                                     z3::expr dec_eval_extra = ctx_.bool_val(true);
                                     const SymVal cdv = eval_expr(
-                                        *callee.decreases_expr,
+                                        *peer_dec,
                                         callee_env,
                                         dec_eval_pc,
                                         dec_eval_extra,
@@ -2854,6 +2926,9 @@ private:
                     // subsequent sibling subexpressions (e.g. f(borrow_mut x) + x.n) observe
                     // post-call state rather than stale pre-call values!
                     havoc_call_mut_args();
+                    if (havoc_mut_borrows) {
+                        havoc_address_taken_non_disjoint(env, pc, extra_pc);
+                    }
 
                     // Bind post-havoc state for BorrowMut / BufAsMutSlice / MutSlice (including SubSlice)
                     // params into callee_env before assuming callee postconditions.
@@ -4499,6 +4574,7 @@ private:
                     }
                     return fresh;
                 } else if constexpr (std::is_same_v<T, Expr::VarAddrMut>) {
+                    address_taken_vars_.insert(node.var_name);
                     if (havoc_mut_borrows) {
                         if (SymVal* slot = env.lookup_mut(node.var_name)) {
                             z3::expr assump = ctx_.bool_val(true);
@@ -5308,6 +5384,7 @@ private:
                                      std::is_same_v<T, Stmt::RawPtrStoreScalar>) {
                     (void)eval_expr(node.ptr, env, pc, extra_pc, stmt_path + ".ptr", true);
                     (void)eval_expr(node.value, env, pc, extra_pc, stmt_path + ".value", true);
+                    havoc_address_taken_non_disjoint(env, pc, extra_pc);
                     return false;
                 } else {
                     (void)node;
@@ -5868,6 +5945,27 @@ private:
         return false;
     }
 
+    void havoc_address_taken_non_disjoint(SymEnv& env, z3::expr& pc, z3::expr& extra_pc) {
+        if (vc_hints_ == nullptr || address_taken_vars_.empty()) {
+            return;
+        }
+        // Only havoc address-taken variables that CSAlias + SVFG did NOT prove disjoint;
+        // locals in vc_non_aliased_locals retain their exact Z3 equality facts!
+        for (const auto& vname : address_taken_vars_) {
+            if (non_aliased_locals_ != nullptr && non_aliased_locals_->contains(vname)) {
+                continue;
+            }
+            if (SymVal* slot = env.lookup_mut(vname)) {
+                z3::expr assump = ctx_.bool_val(true);
+                *slot = make_fresh_sym("alias_havoc_" + sanitize_ident(vname), slot->type, &assump);
+                if (!assump.is_true()) {
+                    pc = pc && assump;
+                    extra_pc = extra_pc && assump;
+                }
+            }
+        }
+    }
+
     const TelosModule& mod_;
     const FuncDecl& fn_;
     size_t fn_idx_;
@@ -5880,6 +5978,10 @@ private:
     const VcProofOptions& opts_;
     VcProofSummary& summary_;
     const ImportedSymbolTable* imports_ = nullptr;
+    const GraphGateVcHints* vc_hints_ = nullptr;
+    const std::unordered_set<std::string>* non_aliased_locals_ = nullptr;
+    const std::unordered_map<std::string, const FuncDecl*>* mutual_peers_ = nullptr;
+    std::unordered_set<std::string> address_taken_vars_;
 
     std::unordered_map<std::string, const StructDecl*> local_and_alias_structs_;
     std::unordered_map<std::string, const EnumDecl*> local_and_alias_enums_;
@@ -6173,7 +6275,8 @@ void merge_vc_summary(VcProofSummary& dst, VcProofSummary&& src) {
 std::string compute_fn_proof_key(const TelosModule& mod,
                                  const FuncDecl& fn,
                                  const VcProofOptions& opts,
-                                 const ImportedSymbolTable* imports) {
+                                 const ImportedSymbolTable* imports,
+                                 const GraphGateVcHints* vc_hints) {
     // Build a deterministic, canonical projection capturing everything that can influence
     // fn's modular Z3 proof: fn itself (with body), all local structs/enums/globals/externs,
     // all OTHER local functions' signatures + contracts (without their bodies, so body-only edits
@@ -6248,7 +6351,7 @@ std::string compute_fn_proof_key(const TelosModule& mod,
 
     std::string payload;
     payload.reserve(4096);
-    append_len_prefixed(payload, "telos.proof.v2");
+    append_len_prefixed(payload, "telos.proof.v3");
     append_len_prefixed(payload, kTelosVersion);
     append_len_prefixed(payload, std::to_string(mod.ir_version));
     append_len_prefixed(payload, fn.id);
@@ -6314,6 +6417,44 @@ std::string compute_fn_proof_key(const TelosModule& mod,
         append_len_prefixed(payload, "no_imports");
     }
 
+    // GraphGate VC hints (SVFG/CSAlias non-aliased locals + mutual-recursion peer decreases)
+    if (vc_hints != nullptr) {
+        append_len_prefixed(payload, "has_vc_hints");
+        if (const auto* nal = lookup_non_aliased_locals(vc_hints, mod.module_name, fn.id)) {
+            std::vector<std::string> sorted_nal(nal->begin(), nal->end());
+            std::sort(sorted_nal.begin(), sorted_nal.end());
+            append_len_prefixed(payload, "non_aliased");
+            append_len_prefixed(payload, std::to_string(sorted_nal.size()));
+            for (const auto& v : sorted_nal) {
+                append_len_prefixed(payload, v);
+            }
+        } else {
+            append_len_prefixed(payload, "no_non_aliased");
+        }
+        if (const auto* peers = lookup_mutual_peers(vc_hints, mod.module_name, fn.id)) {
+            std::vector<std::pair<std::string, std::string>> sorted_peers;
+            sorted_peers.reserve(peers->size());
+            for (const auto& [pid, pfn] : *peers) {
+                std::string dec_str =
+                    (pfn != nullptr && pfn->decreases_expr.has_value())
+                        ? encode_expr_sexpr(*pfn->decreases_expr)
+                        : std::string{};
+                sorted_peers.emplace_back(pid, std::move(dec_str));
+            }
+            std::sort(sorted_peers.begin(), sorted_peers.end());
+            append_len_prefixed(payload, "mutual_peers");
+            append_len_prefixed(payload, std::to_string(sorted_peers.size()));
+            for (const auto& [pid, dec_str] : sorted_peers) {
+                append_len_prefixed(payload, pid);
+                append_len_prefixed(payload, dec_str);
+            }
+        } else {
+            append_len_prefixed(payload, "no_mutual_peers");
+        }
+    } else {
+        append_len_prefixed(payload, "no_vc_hints");
+    }
+
     return dendron::synth::sha256_hex(std::string_view(payload));
 }
 
@@ -6322,7 +6463,8 @@ VcProofSummary TelosVcProver::verify_module(const TelosModule& mod,
                                             const ImportedSymbolTable* imports,
                                             IVcProofCache* cache,
                                             size_t* cache_hits_out,
-                                            size_t* cache_misses_out) {
+                                            size_t* cache_misses_out,
+                                            const GraphGateVcHints* vc_hints) {
     VcProofSummary summary;
     size_t hits = 0;
     size_t misses = 0;
@@ -6371,7 +6513,8 @@ VcProofSummary TelosVcProver::verify_module(const TelosModule& mod,
                 rec.bounded_scc_by_id,
                 opts,
                 summary,
-                imports);
+                imports,
+                vc_hints);
             struct_prover.verify_struct_decl(i);
         }
         any_struct_inv_failed = (summary.checks_failed != failed_before);
@@ -6389,7 +6532,7 @@ VcProofSummary TelosVcProver::verify_module(const TelosModule& mod,
         const FuncDecl& fn = mod.functions[i];
         std::string proof_key;
         if (cache != nullptr && !any_struct_inv_failed) {
-            proof_key = compute_fn_proof_key(mod, fn, opts, imports);
+            proof_key = compute_fn_proof_key(mod, fn, opts, imports, vc_hints);
             if (const auto cached = cache->lookup(proof_key);
                 cached.has_value() && cached->proved) {
                 ++hits;
@@ -6427,7 +6570,8 @@ VcProofSummary TelosVcProver::verify_module(const TelosModule& mod,
 
         if (!opts.auto_synth_invariants || !fn_contains_while(fn)) {
             FunctionVcProver prover(
-                mod, fn, i, callees, rec.cyclic_symbol_ids, rec.bounded_scc_by_id, opts, summary, imports);
+                mod, fn, i, callees, rec.cyclic_symbol_ids, rec.bounded_scc_by_id, opts, summary,
+                imports, vc_hints);
             prover.verify();
             fn_overflow_proved = prover.overflow_proved();
             fn_skipped_cyclic = prover.skipped_cyclic_callee();
@@ -6438,7 +6582,7 @@ VcProofSummary TelosVcProver::verify_module(const TelosModule& mod,
             VcProofSummary base_summary;
             FunctionVcProver base_prover(
                 mod, fn, i, callees, rec.cyclic_symbol_ids, rec.bounded_scc_by_id,
-                base_opts, base_summary, imports);
+                base_opts, base_summary, imports, vc_hints);
             base_prover.verify();
 
             if (base_summary.checks_failed == 0 || block_has_while_missing_decreases(fn.body)) {
@@ -6468,7 +6612,7 @@ VcProofSummary TelosVcProver::verify_module(const TelosModule& mod,
                     VcProofSummary houdini_summary;
                     FunctionVcProver houdini_prover(
                         mod, houdini_fn, i, callees, rec.cyclic_symbol_ids, rec.bounded_scc_by_id,
-                        base_opts, houdini_summary, imports);
+                        base_opts, houdini_summary, imports, vc_hints);
                     houdini_prover.verify();
 
                     if (houdini_summary.checks_failed == 0) {
@@ -6538,7 +6682,7 @@ VcProofSummary TelosVcProver::verify_module(const TelosModule& mod,
                         VcProofSummary hybrid_summary;
                         FunctionVcProver hybrid_prover(
                             mod, hybrid_fn, i, callees, rec.cyclic_symbol_ids, rec.bounded_scc_by_id,
-                            base_opts, hybrid_summary, imports);
+                            base_opts, hybrid_summary, imports, vc_hints);
                         hybrid_prover.verify();
 
                         if (hybrid_summary.checks_failed == 0) {
@@ -6568,7 +6712,7 @@ VcProofSummary TelosVcProver::verify_module(const TelosModule& mod,
                         VcProofSummary spacer_summary;
                         FunctionVcProver spacer_prover(
                             mod, spacer_fn, i, callees, rec.cyclic_symbol_ids, rec.bounded_scc_by_id,
-                            base_opts, spacer_summary, imports);
+                            base_opts, spacer_summary, imports, vc_hints);
                         spacer_prover.verify();
 
                         if (spacer_summary.checks_failed == 0) {

@@ -64,6 +64,7 @@ add_test(NAME test_telos_borrow COMMAND test_telos_borrow)
 
 add_library(telos_verify STATIC
     src/verify/graph_lower.cpp
+    src/verify/graph_gates.cpp
     src/verify/invariant_synth.cpp
     src/verify/vc_prover.cpp
     src/verify/test_engine.cpp
@@ -107,6 +108,11 @@ add_executable(test_telos_concurrency tests/test_telos_concurrency.cpp)
 target_link_libraries(test_telos_concurrency PRIVATE telos_verify)
 target_compile_options(test_telos_concurrency PRIVATE -Wall -Wextra)
 add_test(NAME test_telos_concurrency COMMAND test_telos_concurrency)
+
+add_executable(test_telos_graph_gates tests/test_telos_graph_gates.cpp)
+target_link_libraries(test_telos_graph_gates PRIVATE telos_verify)
+target_compile_options(test_telos_graph_gates PRIVATE -Wall -Wextra)
+add_test(NAME test_telos_graph_gates COMMAND test_telos_graph_gates)
 
 add_library(telos_refactor STATIC
     src/refactor/refactor_symbols.cpp

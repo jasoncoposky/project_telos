@@ -1,6 +1,7 @@
 #include "telos/verifier.hpp"
 
 #include "telos/borrow_check.hpp"
+#include "telos/graph_gates.hpp"
 #include "telos/graph_lower.hpp"
 #include "telos/monomorphize.hpp"
 #include "telos/test_engine.hpp"
@@ -19,9 +20,11 @@
 #include "insight/analysis/uninit_analysis.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <chrono>
 #include <functional>
+#include <limits>
 #include <queue>
 #include <string>
 #include <unordered_map>
@@ -1028,6 +1031,243 @@ void run_m9_concurrency_rules_for_module(
     }
 }
 
+GraphGateOptions make_graph_gate_options(const TelosVerifyOptions& opts) {
+    GraphGateOptions g;
+    g.enable_insight_deep_analysis = opts.enable_insight_deep_analysis;
+    g.strict_constant_time = opts.strict_constant_time;
+    g.strict_mutual_recursion = opts.strict_mutual_recursion;
+    g.strict_lock_hazards = opts.strict_lock_hazards;
+    g.strict_lock_blocking = opts.strict_lock_blocking;
+    g.strict_lock_alloc = opts.strict_lock_alloc;
+    g.strict_hot_loop_hazards = opts.strict_hot_loop_hazards;
+    g.max_stack_depth = opts.max_stack_depth;
+    g.max_modref_clusters = opts.max_modref_clusters;
+    return g;
+}
+
+void merge_graph_gate_summary(TelosVerificationReport& rep, const GraphGateSummary& s) {
+    rep.lcp_constants_found += s.lcp_constants_found;
+    rep.lcp_branches_pruned += s.lcp_branches_pruned;
+    rep.alias_edges_materialized += s.alias_edges_materialized;
+    rep.memory_ssa_annotations += s.memory_ssa_annotations;
+    rep.svfg_edges_materialized += s.svfg_edges_materialized;
+    rep.cdg_edges_materialized += s.cdg_edges_materialized;
+    rep.constant_time_fns_verified += s.constant_time_fns_verified;
+    rep.constant_time_violations += s.constant_time_violations;
+    rep.mutual_recursion_sccs += s.mutual_recursion_sccs;
+    rep.lock_hazards += s.lock_hazards;
+    rep.hot_loop_hazards += s.hot_loop_hazards;
+    rep.max_call_depth = std::max(rep.max_call_depth, s.max_call_depth);
+    rep.modref_cluster_count = std::max(rep.modref_cluster_count, s.modref_cluster_count);
+    rep.provenance_findings.insert(
+        rep.provenance_findings.end(), s.provenance_findings.begin(), s.provenance_findings.end());
+    rep.hot_loop_findings.insert(
+        rep.hot_loop_findings.end(), s.hot_loop_findings.begin(), s.hot_loop_findings.end());
+    rep.lock_hazard_findings.insert(
+        rep.lock_hazard_findings.end(), s.lock_hazard_findings.begin(),
+        s.lock_hazard_findings.end());
+}
+
+// Evaluate a formatted SMT branch condition string over LCP-proven signed integer constants.
+// Returns std::nullopt unless EVERY variable referenced in `cond_expr` resolves to an LCP
+// constant, at least one variable was resolved via LCP, and all arithmetic is overflow-free.
+std::optional<bool> eval_lcp_branch_condition(
+    std::string_view cond_expr,
+    const std::unordered_map<std::string, int64_t>& node_consts) {
+    if (cond_expr.empty() || node_consts.empty()) {
+        return std::nullopt;
+    }
+
+    struct Val {
+        bool is_bool = false;
+        bool b = false;
+        int64_t i = 0;
+    };
+
+    size_t pos = 0;
+    bool used_lcp_var = false;
+
+    auto skip_ws = [&]() {
+        while (pos < cond_expr.size() &&
+               std::isspace(static_cast<unsigned char>(cond_expr[pos]))) {
+            ++pos;
+        }
+    };
+
+    auto lookup_var_const = [&](std::string_view tok) -> std::optional<int64_t> {
+        if (tok.ends_with("__len") || tok.ends_with("__deref") ||
+            tok.find("__field_") != std::string_view::npos) {
+            return std::nullopt;
+        }
+        if (const size_t npos = tok.rfind("__n"); npos != std::string_view::npos) {
+            const size_t vpos = tok.find("_v", npos + 3);
+            if (vpos != std::string_view::npos && vpos > npos + 3) {
+                bool digits_ok = true;
+                for (size_t k = npos + 3; k < vpos; ++k) {
+                    if (!std::isdigit(static_cast<unsigned char>(tok[k]))) {
+                        digits_ok = false;
+                        break;
+                    }
+                }
+                if (digits_ok) {
+                    const std::string nkey(tok.substr(npos, vpos - npos));
+                    if (const auto it = node_consts.find(nkey); it != node_consts.end()) {
+                        return it->second;
+                    }
+                }
+            }
+        }
+        if (const auto it = node_consts.find(std::string(tok)); it != node_consts.end()) {
+            return it->second;
+        }
+        return std::nullopt;
+    };
+
+    auto parse_expr = [&](auto& self, uint32_t depth) -> std::optional<Val> {
+        if (depth > 128u) return std::nullopt;
+        skip_ws();
+        if (pos >= cond_expr.size()) return std::nullopt;
+
+        if (cond_expr[pos] == '(') {
+            ++pos;
+            skip_ws();
+            if (pos >= cond_expr.size()) return std::nullopt;
+
+            // Prefix unary `(- x)` or `(! x)`
+            if (cond_expr[pos] == '!' &&
+                (pos + 1 >= cond_expr.size() || cond_expr[pos + 1] != '=')) {
+                ++pos;
+                const auto sub = self(self, depth + 1);
+                if (!sub.has_value()) return std::nullopt;
+                skip_ws();
+                if (pos >= cond_expr.size() || cond_expr[pos] != ')') return std::nullopt;
+                ++pos;
+                const bool bv = sub->is_bool ? sub->b : (sub->i != 0);
+                return Val{true, !bv, 0};
+            }
+            if (cond_expr[pos] == '-' && pos + 1 < cond_expr.size() &&
+                std::isspace(static_cast<unsigned char>(cond_expr[pos + 1]))) {
+                ++pos;
+                const auto sub = self(self, depth + 1);
+                if (!sub.has_value() || sub->is_bool) return std::nullopt;
+                skip_ws();
+                if (pos >= cond_expr.size() || cond_expr[pos] != ')') return std::nullopt;
+                ++pos;
+                if (sub->i == std::numeric_limits<int64_t>::min()) return std::nullopt;
+                return Val{false, false, -sub->i};
+            }
+
+            const auto lhs = self(self, depth + 1);
+            if (!lhs.has_value()) return std::nullopt;
+            skip_ws();
+            if (pos >= cond_expr.size()) return std::nullopt;
+            if (cond_expr[pos] == ')') {
+                ++pos;
+                return lhs;
+            }
+
+            // Parse binary operator token
+            const size_t op_start = pos;
+            while (pos < cond_expr.size() &&
+                   !std::isspace(static_cast<unsigned char>(cond_expr[pos])) &&
+                   cond_expr[pos] != '(' && cond_expr[pos] != ')' &&
+                   !std::isalnum(static_cast<unsigned char>(cond_expr[pos])) &&
+                   cond_expr[pos] != '_') {
+                ++pos;
+            }
+            const std::string_view op = cond_expr.substr(op_start, pos - op_start);
+            const auto rhs = self(self, depth + 1);
+            if (!rhs.has_value()) return std::nullopt;
+            skip_ws();
+            if (pos >= cond_expr.size() || cond_expr[pos] != ')') return std::nullopt;
+            ++pos;
+
+            if (op == "&&") {
+                const bool lb = lhs->is_bool ? lhs->b : (lhs->i != 0);
+                const bool rb = rhs->is_bool ? rhs->b : (rhs->i != 0);
+                return Val{true, lb && rb, 0};
+            }
+            if (op == "||") {
+                const bool lb = lhs->is_bool ? lhs->b : (lhs->i != 0);
+                const bool rb = rhs->is_bool ? rhs->b : (rhs->i != 0);
+                return Val{true, lb || rb, 0};
+            }
+            if (lhs->is_bool || rhs->is_bool) {
+                return std::nullopt;
+            }
+            if (op == "==") return Val{true, lhs->i == rhs->i, 0};
+            if (op == "!=") return Val{true, lhs->i != rhs->i, 0};
+            if (op == "<") return Val{true, lhs->i < rhs->i, 0};
+            if (op == "<=") return Val{true, lhs->i <= rhs->i, 0};
+            if (op == ">") return Val{true, lhs->i > rhs->i, 0};
+            if (op == ">=") return Val{true, lhs->i >= rhs->i, 0};
+            if (op == "+") {
+                int64_t r = 0;
+                if (__builtin_add_overflow(lhs->i, rhs->i, &r)) return std::nullopt;
+                return Val{false, false, r};
+            }
+            if (op == "-") {
+                int64_t r = 0;
+                if (__builtin_sub_overflow(lhs->i, rhs->i, &r)) return std::nullopt;
+                return Val{false, false, r};
+            }
+            if (op == "*") {
+                int64_t r = 0;
+                if (__builtin_mul_overflow(lhs->i, rhs->i, &r)) return std::nullopt;
+                return Val{false, false, r};
+            }
+            if (op == "/") {
+                if (rhs->i == 0 ||
+                    (lhs->i == std::numeric_limits<int64_t>::min() && rhs->i == -1)) {
+                    return std::nullopt;
+                }
+                return Val{false, false, lhs->i / rhs->i};
+            }
+            return std::nullopt;
+        }
+
+        // Integer literal
+        if (std::isdigit(static_cast<unsigned char>(cond_expr[pos]))) {
+            const size_t start = pos;
+            while (pos < cond_expr.size() &&
+                   std::isdigit(static_cast<unsigned char>(cond_expr[pos]))) {
+                ++pos;
+            }
+            int64_t iv = 0;
+            const auto [ptr, ec] =
+                std::from_chars(cond_expr.data() + start, cond_expr.data() + pos, iv);
+            if (ec != std::errc{} || ptr != cond_expr.data() + pos) {
+                return std::nullopt;
+            }
+            return Val{false, false, iv};
+        }
+
+        // Identifier
+        if (std::isalpha(static_cast<unsigned char>(cond_expr[pos])) || cond_expr[pos] == '_') {
+            const size_t start = pos;
+            while (pos < cond_expr.size() &&
+                   (std::isalnum(static_cast<unsigned char>(cond_expr[pos])) ||
+                    cond_expr[pos] == '_')) {
+                ++pos;
+            }
+            const std::string_view tok = cond_expr.substr(start, pos - start);
+            const auto cv = lookup_var_const(tok);
+            if (!cv.has_value()) return std::nullopt;
+            used_lcp_var = true;
+            return Val{false, false, *cv};
+        }
+
+        return std::nullopt;
+    };
+
+    const auto res = parse_expr(parse_expr, 0);
+    skip_ws();
+    if (!res.has_value() || pos != cond_expr.size() || !used_lcp_var) {
+        return std::nullopt;
+    }
+    return res->is_bool ? res->b : (res->i != 0);
+}
+
 void run_smt_branch_pass(
     const insight::InsightGraph& graph,
     const insight::InterproceduralCFG& icfg,
@@ -1035,7 +1275,9 @@ void run_smt_branch_pass(
     const TelosVerifyOptions& opts,
     TelosVerificationReport& report,
     VerificationCertificate& cert,
-    std::vector<RepairDiagnostic>& diagnostics) {
+    std::vector<RepairDiagnostic>& diagnostics,
+    const std::unordered_map<insight::NodeId, std::unordered_map<std::string, int64_t>>*
+        lcp_node_constants = nullptr) {
     const insight::SMTPathVerifier smt(opts.smt_timeout_ms);
     bool saw_cex = false;
     bool saw_unknown = false;
@@ -1054,6 +1296,45 @@ void run_smt_branch_pass(
     for (const auto& br : branches) {
         const auto t0 = std::chrono::steady_clock::now();
         report.checked_branches.push_back(br.json_path + ": " + br.condition_expr);
+
+        // Stage 2 Feed-Forward: O(1) LCP dead-branch pruning before spawning Z3 SMT solver
+        if (lcp_node_constants != nullptr) {
+            if (const auto cit = lcp_node_constants->find(br.branch_node);
+                cit != lcp_node_constants->end()) {
+                if (const auto static_cond =
+                        eval_lcp_branch_condition(br.condition_expr, cit->second);
+                    static_cond.has_value()) {
+                    ++report.lcp_branches_pruned;
+                    ++report.dead_branches;
+                    saw_cex = true;
+
+                    const std::string dead_arm = *static_cond ? "else" : "then";
+                    const uint64_t elapsed = elapsed_ms_since(t0);
+
+                    ProofCheckResult chk;
+                    chk.name = br.json_path;
+                    chk.status = ProofCheckStatus::Counterexample;
+                    chk.elapsed_ms = elapsed;
+                    chk.detail = "LCP-pruned infeasible " + dead_arm +
+                                 " branch for condition '" + br.condition_expr + "'";
+                    cert.checks.push_back(std::move(chk));
+
+                    if (opts.strict_dead_branches) {
+                        diagnostics.push_back(make_diag(
+                            SynthStage::FormalProof,
+                            ErrorCode::DomainValidationFailed,
+                            "DeadBranch",
+                            br.json_path,
+                            "Branch condition '" + br.condition_expr +
+                                "' has an infeasible " + dead_arm +
+                                " path (statically proved by LCP)",
+                            "both then and else paths satisfiable",
+                            br.condition_expr));
+                    }
+                    continue;
+                }
+            }
+        }
 
         const insight::PathFeasibilityResult local_then =
             smt.verify_path({br.branch_node, br.then_entry}, graph, icfg);
@@ -1276,10 +1557,27 @@ TelosVerifyOutcome TelosVerifier::verify_with_imports(const TelosModule& mod,
     run_m9_concurrency_rules_for_module(
         concrete_mod, "", opts, outcome.report, outcome.diagnostics);
 
-    // Stage 4: Z3 SMT Branch Feasibility Proof Gate
+    // Stage 3d: Milestone B1 Deep-Analysis Bundle & Systems-Safety Graph Gates
+    GraphGateOutcome gate_outcome = run_module_graph_gates(
+        concrete_mod,
+        imports,
+        lowered.graph,
+        lowered.node_id_to_json_path,
+        lowered.fn_entry_nodes,
+        lowered.branches,
+        make_graph_gate_options(opts));
+    outcome.report.graph_nodes = lowered.graph.node_count();
+    outcome.report.graph_edges = lowered.graph.edge_count();
+    merge_graph_gate_summary(outcome.report, gate_outcome.summary);
+    for (auto& gd : gate_outcome.diagnostics) {
+        outcome.diagnostics.push_back(std::move(gd));
+    }
+
+    // Stage 4: Z3 SMT Branch Feasibility Proof Gate (with LCP dead-branch pruning)
     VerificationCertificate cert;
     run_smt_branch_pass(
-        lowered.graph, icfg, lowered.branches, opts, outcome.report, cert, outcome.diagnostics);
+        lowered.graph, icfg, lowered.branches, opts, outcome.report, cert, outcome.diagnostics,
+        &gate_outcome.summary.lcp_node_constants);
 
     // Stage 4b: Modular Z3 Bitvector VC Proof Gate (Contracts, Overflow/Div0 Safety, Inductive Loops)
     if (opts.verify_contracts) {
@@ -1292,7 +1590,8 @@ TelosVerifyOutcome TelosVerifier::verify_with_imports(const TelosModule& mod,
         vc_opts.synth_timeout_ms = opts.synth_timeout_ms;
 
         VcProofSummary vc_res = TelosVcProver::verify_module(
-            concrete_mod, vc_opts, imports, proof_cache, cache_hits_out, cache_misses_out);
+            concrete_mod, vc_opts, imports, proof_cache, cache_hits_out, cache_misses_out,
+            &gate_outcome.summary.vc_hints);
         outcome.report.vc_checks_passed = vc_res.checks_passed;
         outcome.report.vc_checks_failed = vc_res.checks_failed;
         outcome.report.loops_proved = vc_res.loops_proved;
@@ -1543,7 +1842,67 @@ WorkspaceVerifyOutcome TelosVerifier::verify_workspace(const std::vector<TelosMo
     std::vector<TelosVerificationReport> per_mod_reports(ordered_mods.size());
     std::vector<VerificationCertificate> per_mod_certs(ordered_mods.size());
 
-    // 4. Per-module Modular Z3 Bitvector VC Proof Gate (with optional IVcProofCache)
+    // 4. Stitch whole-workspace InsightGraph (deterministic module-namespaced NodeIds)
+    LoweredWorkspaceGraph ws_lowered =
+        lower_workspace_to_insight_graph(ordered_mods, import_tables);
+    outcome.report.graph_nodes = ws_lowered.graph.node_count();
+    outcome.report.graph_edges = ws_lowered.graph.edge_count();
+
+    const insight::InterproceduralCFG icfg(ws_lowered.graph);
+
+    // 5. Stage 3: Whole-workspace IFDS Uninitialized Variable Analysis
+    run_ifds_uninit_pass(
+        ws_lowered.graph, icfg, ws_lowered.node_id_to_json_path, outcome.report,
+        outcome.diagnostics);
+
+    // 6. Stage 3b: Whole-workspace IFDS Taint & IDE Typestate Security Gates
+    {
+        const insight::TaintAnalysisConfig default_taint = insight::default_taint_config();
+        insight::TaintAnalysisConfig taint_cfg{};
+        const insight::TypestateConfig default_ts{};
+        insight::TypestateConfig ts_cfg{{}, {}, {}};
+
+        for (const auto& mod : ordered_mods) {
+            populate_taint_config_for_module(
+                mod, nullptr, /*qualify_fn_names=*/true, default_taint, taint_cfg);
+            populate_typestate_config_for_module(
+                mod, nullptr, /*qualify_fn_names=*/true, default_ts, ts_cfg);
+        }
+
+        run_ifds_taint_pass(
+            ws_lowered.graph, icfg, ws_lowered.node_id_to_json_path, std::move(taint_cfg), opts,
+            outcome.report, outcome.diagnostics);
+        run_ide_typestate_pass(
+            ws_lowered.graph, icfg, ws_lowered.node_id_to_json_path, std::move(ts_cfg), opts,
+            outcome.report, outcome.diagnostics);
+    }
+
+    // 7. Stage 3c: Whole-workspace ConcurrencyAnalyzer (cross-module DeadlockCycle, DoubleLock, etc.)
+    run_concurrency_pass(
+        ws_lowered.graph, icfg, ws_lowered.node_id_to_json_path, opts, outcome.report,
+        outcome.diagnostics);
+    for (const auto& cm : ordered_mods) {
+        run_m9_concurrency_rules_for_module(
+            cm, cm.module_name + ":", opts, outcome.report, outcome.diagnostics);
+    }
+
+    // 7b. Stage 3d: Milestone B1 Whole-Workspace Deep-Analysis Bundle & Systems-Safety Graph Gates
+    GraphGateOutcome ws_gate_outcome = run_workspace_graph_gates(
+        ordered_mods,
+        import_tables,
+        ws_lowered.graph,
+        ws_lowered.node_id_to_json_path,
+        ws_lowered.fn_entry_nodes,
+        ws_lowered.branches,
+        make_graph_gate_options(opts));
+    outcome.report.graph_nodes = ws_lowered.graph.node_count();
+    outcome.report.graph_edges = ws_lowered.graph.edge_count();
+    merge_graph_gate_summary(outcome.report, ws_gate_outcome.summary);
+    for (auto& gd : ws_gate_outcome.diagnostics) {
+        outcome.diagnostics.push_back(std::move(gd));
+    }
+
+    // 8. Per-module Modular Z3 Bitvector VC Proof Gate (with optional IVcProofCache & GraphGateVcHints)
     if (opts.verify_contracts) {
         VcProofOptions vc_opts;
         vc_opts.check_overflow = opts.strict_overflow_checks;
@@ -1561,7 +1920,8 @@ WorkspaceVerifyOutcome TelosVerifier::verify_workspace(const std::vector<TelosMo
             size_t mod_misses = 0;
 
             VcProofSummary vc_res = TelosVcProver::verify_module(
-                mod, vc_opts, imp_ptr, proof_cache, &mod_hits, &mod_misses);
+                mod, vc_opts, imp_ptr, proof_cache, &mod_hits, &mod_misses,
+                &ws_gate_outcome.summary.vc_hints);
             outcome.proof_cache_hits += mod_hits;
             outcome.proof_cache_misses += mod_misses;
 
@@ -1621,51 +1981,7 @@ WorkspaceVerifyOutcome TelosVerifier::verify_workspace(const std::vector<TelosMo
             all_mods_overflow_proved;
     }
 
-    // 5. Stitch whole-workspace InsightGraph (deterministic module-namespaced NodeIds)
-    LoweredWorkspaceGraph ws_lowered =
-        lower_workspace_to_insight_graph(ordered_mods, import_tables);
-    outcome.report.graph_nodes = ws_lowered.graph.node_count();
-    outcome.report.graph_edges = ws_lowered.graph.edge_count();
-
-    const insight::InterproceduralCFG icfg(ws_lowered.graph);
-
-    // 6. Stage 3: Whole-workspace IFDS Uninitialized Variable Analysis
-    run_ifds_uninit_pass(
-        ws_lowered.graph, icfg, ws_lowered.node_id_to_json_path, outcome.report,
-        outcome.diagnostics);
-
-    // 7. Stage 3b: Whole-workspace IFDS Taint & IDE Typestate Security Gates
-    {
-        const insight::TaintAnalysisConfig default_taint = insight::default_taint_config();
-        insight::TaintAnalysisConfig taint_cfg{};
-        const insight::TypestateConfig default_ts{};
-        insight::TypestateConfig ts_cfg{{}, {}, {}};
-
-        for (const auto& mod : ordered_mods) {
-            populate_taint_config_for_module(
-                mod, nullptr, /*qualify_fn_names=*/true, default_taint, taint_cfg);
-            populate_typestate_config_for_module(
-                mod, nullptr, /*qualify_fn_names=*/true, default_ts, ts_cfg);
-        }
-
-        run_ifds_taint_pass(
-            ws_lowered.graph, icfg, ws_lowered.node_id_to_json_path, std::move(taint_cfg), opts,
-            outcome.report, outcome.diagnostics);
-        run_ide_typestate_pass(
-            ws_lowered.graph, icfg, ws_lowered.node_id_to_json_path, std::move(ts_cfg), opts,
-            outcome.report, outcome.diagnostics);
-    }
-
-    // 8. Stage 3c: Whole-workspace ConcurrencyAnalyzer (cross-module DeadlockCycle, DoubleLock, etc.)
-    run_concurrency_pass(
-        ws_lowered.graph, icfg, ws_lowered.node_id_to_json_path, opts, outcome.report,
-        outcome.diagnostics);
-    for (const auto& cm : ordered_mods) {
-        run_m9_concurrency_rules_for_module(
-            cm, cm.module_name + ":", opts, outcome.report, outcome.diagnostics);
-    }
-
-    // 9. Stage 4: Per-Module Z3 SMT Branch Feasibility Gate (over stitched workspace graph)
+    // 9. Stage 4: Per-Module Z3 SMT Branch Feasibility Gate (over stitched workspace graph + LCP pruning)
     {
         std::unordered_map<std::string, size_t> mod_idx_by_name;
         mod_idx_by_name.reserve(ordered_mods.size());
@@ -1684,8 +2000,10 @@ WorkspaceVerifyOutcome TelosVerifier::verify_workspace(const std::vector<TelosMo
         for (size_t i = 0; i < ordered_mods.size(); ++i) {
             run_smt_branch_pass(
                 ws_lowered.graph, icfg, branches_by_mod[i], opts, per_mod_reports[i],
-                per_mod_certs[i], outcome.diagnostics);
+                per_mod_certs[i], outcome.diagnostics,
+                &ws_gate_outcome.summary.lcp_node_constants);
             outcome.report.dead_branches += per_mod_reports[i].dead_branches;
+            outcome.report.lcp_branches_pruned += per_mod_reports[i].lcp_branches_pruned;
             for (const auto& cb : per_mod_reports[i].checked_branches) {
                 outcome.report.checked_branches.push_back(cb);
             }

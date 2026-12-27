@@ -1,5 +1,6 @@
 #pragma once
 
+#include "telos/graph_gates.hpp"
 #include "telos/graph_lower.hpp"
 #include "telos/ir.hpp"
 #include "telos/module_index.hpp"
@@ -36,6 +37,16 @@ struct TelosVerifyOptions {
     // Automatic hybrid Houdini + Z3 Spacer CHC loop-invariant synthesis.
     bool auto_synth_invariants = true;
     unsigned synth_timeout_ms = 2000;
+    // Milestone B1: project_insight deep-analysis wiring & systems-safety graph gates.
+    bool enable_insight_deep_analysis = true;
+    bool strict_constant_time = true;
+    bool strict_mutual_recursion = true;
+    bool strict_lock_hazards = true;
+    bool strict_lock_blocking = false;
+    bool strict_lock_alloc = false;
+    bool strict_hot_loop_hazards = false;
+    size_t max_stack_depth = 0;       // 0 = report-only
+    size_t max_modref_clusters = 0;   // 0 = report-only
 };
 
 struct TelosVerificationReport {
@@ -61,6 +72,23 @@ struct TelosVerificationReport {
     std::vector<std::string> overflow_proved_fn_ids;
     std::vector<std::string> loops_proved_fn_ids;
     std::vector<SynthesizedLoopInvariants> synthesized_invariants;
+    // Milestone B1: project_insight deep-analysis & graph safety gate telemetry.
+    size_t lcp_constants_found = 0;
+    size_t lcp_branches_pruned = 0;
+    size_t alias_edges_materialized = 0;
+    size_t memory_ssa_annotations = 0;
+    size_t svfg_edges_materialized = 0;
+    size_t cdg_edges_materialized = 0;
+    size_t constant_time_fns_verified = 0;
+    size_t constant_time_violations = 0;
+    size_t mutual_recursion_sccs = 0;
+    size_t lock_hazards = 0;
+    size_t hot_loop_hazards = 0;
+    size_t max_call_depth = 0;
+    size_t modref_cluster_count = 0;
+    std::vector<ProvenanceFinding> provenance_findings;
+    std::vector<HotLoopHazardInfo> hot_loop_findings;
+    std::vector<LockHazardInfo> lock_hazard_findings;
 };
 
 // Type-enforced verification barrier: ONLY TelosVerifier can construct a VerifiedTelosModule!

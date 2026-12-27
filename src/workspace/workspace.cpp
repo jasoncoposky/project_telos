@@ -1,6 +1,7 @@
 #include "telos/workspace.hpp"
 
 #include "telos/codec.hpp"
+#include "telos/graph_gates.hpp"
 #include "telos/monomorphize.hpp"
 
 #include "insight/analysis/sdg_slicer.hpp"
@@ -453,6 +454,7 @@ std::optional<OrderedLoweredWorkspace> try_lower_workspace_for_slicing(
         concrete_ptrs.emplace(m.module_name, &ordered[i]);
     }
     LoweredWorkspaceGraph lowered = lower_workspace_to_insight_graph(ordered, import_tables);
+    materialize_insight_graph_edges(lowered.graph);
     return OrderedLoweredWorkspace{std::move(ordered), std::move(lowered)};
 }
 

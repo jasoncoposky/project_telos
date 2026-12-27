@@ -66,12 +66,15 @@ struct VcProofSummary {
     std::vector<SynthesizedLoopInvariants> synthesized_invariants;
 };
 
+struct GraphGateVcHints;
+
 // Fail-closed content-addressed SHA-256 proof key for modular per-function Z3 proofs.
 [[nodiscard]] std::string compute_fn_proof_key(
     const TelosModule& mod,
     const FuncDecl& fn,
     const VcProofOptions& opts,
-    const ImportedSymbolTable* imports = nullptr);
+    const ImportedSymbolTable* imports = nullptr,
+    const GraphGateVcHints* vc_hints = nullptr);
 
 // Modular Z3 bitvector Verification Condition (VC) prover.
 // Precondition: `mod` must already have passed `TelosTypeChecker`.
@@ -83,7 +86,8 @@ public:
         const ImportedSymbolTable* imports = nullptr,
         IVcProofCache* cache = nullptr,
         size_t* cache_hits_out = nullptr,
-        size_t* cache_misses_out = nullptr);
+        size_t* cache_misses_out = nullptr,
+        const GraphGateVcHints* vc_hints = nullptr);
 };
 
 }  // namespace telos
