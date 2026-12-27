@@ -3,6 +3,7 @@
 #include "cli_common.hpp"
 
 #include "telos/codec.hpp"
+#include "telos/invariant_synth.hpp"
 #include "telos/ir.hpp"
 #include "telos/llvm_codegen.hpp"
 #include "telos/mutator.hpp"
@@ -12,6 +13,7 @@
 #include "dendron/synth.hpp"
 
 #include <cstdio>
+#include <filesystem>
 #include <iostream>
 #include <optional>
 #include <span>
@@ -35,28 +37,30 @@ void print_usage(std::ostream& os) {
        << "               [--max-mutants <1..128>] [-O0|-O2|-O3] [--cpu <name>]\n"
        << "               [--strict-overflow-all] [--no-strict-tautological-ensures]\n"
        << "               [--no-strict-taint] [--no-strict-typestate] [--no-strict-concurrency]\n"
-       << "               [--no-strict-dead-branches] [--no-strict-dead-code]\n"
+       << "               [--no-strict-dead-branches] [--no-strict-dead-code] [--no-synth-invariants]\n"
        << "  telos patch --base <file> --patch <file> [--to json|sexpr] [--out <file>]\n"
        << "              [--no-strict-taint] [--no-strict-typestate] [--no-strict-concurrency]\n"
-       << "              [--no-strict-dead-branches] [--no-strict-dead-code]\n"
+       << "              [--no-strict-dead-branches] [--no-strict-dead-code] [--no-synth-invariants]\n"
        << "  telos run --input <file|bundle.l3b> [--fn main] [--key-file <path> | --allow-unkeyed]\n"
        << "            [--key-id <id>] [-O0|-O2|-O3] [--cpu <name>] [--no-strict-concurrency]\n"
+       << "            [--no-synth-invariants]\n"
        << "  telos build --input <file|bundle.l3b> [--out|--emit-exe <bin>] [--emit-ir <out.ll>]\n"
        << "              [--emit-obj <out.o>] [--emit-header|--header <out.h>] [--target <triple>]\n"
-       << "              [-O0|-O2|-O3] [--cpu <name>] [--no-strict-concurrency]\n"
+       << "              [-O0|-O2|-O3] [--cpu <name>] [--no-strict-concurrency] [--no-synth-invariants]\n"
        << "              [--key-file <path> | --allow-unkeyed] [--key-id <id>]\n"
        << "  telos test --input <file|bundle.l3b> [--require-path-complete] [--strict-overflow-all]\n"
-       << "             [--no-strict-concurrency] [--key-file <path> | --allow-unkeyed]\n"
-       << "             [--key-id <id>] [-O0|-O2|-O3] [--cpu <name>]\n"
+       << "             [--no-strict-concurrency] [--no-synth-invariants]\n"
+       << "             [--key-file <path> | --allow-unkeyed] [--key-id <id>] [-O0|-O2|-O3] [--cpu <name>]\n"
        << "  telos synth-tests --input <file> [--fn <symbol_id>] [--out <file>]\n"
        << "                    [--to sexpr|json] [-O0|-O2|-O3] [--cpu <name>] [--no-strict-concurrency]\n"
+       << "  telos synth-invariants --input <file.telos|.json> [--write] [--timeout-ms <N>] [--json]\n"
        << "  telos mutate --input <file|bundle.l3b> [--fn <symbol_id>] [--max-mutants <1..128>]\n"
        << "               [--fail-on-ambiguity] [-O0|-O2|-O3] [--cpu <name>] [--no-strict-concurrency]\n"
        << "               [--key-file <path> | --allow-unkeyed] [--key-id <id>]\n"
        << "  telos explain --input <file.telos|.json|bundle.l3b> [--fn <name_or_id>] [--include-private]\n"
        << "                [--with-mutations] [--max-examples <0..64>] [--max-rejected <0..64>]\n"
        << "                [--max-mutants <1..128>] [--json | --markdown]\n"
-       << "  telos ws <init|sync|status|verify|build|run|test|patch|refactor|lock|explain> [--dir <path>] [options]\n"
+       << "  telos ws <init|sync|status|verify|build|run|test|patch|refactor|lock|explain|synth-invariants> [--dir <path>] [options]\n"
        << "  telos [mcp] --stdio [--key-file <path> | --allow-unkeyed] [--key-id <id>]\n";
 }
 
@@ -296,6 +300,8 @@ int cmd_verify(int argc, char** argv) {
             verify_opts.strict_dead_branches = false;
         } else if (arg == "--no-strict-dead-code") {
             verify_opts.strict_dead_code = false;
+        } else if (arg == "--no-synth-invariants") {
+            verify_opts.auto_synth_invariants = false;
         } else {
             std::cerr << "Error: unknown argument '" << arg << "' for 'verify'\n";
             return 1;
@@ -415,6 +421,9 @@ int cmd_verify(int argc, char** argv) {
     out["status"] = std::string(dendron::synth::bundle_status_name(synth_res.status));
     out["keyed"] = synth_res.keyed_seal;
     out["report"] = report_to_json(report);
+    if (!report.synthesized_invariants.empty()) {
+        out["synthesized_invariants"] = synthesized_invariants_to_json(report.synthesized_invariants);
+    }
     if (mutation_audit_json.has_value()) {
         out["mutation_audit"] = std::move(*mutation_audit_json);
     }
@@ -470,6 +479,8 @@ int cmd_patch(int argc, char** argv) {
             verify_opts.strict_dead_branches = false;
         } else if (arg == "--no-strict-dead-code") {
             verify_opts.strict_dead_code = false;
+        } else if (arg == "--no-synth-invariants") {
+            verify_opts.auto_synth_invariants = false;
         } else {
             std::cerr << "Error: unknown argument '" << arg << "' for 'patch'\n";
             return 1;
@@ -636,6 +647,8 @@ int cmd_run(int argc, char** argv) {
             verify_opts.strict_dead_branches = false;
         } else if (arg == "--no-strict-dead-code") {
             verify_opts.strict_dead_code = false;
+        } else if (arg == "--no-synth-invariants") {
+            verify_opts.auto_synth_invariants = false;
         } else {
             std::cerr << "Error: unknown argument '" << arg << "' for 'run'\n";
             return 1;
@@ -784,6 +797,8 @@ int cmd_build(int argc, char** argv) {
             verify_opts.strict_dead_branches = false;
         } else if (arg == "--no-strict-dead-code") {
             verify_opts.strict_dead_code = false;
+        } else if (arg == "--no-synth-invariants") {
+            verify_opts.auto_synth_invariants = false;
         } else {
             std::cerr << "Error: unknown argument '" << arg << "' for 'build'\n";
             return 1;
@@ -949,6 +964,8 @@ int cmd_test(int argc, char** argv) {
             verify_opts.strict_typestate = false;
         } else if (arg == "--no-strict-concurrency") {
             verify_opts.strict_concurrency = false;
+        } else if (arg == "--no-synth-invariants") {
+            verify_opts.auto_synth_invariants = false;
         } else {
             std::cerr << "Error: unknown argument '" << arg << "' for 'test'\n";
             return 1;
@@ -1066,6 +1083,8 @@ int cmd_synth_tests(int argc, char** argv) {
             verify_opts.strict_dead_branches = false;
         } else if (arg == "--no-strict-dead-code") {
             verify_opts.strict_dead_code = false;
+        } else if (arg == "--no-synth-invariants") {
+            verify_opts.auto_synth_invariants = false;
         } else {
             std::cerr << "Error: unknown argument '" << arg << "' for 'synth-tests'\n";
             return 1;
@@ -1251,6 +1270,8 @@ int cmd_mutate(int argc, char** argv) {
             verify_opts.strict_dead_branches = false;
         } else if (arg == "--no-strict-dead-code") {
             verify_opts.strict_dead_code = false;
+        } else if (arg == "--no-synth-invariants") {
+            verify_opts.auto_synth_invariants = false;
         } else {
             std::cerr << "Error: unknown argument '" << arg << "' for 'mutate'\n";
             return 1;
@@ -1423,6 +1444,8 @@ int cmd_explain(int argc, char** argv) {
             verify_opts.strict_dead_branches = false;
         } else if (arg == "--no-strict-dead-code") {
             verify_opts.strict_dead_code = false;
+        } else if (arg == "--no-synth-invariants") {
+            verify_opts.auto_synth_invariants = false;
         } else {
             std::cerr << "Error: unknown argument '" << arg << "' for 'explain'\n";
             return 1;
@@ -1475,6 +1498,154 @@ int cmd_explain(int argc, char** argv) {
             std::cout << "\n";
         }
     }
+    return 0;
+}
+
+// ============================================================================
+// Subcommand 11: telos synth-invariants
+// ============================================================================
+
+int cmd_synth_invariants(int argc, char** argv) {
+    std::string input;
+    bool write_back = false;
+    bool output_json = true;
+    size_t timeout_ms = 2000;
+    telos::TelosVerifyOptions verify_opts;
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "-h" || arg == "--help") {
+            print_usage(std::cout);
+            return 0;
+        } else if (arg == "--input" || arg == "-i") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --input requires a file path\n";
+                return 1;
+            }
+            input = argv[++i];
+        } else if (arg == "--write") {
+            write_back = true;
+        } else if (arg == "--timeout-ms") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --timeout-ms requires an integer in [0, "
+                          << kMaxSynthTimeoutMs << "]\n";
+                return 1;
+            }
+            if (!parse_bounded_size_t(argv[++i], 0, kMaxSynthTimeoutMs, timeout_ms)) {
+                std::cerr << "Error: invalid --timeout-ms value (expected integer in [0, "
+                          << kMaxSynthTimeoutMs << "])\n";
+                return 1;
+            }
+        } else if (arg == "--json") {
+            output_json = true;
+        } else if (arg == "--strict-overflow-all") {
+            verify_opts.verify_all_functions_overflow = true;
+        } else if (arg == "--no-strict-tautological-ensures") {
+            verify_opts.strict_tautological_ensures = false;
+        } else if (arg == "--no-strict-taint") {
+            verify_opts.strict_taint = false;
+        } else if (arg == "--no-strict-typestate") {
+            verify_opts.strict_typestate = false;
+        } else if (arg == "--no-strict-concurrency") {
+            verify_opts.strict_concurrency = false;
+        } else if (arg == "--no-strict-dead-branches") {
+            verify_opts.strict_dead_branches = false;
+        } else if (arg == "--no-strict-dead-code") {
+            verify_opts.strict_dead_code = false;
+        } else {
+            std::cerr << "Error: unknown argument '" << arg << "' for 'synth-invariants'\n";
+            return 1;
+        }
+    }
+    (void)output_json;
+
+    if (input.empty()) {
+        std::cerr << "Error: 'telos synth-invariants' requires --input <file.telos|.json>\n";
+        return 1;
+    }
+    if (write_back && input == "-") {
+        std::cerr << "Error: '--write' cannot be used with stdin ('--input -')\n";
+        return 1;
+    }
+
+    const ReadResult rr = read_file_bounded(input, telos::kMaxWireBytes, /*allow_stdin=*/!write_back);
+    if (!rr.ok) {
+        std::cerr << "Error: " << rr.error << "\n";
+        return 1;
+    }
+
+    const std::string_view text(reinterpret_cast<const char*>(rr.bytes.data()), rr.bytes.size());
+    const bool is_sexpr = has_extension_ci(input, ".telos") || has_extension_ci(input, ".sexpr") ||
+                          (!has_extension_ci(input, ".json") && looks_like_sexpr_text(text));
+
+    const auto dec = telos::decode_telos_auto(text);
+    if (!dec.ok) {
+        OrderedJson out = OrderedJson::object();
+        out["ok"] = false;
+        out["written"] = false;
+        out["loops_synthesized"] = 0;
+        out["synthesized_invariants"] = OrderedJson::array();
+        out["diagnostics"] = diagnostics_to_json(dec.diagnostics);
+        std::cout << out.dump(2) << "\n";
+        return 2;
+    }
+
+    verify_opts.auto_synth_invariants = true;
+    verify_opts.synth_timeout_ms = static_cast<unsigned>(timeout_ms);
+
+    const auto ver = telos::TelosVerifier::verify(dec.value, verify_opts);
+    if (!ver.ok || !ver.verified.has_value()) {
+        OrderedJson out = OrderedJson::object();
+        out["ok"] = false;
+        out["written"] = false;
+        out["loops_synthesized"] = 0;
+        out["synthesized_invariants"] = OrderedJson::array();
+        out["diagnostics"] = diagnostics_to_json(ver.diagnostics);
+        std::cout << out.dump(2) << "\n";
+        return 2;
+    }
+
+    const auto& synth = ver.report.synthesized_invariants;
+    bool written = false;
+
+    if (!synth.empty() && write_back) {
+        const telos::TelosModule rewritten =
+            telos::InvariantSynthesizer::apply_synthesized_invariants(dec.value, synth);
+
+        // Fail-closed re-verification gate WITHOUT runtime synthesis (zero disk mutations on failure!)
+        telos::TelosVerifyOptions strict_no_synth = verify_opts;
+        strict_no_synth.auto_synth_invariants = false;
+        const auto recheck = telos::TelosVerifier::verify(rewritten, strict_no_synth);
+        if (!recheck.ok || !recheck.verified.has_value()) {
+            OrderedJson out = OrderedJson::object();
+            out["ok"] = false;
+            out["written"] = false;
+            out["loops_synthesized"] = synth.size();
+            out["synthesized_invariants"] = synthesized_invariants_to_json(synth);
+            out["error"] =
+                "Fail-closed re-verification without invariant synthesis failed; input file untouched";
+            out["diagnostics"] = diagnostics_to_json(recheck.diagnostics);
+            std::cout << out.dump(2) << "\n";
+            return 2;
+        }
+
+        const std::string encoded =
+            is_sexpr ? telos::encode_sexpr(rewritten) : telos::encode_json(rewritten);
+        const auto wres = telos::write_file_atomic(std::filesystem::path(input), encoded);
+        if (!wres.ok) {
+            std::cerr << "Error: " << wres.error << "\n";
+            return 1;
+        }
+        written = true;
+    }
+
+    OrderedJson out = OrderedJson::object();
+    out["ok"] = true;
+    out["written"] = written;
+    out["loops_synthesized"] = synth.size();
+    out["synthesized_invariants"] = synthesized_invariants_to_json(synth);
+    out["diagnostics"] = OrderedJson::array();
+    std::cout << out.dump(2) << "\n";
     return 0;
 }
 

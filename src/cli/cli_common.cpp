@@ -455,6 +455,20 @@ OrderedJson diagnostics_to_json(const std::vector<dendron::synth::RepairDiagnost
     return parsed;
 }
 
+OrderedJson synthesized_invariants_to_json(
+    const std::vector<telos::SynthesizedLoopInvariants>& synth) {
+    OrderedJson arr = OrderedJson::array();
+    for (const auto& si : synth) {
+        OrderedJson item = OrderedJson::object();
+        item["function_id"] = si.function_id;
+        item["loop_json_path"] = si.loop_json_path;
+        item["engine"] = si.engine;
+        item["invariants_sexpr"] = si.invariants_sexpr;
+        arr.push_back(std::move(item));
+    }
+    return arr;
+}
+
 OrderedJson report_to_json(const telos::TelosVerificationReport& r) {
     OrderedJson obj = OrderedJson::object();
     obj["graph_nodes"] = r.graph_nodes;
@@ -476,6 +490,9 @@ OrderedJson report_to_json(const telos::TelosVerificationReport& r) {
     obj["concurrency_violations"] = r.concurrency_violations;
     obj["slice_bounds_proved"] = r.slice_bounds_proved;
     obj["overflow_proved"] = r.overflow_proved;
+    if (!r.synthesized_invariants.empty()) {
+        obj["synthesized_invariants"] = synthesized_invariants_to_json(r.synthesized_invariants);
+    }
     return obj;
 }
 

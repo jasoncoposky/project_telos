@@ -30,6 +30,7 @@ inline constexpr size_t kMaxMcpJsonNestingDepth =
 inline constexpr size_t kMaxKeyFileBytes = 65536;
 inline constexpr size_t kMaxMutantsUpperBound = 128;
 inline constexpr size_t kMaxExplainExamplesUpperBound = 64;
+inline constexpr size_t kMaxSynthTimeoutMs = 600000;
 inline constexpr std::string_view kTelosVersion = telos::kTelosVersion;
 
 bool check_mcp_json_nesting(std::string_view line, size_t max_depth) noexcept;
@@ -89,6 +90,8 @@ struct ResolvedSealer {
 ResolvedSealer resolve_sealer(const SealerConfig& cfg, bool required = true);
 
 OrderedJson diagnostics_to_json(const std::vector<dendron::synth::RepairDiagnostic>& diags);
+OrderedJson synthesized_invariants_to_json(
+    const std::vector<telos::SynthesizedLoopInvariants>& synth);
 OrderedJson report_to_json(const telos::TelosVerificationReport& r);
 OrderedJson certificate_to_json(const dendron::synth::VerificationCertificate& cert);
 OrderedJson blast_radius_to_json(const telos::PatchBlastRadius& br);
@@ -262,5 +265,23 @@ OrderedJson workspace_patch_outcome_to_json(const telos::WorkspacePatchOutcome& 
 OrderedJson workspace_refactor_outcome_to_json(const telos::WorkspaceRefactorOutcome& ro);
 OrderedJson workspace_build_result_to_json(const WorkspaceBuildResult& br);
 OrderedJson workspace_lock_result_to_json(const telos::WorkspaceLockResult& lr, bool check_mode);
+
+struct WorkspaceSynthInvariantsResult {
+    bool ok = false;
+    int exit_code = 0;  // 0 = ok, 2 = verification/diagnostic failure, 1 = usage/IO error
+    bool written = false;
+    std::vector<std::string> modules_updated;
+    std::vector<telos::SynthesizedLoopInvariants> synthesized_invariants;
+    std::vector<dendron::synth::RepairDiagnostic> diagnostics;
+    std::string error;
+};
+
+WorkspaceSynthInvariantsResult run_workspace_synth_invariants(
+    telos::TelosWorkspace& ws,
+    std::optional<std::string_view> module_filter,
+    bool write_back,
+    telos::TelosVerifyOptions verify_opts);
+OrderedJson workspace_synth_invariants_result_to_json(
+    const WorkspaceSynthInvariantsResult& res);
 
 }  // namespace telos::cli

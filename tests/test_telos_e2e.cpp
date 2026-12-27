@@ -908,7 +908,7 @@ void test_mcp_stdio_agent_self_repair_loop() {
         }
     }
 
-    // 4d. tools/list — assert all 18 tools present (including baseline 10)
+    // 4d. tools/list — assert all 19 tools present (including baseline 10)
     {
         const auto resp = mcp.rpc_call({
             {"jsonrpc", "2.0"},
@@ -918,7 +918,7 @@ void test_mcp_stdio_agent_self_repair_loop() {
         CHECK(resp.has_value());
         if (resp.has_value()) {
             const auto& tools = (*resp)["result"]["tools"];
-            CHECK(tools.is_array() && tools.size() == 18);
+            CHECK(tools.is_array() && tools.size() == 19);
             std::vector<std::string> names;
             for (const auto& t : tools) {
                 names.push_back(t["name"].get<std::string>());
@@ -2337,7 +2337,7 @@ void test_mcp_ten_tools_and_mutate_audit_loop() {
         }
     }
 
-    // 10b. tools/list -> 18 tools including telos_mutate_audit
+    // 10b. tools/list -> 19 tools including telos_mutate_audit
     {
         const auto resp = mcp.rpc_call({
             {"jsonrpc", "2.0"},
@@ -2347,7 +2347,7 @@ void test_mcp_ten_tools_and_mutate_audit_loop() {
         CHECK(resp.has_value());
         if (resp.has_value()) {
             const auto& tools = (*resp)["result"]["tools"];
-            CHECK(tools.is_array() && tools.size() == 18);
+            CHECK(tools.is_array() && tools.size() == 19);
             bool found_mutate = false;
             for (const auto& t : tools) {
                 if (t["name"] == "telos_mutate_audit") {
@@ -3101,7 +3101,7 @@ void test_mcp_m4_concurrency_verify_and_jit() {
         }
     }
 
-    // 13b. tools/list -> 18 tools & strict_concurrency on telos_verify, telos_patch_and_verify,
+    // 13b. tools/list -> 19 tools & strict_concurrency on telos_verify, telos_patch_and_verify,
     //      telos_mutate_audit; resources/list -> v1/v2/v3/v4/v5 schema display name
     {
         const auto resp = mcp.rpc_call({
@@ -3112,7 +3112,7 @@ void test_mcp_m4_concurrency_verify_and_jit() {
         CHECK(resp.has_value());
         if (resp.has_value()) {
             const auto& tools = (*resp)["result"]["tools"];
-            CHECK(tools.is_array() && tools.size() == 18);
+            CHECK(tools.is_array() && tools.size() == 19);
             bool verify_has_sc = false;
             bool patch_has_sc = false;
             bool mutate_has_sc = false;
@@ -3821,7 +3821,7 @@ void test_mcp_m5a_fifteen_tools_warm_workspace_loop() {
         }
     }
 
-    // 15b. tools/list -> exactly 18 tools (10 existing + 7 telos_ws_* + telos_explain_contracts)
+    // 15b. tools/list -> exactly 19 tools (10 existing + 7 telos_ws_* + telos_explain_contracts + telos_synth_invariants)
     {
         const auto resp = mcp.rpc_call({
             {"jsonrpc", "2.0"},
@@ -3831,7 +3831,7 @@ void test_mcp_m5a_fifteen_tools_warm_workspace_loop() {
         CHECK(resp.has_value());
         if (resp.has_value()) {
             const auto& tools = (*resp)["result"]["tools"];
-            CHECK(tools.is_array() && tools.size() == 18);
+            CHECK(tools.is_array() && tools.size() == 19);
             std::vector<std::string> names;
             for (const auto& t : tools) {
                 names.push_back(t["name"].get<std::string>());
@@ -3855,6 +3855,7 @@ void test_mcp_m5a_fifteen_tools_warm_workspace_loop() {
                      "telos_ws_run",
                      "telos_ws_lock",
                      "telos_explain_contracts",
+                     "telos_synth_invariants",
                  }) {
                 CHECK(std::find(names.begin(), names.end(), expected) != names.end());
             }
@@ -5150,7 +5151,7 @@ void test_m6a_cross_ws_deps_lockfile_mcp17_and_onboarding() {
         CHECK(tl.has_value());
         if (tl.has_value()) {
             const auto& tools = (*tl)["result"]["tools"];
-            CHECK(tools.is_array() && tools.size() == 18);
+            CHECK(tools.is_array() && tools.size() == 19);
             bool found_lock = false;
             for (const auto& t : tools) {
                 if (t["name"] == "telos_ws_lock") {
@@ -5752,7 +5753,7 @@ void test_a1_3_explain_cli_ws_and_mcp18() {
         CHECK(tl.has_value());
         if (tl.has_value()) {
             const auto& tools = (*tl)["result"]["tools"];
-            CHECK(tools.is_array() && tools.size() == 18);
+            CHECK(tools.is_array() && tools.size() == 19);
             bool found_explain = false;
             for (const auto& t : tools) {
                 if (t["name"] == "telos_explain_contracts") {
@@ -5880,6 +5881,545 @@ void test_a1_3_explain_cli_ws_and_mcp18() {
     }
 }
 
+// ============================================================================
+// Test 22: Task A2.4 — `--no-synth-invariants`, `telos synth-invariants`,
+//          `telos ws synth-invariants`, MCP #19 `telos_synth_invariants`,
+//          & `ir_version 12` struct refinement CLI E2E
+// ============================================================================
+
+void test_a2_4_synth_invariants_cli_ws_and_mcp19() {
+    TempDirGuard tmp("telos_e2e_a2_4_synth_inv");
+
+    // Invariant-free Houdini slice-bounds loop (u64 accumulator over (slice u8))
+    const std::string slice_loop_sexpr = R"sexpr((module "synth_slice_e2e"
+  (ir_version 6)
+  (fn "fn:sum_bytes" (name "sum_bytes") (vis public) (export_c true)
+    (params (s (slice u8))) (ret u64) (effects read_mem)
+    (body
+      (let acc u64 (u64 0))
+      (let i i64 (i64 0))
+      (while (lt (var i) (slice_len (var s)))
+        (decreases (sub (slice_len (var s)) (var i)))
+        (body
+          (let b u64 (cast u64 (slice_index (var s) (var i))))
+          (set acc (add (var acc) (var b)))
+          (set i (add (var i) (i64 1)))))
+      (ret (var acc))))
+))sexpr";
+
+    // Invariant-free Spacer relational loop (acc == 2 * n)
+    const std::string spacer_loop_sexpr = R"sexpr((module "synth_spacer_e2e"
+  (ir_version 6)
+  (fn "fn:double_n" (name "double_n") (vis public) (export_c true)
+    (params (n i64)) (ret i64) (effects pure)
+    (requires (and (gte (var n) (i64 0)) (lte (var n) (i64 1000))))
+    (ensures (eq (var result) (mul (var n) (i64 2))))
+    (body
+      (let i i64 (i64 0))
+      (let acc i64 (i64 0))
+      (while (lt (var i) (var n))
+        (decreases (sub (var n) (var i)))
+        (body
+          (set acc (add (var acc) (i64 2)))
+          (set i (add (var i) (i64 1)))))
+      (ret (var acc))))
+  (fn "fn:main" (name "main") (vis public) (export_c true)
+    (params) (ret i64) (effects pure)
+    (body
+      (ret (call "fn:double_n" (i64 21)))))
+  (test "t:double_5" (target "fn:double_n") (args (i64 5)) (expect (i64 10)))
+))sexpr";
+
+    // Unprovable loop (ensures result == 3 * n when body computes 2 * n)
+    const std::string unprovable_loop_sexpr = R"sexpr((module "synth_bad_e2e"
+  (ir_version 6)
+  (fn "fn:bad_double" (name "bad_double") (vis public) (export_c true)
+    (params (n i64)) (ret i64) (effects pure)
+    (requires (and (gte (var n) (i64 0)) (lte (var n) (i64 100))))
+    (ensures (eq (var result) (mul (var n) (i64 3))))
+    (body
+      (let i i64 (i64 0))
+      (let acc i64 (i64 0))
+      (while (lt (var i) (var n))
+        (decreases (sub (var n) (var i)))
+        (body
+          (set acc (add (var acc) (i64 2)))
+          (set i (add (var i) (i64 1)))))
+      (ret (var acc))))
+))sexpr";
+
+    const auto slice_path = tmp.dir / "sum_bytes.telos";
+    const auto spacer_path = tmp.dir / "double_n.telos";
+    const auto bad_path = tmp.dir / "bad_double.telos";
+    CHECK(write_text_file(slice_path, slice_loop_sexpr));
+    CHECK(write_text_file(spacer_path, spacer_loop_sexpr));
+    CHECK(write_text_file(bad_path, unprovable_loop_sexpr));
+
+    // 22a. Single-module Houdini slice loop: --no-synth-invariants fails, default passes,
+    //      synth-invariants --write materializes, then --no-synth-invariants passes!
+    {
+        const ProcResult r_no_synth = run_telos({
+            "verify", "--allow-unkeyed", "--no-synth-invariants", "--input", slice_path.string(),
+        });
+        CHECK(r_no_synth.spawned && r_no_synth.exit_code != 0);
+
+        const ProcResult r_synth = run_telos({
+            "verify", "--allow-unkeyed", "--input", slice_path.string(),
+        });
+        CHECK(r_synth.spawned && r_synth.exit_code == 0);
+        const auto j_synth = nlohmann::json::parse(r_synth.stdout_data, nullptr, false);
+        CHECK(!j_synth.is_discarded() && j_synth.is_object());
+        if (!j_synth.is_discarded() && j_synth.is_object()) {
+            CHECK(j_synth["ok"] == true);
+            CHECK(j_synth.contains("synthesized_invariants") &&
+                  j_synth["synthesized_invariants"].is_array() &&
+                  j_synth["synthesized_invariants"].size() == 1);
+            CHECK(j_synth["report"].contains("synthesized_invariants"));
+            if (j_synth["synthesized_invariants"].is_array() &&
+                !j_synth["synthesized_invariants"].empty()) {
+                const auto& si = j_synth["synthesized_invariants"][0];
+                CHECK(si["function_id"] == "fn:sum_bytes");
+                CHECK(si["engine"] == "houdini");
+                CHECK(si["invariants_sexpr"].is_array() && !si["invariants_sexpr"].empty());
+            }
+        }
+
+        // Dry-run synth-invariants (without --write) does NOT mutate file
+        const std::string before_dry = read_text_file(slice_path);
+        const ProcResult r_dry = run_telos({
+            "synth-invariants", "--input", slice_path.string(), "--json",
+        });
+        CHECK(r_dry.spawned && r_dry.exit_code == 0);
+        const auto j_dry = nlohmann::json::parse(r_dry.stdout_data, nullptr, false);
+        CHECK(!j_dry.is_discarded() && j_dry.is_object());
+        if (!j_dry.is_discarded() && j_dry.is_object()) {
+            CHECK(j_dry["ok"] == true);
+            CHECK(j_dry["written"] == false);
+            CHECK(j_dry["loops_synthesized"] == 1);
+        }
+        CHECK(read_text_file(slice_path) == before_dry);
+
+        // Materialize with --write
+        const ProcResult r_write = run_telos({
+            "synth-invariants", "--input", slice_path.string(), "--write", "--json",
+        });
+        CHECK(r_write.spawned && r_write.exit_code == 0);
+        const auto j_write = nlohmann::json::parse(r_write.stdout_data, nullptr, false);
+        CHECK(!j_write.is_discarded() && j_write.is_object());
+        if (!j_write.is_discarded() && j_write.is_object()) {
+            CHECK(j_write["ok"] == true);
+            CHECK(j_write["written"] == true);
+            CHECK(j_write["loops_synthesized"] == 1);
+            CHECK(j_write["synthesized_invariants"].is_array() &&
+                  j_write["synthesized_invariants"].size() == 1);
+        }
+
+        // After materialization, verify --no-synth-invariants MUST PASS!
+        const ProcResult r_after = run_telos({
+            "verify", "--allow-unkeyed", "--no-synth-invariants", "--input", slice_path.string(),
+        });
+        CHECK(r_after.spawned && r_after.exit_code == 0);
+        const auto j_after = nlohmann::json::parse(r_after.stdout_data, nullptr, false);
+        CHECK(!j_after.is_discarded() && j_after.value("ok", false));
+        CHECK(!j_after.contains("synthesized_invariants"));
+    }
+
+    // 22b. Single-module Spacer relational loop (acc == 2 * n) + run/build/test --no-synth-invariants
+    {
+        const ProcResult r_no_synth = run_telos({
+            "verify", "--allow-unkeyed", "--no-synth-invariants", "--input", spacer_path.string(),
+        });
+        CHECK(r_no_synth.spawned && r_no_synth.exit_code != 0);
+
+        const ProcResult r_run_no = run_telos({
+            "run", "--no-synth-invariants", "--input", spacer_path.string(),
+        });
+        CHECK(r_run_no.spawned && r_run_no.exit_code != 0);
+
+        const ProcResult r_run_ok = run_telos({
+            "run", "--input", spacer_path.string(),
+        });
+        CHECK(r_run_ok.spawned && r_run_ok.exit_code == 42);
+
+        const ProcResult r_test_no = run_telos({
+            "test", "--no-synth-invariants", "--input", spacer_path.string(),
+        });
+        CHECK(r_test_no.spawned && r_test_no.exit_code != 0);
+
+        const ProcResult r_build_no = run_telos({
+            "build", "--no-synth-invariants", "--input", spacer_path.string(),
+            "--emit-ir", (tmp.dir / "should_not_exist.ll").string(),
+        });
+        CHECK(r_build_no.spawned && r_build_no.exit_code != 0);
+
+        const ProcResult r_synth = run_telos({
+            "verify", "--allow-unkeyed", "--input", spacer_path.string(),
+        });
+        CHECK(r_synth.spawned && r_synth.exit_code == 0);
+        const auto j_synth = nlohmann::json::parse(r_synth.stdout_data, nullptr, false);
+        CHECK(!j_synth.is_discarded() && j_synth.is_object());
+        if (!j_synth.is_discarded() && j_synth.is_object()) {
+            CHECK(j_synth["ok"] == true);
+            CHECK(j_synth.contains("synthesized_invariants") &&
+                  j_synth["synthesized_invariants"].is_array() &&
+                  j_synth["synthesized_invariants"].size() == 1);
+            if (j_synth["synthesized_invariants"].is_array() &&
+                !j_synth["synthesized_invariants"].empty()) {
+                const std::string eng =
+                    j_synth["synthesized_invariants"][0]["engine"].get<std::string>();
+                CHECK(eng == "spacer" || eng == "hybrid");
+            }
+        }
+
+        const ProcResult r_write = run_telos({
+            "synth-invariants", "--input", spacer_path.string(), "--write", "--timeout-ms", "4000",
+        });
+        CHECK(r_write.spawned && r_write.exit_code == 0);
+        const auto j_write = nlohmann::json::parse(r_write.stdout_data, nullptr, false);
+        CHECK(!j_write.is_discarded() && j_write.value("ok", false));
+        CHECK(!j_write.is_discarded() && j_write.value("written", false));
+        CHECK(!j_write.is_discarded() && j_write.value("loops_synthesized", 0) == 1);
+
+        // After materialization, verify --no-synth-invariants MUST PASS!
+        const ProcResult r_after = run_telos({
+            "verify", "--allow-unkeyed", "--no-synth-invariants", "--input", spacer_path.string(),
+        });
+        CHECK(r_after.spawned && r_after.exit_code == 0);
+
+        // Unprovable loop must fail with exit code 2 and ZERO disk mutation
+        const std::string bad_before = read_text_file(bad_path);
+        const ProcResult r_bad = run_telos({
+            "synth-invariants", "--input", bad_path.string(), "--write",
+        });
+        CHECK(r_bad.spawned && r_bad.exit_code == 2);
+        CHECK(read_text_file(bad_path) == bad_before);
+    }
+
+    // 22c. Workspace `telos ws synth-invariants --dir <ws> --write` across multi-module workspace
+    auto create_synth_workspace = [&](const std::filesystem::path& ws_dir) {
+        std::filesystem::create_directories(ws_dir / "src");
+        CHECK(write_text_file(ws_dir / "telos.workspace.json", R"({
+  "schema_version": 1,
+  "workspace_name": "synth_ws",
+  "default_format": "sexpr",
+  "modules": [
+    { "name": "math_loops", "path": "src/math_loops.telos" },
+    { "name": "slice_app", "path": "src/slice_app.telos" }
+  ]
+})"));
+        CHECK(write_text_file(ws_dir / "src" / "math_loops.telos", R"sexpr((module "math_loops"
+  (ir_version 6)
+  (fn "fn:double_n" (name "double_n") (vis public) (export_c false)
+    (params (n i64)) (ret i64) (effects pure)
+    (requires (and (gte (var n) (i64 0)) (lte (var n) (i64 500))))
+    (ensures (eq (var result) (mul (var n) (i64 2))))
+    (body
+      (let i i64 (i64 0))
+      (let acc i64 (i64 0))
+      (while (lt (var i) (var n))
+        (decreases (sub (var n) (var i)))
+        (body
+          (set acc (add (var acc) (i64 2)))
+          (set i (add (var i) (i64 1)))))
+      (ret (var acc))))
+))sexpr"));
+        CHECK(write_text_file(ws_dir / "src" / "slice_app.telos", R"sexpr((module "slice_app"
+  (ir_version 6)
+  (import "math_loops" (as "ml"))
+  (fn "fn:sum_and_double" (name "sum_and_double") (vis public) (export_c true)
+    (params (s (slice u8)) (n i64)) (ret u64) (effects read_mem)
+    (requires (and (gte (var n) (i64 0)) (lte (var n) (i64 100))))
+    (body
+      (let d i64 (call "ml::fn:double_n" (var n)))
+      (let acc u64 (cast u64 (var d)))
+      (let i i64 (i64 0))
+      (while (lt (var i) (slice_len (var s)))
+        (decreases (sub (slice_len (var s)) (var i)))
+        (body
+          (let b u64 (cast u64 (slice_index (var s) (var i))))
+          (set acc (add (var acc) (var b)))
+          (set i (add (var i) (i64 1)))))
+      (ret (var acc))))
+))sexpr"));
+    };
+
+    const auto ws_cli_dir = tmp.dir / "ws_synth_cli";
+    create_synth_workspace(ws_cli_dir);
+    {
+        // Fails without synthesis
+        const ProcResult r_no = run_telos({
+            "ws", "verify", "--dir", ws_cli_dir.string(), "--no-synth-invariants",
+        });
+        CHECK(r_no.spawned && r_no.exit_code == 2);
+
+        // Passes with default synthesis (and warms l3kvg proof cache!)
+        const ProcResult r_ok = run_telos({
+            "ws", "verify", "--dir", ws_cli_dir.string(),
+        });
+        CHECK(r_ok.spawned && r_ok.exit_code == 0);
+        const auto j_ok = nlohmann::json::parse(r_ok.stdout_data, nullptr, false);
+        CHECK(!j_ok.is_discarded() && j_ok.is_object());
+        if (!j_ok.is_discarded() && j_ok.is_object()) {
+            CHECK(j_ok["ok"] == true);
+            CHECK(j_ok.contains("synthesized_invariants") &&
+                  j_ok["synthesized_invariants"].is_array() &&
+                  j_ok["synthesized_invariants"].size() == 2);
+        }
+
+        // Materialize across workspace atomically (must still find both loops even after warm verify!)
+        const ProcResult r_ws_synth = run_telos({
+            "ws", "synth-invariants", "--dir", ws_cli_dir.string(), "--write", "--json",
+        });
+        CHECK(r_ws_synth.spawned && r_ws_synth.exit_code == 0);
+        const auto j_ws = nlohmann::json::parse(r_ws_synth.stdout_data, nullptr, false);
+        CHECK(!j_ws.is_discarded() && j_ws.is_object());
+        if (!j_ws.is_discarded() && j_ws.is_object()) {
+            CHECK(j_ws["ok"] == true);
+            CHECK(j_ws["written"] == true);
+            CHECK(j_ws["loops_synthesized"] == 2);
+            CHECK(j_ws["modules_updated"].is_array() && j_ws["modules_updated"].size() == 2);
+            CHECK(j_ws["synthesized_invariants"].is_array() &&
+                  j_ws["synthesized_invariants"].size() == 2);
+        }
+
+        // Now `telos ws verify --no-synth-invariants` MUST PASS!
+        const ProcResult r_after = run_telos({
+            "ws", "verify", "--dir", ws_cli_dir.string(), "--no-synth-invariants",
+        });
+        CHECK(r_after.spawned && r_after.exit_code == 0);
+        const auto j_after = nlohmann::json::parse(r_after.stdout_data, nullptr, false);
+        CHECK(!j_after.is_discarded() && j_after.value("ok", false));
+    }
+
+    // 22d. MCP #19 `telos_synth_invariants` + `auto_synth_invariants` toggle on MCP tools
+    const auto ws_mcp_dir = tmp.dir / "ws_synth_mcp";
+    create_synth_workspace(ws_mcp_dir);
+    const auto mcp_single_file = tmp.dir / "mcp_slice_write.telos";
+    CHECK(write_text_file(mcp_single_file, slice_loop_sexpr));
+    {
+        McpSession mcp;
+        CHECK(mcp.start({"--allow-unkeyed"}, /*use_mcp_subcommand=*/true));
+
+        const auto init = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 1},
+            {"method", "initialize"},
+            {"params", {{"protocolVersion", "2024-11-05"}, {"clientInfo", {{"name", "a2-4-e2e"}}}}},
+        });
+        CHECK(init.has_value());
+
+        // tools/list -> 19 tools including telos_synth_invariants & auto_synth_invariants property
+        const auto tl = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 2},
+            {"method", "tools/list"},
+        });
+        CHECK(tl.has_value());
+        if (tl.has_value()) {
+            const auto& tools = (*tl)["result"]["tools"];
+            CHECK(tools.is_array() && tools.size() == 19);
+            bool found_synth_tool = false;
+            bool verify_has_toggle = false;
+            bool ws_verify_has_toggle = false;
+            for (const auto& t : tools) {
+                const std::string name = t["name"].get<std::string>();
+                if (name == "telos_synth_invariants") {
+                    found_synth_tool = true;
+                    CHECK(t["inputSchema"]["additionalProperties"] == false);
+                } else if (name == "telos_verify") {
+                    verify_has_toggle =
+                        t["inputSchema"]["properties"].contains("auto_synth_invariants");
+                } else if (name == "telos_ws_verify") {
+                    ws_verify_has_toggle =
+                        t["inputSchema"]["properties"].contains("auto_synth_invariants");
+                }
+            }
+            CHECK(found_synth_tool);
+            CHECK(verify_has_toggle);
+            CHECK(ws_verify_has_toggle);
+        }
+
+        // telos_verify with auto_synth_invariants: false -> ok: false
+        const auto v_no = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 3},
+            {"method", "tools/call"},
+            {"params",
+             {{"name", "telos_verify"},
+              {"arguments", {{"input", spacer_loop_sexpr}, {"auto_synth_invariants", false}}}}},
+        });
+        CHECK(v_no.has_value());
+        if (v_no.has_value()) {
+            const auto inner = nlohmann::json::parse(
+                (*v_no)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+            CHECK(!inner.is_discarded() && inner["ok"] == false);
+        }
+
+        // telos_synth_invariants single-module inline (write: false) -> returns updated_source
+        std::string updated_source;
+        const auto s_inline = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 4},
+            {"method", "tools/call"},
+            {"params",
+             {{"name", "telos_synth_invariants"},
+              {"arguments", {{"input", spacer_loop_sexpr}, {"write", false}}}}},
+        });
+        CHECK(s_inline.has_value());
+        if (s_inline.has_value()) {
+            CHECK((*s_inline)["result"]["isError"] == false);
+            const auto inner = nlohmann::json::parse(
+                (*s_inline)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+            CHECK(!inner.is_discarded() && inner.is_object());
+            if (!inner.is_discarded() && inner.is_object()) {
+                CHECK(inner["ok"] == true);
+                CHECK(inner["written"] == false);
+                CHECK(inner["loops_synthesized"] == 1);
+                CHECK(inner["synthesized_invariants"].is_array() &&
+                      inner["synthesized_invariants"].size() == 1);
+                CHECK(inner["updated_source"].is_string() &&
+                      !inner["updated_source"].get<std::string>().empty());
+                updated_source = inner["updated_source"].get<std::string>();
+                CHECK(updated_source.find("(invariant ") != std::string::npos);
+            }
+        }
+
+        // Feeding updated_source back into telos_verify with auto_synth_invariants: false MUST PASS!
+        if (!updated_source.empty()) {
+            const auto v_mat = mcp.rpc_call({
+                {"jsonrpc", "2.0"},
+                {"id", 5},
+                {"method", "tools/call"},
+                {"params",
+                 {{"name", "telos_verify"},
+                  {"arguments", {{"input", updated_source}, {"auto_synth_invariants", false}}}}},
+            });
+            CHECK(v_mat.has_value());
+            if (v_mat.has_value()) {
+                const auto inner = nlohmann::json::parse(
+                    (*v_mat)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+                CHECK(!inner.is_discarded() && inner["ok"] == true);
+            }
+        }
+
+        // telos_synth_invariants single-module file path with write: true
+        const auto s_file = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 6},
+            {"method", "tools/call"},
+            {"params",
+             {{"name", "telos_synth_invariants"},
+              {"arguments", {{"input", mcp_single_file.string()}, {"write", true}}}}},
+        });
+        CHECK(s_file.has_value());
+        if (s_file.has_value()) {
+            CHECK((*s_file)["result"]["isError"] == false);
+            const auto inner = nlohmann::json::parse(
+                (*s_file)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+            CHECK(!inner.is_discarded() && inner.value("ok", false));
+            CHECK(!inner.is_discarded() && inner.value("written", false));
+            CHECK(!inner.is_discarded() && inner.value("loops_synthesized", 0) == 1);
+        }
+        {
+            const ProcResult r_chk = run_telos({
+                "verify", "--allow-unkeyed", "--no-synth-invariants", "--input",
+                mcp_single_file.string(),
+            });
+            CHECK(r_chk.spawned && r_chk.exit_code == 0);
+        }
+
+        // telos_synth_invariants workspace mode with write: true -> atomic patch commit!
+        const auto s_ws = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 7},
+            {"method", "tools/call"},
+            {"params",
+             {{"name", "telos_synth_invariants"},
+              {"arguments", {{"workspace_dir", ws_mcp_dir.string()}, {"write", true}}}}},
+        });
+        CHECK(s_ws.has_value());
+        if (s_ws.has_value()) {
+            CHECK((*s_ws)["result"]["isError"] == false);
+            const auto inner = nlohmann::json::parse(
+                (*s_ws)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+            CHECK(!inner.is_discarded() && inner.is_object());
+            if (!inner.is_discarded() && inner.is_object()) {
+                CHECK(inner["ok"] == true);
+                CHECK(inner["written"] == true);
+                CHECK(inner["loops_synthesized"] == 2);
+                CHECK(inner["modules_updated"].is_array() && inner["modules_updated"].size() == 2);
+            }
+        }
+
+        // telos_ws_verify with auto_synth_invariants: false MUST PASS after materialization!
+        const auto v_ws = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 8},
+            {"method", "tools/call"},
+            {"params",
+             {{"name", "telos_ws_verify"},
+              {"arguments",
+               {{"workspace_dir", ws_mcp_dir.string()}, {"auto_synth_invariants", false}}}}},
+        });
+        CHECK(v_ws.has_value());
+        if (v_ws.has_value()) {
+            const auto inner = nlohmann::json::parse(
+                (*v_ws)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+            CHECK(!inner.is_discarded() && inner["ok"] == true);
+        }
+    }
+
+    // 22e. `ir_version 12` struct refinement module end-to-end through `telos verify` + `telos explain --json`
+    const std::string v12_refined_sexpr = R"sexpr((module "v12_refined_e2e"
+  (ir_version 12)
+  (struct "Range" (vis public)
+    (field lo i64)
+    (field hi i64)
+    (invariant (gte (var lo) (i64 0)) (lte (var lo) (var hi))))
+  (fn "fn:range_width" (name "range_width") (vis public) (export_c false)
+    (params (r (struct "Range"))) (ret i64) (effects pure)
+    (ensures (gte (var result) (i64 0)))
+    (body
+      (ret (sub (field (var r) hi) (field (var r) lo)))))
+  (fn "fn:make_unit_range" (name "make_unit_range") (vis public) (export_c false)
+    (params (x i64)) (ret (struct "Range")) (effects pure)
+    (requires (gte (var x) (i64 0)))
+    (body
+      (ret (struct_init "Range" (var x) (var x)))))
+))sexpr";
+    const auto v12_path = tmp.dir / "v12_refined.telos";
+    CHECK(write_text_file(v12_path, v12_refined_sexpr));
+    {
+        const ProcResult r_ver = run_telos({
+            "verify", "--allow-unkeyed", "--input", v12_path.string(),
+        });
+        CHECK(r_ver.spawned && r_ver.exit_code == 0);
+        const auto j_ver = nlohmann::json::parse(r_ver.stdout_data, nullptr, false);
+        CHECK(!j_ver.is_discarded() && j_ver.value("ok", false));
+
+        const ProcResult r_exp = run_telos({
+            "explain", "--input", v12_path.string(), "--json",
+        });
+        CHECK(r_exp.spawned && r_exp.exit_code == 0);
+        const auto j_exp = nlohmann::json::parse(r_exp.stdout_data, nullptr, false);
+        CHECK(!j_exp.is_discarded() && j_exp.is_object());
+        if (!j_exp.is_discarded() && j_exp.is_object()) {
+            CHECK(j_exp["ok"] == true);
+            CHECK(j_exp["functions"].is_array() && j_exp["functions"].size() == 2);
+            if (j_exp["functions"].size() == 2) {
+                const auto& f0 = j_exp["functions"][0];
+                CHECK(f0["fn_name"] == "range_width");
+                CHECK(f0["requires_english"].is_array() && f0["requires_english"].size() == 2);
+                CHECK(f0["ensures_english"].is_array() && !f0["ensures_english"].empty());
+                const auto& f1 = j_exp["functions"][1];
+                CHECK(f1["fn_name"] == "make_unit_range");
+                CHECK(f1["strength"] == "strong");
+                CHECK(f1["ensures_english"].is_array() && f1["ensures_english"].size() == 2);
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -5907,6 +6447,7 @@ int main() {
     test_m6_v6_generics_cli_verify_and_run();
     test_m7_ws_lto_build_cache_and_manifest();
     test_a1_3_explain_cli_ws_and_mcp18();
+    test_a2_4_synth_invariants_cli_ws_and_mcp19();
 
     std::cout << "test_telos_e2e: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

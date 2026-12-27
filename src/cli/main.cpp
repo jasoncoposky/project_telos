@@ -72,6 +72,9 @@ int main(int argc, char** argv) {
     if (cmd == "synth-tests") {
         return telos::cli::cmd_synth_tests(argc, argv);
     }
+    if (cmd == "synth-invariants") {
+        return telos::cli::cmd_synth_invariants(argc, argv);
+    }
     if (cmd == "mutate") {
         return telos::cli::cmd_mutate(argc, argv);
     }

@@ -2,6 +2,7 @@
 #include "cli_common.hpp"
 
 #include "telos/codec.hpp"
+#include "telos/invariant_synth.hpp"
 #include "telos/ir.hpp"
 #include "telos/llvm_codegen.hpp"
 #include "telos/refactor.hpp"
@@ -14,6 +15,8 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -76,6 +79,10 @@ bool try_parse_strictness_flag(std::string_view arg, telos::TelosVerifyOptions& 
         opts.strict_dead_code = false;
         return true;
     }
+    if (arg == "--no-synth-invariants") {
+        opts.auto_synth_invariants = false;
+        return true;
+    }
     return false;
 }
 
@@ -117,6 +124,7 @@ void print_ws_usage(std::ostream& os = std::cerr) {
        << "                  [--no-strict-tautological-ensures] [--no-strict-taint]\n"
        << "                  [--no-strict-typestate] [--no-strict-concurrency]\n"
        << "                  [--no-strict-dead-branches] [--no-strict-dead-code]\n"
+       << "                  [--no-synth-invariants]\n"
        << "  telos ws build [--dir <path>] [-O0|-O2|-O3] [--cpu <name>] [--target <triple>]\n"
        << "                 [--emit-exe <path>] [--emit-lib <path.a>] [--emit-shared <path.so>] [--emit-header <path.h>]\n"
        << "                 [-l <lib>] [-L <dir>] [--pkg-config <pkg>] [--link-obj <path.o>]\n"
@@ -134,7 +142,9 @@ void print_ws_usage(std::ostream& os = std::cerr) {
        << "  telos ws explain [--dir <path>] [--module <name>] [--fn <name_or_id>]\n"
        << "                   [--include-private] [--with-mutations] [--max-examples <0..64>]\n"
        << "                   [--max-rejected <0..64>] [--max-mutants <1..128>]\n"
-       << "                   [--json | --markdown] [strictness flags]\n";
+       << "                   [--json | --markdown] [strictness flags]\n"
+       << "  telos ws synth-invariants [--dir <path>] [--module <name>] [--write]\n"
+       << "                            [--timeout-ms <N>] [--json] [strictness flags]\n";
 }
 
 bool has_depfile_forbidden_chars(std::string_view p) noexcept {
@@ -448,6 +458,10 @@ OrderedJson workspace_verify_outcome_to_json(const telos::WorkspaceVerifyOutcome
     obj["proof_cache_hits"] = vo.proof_cache_hits;
     obj["proof_cache_misses"] = vo.proof_cache_misses;
     obj["report"] = report_to_json(vo.report);
+    if (!vo.report.synthesized_invariants.empty()) {
+        obj["synthesized_invariants"] =
+            synthesized_invariants_to_json(vo.report.synthesized_invariants);
+    }
 
     OrderedJson mod_reports = OrderedJson::object();
     std::vector<std::string> keys;
@@ -580,6 +594,148 @@ OrderedJson workspace_lock_result_to_json(const telos::WorkspaceLockResult& lr, 
         obj["error"] = lr.error;
     }
     obj["diagnostics"] = diagnostics_to_json(lr.diagnostics);
+    return obj;
+}
+
+WorkspaceSynthInvariantsResult run_workspace_synth_invariants(
+    telos::TelosWorkspace& ws,
+    std::optional<std::string_view> module_filter,
+    bool write_back,
+    telos::TelosVerifyOptions verify_opts) {
+    WorkspaceSynthInvariantsResult out;
+
+    auto sync_res = ws.sync(/*force_rebuild=*/false);
+    if (!sync_res.ok) {
+        out.ok = false;
+        out.exit_code = 2;
+        out.diagnostics = std::move(sync_res.diagnostics);
+        out.error = out.diagnostics.empty() ? "Failed syncing workspace"
+                                            : out.diagnostics.front().message;
+        return out;
+    }
+
+    std::unordered_map<std::string, const telos::TelosModule*> mods_by_name;
+    for (const auto& m : ws.modules()) {
+        mods_by_name.emplace(m.module_name, &m);
+    }
+    std::unordered_set<std::string> root_mod_names;
+    for (const auto& entry : ws.manifest().modules) {
+        root_mod_names.insert(entry.name);
+    }
+
+    if (module_filter.has_value()) {
+        if (module_filter->empty()) {
+            out.ok = false;
+            out.exit_code = 1;
+            out.error = "'module' filter must not be empty";
+            return out;
+        }
+        if (!mods_by_name.contains(std::string(*module_filter))) {
+            out.ok = false;
+            out.exit_code = 1;
+            out.error = "Module '" + std::string(*module_filter) + "' not found in workspace";
+            return out;
+        }
+        if (write_back && !root_mod_names.contains(std::string(*module_filter))) {
+            out.ok = false;
+            out.exit_code = 1;
+            out.error = "Cannot write synthesized invariants to read-only dependency module '" +
+                        std::string(*module_filter) + "'";
+            return out;
+        }
+    }
+
+    // Run whole-workspace verification with synthesis enabled and proof_cache = nullptr
+    // so warm cached proofs never hide synthesized invariants needed for materialization.
+    verify_opts.auto_synth_invariants = true;
+    const auto vo =
+        telos::TelosVerifier::verify_workspace(ws.modules(), verify_opts, /*proof_cache=*/nullptr);
+    if (!vo.ok || !vo.verified.has_value()) {
+        out.ok = false;
+        out.exit_code = 2;
+        out.diagnostics = vo.diagnostics;
+        return out;
+    }
+
+    telos::WorkspacePatch ws_patch;
+    std::vector<std::string> planned_modules_updated;
+    for (const auto& mod_name : vo.ordered_module_names) {
+        if (module_filter.has_value() && mod_name != *module_filter) {
+            continue;
+        }
+        const auto mrep_it = vo.module_reports.find(mod_name);
+        if (mrep_it == vo.module_reports.end() || mrep_it->second.synthesized_invariants.empty()) {
+            continue;
+        }
+        const auto& mod_synth = mrep_it->second.synthesized_invariants;
+        for (const auto& si : mod_synth) {
+            telos::SynthesizedLoopInvariants qual = si;
+            qual.function_id = mod_name + "::" + si.function_id;
+            qual.loop_json_path = mod_name + ":" + si.loop_json_path;
+            out.synthesized_invariants.push_back(std::move(qual));
+        }
+
+        if (write_back && root_mod_names.contains(mod_name)) {
+            const auto mit = mods_by_name.find(mod_name);
+            if (mit == mods_by_name.end()) {
+                continue;
+            }
+            const telos::TelosModule& orig_mod = *mit->second;
+            const telos::TelosModule rewritten =
+                telos::InvariantSynthesizer::apply_synthesized_invariants(orig_mod, mod_synth);
+
+            telos::TelosPatch mp;
+            for (size_t fi = 0; fi < rewritten.functions.size() && fi < orig_mod.functions.size();
+                 ++fi) {
+                if (!(rewritten.functions[fi] == orig_mod.functions[fi])) {
+                    mp.upsert_functions.push_back(rewritten.functions[fi]);
+                }
+            }
+            if (!mp.upsert_functions.empty()) {
+                ws_patch.module_patches.emplace(mod_name, std::move(mp));
+                planned_modules_updated.push_back(mod_name);
+            }
+        }
+    }
+
+    if (write_back && !ws_patch.module_patches.empty()) {
+        // Fail-closed transactional commit proving the materialized workspace verifies 100%
+        // standalone WITHOUT runtime synthesis (auto_synth_invariants = false).
+        telos::TelosVerifyOptions strict_no_synth = verify_opts;
+        strict_no_synth.auto_synth_invariants = false;
+        const auto po =
+            ws.apply_and_verify_patch(ws_patch, strict_no_synth, /*dry_run=*/false);
+        if (!po.ok || !po.committed) {
+            out.ok = false;
+            out.exit_code = 2;
+            out.written = false;
+            out.diagnostics = po.diagnostics;
+            out.error =
+                "Fail-closed workspace re-verification without invariant synthesis failed; "
+                "rolled back with zero disk/store mutations";
+            return out;
+        }
+        out.written = true;
+        out.modules_updated = std::move(planned_modules_updated);
+    }
+
+    out.ok = true;
+    out.exit_code = 0;
+    return out;
+}
+
+OrderedJson workspace_synth_invariants_result_to_json(
+    const WorkspaceSynthInvariantsResult& res) {
+    OrderedJson obj = OrderedJson::object();
+    obj["ok"] = res.ok;
+    obj["written"] = res.written;
+    obj["modules_updated"] = res.modules_updated;
+    obj["loops_synthesized"] = res.synthesized_invariants.size();
+    obj["synthesized_invariants"] = synthesized_invariants_to_json(res.synthesized_invariants);
+    if (!res.error.empty()) {
+        obj["error"] = res.error;
+    }
+    obj["diagnostics"] = diagnostics_to_json(res.diagnostics);
     return obj;
 }
 
@@ -2420,12 +2576,107 @@ int ws_action_explain(int argc, char** argv) {
     return 0;
 }
 
+int ws_action_synth_invariants(int argc, char** argv) {
+    std::optional<std::string> dir_opt;
+    std::optional<std::string> module_opt;
+    bool write_back = false;
+    bool output_json = true;
+    size_t timeout_ms = 2000;
+    telos::TelosVerifyOptions verify_opts;
+
+    for (int i = 3; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "-h" || arg == "--help") {
+            print_ws_usage(std::cout);
+            return 0;
+        } else if (arg == "--dir" || arg == "-d") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --dir requires a path\n";
+                return 1;
+            }
+            dir_opt = argv[++i];
+        } else if (arg == "--module" || arg == "-m") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --module requires a module name\n";
+                return 1;
+            }
+            const std::string_view m = argv[++i];
+            if (m.empty()) {
+                std::cerr << "Error: --module must not be empty\n";
+                return 1;
+            }
+            module_opt = std::string(m);
+        } else if (arg == "--write") {
+            write_back = true;
+        } else if (arg == "--timeout-ms") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --timeout-ms requires an integer in [0, "
+                          << kMaxSynthTimeoutMs << "]\n";
+                return 1;
+            }
+            if (!parse_bounded_size_t(argv[++i], 0, kMaxSynthTimeoutMs, timeout_ms)) {
+                std::cerr << "Error: invalid --timeout-ms value (expected integer in [0, "
+                          << kMaxSynthTimeoutMs << "])\n";
+                return 1;
+            }
+        } else if (arg == "--json") {
+            output_json = true;
+        } else if (arg != "--no-synth-invariants" && try_parse_strictness_flag(arg, verify_opts)) {
+            // parsed
+        } else {
+            std::cerr << "Error: unknown argument '" << arg << "' for 'ws synth-invariants'\n";
+            return 1;
+        }
+    }
+    (void)output_json;
+
+    std::string root_err;
+    const auto root = resolve_ws_root_for_cli(dir_opt, root_err);
+    if (!root.has_value()) {
+        std::cerr << "Error: " << root_err << "\n";
+        return 1;
+    }
+
+    auto open_res = telos::TelosWorkspace::open(*root);
+    if (!open_res.ok || !open_res.workspace) {
+        if (!open_res.diagnostics.empty()) {
+            OrderedJson out = OrderedJson::object();
+            out["ok"] = false;
+            out["written"] = false;
+            out["modules_updated"] = OrderedJson::array();
+            out["loops_synthesized"] = 0;
+            out["synthesized_invariants"] = OrderedJson::array();
+            out["error"] = open_res.error;
+            out["diagnostics"] = diagnostics_to_json(open_res.diagnostics);
+            std::cout << out.dump(2) << "\n";
+            return 2;
+        }
+        std::cerr << "Error: " << open_res.error << "\n";
+        return 1;
+    }
+
+    verify_opts.auto_synth_invariants = true;
+    verify_opts.synth_timeout_ms = static_cast<unsigned>(timeout_ms);
+
+    const std::optional<std::string_view> mod_sv =
+        module_opt.has_value() ? std::optional<std::string_view>(*module_opt) : std::nullopt;
+    const WorkspaceSynthInvariantsResult res =
+        run_workspace_synth_invariants(*open_res.workspace, mod_sv, write_back, verify_opts);
+    if (!res.ok && res.exit_code == 1) {
+        std::cerr << "Error: " << res.error << "\n";
+        return 1;
+    }
+
+    std::cout << workspace_synth_invariants_result_to_json(res).dump(2) << "\n";
+    return res.exit_code;
+}
+
 }  // namespace
 
 int cmd_workspace(int argc, char** argv) {
     if (argc < 3) {
         std::cerr << "Error: 'telos ws' requires an action "
-                     "(init|sync|status|verify|build|run|test|patch|refactor|lock|explain)\n";
+                     "(init|sync|status|verify|build|run|test|patch|refactor|lock|explain|synth-invariants)\n";
         print_ws_usage(std::cerr);
         return 1;
     }
@@ -2468,9 +2719,12 @@ int cmd_workspace(int argc, char** argv) {
     if (action == "explain") {
         return ws_action_explain(argc, argv);
     }
+    if (action == "synth-invariants") {
+        return ws_action_synth_invariants(argc, argv);
+    }
 
     std::cerr << "Error: unknown workspace action '" << action
-              << "' (expected init|sync|status|verify|build|run|test|patch|refactor|lock|explain)\n";
+              << "' (expected init|sync|status|verify|build|run|test|patch|refactor|lock|explain|synth-invariants)\n";
     print_ws_usage(std::cerr);
     return 1;
 }

@@ -2,6 +2,7 @@
 
 #include "telos/codec.hpp"
 #include "telos/graph_lower.hpp"
+#include "telos/invariant_synth.hpp"
 #include "telos/ir.hpp"
 #include "telos/llvm_codegen.hpp"
 #include "telos/mutator.hpp"
@@ -189,6 +190,7 @@ OrderedJson build_tools_list() {
                   {"strict_taint", {{"type", "boolean"}, {"default", true}}},
                   {"strict_typestate", {{"type", "boolean"}, {"default", true}}},
                   {"strict_concurrency", {{"type", "boolean"}, {"default", true}}},
+                  {"auto_synth_invariants", {{"type", "boolean"}, {"default", true}}},
                   {"require_zero_spec_ambiguity", {{"type", "boolean"}, {"default", false}}},
                   {"max_mutants",
                    {{"type", "integer"}, {"minimum", 1}, {"maximum", 128}, {"default", 32}}},
@@ -224,6 +226,7 @@ OrderedJson build_tools_list() {
                   {"strict_concurrency", {{"type", "boolean"}, {"default", true}}},
                   {"strict_dead_branches", {{"type", "boolean"}, {"default", true}}},
                   {"strict_dead_code", {{"type", "boolean"}, {"default", true}}},
+                  {"auto_synth_invariants", {{"type", "boolean"}, {"default", true}}},
               }},
              {"required", OrderedJson::array({"base", "patch"})},
              {"additionalProperties", false},
@@ -427,6 +430,7 @@ OrderedJson build_tools_list() {
                   {"strict_taint", {{"type", "boolean"}, {"default", true}}},
                   {"strict_typestate", {{"type", "boolean"}, {"default", true}}},
                   {"strict_concurrency", {{"type", "boolean"}, {"default", true}}},
+                  {"auto_synth_invariants", {{"type", "boolean"}, {"default", true}}},
               }},
              {"required", OrderedJson::array({"workspace_dir"})},
              {"additionalProperties", false},
@@ -457,6 +461,7 @@ OrderedJson build_tools_list() {
                   {"strict_taint", {{"type", "boolean"}, {"default", true}}},
                   {"strict_typestate", {{"type", "boolean"}, {"default", true}}},
                   {"strict_concurrency", {{"type", "boolean"}, {"default", true}}},
+                  {"auto_synth_invariants", {{"type", "boolean"}, {"default", true}}},
               }},
              {"required", OrderedJson::array({"workspace_dir", "patch"})},
              {"additionalProperties", false},
@@ -502,6 +507,7 @@ OrderedJson build_tools_list() {
                   {"strict_concurrency", {{"type", "boolean"}, {"default", true}}},
                   {"strict_dead_branches", {{"type", "boolean"}, {"default", true}}},
                   {"strict_dead_code", {{"type", "boolean"}, {"default", true}}},
+                  {"auto_synth_invariants", {{"type", "boolean"}, {"default", true}}},
               }},
              {"required", OrderedJson::array({"workspace_dir"})},
              {"additionalProperties", false},
@@ -553,6 +559,7 @@ OrderedJson build_tools_list() {
                   {"strict_taint", {{"type", "boolean"}, {"default", true}}},
                   {"strict_typestate", {{"type", "boolean"}, {"default", true}}},
                   {"strict_concurrency", {{"type", "boolean"}, {"default", true}}},
+                  {"auto_synth_invariants", {{"type", "boolean"}, {"default", true}}},
               }},
              {"required", OrderedJson::array({"workspace_dir", "op"})},
              {"additionalProperties", false},
@@ -590,6 +597,7 @@ OrderedJson build_tools_list() {
                   {"strict_taint", {{"type", "boolean"}, {"default", true}}},
                   {"strict_typestate", {{"type", "boolean"}, {"default", true}}},
                   {"strict_concurrency", {{"type", "boolean"}, {"default", true}}},
+                  {"auto_synth_invariants", {{"type", "boolean"}, {"default", true}}},
               }},
              {"required", OrderedJson::array({"workspace_dir"})},
              {"additionalProperties", false},
@@ -662,6 +670,57 @@ OrderedJson build_tools_list() {
                     {"enum", OrderedJson::array({"O0", "O2", "O3"})},
                     {"default", "O2"}}},
                   {"cpu", {{"type", "string"}, {"description", "Optional target CPU name"}}},
+                  {"strict_dead_branches", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_dead_code", {{"type", "boolean"}, {"default", true}}},
+                  {"require_path_complete", {{"type", "boolean"}, {"default", false}}},
+                  {"strict_overflow_all", {{"type", "boolean"}, {"default", false}}},
+                  {"strict_tautological_ensures", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_taint", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_typestate", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_concurrency", {{"type", "boolean"}, {"default", true}}},
+                  {"auto_synth_invariants", {{"type", "boolean"}, {"default", true}}},
+              }},
+             {"additionalProperties", false},
+         }},
+    });
+
+    // 19. telos_synth_invariants
+    tools.push_back(OrderedJson{
+        {"name", "telos_synth_invariants"},
+        {"description",
+         "Synthesize inductive loop invariants (hybrid Houdini + Z3 Spacer CHC) and optionally "
+         "materialize them back into canonical Telos source with a fail-closed standalone "
+         "re-verification gate (auto_synth_invariants=false). Supports both workspace mode "
+         "(workspace_dir + optional module) and single-module mode (input/source S-expr, JSON, "
+         "or file path)."},
+        {"inputSchema",
+         {
+             {"type", "object"},
+             {"properties",
+              {
+                  {"workspace_dir",
+                   {{"type", "string"},
+                    {"description",
+                     "Workspace directory or path inside workspace (mutually exclusive with input/source)"}}},
+                  {"module",
+                   {{"type", "string"},
+                    {"description", "Optional module name filter in workspace mode"}}},
+                  {"input",
+                   {{"type", "string"},
+                    {"description", "TelosModule in S-expr/JSON or path to a .telos/.json file"}}},
+                  {"source",
+                   {{"type", "string"},
+                    {"description", "Alias for 'input': TelosModule in S-expr/JSON or file path"}}},
+                  {"write",
+                   {{"type", "boolean"},
+                    {"default", false},
+                    {"description",
+                     "Atomically write materialized invariants to disk (requires workspace_dir or file path input)"}}},
+                  {"timeout_ms",
+                   {{"type", "integer"},
+                    {"minimum", 0},
+                    {"maximum", kMaxSynthTimeoutMs},
+                    {"default", 2000}}},
                   {"strict_dead_branches", {{"type", "boolean"}, {"default", true}}},
                   {"strict_dead_code", {{"type", "boolean"}, {"default", true}}},
                   {"require_path_complete", {{"type", "boolean"}, {"default", false}}},
@@ -870,6 +929,7 @@ OrderedJson tool_verify(const Json& args,
         !parse_optional_bool(args, "strict_taint", verify_opts.strict_taint, err) ||
         !parse_optional_bool(args, "strict_typestate", verify_opts.strict_typestate, err) ||
         !parse_optional_bool(args, "strict_concurrency", verify_opts.strict_concurrency, err) ||
+        !parse_optional_bool(args, "auto_synth_invariants", verify_opts.auto_synth_invariants, err) ||
         !parse_optional_bool(
             args, "require_zero_spec_ambiguity", verify_opts.require_zero_spec_ambiguity, err) ||
         !parse_optional_max_mutants(args, max_mutants, err) ||
@@ -949,6 +1009,9 @@ OrderedJson tool_verify(const Json& args,
     out["status"] = std::string(dendron::synth::bundle_status_name(synth_res.status));
     out["keyed"] = synth_res.keyed_seal;
     out["report"] = report_to_json(report);
+    if (!report.synthesized_invariants.empty()) {
+        out["synthesized_invariants"] = synthesized_invariants_to_json(report.synthesized_invariants);
+    }
     if (mutation_audit_json.has_value()) {
         out["mutation_audit"] = std::move(*mutation_audit_json);
     }
@@ -988,7 +1051,8 @@ OrderedJson tool_patch_and_verify(const Json& args) {
         !parse_optional_bool(args, "strict_typestate", verify_opts.strict_typestate, err) ||
         !parse_optional_bool(args, "strict_concurrency", verify_opts.strict_concurrency, err) ||
         !parse_optional_bool(args, "strict_dead_branches", verify_opts.strict_dead_branches, err) ||
-        !parse_optional_bool(args, "strict_dead_code", verify_opts.strict_dead_code, err)) {
+        !parse_optional_bool(args, "strict_dead_code", verify_opts.strict_dead_code, err) ||
+        !parse_optional_bool(args, "auto_synth_invariants", verify_opts.auto_synth_invariants, err)) {
         return make_tool_error(err);
     }
 
@@ -1641,7 +1705,8 @@ bool parse_ws_verify_opts(const Json& args, telos::TelosVerifyOptions& opts, std
                args, "strict_tautological_ensures", opts.strict_tautological_ensures, err) &&
            parse_optional_bool(args, "strict_taint", opts.strict_taint, err) &&
            parse_optional_bool(args, "strict_typestate", opts.strict_typestate, err) &&
-           parse_optional_bool(args, "strict_concurrency", opts.strict_concurrency, err);
+           parse_optional_bool(args, "strict_concurrency", opts.strict_concurrency, err) &&
+           parse_optional_bool(args, "auto_synth_invariants", opts.auto_synth_invariants, err);
 }
 
 bool parse_optional_size_t(const Json& args,
@@ -2079,7 +2144,8 @@ OrderedJson tool_ws_run(const Json& args,
             k != "opt_level" && k != "cpu" && k != "strict_dead_branches" &&
             k != "strict_dead_code" && k != "require_path_complete" &&
             k != "strict_overflow_all" && k != "strict_tautological_ensures" &&
-            k != "strict_taint" && k != "strict_typestate" && k != "strict_concurrency") {
+            k != "strict_taint" && k != "strict_typestate" && k != "strict_concurrency" &&
+            k != "auto_synth_invariants") {
             invalid_params_out = "Unknown parameter '" + k + "' for telos_ws_run";
             return {};
         }
@@ -2242,7 +2308,8 @@ OrderedJson tool_explain_contracts(const Json& args,
             k != "opt_level" && k != "cpu" && k != "strict_dead_branches" &&
             k != "strict_dead_code" && k != "require_path_complete" &&
             k != "strict_overflow_all" && k != "strict_tautological_ensures" &&
-            k != "strict_taint" && k != "strict_typestate" && k != "strict_concurrency") {
+            k != "strict_taint" && k != "strict_typestate" && k != "strict_concurrency" &&
+            k != "auto_synth_invariants") {
             return make_tool_error("Unknown parameter '" + k + "' for telos_explain_contracts");
         }
     }
@@ -2472,6 +2539,205 @@ OrderedJson tool_explain_contracts(const Json& args,
     return make_tool_result(out, false);
 }
 
+OrderedJson tool_synth_invariants(const Json& args, WarmWorkspaceMap& open_workspaces) {
+    // Reject unknown properties strictly (additionalProperties: false)
+    for (auto it = args.begin(); it != args.end(); ++it) {
+        const std::string& k = it.key();
+        if (k != "workspace_dir" && k != "module" && k != "input" && k != "source" &&
+            k != "write" && k != "timeout_ms" && k != "strict_dead_branches" &&
+            k != "strict_dead_code" && k != "require_path_complete" &&
+            k != "strict_overflow_all" && k != "strict_tautological_ensures" &&
+            k != "strict_taint" && k != "strict_typestate" && k != "strict_concurrency") {
+            return make_tool_error("Unknown parameter '" + k + "' for telos_synth_invariants");
+        }
+    }
+
+    std::optional<std::string> workspace_dir_opt;
+    std::optional<std::string> module_opt;
+    std::optional<std::string> input_opt;
+    std::optional<std::string> source_opt;
+    bool write_back = false;
+    std::optional<size_t> timeout_ms_opt;
+    telos::TelosVerifyOptions verify_opts;
+    std::string err;
+
+    if (!parse_optional_string(args, "workspace_dir", workspace_dir_opt, err) ||
+        !parse_optional_string(args, "module", module_opt, err) ||
+        !parse_optional_string(args, "input", input_opt, err) ||
+        !parse_optional_string(args, "source", source_opt, err) ||
+        !parse_optional_bool(args, "write", write_back, err) ||
+        !parse_optional_size_t(args, "timeout_ms", timeout_ms_opt, err) ||
+        !parse_ws_verify_opts(args, verify_opts, err)) {
+        return make_tool_error(err);
+    }
+
+    size_t timeout_ms = 2000;
+    if (timeout_ms_opt.has_value()) {
+        if (*timeout_ms_opt > kMaxSynthTimeoutMs) {
+            return make_tool_error("'timeout_ms' must be an integer in [0, " +
+                                   std::to_string(kMaxSynthTimeoutMs) + "]");
+        }
+        timeout_ms = *timeout_ms_opt;
+    }
+
+    if (module_opt.has_value() && module_opt->empty()) {
+        return make_tool_error("'module' must be a non-empty string");
+    }
+
+    const bool has_ws = workspace_dir_opt.has_value();
+    const bool has_input = input_opt.has_value();
+    const bool has_source = source_opt.has_value();
+    if (has_input && has_source) {
+        return make_tool_error("Specify either 'input' or 'source', not both");
+    }
+    const bool has_single = has_input || has_source;
+    if (has_ws && has_single) {
+        return make_tool_error(
+            "Specify either 'workspace_dir' (workspace mode) or 'input'/'source' "
+            "(single-module mode), not both");
+    }
+    if (!has_ws && !has_single) {
+        return make_tool_error(
+            "telos_synth_invariants requires either 'workspace_dir' or 'input'/'source'");
+    }
+    if (!has_ws && module_opt.has_value()) {
+        return make_tool_error("'module' is only valid when 'workspace_dir' is specified");
+    }
+
+    verify_opts.auto_synth_invariants = true;
+    verify_opts.synth_timeout_ms = static_cast<unsigned>(timeout_ms);
+
+    if (has_ws) {
+        if (workspace_dir_opt->empty()) {
+            return make_tool_error("'workspace_dir' must be a non-empty string");
+        }
+        WarmWorkspaceLookup lk =
+            get_or_open_warm_workspace(args, open_workspaces, /*force_rebuild=*/false);
+        if (!lk.ws) {
+            if (!lk.diagnostics.empty()) {
+                return make_tool_result(
+                    OrderedJson{{"ok", false},
+                                {"written", false},
+                                {"modules_updated", OrderedJson::array()},
+                                {"loops_synthesized", 0},
+                                {"synthesized_invariants", OrderedJson::array()},
+                                {"error", lk.error},
+                                {"diagnostics", diagnostics_to_json(lk.diagnostics)}},
+                    false);
+            }
+            return make_tool_error(lk.error);
+        }
+
+        const std::optional<std::string_view> mod_sv =
+            module_opt.has_value() ? std::optional<std::string_view>(*module_opt) : std::nullopt;
+        const WorkspaceSynthInvariantsResult res =
+            run_workspace_synth_invariants(*lk.ws, mod_sv, write_back, verify_opts);
+        if (!res.ok && res.exit_code == 1) {
+            return make_tool_error(res.error);
+        }
+        return make_tool_result(workspace_synth_invariants_result_to_json(res), false);
+    }
+
+    // Single-module mode via 'input' or 'source'
+    const std::string raw_input = has_input ? *input_opt : *source_opt;
+    const std::string trimmed_input = trim_whitespace(raw_input);
+    if (trimmed_input.empty()) {
+        return make_tool_error("telos_synth_invariants requires non-empty 'input'/'source'");
+    }
+
+    const bool is_inline_text =
+        trimmed_input.front() == '(' || trimmed_input.front() == ';' || trimmed_input.front() == '{';
+    if (write_back && is_inline_text) {
+        return make_tool_error(
+            "'write: true' in single-module mode requires 'input'/'source' to be a file path");
+    }
+
+    std::string source_text;
+    bool is_sexpr = true;
+    if (is_inline_text) {
+        source_text = raw_input;
+        is_sexpr = looks_like_sexpr_text(source_text);
+    } else {
+        const ReadResult rr =
+            read_file_bounded(raw_input, telos::kMaxWireBytes, /*allow_stdin=*/false);
+        if (!rr.ok) {
+            return make_tool_error(rr.error);
+        }
+        source_text.assign(reinterpret_cast<const char*>(rr.bytes.data()), rr.bytes.size());
+        is_sexpr = has_extension_ci(raw_input, ".telos") || has_extension_ci(raw_input, ".sexpr") ||
+                   (!has_extension_ci(raw_input, ".json") && looks_like_sexpr_text(source_text));
+    }
+
+    const auto dec = telos::decode_telos_auto(source_text);
+    if (!dec.ok) {
+        OrderedJson out = OrderedJson::object();
+        out["ok"] = false;
+        out["written"] = false;
+        out["loops_synthesized"] = 0;
+        out["synthesized_invariants"] = OrderedJson::array();
+        out["updated_source"] = "";
+        out["diagnostics"] = diagnostics_to_json(dec.diagnostics);
+        return make_tool_result(out, false);
+    }
+
+    const auto ver = telos::TelosVerifier::verify(dec.value, verify_opts);
+    if (!ver.ok || !ver.verified.has_value()) {
+        OrderedJson out = OrderedJson::object();
+        out["ok"] = false;
+        out["written"] = false;
+        out["loops_synthesized"] = 0;
+        out["synthesized_invariants"] = OrderedJson::array();
+        out["updated_source"] = "";
+        out["diagnostics"] = diagnostics_to_json(ver.diagnostics);
+        return make_tool_result(out, false);
+    }
+
+    const auto& synth = ver.report.synthesized_invariants;
+    telos::TelosModule final_mod = dec.value;
+    bool written = false;
+
+    if (!synth.empty()) {
+        final_mod = telos::InvariantSynthesizer::apply_synthesized_invariants(dec.value, synth);
+
+        // Fail-closed re-verification gate WITHOUT runtime synthesis (zero disk mutations on failure!)
+        telos::TelosVerifyOptions strict_no_synth = verify_opts;
+        strict_no_synth.auto_synth_invariants = false;
+        const auto recheck = telos::TelosVerifier::verify(final_mod, strict_no_synth);
+        if (!recheck.ok || !recheck.verified.has_value()) {
+            OrderedJson out = OrderedJson::object();
+            out["ok"] = false;
+            out["written"] = false;
+            out["loops_synthesized"] = synth.size();
+            out["synthesized_invariants"] = synthesized_invariants_to_json(synth);
+            out["updated_source"] = "";
+            out["error"] =
+                "Fail-closed re-verification without invariant synthesis failed; file untouched";
+            out["diagnostics"] = diagnostics_to_json(recheck.diagnostics);
+            return make_tool_result(out, false);
+        }
+    }
+
+    const std::string updated_source =
+        is_sexpr ? telos::encode_sexpr(final_mod) : telos::encode_json(final_mod);
+
+    if (write_back && !synth.empty()) {
+        const auto wres = telos::write_file_atomic(std::filesystem::path(raw_input), updated_source);
+        if (!wres.ok) {
+            return make_tool_error(wres.error);
+        }
+        written = true;
+    }
+
+    OrderedJson out = OrderedJson::object();
+    out["ok"] = true;
+    out["written"] = written;
+    out["loops_synthesized"] = synth.size();
+    out["synthesized_invariants"] = synthesized_invariants_to_json(synth);
+    out["updated_source"] = updated_source;
+    out["diagnostics"] = OrderedJson::array();
+    return make_tool_result(out, false);
+}
+
 OrderedJson handle_tool_call(const std::string& name,
                              const Json& args,
                              const dendron::synth::IBundleSealer* sealer,
@@ -2543,6 +2809,9 @@ OrderedJson handle_tool_call(const std::string& name,
     }
     if (name == "telos_explain_contracts") {
         return tool_explain_contracts(args, server_sealer_cfg, open_workspaces);
+    }
+    if (name == "telos_synth_invariants") {
+        return tool_synth_invariants(args, open_workspaces);
     }
 
     unknown_tool_out = true;
