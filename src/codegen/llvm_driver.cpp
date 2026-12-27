@@ -2937,7 +2937,12 @@ ContractExplanationReport TelosLlvmBackend::explain_workspace_contracts_jit(
         if (!module_filter.empty() && vm.module().module_name != module_filter) {
             continue;
         }
-        ContractExplanationReport mrep = explain_module_contracts_static(vm, opts);
+        const ImportedSymbolTable* imp_ptr = nullptr;
+        if (const auto imp_it = ws.import_tables().find(vm.module().module_name);
+            imp_it != ws.import_tables().end()) {
+            imp_ptr = &imp_it->second;
+        }
+        ContractExplanationReport mrep = explain_module_contracts_static(vm, opts, imp_ptr);
         if (!mrep.ok) {
             report.ok = false;
             report.error = mrep.error;

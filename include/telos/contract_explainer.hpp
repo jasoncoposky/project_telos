@@ -94,7 +94,8 @@ struct ContractExplanationReport {
 
 [[nodiscard]] ContractExplanationReport explain_module_contracts_static(
     const VerifiedTelosModule& verified,
-    const ContractExplainOptions& opts = {});
+    const ContractExplainOptions& opts = {},
+    const ImportedSymbolTable* imports = nullptr);
 
 [[nodiscard]] nlohmann::json contract_explanation_to_json(
     const ContractExplanationReport& report);

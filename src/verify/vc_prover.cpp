@@ -812,6 +812,10 @@ public:
             canonical_structs_.reserve(imports_->canonical_structs.size() * 2);
             for (const auto& [ckey, sd] : imports_->canonical_structs) {
                 canonical_structs_.emplace(ckey, &sd);
+                if (const auto pos = ckey.rfind("::"); pos != std::string::npos) {
+                    struct_owner_info_.emplace(
+                        &sd, StructOwnerInfo{ckey.substr(0, pos), "", nullptr});
+                }
             }
             canonical_enums_.reserve(imports_->canonical_enums.size() * 2);
             for (const auto& [ckey, ed] : imports_->canonical_enums) {
@@ -827,6 +831,8 @@ public:
                     }
                     local_and_alias_structs_.insert_or_assign(alias + "::" + s.name, ptr);
                     canonical_structs_.try_emplace(ckey, ptr);
+                    struct_owner_info_.insert_or_assign(
+                        ptr, StructOwnerInfo{view.module_name, alias, &view});
                 }
                 for (const auto& e : view.enums) {
                     const std::string ckey = view.module_name + "::" + e.name;
@@ -845,6 +851,135 @@ public:
     [[nodiscard]] bool overflow_proved() const noexcept { return fn_overflow_proved_; }
     [[nodiscard]] bool skipped_cyclic_callee() const noexcept { return skipped_cyclic_callee_; }
 
+    // Non-vacuity gate for local StructDecl refinement invariants: checks SAT(conj(sd.invariants))
+    // over symbolic struct fields (including slice/vec/buf non-negativity and transitive nested
+    // struct invariants up to bounded depth 4). Emits StructInvariantVacuous on UNSAT,
+    // ProofTimeout on UNKNOWN, and records a passed VC check on SAT.
+    void verify_struct_decl(size_t struct_idx) {
+        const StructDecl& sd = mod_.structs[struct_idx];
+        if (sd.invariants.empty() || !sd.type_params.empty()) {
+            return;
+        }
+        const std::string spath = "$.structs[" + std::to_string(struct_idx) + "]";
+        z3::expr inv_pc = ctx_.bool_val(true);
+
+        // Scope 0: module & imported globals
+        entry_env_.push_scope();
+        for (const auto& g : mod_.globals) {
+            SymVal gsv = make_fresh_sym("global_" + sanitize_ident(g.name), g.type, &inv_pc);
+            assume_struct_invariants(gsv, g.type, inv_pc, nullptr, "$.globals." + g.name, 0);
+            entry_env_.scopes.back().emplace(g.name, std::move(gsv));
+        }
+        if (imports_ != nullptr) {
+            for (const auto& [alias, view] : imports_->modules_by_alias) {
+                for (const auto& g : view.globals) {
+                    SymVal gsv = make_fresh_sym(
+                        "imp_global_" + sanitize_ident(alias) + "_" + sanitize_ident(g.name),
+                        g.type,
+                        &inv_pc);
+                    assume_struct_invariants(
+                        gsv, g.type, inv_pc, nullptr,
+                        "$.imported_globals." + alias + "." + g.name, 0);
+                    if (!g.name.empty()) {
+                        entry_env_.scopes.back().emplace(alias + "::" + g.name, gsv);
+                    }
+                    if (!g.id.empty() && g.id != g.name) {
+                        entry_env_.scopes.back().emplace(alias + "::" + g.id, gsv);
+                    }
+                }
+            }
+        }
+
+        // Scope 1: symbolic fields of sd (with transitive nested struct invariants)
+        SymEnv senv = entry_env_;
+        senv.push_scope();
+        for (const auto& f : sd.fields) {
+            SymVal fsv = make_fresh_sym("field_" + sanitize_ident(f.name), f.type, &inv_pc);
+            assume_struct_invariants(
+                fsv, f.type, inv_pc, nullptr, spath + ".fields." + f.name, 0);
+            senv.scopes.back().emplace(f.name, std::move(fsv));
+        }
+
+        // Evaluate conj(sd.invariants)
+        for (size_t k = 0; k < sd.invariants.size(); ++k) {
+            const std::string inv_path = spath + ".invariants[" + std::to_string(k) + "]";
+            z3::expr inv_extra = ctx_.bool_val(true);
+            const SymVal iv = eval_expr(
+                sd.invariants[k],
+                senv,
+                inv_pc,
+                inv_extra,
+                inv_path,
+                /*check_safety=*/false,
+                /*havoc_mut_borrows=*/false);
+            if (iv.expr.has_value()) {
+                inv_pc = inv_pc && *iv.expr;
+            } else {
+                fail_incomplete(
+                    "ProofIncomplete",
+                    inv_path,
+                    "Failed to construct symbolic boolean formula for struct '" + sd.name +
+                        "' invariant[" + std::to_string(k) + "]");
+                return;
+            }
+        }
+
+        const auto t0 = std::chrono::steady_clock::now();
+        solver_.push();
+        solver_.add(inv_pc);
+        const z3::check_result cr = solver_.check();
+        solver_.pop();
+        const uint64_t elapsed = elapsed_ms_since(t0);
+
+        if (cr == z3::unsat) {
+            ++summary_.checks_failed;
+            const std::string msg =
+                "Invariant(s) of struct '" + sd.name + "' are unsatisfiable (vacuous)";
+            summary_.proof_checks.push_back(ProofCheckResult{
+                spath + ".invariants:StructInvariantVacuous",
+                ProofCheckStatus::Counterexample,
+                elapsed,
+                msg,
+                "",
+            });
+            summary_.diagnostics.push_back(make_formal_diag(
+                "StructInvariantVacuous",
+                spath + ".invariants",
+                msg,
+                "satisfiable struct invariant conjunction",
+                "unsatisfiable struct invariants"));
+            return;
+        }
+        if (cr == z3::unknown) {
+            ++summary_.checks_failed;
+            const std::string msg =
+                "Z3 solver returned unknown while checking invariant satisfiability of struct '" +
+                sd.name + "'";
+            summary_.proof_checks.push_back(ProofCheckResult{
+                spath + ".invariants:ProofTimeout",
+                ProofCheckStatus::Unknown,
+                elapsed,
+                msg,
+                "",
+            });
+            summary_.diagnostics.push_back(make_formal_diag(
+                "ProofTimeout",
+                spath + ".invariants",
+                msg,
+                "decidable struct invariant satisfiability",
+                "unknown"));
+            return;
+        }
+        ++summary_.checks_passed;
+        summary_.proof_checks.push_back(ProofCheckResult{
+            spath + ".invariants:StructInvariantNonVacuous",
+            ProofCheckStatus::Proven,
+            elapsed,
+            "Invariants of struct '" + sd.name + "' are satisfiable",
+            "",
+        });
+    }
+
     void verify() {
         const size_t failed_before = summary_.checks_failed;
 
@@ -854,17 +989,20 @@ public:
         z3::expr req_extra = ctx_.bool_val(true);
         entry_env_.push_scope();
         for (const auto& g : mod_.globals) {
-            entry_env_.scopes.back().emplace(
-                g.name,
-                make_fresh_sym("global_" + sanitize_ident(g.name), g.type, &req_pc));
+            SymVal gsv = make_fresh_sym("global_" + sanitize_ident(g.name), g.type, &req_pc);
+            assume_struct_invariants(gsv, g.type, req_pc, nullptr, "$.globals." + g.name, 0);
+            entry_env_.scopes.back().emplace(g.name, std::move(gsv));
         }
         if (imports_ != nullptr) {
             for (const auto& [alias, view] : imports_->modules_by_alias) {
                 for (const auto& g : view.globals) {
-                    const SymVal gsv = make_fresh_sym(
+                    SymVal gsv = make_fresh_sym(
                         "imp_global_" + sanitize_ident(alias) + "_" + sanitize_ident(g.name),
                         g.type,
                         &req_pc);
+                    assume_struct_invariants(
+                        gsv, g.type, req_pc, nullptr,
+                        "$.imported_globals." + alias + "." + g.name, 0);
                     if (!g.name.empty()) {
                         entry_env_.scopes.back().emplace(alias + "::" + g.name, gsv);
                     }
@@ -876,9 +1014,10 @@ public:
         }
         entry_env_.push_scope();
         for (const auto& param : fn_.params) {
-            entry_env_.scopes.back().emplace(
-                param.name,
-                make_fresh_sym("param_" + sanitize_ident(param.name), param.type, &req_pc));
+            SymVal psv = make_fresh_sym("param_" + sanitize_ident(param.name), param.type, &req_pc);
+            assume_struct_invariants(
+                psv, param.type, req_pc, nullptr, fn_path_ + ".params." + param.name, 0);
+            entry_env_.scopes.back().emplace(param.name, std::move(psv));
         }
 
         // 2. Evaluate & verify requires preconditions sequentially
@@ -1148,6 +1287,289 @@ private:
             "complete symbolic verification condition",
             code));
     }
+    struct StructOwnerInfo {
+        std::string owner_module;
+        std::string import_alias;
+        const ImportedModuleView* owner_view = nullptr;
+    };
+
+    static constexpr uint32_t kMaxStructInvDepth = 4;
+
+    const TelosType* unwrap_struct_wrapper(const TelosType& type) const {
+        const TelosType* cur = &type;
+        uint32_t hops = 0;
+        while ((cur->kind == TypeKind::Own || cur->kind == TypeKind::Ref ||
+                cur->kind == TypeKind::MutRef || cur->kind == TypeKind::Box ||
+                cur->kind == TypeKind::Arc) &&
+               cur->elem != nullptr && hops < kMaxTypeDepth) {
+            cur = cur->elem.get();
+            ++hops;
+        }
+        return cur;
+    }
+
+    const StructDecl* resolve_struct_decl_for_type(const TelosType& type) const {
+        const TelosType* cur = unwrap_struct_wrapper(type);
+        if (cur == nullptr || cur->kind != TypeKind::Struct) {
+            return nullptr;
+        }
+        return find_struct(cur->name);
+    }
+
+    SymEnv build_struct_invariant_env(const StructDecl& sd,
+                                      const SymVal& sv,
+                                      const StructOwnerInfo* owner,
+                                      bool& all_fields_bound) const {
+        SymEnv inv_env;
+        inv_env.push_scope();  // Scope 0: globals visible in struct's defining module
+        if (!entry_env_.scopes.empty()) {
+            if (owner != nullptr && owner->owner_view != nullptr && !owner->import_alias.empty()) {
+                const std::string prefix = owner->import_alias + "::";
+                for (const auto& g : owner->owner_view->globals) {
+                    if (const auto it = entry_env_.scopes[0].find(prefix + g.name);
+                        it != entry_env_.scopes[0].end()) {
+                        if (!g.name.empty()) {
+                            inv_env.scopes.back().emplace(g.name, it->second);
+                        }
+                        if (!g.id.empty() && g.id != g.name) {
+                            inv_env.scopes.back().emplace(g.id, it->second);
+                        }
+                    }
+                }
+            } else if (owner == nullptr) {
+                inv_env.scopes.back() = entry_env_.scopes[0];
+            }
+        }
+        inv_env.push_scope();  // Scope 1: struct fields bound by field name
+        all_fields_bound = true;
+        for (const auto& f : sd.fields) {
+            if (const auto fit = sv.fields.find(f.name); fit != sv.fields.end()) {
+                inv_env.scopes.back().emplace(f.name, fit->second);
+            } else {
+                all_fields_bound = false;
+            }
+        }
+        return inv_env;
+    }
+
+    void assume_struct_invariants(const SymVal& sv,
+                                  const TelosType& type,
+                                  z3::expr& pc,
+                                  z3::expr* extra_pc,
+                                  const std::string& path_prefix,
+                                  uint32_t depth = 0) {
+        if (depth > kMaxStructInvDepth) {
+            return;
+        }
+        const TelosType* cur = unwrap_struct_wrapper(type);
+        if (cur == nullptr) {
+            return;
+        }
+        if (cur->kind == TypeKind::Result) {
+            if (sv.tag.has_value()) {
+                if (cur->elem != nullptr) {
+                    if (const auto pit = sv.payloads.find(0); pit != sv.payloads.end()) {
+                        z3::expr ok_inv = ctx_.bool_val(true);
+                        assume_struct_invariants(
+                            pit->second, *cur->elem, ok_inv, nullptr, path_prefix + ".ok", depth + 1);
+                        if (!ok_inv.is_true()) {
+                            const z3::expr cond_inv = z3::implies(*sv.tag == ctx_.bv_val(0, 32), ok_inv);
+                            pc = pc && cond_inv;
+                            if (extra_pc != nullptr) {
+                                *extra_pc = *extra_pc && cond_inv;
+                            }
+                        }
+                    }
+                }
+                if (cur->err_type != nullptr) {
+                    if (const auto pit = sv.payloads.find(1); pit != sv.payloads.end()) {
+                        z3::expr err_inv = ctx_.bool_val(true);
+                        assume_struct_invariants(
+                            pit->second, *cur->err_type, err_inv, nullptr, path_prefix + ".err", depth + 1);
+                        if (!err_inv.is_true()) {
+                            const z3::expr cond_inv = z3::implies(*sv.tag == ctx_.bv_val(1, 32), err_inv);
+                            pc = pc && cond_inv;
+                            if (extra_pc != nullptr) {
+                                *extra_pc = *extra_pc && cond_inv;
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if (cur->kind == TypeKind::Enum) {
+            if (sv.tag.has_value()) {
+                if (const EnumDecl* ed = find_enum(cur->name)) {
+                    for (size_t vi = 0; vi < ed->variants.size(); ++vi) {
+                        if (!ed->variants[vi].payload.has_value()) {
+                            continue;
+                        }
+                        if (const auto pit = sv.payloads.find(static_cast<int32_t>(vi));
+                            pit != sv.payloads.end()) {
+                            z3::expr v_inv = ctx_.bool_val(true);
+                            assume_struct_invariants(
+                                pit->second,
+                                *ed->variants[vi].payload,
+                                v_inv,
+                                nullptr,
+                                path_prefix + "." + ed->variants[vi].name,
+                                depth + 1);
+                            if (!v_inv.is_true()) {
+                                const z3::expr cond_inv = z3::implies(
+                                    *sv.tag == ctx_.bv_val(static_cast<int32_t>(vi), 32), v_inv);
+                                pc = pc && cond_inv;
+                                if (extra_pc != nullptr) {
+                                    *extra_pc = *extra_pc && cond_inv;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if (cur->kind != TypeKind::Struct) {
+            return;
+        }
+        const StructDecl* sd = find_struct(cur->name);
+        if (sd == nullptr || active_struct_invariants_.contains(sd)) {
+            return;
+        }
+
+        struct ActiveStructInvGuard {
+            std::unordered_set<const StructDecl*>& set;
+            const StructDecl* ptr;
+            ~ActiveStructInvGuard() { set.erase(ptr); }
+        };
+        active_struct_invariants_.insert(sd);
+        ActiveStructInvGuard active_guard{active_struct_invariants_, sd};
+
+        const StructOwnerInfo* owner = nullptr;
+        if (const auto oit = struct_owner_info_.find(sd); oit != struct_owner_info_.end()) {
+            owner = &oit->second;
+        }
+        TypeNamespaceGuard ns_guard(
+            active_type_namespace_,
+            active_import_alias_,
+            owner != nullptr ? owner->owner_module : std::string{},
+            owner != nullptr ? owner->import_alias : std::string{});
+
+        // 1. Recurse into nested struct fields (up to bounded depth 4)
+        for (const auto& f : sd->fields) {
+            if (const auto fit = sv.fields.find(f.name); fit != sv.fields.end()) {
+                assume_struct_invariants(
+                    fit->second, f.type, pc, extra_pc, path_prefix + "." + f.name, depth + 1);
+            }
+        }
+
+        // 2. Assume conj(sd->invariants)
+        if (sd->invariants.empty()) {
+            return;
+        }
+        bool all_fields_bound = true;
+        SymEnv inv_env = build_struct_invariant_env(*sd, sv, owner, all_fields_bound);
+        if (!all_fields_bound) {
+            return;
+        }
+        for (size_t k = 0; k < sd->invariants.size(); ++k) {
+            z3::expr inv_eval_pc = pc;
+            z3::expr inv_eval_extra = ctx_.bool_val(true);
+            const SymVal iv = eval_expr(
+                sd->invariants[k],
+                inv_env,
+                inv_eval_pc,
+                inv_eval_extra,
+                path_prefix + ".invariant[" + std::to_string(k) + "]",
+                /*check_safety=*/false,
+                /*havoc_mut_borrows=*/false);
+            if (!inv_eval_extra.is_true()) {
+                pc = pc && inv_eval_extra;
+                if (extra_pc != nullptr) {
+                    *extra_pc = *extra_pc && inv_eval_extra;
+                }
+            }
+            if (iv.expr.has_value()) {
+                pc = pc && *iv.expr;
+                if (extra_pc != nullptr) {
+                    *extra_pc = *extra_pc && *iv.expr;
+                }
+            }
+        }
+    }
+
+    void verify_struct_invariants(const StructDecl& sd,
+                                  const SymVal& sv,
+                                  const SymEnv& caller_env,
+                                  const z3::expr& pc,
+                                  const std::string& json_path,
+                                  const std::string& site_desc) {
+        if (sd.invariants.empty()) {
+            return;
+        }
+        const StructOwnerInfo* owner = nullptr;
+        if (const auto oit = struct_owner_info_.find(&sd); oit != struct_owner_info_.end()) {
+            owner = &oit->second;
+        }
+        bool all_fields_bound = true;
+        SymEnv inv_env = build_struct_invariant_env(sd, sv, owner, all_fields_bound);
+        if (!all_fields_bound) {
+            fail_incomplete(
+                "ProofIncomplete",
+                json_path,
+                "Missing symbolic field value(s) while verifying struct '" + sd.name +
+                    "' invariant at " + site_desc);
+            return;
+        }
+
+        z3::expr inv_eval_pc = pc;
+        z3::expr inv_eval_extra = ctx_.bool_val(true);
+        z3::expr conj = ctx_.bool_val(true);
+        {
+            TypeNamespaceGuard ns_guard(
+                active_type_namespace_,
+                active_import_alias_,
+                owner != nullptr ? owner->owner_module : std::string{},
+                owner != nullptr ? owner->import_alias : std::string{});
+            for (size_t k = 0; k < sd.invariants.size(); ++k) {
+                const SymVal iv = eval_expr(
+                    sd.invariants[k],
+                    inv_env,
+                    inv_eval_pc,
+                    inv_eval_extra,
+                    json_path + ".invariant[" + std::to_string(k) + "]",
+                    /*check_safety=*/false,
+                    /*havoc_mut_borrows=*/false);
+                if (!iv.expr.has_value()) {
+                    fail_incomplete(
+                        "ProofIncomplete",
+                        json_path,
+                        "Failed to construct symbolic boolean formula for struct '" + sd.name +
+                            "' invariant[" + std::to_string(k) + "] at " + site_desc);
+                    return;
+                }
+                conj = conj && *iv.expr;
+            }
+        }
+
+        std::map<std::string, SymVal> tracked = caller_env.snapshot_visible();
+        if (!tracked.contains(sd.name)) {
+            tracked.emplace(sd.name, sv);
+        } else {
+            tracked.insert_or_assign("__struct_" + sd.name, sv);
+        }
+
+        (void)prove_obligation(
+            inv_eval_pc,
+            conj,
+            tracked,
+            "StructInvariantViolation",
+            json_path,
+            "Struct '" + sd.name + "' invariant is violated at " + site_desc,
+            "struct '" + sd.name + "' invariants hold",
+            site_desc);
+    }
+
     const StructDecl* find_struct(const std::string& name) const {
         if (!active_type_namespace_.empty()) {
             // Strict fail-closed namespace isolation inside an imported callee's contract:
@@ -1659,6 +2081,15 @@ private:
                 }
             }
             return obj.empty() ? nlohmann::ordered_json(nullptr) : obj;
+        }
+        if (sv.slice_len.has_value()) {
+            const z3::expr lval = m.eval(*sv.slice_len, /*model_completion=*/true);
+            nlohmann::ordered_json jl = z3_val_to_witness_json(lval, TypeKind::I64);
+            if (!jl.is_null()) {
+                nlohmann::ordered_json obj = nlohmann::ordered_json::object();
+                obj["len"] = std::move(jl);
+                return obj;
+            }
         }
         if (sv.tag.has_value()) {
             nlohmann::ordered_json obj = nlohmann::ordered_json::object();
@@ -2192,6 +2623,9 @@ private:
                                         pc = pc && assump;
                                         extra_pc = extra_pc && assump;
                                     }
+                                    assume_struct_invariants(
+                                        fresh, cur->type, pc, &extra_pc,
+                                        path + ".args[" + std::to_string(k) + "]", 0);
                                     env.assign(bm->var_name, std::move(fresh));
                                 }
                             } else if (const auto* bms = std::get_if<Expr::BufAsMutSlice>(&unwrapped_arg->node)) {
@@ -2215,6 +2649,9 @@ private:
                                             pc = pc && assump;
                                             extra_pc = extra_pc && assump;
                                         }
+                                        assume_struct_invariants(
+                                            fresh, cur->type, pc, &extra_pc,
+                                            path + ".args[" + std::to_string(k) + "]", 0);
                                         env.assign(v->name, std::move(fresh));
                                     } else if (cur->type.kind == TypeKind::MutSlice) {
                                         if (cur->slice_data.has_value()) {
@@ -2445,23 +2882,25 @@ private:
                         }
                     }
 
-                    z3::expr ret_assump = ctx_.bool_val(true);
-                    SymVal ret_sym = make_fresh_sym(
-                        "ret_" + sanitize_ident(callee.id), callee.ret_type, &ret_assump);
-                    if (!ret_assump.is_true()) {
-                        pc = pc && ret_assump;
-                        extra_pc = extra_pc && ret_assump;
-                    }
-                    if (callee.ret_type.kind != TypeKind::Void) {
-                        callee_env.scopes.back().emplace("result", ret_sym);
-                    }
-
+                    SymVal ret_sym;
                     {
                         TypeNamespaceGuard ns_guard(
                             active_type_namespace_,
                             active_import_alias_,
                             callee.owner_module,
                             callee.import_alias);
+                        z3::expr ret_assump = ctx_.bool_val(true);
+                        ret_sym = make_fresh_sym(
+                            "ret_" + sanitize_ident(callee.id), callee.ret_type, &ret_assump);
+                        if (!ret_assump.is_true()) {
+                            pc = pc && ret_assump;
+                            extra_pc = extra_pc && ret_assump;
+                        }
+                        assume_struct_invariants(
+                            ret_sym, callee.ret_type, pc, &extra_pc, path + ".ret", 0);
+                        if (callee.ret_type.kind != TypeKind::Void) {
+                            callee_env.scopes.back().emplace("result", ret_sym);
+                        }
                         for (size_t k = 0; k < callee.ensures_exprs->size(); ++k) {
                             z3::expr ens_eval_pc = pc;
                             z3::expr ens_eval_extra = ctx_.bool_val(true);
@@ -2504,6 +2943,10 @@ private:
                         if (i < decl->fields.size()) {
                             sv.fields.emplace(decl->fields[i].name, std::move(fv));
                         }
+                    }
+                    if (check_safety && !decl->invariants.empty()) {
+                        verify_struct_invariants(
+                            *decl, sv, env, pc, path, "struct_init '" + node.type_name + "'");
                     }
                     return sv;
                 } else if constexpr (std::is_same_v<T, Expr::FieldGet>) {
@@ -2689,6 +3132,7 @@ private:
                         pc = pc && elem_assump;
                         extra_pc = extra_pc && elem_assump;
                     }
+                    assume_struct_invariants(fresh_elem, elem_type, pc, &extra_pc, path, 0);
                     return fresh_elem;
                 } else if constexpr (std::is_same_v<T, Expr::SliceLoadLe>) {
                     if (node.slice == nullptr || node.offset == nullptr) {
@@ -3514,6 +3958,7 @@ private:
                         pc = pc && assump;
                         extra_pc = extra_pc && assump;
                     }
+                    assume_struct_invariants(ret, ret.type, pc, &extra_pc, path, 0);
                     return ret;
                 } else if constexpr (std::is_same_v<T, Expr::FnAddr>) {
                     SymVal sv;
@@ -3573,6 +4018,7 @@ private:
                             pc = pc && assump;
                             extra_pc = extra_pc && assump;
                         }
+                        assume_struct_invariants(ret, ret.type, pc, &extra_pc, path, 0);
                         return ret;
                     }
                     return SymVal{};
@@ -3720,7 +4166,14 @@ private:
                     while ((u->kind == TypeKind::Ref || u->kind == TypeKind::MutRef || u->kind == TypeKind::Own) && u->elem) u = u->elem.get();
                     TelosType elem_ty = (u->kind == TypeKind::Vec && u->elem) ? *u->elem : TelosType{TypeKind::I64};
                     z3::expr assump = ctx_.bool_val(true);
-                    return make_fresh_sym("vec_pop", TelosType::make_result(elem_ty, TelosType{TypeKind::I32}), &assump);
+                    SymVal popped = make_fresh_sym(
+                        "vec_pop", TelosType::make_result(elem_ty, TelosType{TypeKind::I32}), &assump);
+                    if (!assump.is_true()) {
+                        pc = pc && assump;
+                        extra_pc = extra_pc && assump;
+                    }
+                    assume_struct_invariants(popped, popped.type, pc, &extra_pc, path, 0);
+                    return popped;
                 } else if constexpr (std::is_same_v<T, Expr::VecGet> || std::is_same_v<T, Expr::VecBorrow> ||
                                      std::is_same_v<T, Expr::VecBorrowMut>) {
                     if (!node.vec || !node.index) return SymVal{};
@@ -3745,13 +4198,20 @@ private:
                     while ((u->kind == TypeKind::Ref || u->kind == TypeKind::MutRef || u->kind == TypeKind::Own) && u->elem) u = u->elem.get();
                     TelosType elem_ty = (u->kind == TypeKind::Vec && u->elem) ? *u->elem : TelosType{TypeKind::I64};
                     z3::expr assump = ctx_.bool_val(true);
+                    SymVal out_sv;
                     if constexpr (std::is_same_v<T, Expr::VecGet>) {
-                        return make_fresh_sym("vec_get", elem_ty, &assump);
+                        out_sv = make_fresh_sym("vec_get", elem_ty, &assump);
                     } else if constexpr (std::is_same_v<T, Expr::VecBorrow>) {
-                        return make_fresh_sym("vec_borrow", TelosType::make_ref(elem_ty), &assump);
+                        out_sv = make_fresh_sym("vec_borrow", TelosType::make_ref(elem_ty), &assump);
                     } else {
-                        return make_fresh_sym("vec_borrow_mut", TelosType::make_mut_ref(elem_ty), &assump);
+                        out_sv = make_fresh_sym("vec_borrow_mut", TelosType::make_mut_ref(elem_ty), &assump);
                     }
+                    if (!assump.is_true()) {
+                        pc = pc && assump;
+                        extra_pc = extra_pc && assump;
+                    }
+                    assume_struct_invariants(out_sv, out_sv.type, pc, &extra_pc, path, 0);
+                    return out_sv;
                 } else if constexpr (std::is_same_v<T, Expr::VecAsSlice> || std::is_same_v<T, Expr::VecAsMutSlice>) {
                     if (!node.vec) return SymVal{};
                     SymVal vv = eval_expr(*node.vec, env, pc, extra_pc, path + ".vec", check_safety, havoc_mut_borrows);
@@ -3779,11 +4239,23 @@ private:
                 } else if constexpr (std::is_same_v<T, Expr::ArcFromRaw> || std::is_same_v<T, Expr::ArcCloneRaw>) {
                     if (node.raw) (void)eval_expr(*node.raw, env, pc, extra_pc, path + ".raw", check_safety, havoc_mut_borrows);
                     z3::expr assump = ctx_.bool_val(true);
-                    return make_fresh_sym("arc_from_raw", TelosType::make_arc(node.elem_type), &assump);
+                    SymVal out_sv = make_fresh_sym("arc_from_raw", TelosType::make_arc(node.elem_type), &assump);
+                    if (!assump.is_true()) {
+                        pc = pc && assump;
+                        extra_pc = extra_pc && assump;
+                    }
+                    assume_struct_invariants(out_sv, out_sv.type, pc, &extra_pc, path, 0);
+                    return out_sv;
                 } else if constexpr (std::is_same_v<T, Expr::ArcBorrowRaw>) {
                     if (node.raw) (void)eval_expr(*node.raw, env, pc, extra_pc, path + ".raw", check_safety, havoc_mut_borrows);
                     z3::expr assump = ctx_.bool_val(true);
-                    return make_fresh_sym("arc_borrow_raw", TelosType::make_ref(node.elem_type), &assump);
+                    SymVal out_sv = make_fresh_sym("arc_borrow_raw", TelosType::make_ref(node.elem_type), &assump);
+                    if (!assump.is_true()) {
+                        pc = pc && assump;
+                        extra_pc = extra_pc && assump;
+                    }
+                    assume_struct_invariants(out_sv, out_sv.type, pc, &extra_pc, path, 0);
+                    return out_sv;
                 } else if constexpr (std::is_same_v<T, Expr::AtomicFetchSub> || std::is_same_v<T, Expr::AtomicSwap>) {
                     SymVal tv;
                     if (node.target) tv = eval_expr(*node.target, env, pc, extra_pc, path + ".target", check_safety, havoc_mut_borrows);
@@ -4169,6 +4641,17 @@ private:
                         eval_expr(node.value, env, pc, extra_pc, stmt_path + ".value", /*check_safety=*/true);
                     if (SymVal* target = env.lookup_mut(node.var_name)) {
                         target->fields.insert_or_assign(node.field_name, std::move(val));
+                        if (const StructDecl* decl = resolve_struct_decl_for_type(target->type)) {
+                            if (!decl->invariants.empty()) {
+                                verify_struct_invariants(
+                                    *decl,
+                                    *target,
+                                    env,
+                                    pc,
+                                    stmt_path,
+                                    "field_set '" + node.var_name + "." + node.field_name + "'");
+                            }
+                        }
                     }
                     return false;
                 } else if constexpr (std::is_same_v<T, Stmt::DerefAssign>) {
@@ -4317,6 +4800,15 @@ private:
 
                         if (arm.bind_name.has_value()) {
                             if (auto pit = scrut.payloads.find(v_idx); pit != scrut.payloads.end()) {
+                                if (payload_ty.has_value()) {
+                                    assume_struct_invariants(
+                                        pit->second,
+                                        *payload_ty,
+                                        arm_pc,
+                                        &arm_extra,
+                                        stmt_path + ".arms[" + std::to_string(a) + "].bind",
+                                        0);
+                                }
                                 arm_env.scopes.back().emplace(*arm.bind_name, pit->second);
                             } else if (payload_ty.has_value()) {
                                 z3::expr p_assump = ctx_.bool_val(true);
@@ -4326,6 +4818,13 @@ private:
                                     arm_pc = arm_pc && p_assump;
                                     arm_extra = arm_extra && p_assump;
                                 }
+                                assume_struct_invariants(
+                                    fresh_p,
+                                    *payload_ty,
+                                    arm_pc,
+                                    &arm_extra,
+                                    stmt_path + ".arms[" + std::to_string(a) + "].bind",
+                                    0);
                                 arm_env.scopes.back().emplace(*arm.bind_name, std::move(fresh_p));
                             }
                         }
@@ -4598,6 +5097,8 @@ private:
                         pc = pc && lock_assump;
                         extra_pc = extra_pc && lock_assump;
                     }
+                    assume_struct_invariants(
+                        guard_sv, inner_ty, pc, &extra_pc, stmt_path + ".guard", 0);
                     guard_sv.type = TelosType::make_mut_ref(inner_ty);
 
                     env.push_scope();
@@ -4651,6 +5152,8 @@ private:
                         pc = pc && lock_assump;
                         extra_pc = extra_pc && lock_assump;
                     }
+                    assume_struct_invariants(
+                        guard_sv, inner_ty, pc, &extra_pc, stmt_path + ".guard", 0);
                     guard_sv.type = is_write ? TelosType::make_mut_ref(inner_ty) : TelosType::make_ref(inner_ty);
                     env.push_scope();
                     env.scopes.back().insert_or_assign(node.guard_name, std::move(guard_sv));
@@ -5106,13 +5609,16 @@ private:
                 return;
             }
             z3::expr assump = ctx_.bool_val(true);
-            target_env.assign(name, make_fresh_sym(prefix + sanitize_ident(name), cur->type, &assump));
+            SymVal fresh = make_fresh_sym(prefix + sanitize_ident(name), cur->type, &assump);
             if (!assump.is_true()) {
                 target_pc = target_pc && assump;
                 if (target_extra != nullptr) {
                     *target_extra = *target_extra && assump;
                 }
             }
+            assume_struct_invariants(
+                fresh, cur->type, target_pc, target_extra, stmt_path + ".havoc." + name, 0);
+            target_env.assign(name, std::move(fresh));
         };
 
         if (missing_spec) {
@@ -5372,6 +5878,8 @@ private:
     std::unordered_map<std::string, const EnumDecl*> local_and_alias_enums_;
     std::unordered_map<std::string, const StructDecl*> canonical_structs_;
     std::unordered_map<std::string, const EnumDecl*> canonical_enums_;
+    std::unordered_map<const StructDecl*, StructOwnerInfo> struct_owner_info_;
+    std::unordered_set<const StructDecl*> active_struct_invariants_;
     std::string active_type_namespace_;
     std::string active_import_alias_;
 
@@ -5483,7 +5991,7 @@ std::string compute_fn_proof_key(const TelosModule& mod,
 
     std::string payload;
     payload.reserve(4096);
-    append_len_prefixed(payload, "telos.proof.v1");
+    append_len_prefixed(payload, "telos.proof.v2");
     append_len_prefixed(payload, kTelosVersion);
     append_len_prefixed(payload, std::to_string(mod.ir_version));
     append_len_prefixed(payload, fn.id);
@@ -5525,7 +6033,7 @@ std::string compute_fn_proof_key(const TelosModule& mod,
                 std::to_string(imports->canonical_enums.size()));
         if (!imports->canonical_structs.empty() || !imports->canonical_enums.empty()) {
             TelosModule canon_types_mod;
-            canon_types_mod.ir_version = 5;
+            canon_types_mod.ir_version = kMaxIrVersion;
             canon_types_mod.module_name = "__canonical_types";
             for (const auto& [ckey, sd] : imports->canonical_structs) {
                 StructDecl tagged = sd;
@@ -5586,8 +6094,33 @@ VcProofSummary TelosVcProver::verify_module(const TelosModule& mod,
             site.symbol_id));
     }
 
+    // 2b. Struct refinement invariant non-vacuity gate (checked once per module before function VCs)
+    bool any_struct_inv_failed = false;
+    {
+        const FuncDecl dummy_fn;
+        const size_t failed_before = summary.checks_failed;
+        for (size_t i = 0; i < mod.structs.size(); ++i) {
+            if (mod.structs[i].invariants.empty() || !mod.structs[i].type_params.empty()) {
+                continue;
+            }
+            FunctionVcProver struct_prover(
+                mod,
+                dummy_fn,
+                mod.functions.size() + i,
+                callees,
+                rec.cyclic_symbol_ids,
+                rec.bounded_scc_by_id,
+                opts,
+                summary,
+                imports);
+            struct_prover.verify_struct_decl(i);
+        }
+        any_struct_inv_failed = (summary.checks_failed != failed_before);
+    }
+
     // 3. Verify each non-cyclic function modularly (consulting optional IVcProofCache)
-    bool all_fns_overflow_proved = opts.check_overflow && rec.cyclic_fn_indices.empty();
+    bool all_fns_overflow_proved =
+        opts.check_overflow && rec.cyclic_fn_indices.empty() && !any_struct_inv_failed;
     for (size_t i = 0; i < mod.functions.size(); ++i) {
         if (rec.cyclic_fn_indices.contains(i)) {
             all_fns_overflow_proved = false;
@@ -5596,7 +6129,7 @@ VcProofSummary TelosVcProver::verify_module(const TelosModule& mod,
 
         const FuncDecl& fn = mod.functions[i];
         std::string proof_key;
-        if (cache != nullptr) {
+        if (cache != nullptr && !any_struct_inv_failed) {
             proof_key = compute_fn_proof_key(mod, fn, opts, imports);
             if (const auto cached = cache->lookup(proof_key);
                 cached.has_value() && cached->proved) {
@@ -5638,6 +6171,7 @@ VcProofSummary TelosVcProver::verify_module(const TelosModule& mod,
         }
 
         if (cache != nullptr &&
+            !any_struct_inv_failed &&
             summary.checks_failed == failed_before &&
             rec.cyclic_symbol_ids.empty() &&
             !prover.skipped_cyclic_callee()) {

@@ -2919,6 +2919,457 @@ void test_vc_v8_fn_ptr_condvar_timeout_arc_clocks() {
     }
 }
 
+void test_vc_v12_struct_refinements() {
+    using namespace telos;
+
+    auto make_range_struct = [](Visibility vis = Visibility::Public) {
+        StructDecl sd;
+        sd.name = "Range";
+        sd.visibility = vis;
+        sd.fields = {
+            FieldDecl{"lo", TelosType{TypeKind::I64}},
+            FieldDecl{"hi", TelosType{TypeKind::I64}},
+        };
+        sd.invariants = {
+            Expr::make_binary(BinaryOp::Gte, Expr::make_var("lo"), Expr::make_i64(0)),
+            Expr::make_binary(BinaryOp::Lte, Expr::make_var("lo"), Expr::make_var("hi")),
+        };
+        return sd;
+    };
+
+    // 1. Valid struct_init satisfying Range invariants passes Z3
+    {
+        TelosModule mod;
+        mod.ir_version = 12;
+        mod.module_name = "vc_v12_struct_init_ok";
+        mod.structs.push_back(make_range_struct());
+
+        FuncDecl fn;
+        fn.id = "fn:make_valid";
+        fn.name = "make_valid";
+        fn.export_c = true;
+        fn.visibility = Visibility::Public;
+        fn.params = {ParamDecl{"a", TelosType{TypeKind::I64}},
+                     ParamDecl{"b", TelosType{TypeKind::I64}}};
+        fn.ret_type = TelosType::make_struct("Range");
+        fn.requires_exprs.push_back(
+            Expr::make_binary(BinaryOp::Gte, Expr::make_var("a"), Expr::make_i64(0)));
+        fn.requires_exprs.push_back(
+            Expr::make_binary(BinaryOp::Lte, Expr::make_var("a"), Expr::make_var("b")));
+        fn.body.push_back(Stmt::Return{
+            Expr::make_struct_init("Range", {Expr::make_var("a"), Expr::make_var("b")})});
+        mod.functions.push_back(std::move(fn));
+
+        const TelosVerifyOutcome out = TelosVerifier::verify(mod);
+        CHECK(out.ok);
+        CHECK(out.report.vc_checks_failed == 0);
+        CHECK(out.report.vc_checks_passed >= 2);
+    }
+
+    // 2. Invalid struct_init violating lo <= hi fails closed with StructInvariantViolation + witness
+    {
+        TelosModule mod;
+        mod.ir_version = 12;
+        mod.module_name = "vc_v12_struct_init_bad";
+        mod.structs.push_back(make_range_struct());
+
+        FuncDecl fn;
+        fn.id = "fn:make_bad";
+        fn.name = "make_bad";
+        fn.export_c = true;
+        fn.visibility = Visibility::Public;
+        fn.ret_type = TelosType::make_struct("Range");
+        fn.body.push_back(Stmt::Return{
+            Expr::make_struct_init("Range", {Expr::make_i64(10), Expr::make_i64(5)})});
+        mod.functions.push_back(std::move(fn));
+
+        const TelosVerifyOutcome out = TelosVerifier::verify(mod);
+        CHECK(!out.ok);
+        CHECK(out.report.vc_checks_failed >= 1);
+        const auto* d = find_diag(out.diagnostics, "StructInvariantViolation");
+        CHECK(d != nullptr);
+        if (d != nullptr) {
+            CHECK(d->json_path.find(".body[0].value") != std::string::npos);
+            CHECK(!d->message.empty());
+        }
+        bool has_cex_witness = false;
+        const VcProofSummary vc = TelosVcProver::verify_module(mod);
+        CHECK(vc.checks_failed >= 1);
+        for (const auto& chk : vc.proof_checks) {
+            if (chk.name.find("StructInvariantViolation") != std::string::npos &&
+                !chk.witness_json.empty() && chk.witness_json != "{}") {
+                has_cex_witness = true;
+            }
+        }
+        CHECK(has_cex_witness);
+    }
+
+    // 3. Invalid field_set mutating r.lo above r.hi fails closed with StructInvariantViolation + witness
+    {
+        TelosModule mod;
+        mod.ir_version = 12;
+        mod.module_name = "vc_v12_field_set_bad";
+        mod.structs.push_back(make_range_struct());
+
+        FuncDecl fn;
+        fn.id = "fn:break_range";
+        fn.name = "break_range";
+        fn.export_c = true;
+        fn.visibility = Visibility::Public;
+        fn.effects = EffectBits::ReadMem | EffectBits::WriteMem;
+        fn.params = {ParamDecl{"r", TelosType::make_mut_ref(TelosType::make_struct("Range"))}};
+        fn.ret_type = TelosType{TypeKind::Void};
+        fn.requires_exprs.push_back(Expr::make_binary(
+            BinaryOp::Lt, Expr::make_field_get(Expr::make_var("r"), "hi"), Expr::make_i64(1000)));
+        fn.body.push_back(Stmt::FieldSet{
+            "r", "lo",
+            Expr::make_binary(BinaryOp::Add, Expr::make_field_get(Expr::make_var("r"), "hi"),
+                              Expr::make_i64(1))});
+        fn.body.push_back(Stmt::Return{std::nullopt});
+        mod.functions.push_back(std::move(fn));
+
+        const VcProofSummary vc = TelosVcProver::verify_module(mod);
+        CHECK(vc.checks_failed >= 1);
+        const auto* d = find_diag(vc.diagnostics, "StructInvariantViolation");
+        CHECK(d != nullptr);
+        bool has_witness = false;
+        for (const auto& chk : vc.proof_checks) {
+            if (chk.name.find("StructInvariantViolation") != std::string::npos &&
+                !chk.witness_json.empty() && chk.witness_json != "{}") {
+                has_witness = true;
+            }
+        }
+        CHECK(has_witness);
+    }
+
+    // 4. Valid field_set preserving lo <= hi passes Z3
+    {
+        TelosModule mod;
+        mod.ir_version = 12;
+        mod.module_name = "vc_v12_field_set_ok";
+        mod.structs.push_back(make_range_struct());
+
+        FuncDecl fn;
+        fn.id = "fn:tighten_range";
+        fn.name = "tighten_range";
+        fn.export_c = true;
+        fn.visibility = Visibility::Public;
+        fn.effects = EffectBits::ReadMem | EffectBits::WriteMem;
+        fn.params = {ParamDecl{"r", TelosType::make_mut_ref(TelosType::make_struct("Range"))}};
+        fn.ret_type = TelosType{TypeKind::Void};
+        fn.body.push_back(Stmt::FieldSet{
+            "r", "lo", Expr::make_field_get(Expr::make_var("r"), "hi")});
+        fn.body.push_back(Stmt::Return{std::nullopt});
+        mod.functions.push_back(std::move(fn));
+
+        const TelosVerifyOutcome out = TelosVerifier::verify(mod);
+        CHECK(out.ok);
+        CHECK(out.report.vc_checks_failed == 0);
+        CHECK(out.report.vc_checks_passed >= 2);
+    }
+
+    // 5. Vacuous struct invariant fails closed with StructInvariantVacuous at $.structs[0].invariants
+    {
+        TelosModule mod;
+        mod.ir_version = 12;
+        mod.module_name = "vc_v12_struct_vacuous";
+        StructDecl bad;
+        bad.name = "Impossible";
+        bad.visibility = Visibility::Public;
+        bad.fields = {FieldDecl{"x", TelosType{TypeKind::I64}}};
+        bad.invariants = {
+            Expr::make_binary(
+                BinaryOp::And,
+                Expr::make_binary(BinaryOp::Gt, Expr::make_var("x"), Expr::make_i64(0)),
+                Expr::make_binary(BinaryOp::Lt, Expr::make_var("x"), Expr::make_i64(0))),
+        };
+        mod.structs.push_back(std::move(bad));
+
+        FuncDecl fn;
+        fn.id = "fn:noop";
+        fn.name = "noop";
+        fn.export_c = true;
+        fn.visibility = Visibility::Public;
+        fn.ret_type = TelosType{TypeKind::I64};
+        fn.body.push_back(Stmt::Return{Expr::make_i64(0)});
+        mod.functions.push_back(std::move(fn));
+
+        const TelosVerifyOutcome out = TelosVerifier::verify(mod);
+        CHECK(!out.ok);
+        const auto* d = find_diag(out.diagnostics, "StructInvariantVacuous");
+        CHECK(d != nullptr);
+        if (d != nullptr) {
+            CHECK(d->json_path == "$.structs[0].invariants");
+        }
+    }
+
+    // 6. Automatic assumption propagation (ZERO requires boilerplate):
+    //    6a. Range param -> hi - lo >= 0 with NO requires
+    //    6b. StrSpan param -> slice_index(buf, span.off) proves off >= 0 from struct invariant!
+    //    6c. Call returning Result<Range, i32> match Ok + VecBorrow + VecGet of vec<Range>
+    {
+        TelosModule mod;
+        mod.ir_version = 12;
+        mod.module_name = "vc_v12_auto_propagation";
+        mod.structs.push_back(make_range_struct());
+
+        StructDecl sspan;
+        sspan.name = "StrSpan";
+        sspan.visibility = Visibility::Public;
+        sspan.fields = {
+            FieldDecl{"off", TelosType{TypeKind::I64}},
+            FieldDecl{"len", TelosType{TypeKind::I64}},
+        };
+        sspan.invariants = {
+            Expr::make_binary(BinaryOp::Gte, Expr::make_var("off"), Expr::make_i64(0)),
+            Expr::make_binary(BinaryOp::Gte, Expr::make_var("len"), Expr::make_i64(0)),
+        };
+        mod.structs.push_back(std::move(sspan));
+
+        // 6a: width(r: Range) -> i64 with NO requires, proves ensures result >= 0
+        {
+            FuncDecl fn;
+            fn.id = "fn:width";
+            fn.name = "width";
+            fn.visibility = Visibility::Public;
+            fn.params = {ParamDecl{"r", TelosType::make_struct("Range")}};
+            fn.ret_type = TelosType{TypeKind::I64};
+            fn.ensures_exprs.push_back(
+                Expr::make_binary(BinaryOp::Gte, Expr::make_var("result"), Expr::make_i64(0)));
+            fn.body.push_back(Stmt::Return{Expr::make_binary(
+                BinaryOp::Sub,
+                Expr::make_field_get(Expr::make_var("r"), "hi"),
+                Expr::make_field_get(Expr::make_var("r"), "lo"))});
+            mod.functions.push_back(std::move(fn));
+        }
+
+        // 6b: read_span_byte(buf: slice<u8>, span: StrSpan) -> u8
+        //     requires ONLY span.off < slice_len(buf); span.off >= 0 comes from StrSpan invariant!
+        {
+            FuncDecl fn;
+            fn.id = "fn:read_span_byte";
+            fn.name = "read_span_byte";
+            fn.visibility = Visibility::Public;
+            fn.effects = EffectBits::ReadMem;
+            fn.params = {
+                ParamDecl{"buf", TelosType::make_slice(TelosType{TypeKind::U8})},
+                ParamDecl{"span", TelosType::make_struct("StrSpan")},
+            };
+            fn.ret_type = TelosType{TypeKind::U8};
+            fn.requires_exprs.push_back(Expr::make_binary(
+                BinaryOp::Lt,
+                Expr::make_field_get(Expr::make_var("span"), "off"),
+                Expr::make_slice_len(Expr::make_var("buf"))));
+            fn.body.push_back(Stmt::Return{Expr::make_slice_index(
+                Expr::make_var("buf"),
+                Expr::make_field_get(Expr::make_var("span"), "off"))});
+            mod.functions.push_back(std::move(fn));
+        }
+
+        // 6c: Producer returning Result<Range, i32> with NO ensures, consumed via match Ok + VecBorrow + VecGet
+        {
+            FuncDecl prod;
+            prod.id = "fn:try_range";
+            prod.name = "try_range";
+            prod.visibility = Visibility::Public;
+            prod.params = {ParamDecl{"x", TelosType{TypeKind::I64}}};
+            prod.ret_type = TelosType::make_result(TelosType::make_struct("Range"), TelosType{TypeKind::I32});
+            Stmt::If cond;
+            cond.cond = Expr::make_binary(BinaryOp::Gte, Expr::make_var("x"), Expr::make_i64(0));
+            cond.then_body.push_back(Stmt::Return{Expr::make_ok(
+                TelosType::make_struct("Range"), TelosType{TypeKind::I32},
+                Expr::make_struct_init("Range", {Expr::make_var("x"), Expr::make_var("x")}))});
+            prod.body.push_back(std::move(cond));
+            prod.body.push_back(Stmt::Return{Expr::make_err(
+                TelosType::make_struct("Range"), TelosType{TypeKind::I32}, Expr::make_i32(-1))});
+            mod.functions.push_back(std::move(prod));
+
+            FuncDecl cons;
+            cons.id = "fn:consume_ok_and_vec";
+            cons.name = "consume_ok_and_vec";
+            cons.visibility = Visibility::Public;
+            cons.effects = EffectBits::ReadMem;
+            cons.params = {
+                ParamDecl{"x", TelosType{TypeKind::I64}},
+                ParamDecl{"v", TelosType::make_ref(TelosType::make_vec(TelosType::make_struct("Range")))},
+            };
+            cons.ret_type = TelosType{TypeKind::I64};
+            cons.requires_exprs.push_back(
+                Expr::make_binary(BinaryOp::Gt, Expr::make_vec_len(Expr::make_var("v")), Expr::make_i64(0)));
+            cons.ensures_exprs.push_back(
+                Expr::make_binary(BinaryOp::Gte, Expr::make_var("result"), Expr::make_i64(0)));
+            cons.body.push_back(Stmt::Let{
+                "res",
+                TelosType::make_result(TelosType::make_struct("Range"), TelosType{TypeKind::I32}),
+                Expr::make_call("fn:try_range", {Expr::make_var("x")})});
+            Stmt::Match m;
+            m.scrutinee = Expr::make_var("res");
+            MatchArm ok_arm;
+            ok_arm.variant_name = "Ok";
+            ok_arm.bind_name = "r";
+            ok_arm.body.push_back(Stmt::Return{Expr::make_binary(
+                BinaryOp::Sub,
+                Expr::make_field_get(Expr::make_var("r"), "hi"),
+                Expr::make_field_get(Expr::make_var("r"), "lo"))});
+            MatchArm err_arm;
+            err_arm.variant_name = "Err";
+            err_arm.bind_name = "e";
+            err_arm.body.push_back(Stmt::Let{
+                "vg",
+                TelosType::make_struct("Range"),
+                Expr::make_vec_get(Expr::make_var("v"), Expr::make_i64(0))});
+            err_arm.body.push_back(Stmt::Return{Expr::make_binary(
+                BinaryOp::Sub,
+                Expr::make_field_get(Expr::make_var("vg"), "hi"),
+                Expr::make_field_get(Expr::make_var("vg"), "lo"))});
+            m.arms.push_back(std::move(ok_arm));
+            m.arms.push_back(std::move(err_arm));
+            cons.body.push_back(std::move(m));
+            mod.functions.push_back(std::move(cons));
+
+            // Also test vec_borrow directly passed to a helper taking ref<Range> with NO requires
+            FuncDecl borrow_width;
+            borrow_width.id = "fn:ref_width";
+            borrow_width.name = "ref_width";
+            borrow_width.visibility = Visibility::Public;
+            borrow_width.effects = EffectBits::ReadMem;
+            borrow_width.params = {ParamDecl{"r", TelosType::make_ref(TelosType::make_struct("Range"))}};
+            borrow_width.ret_type = TelosType{TypeKind::I64};
+            borrow_width.ensures_exprs.push_back(
+                Expr::make_binary(BinaryOp::Gte, Expr::make_var("result"), Expr::make_i64(0)));
+            borrow_width.body.push_back(Stmt::Return{Expr::make_binary(
+                BinaryOp::Sub,
+                Expr::make_field_get(Expr::make_var("r"), "hi"),
+                Expr::make_field_get(Expr::make_var("r"), "lo"))});
+            mod.functions.push_back(std::move(borrow_width));
+
+            FuncDecl vec_borrow_use;
+            vec_borrow_use.id = "fn:vec_borrow_width";
+            vec_borrow_use.name = "vec_borrow_width";
+            vec_borrow_use.visibility = Visibility::Public;
+            vec_borrow_use.effects = EffectBits::ReadMem;
+            vec_borrow_use.params = {
+                ParamDecl{"v", TelosType::make_ref(TelosType::make_vec(TelosType::make_struct("Range")))},
+            };
+            vec_borrow_use.ret_type = TelosType{TypeKind::I64};
+            vec_borrow_use.requires_exprs.push_back(
+                Expr::make_binary(BinaryOp::Gt, Expr::make_vec_len(Expr::make_var("v")), Expr::make_i64(0)));
+            vec_borrow_use.ensures_exprs.push_back(
+                Expr::make_binary(BinaryOp::Gte, Expr::make_var("result"), Expr::make_i64(0)));
+            vec_borrow_use.body.push_back(Stmt::Return{Expr::make_call(
+                "fn:ref_width",
+                {Expr::make_vec_borrow(Expr::make_var("v"), Expr::make_i64(0))})});
+            mod.functions.push_back(std::move(vec_borrow_use));
+
+            // Directly proves vec_borrow(v, 0).lo >= 0 from VecBorrow invariant propagation!
+            FuncDecl vec_borrow_lo;
+            vec_borrow_lo.id = "fn:vec_borrow_lo";
+            vec_borrow_lo.name = "vec_borrow_lo";
+            vec_borrow_lo.visibility = Visibility::Public;
+            vec_borrow_lo.effects = EffectBits::ReadMem;
+            vec_borrow_lo.params = {
+                ParamDecl{"v", TelosType::make_ref(TelosType::make_vec(TelosType::make_struct("Range")))},
+            };
+            vec_borrow_lo.ret_type = TelosType{TypeKind::I64};
+            vec_borrow_lo.requires_exprs.push_back(
+                Expr::make_binary(BinaryOp::Gt, Expr::make_vec_len(Expr::make_var("v")), Expr::make_i64(0)));
+            vec_borrow_lo.ensures_exprs.push_back(
+                Expr::make_binary(BinaryOp::Gte, Expr::make_var("result"), Expr::make_i64(0)));
+            vec_borrow_lo.body.push_back(Stmt::Return{
+                Expr::make_field_get(Expr::make_vec_borrow(Expr::make_var("v"), Expr::make_i64(0)), "lo")});
+            mod.functions.push_back(std::move(vec_borrow_lo));
+        }
+
+        const TelosVerifyOutcome out = TelosVerifier::verify(mod);
+        CHECK(out.ok);
+        CHECK(out.report.vc_checks_failed == 0);
+        CHECK(out.report.slice_bounds_proved >= 2);
+    }
+
+    // 7. Cross-module refined struct (TelosVerifier::verify_workspace + proof key invalidation)
+    {
+        TelosModule lib;
+        lib.ir_version = 12;
+        lib.module_name = "range_lib";
+        lib.structs.push_back(make_range_struct(Visibility::Public));
+        {
+            FuncDecl mk;
+            mk.id = "fn:unit_range";
+            mk.name = "unit_range";
+            mk.visibility = Visibility::Public;
+            mk.visibility_explicit = true;
+            mk.params = {ParamDecl{"n", TelosType{TypeKind::I64}}};
+            mk.ret_type = TelosType::make_struct("Range");
+            mk.requires_exprs.push_back(
+                Expr::make_binary(BinaryOp::Gte, Expr::make_var("n"), Expr::make_i64(0)));
+            mk.body.push_back(Stmt::Return{
+                Expr::make_struct_init("Range", {Expr::make_var("n"), Expr::make_var("n")})});
+            lib.functions.push_back(std::move(mk));
+        }
+
+        TelosModule app;
+        app.ir_version = 12;
+        app.module_name = "range_app";
+        app.imports.push_back(ImportDecl{"range_lib", "rl", {}});
+        {
+            // Uses imported rl::Range param with NO requires and constructs a valid rl::Range
+            FuncDecl fn;
+            fn.id = "fn:app_width";
+            fn.name = "app_width";
+            fn.export_c = true;
+            fn.visibility = Visibility::Public;
+            fn.params = {ParamDecl{"r", TelosType::make_struct("rl::Range")}};
+            fn.ret_type = TelosType{TypeKind::I64};
+            fn.ensures_exprs.push_back(
+                Expr::make_binary(BinaryOp::Gte, Expr::make_var("result"), Expr::make_i64(0)));
+            fn.body.push_back(Stmt::Let{
+                "copy", TelosType::make_struct("rl::Range"),
+                Expr::make_struct_init("rl::Range",
+                                       {Expr::make_field_get(Expr::make_var("r"), "lo"),
+                                        Expr::make_field_get(Expr::make_var("r"), "hi")})});
+            fn.body.push_back(Stmt::Let{
+                "u", TelosType::make_struct("rl::Range"),
+                Expr::make_call("rl::fn:unit_range",
+                                {Expr::make_field_get(Expr::make_var("copy"), "lo")})});
+            fn.body.push_back(Stmt::Return{Expr::make_binary(
+                BinaryOp::Sub,
+                Expr::make_field_get(Expr::make_var("u"), "hi"),
+                Expr::make_field_get(Expr::make_var("u"), "lo"))});
+            app.functions.push_back(std::move(fn));
+        }
+
+        const WorkspaceVerifyOutcome ws_ok = TelosVerifier::verify_workspace({lib, app});
+        CHECK(ws_ok.ok);
+        CHECK(ws_ok.report.vc_checks_failed == 0);
+
+        // Cross-module invalid struct_init fails closed with StructInvariantViolation
+        TelosModule app_bad = app;
+        app_bad.functions[0].body[0] = Stmt::Let{
+            "copy", TelosType::make_struct("rl::Range"),
+            Expr::make_struct_init("rl::Range", {Expr::make_i64(20), Expr::make_i64(5)})};
+        const WorkspaceVerifyOutcome ws_bad = TelosVerifier::verify_workspace({lib, app_bad});
+        CHECK(!ws_bad.ok);
+        CHECK(find_diag(ws_bad.diagnostics, "StructInvariantViolation") != nullptr);
+
+        // Proof cache key invalidates cleanly when imported struct's invariant changes!
+        TelosModule lib2 = lib;
+        lib2.structs[0].invariants.push_back(
+            Expr::make_binary(BinaryOp::Lte, Expr::make_var("hi"), Expr::make_i64(100)));
+        const std::unordered_map<std::string, const TelosModule*> avail1{
+            {"range_lib", &lib}, {"range_app", &app}};
+        const std::unordered_map<std::string, const TelosModule*> avail2{
+            {"range_lib", &lib2}, {"range_app", &app}};
+        const ImportBuildResult imp1 = build_imported_symbol_table(app, avail1);
+        const ImportBuildResult imp2 = build_imported_symbol_table(app, avail2);
+        CHECK(imp1.ok && imp2.ok);
+        const std::string k1 =
+            compute_fn_proof_key(app, app.functions[0], VcProofOptions{}, &imp1.table);
+        const std::string k2 =
+            compute_fn_proof_key(app, app.functions[0], VcProofOptions{}, &imp2.table);
+        CHECK(k1 != k2);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2933,6 +3384,7 @@ int main() {
     test_vc_stage2_hardening_regressions();
     test_vc_v5_byte_primitives_bitcast_subslice_slice_copy();
     test_vc_v8_fn_ptr_condvar_timeout_arc_clocks();
+    test_vc_v12_struct_refinements();
 
     std::cout << "test_telos_vc: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

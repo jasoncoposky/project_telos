@@ -660,8 +660,204 @@ struct SymParamVal {
     TelosType type{};
     std::optional<z3::expr> scalar;      // set for scalar types (and unwrapped refs to scalars)
     std::optional<z3::expr> slice_len;   // 64-bit signed BV >= 0 for slice/vec/buf
-    std::unordered_map<std::string, SymParamVal> struct_fields;
+    std::map<std::string, SymParamVal> struct_fields;
 };
+
+const TelosType* unwrap_to_struct_type(const TelosType& ty) noexcept {
+    const TelosType* cur = &ty;
+    uint32_t hops = 0;
+    while ((cur->kind == TypeKind::Ref || cur->kind == TypeKind::MutRef ||
+            cur->kind == TypeKind::Own || cur->kind == TypeKind::Box ||
+            cur->kind == TypeKind::Arc) &&
+           cur->elem != nullptr && hops < kMaxTypeDepth) {
+        cur = cur->elem.get();
+        ++hops;
+    }
+    return cur;
+}
+
+std::unordered_map<std::string, const StructDecl*> build_struct_lookup(
+    const TelosModule& mod,
+    const ImportedSymbolTable* imports) {
+    std::unordered_map<std::string, const StructDecl*> out;
+    out.reserve(mod.structs.size() * 2 +
+                (imports != nullptr ? imports->canonical_structs.size() * 2 : 0));
+    for (const auto& st : mod.structs) {
+        out.emplace(st.name, &st);
+        if (!mod.module_name.empty()) {
+            out.emplace(mod.module_name + "::" + st.name, &st);
+        }
+    }
+    if (imports != nullptr) {
+        for (const auto& [ckey, sd] : imports->canonical_structs) {
+            out.emplace(ckey, &sd);
+        }
+        for (const auto& [alias, view] : imports->modules_by_alias) {
+            for (const auto& st : view.structs) {
+                const std::string ckey = view.module_name + "::" + st.name;
+                const StructDecl* ptr = &st;
+                if (const auto it = imports->canonical_structs.find(ckey);
+                    it != imports->canonical_structs.end()) {
+                    ptr = &it->second;
+                }
+                out.insert_or_assign(alias + "::" + st.name, ptr);
+                out.try_emplace(ckey, ptr);
+            }
+        }
+    }
+    return out;
+}
+
+void qualify_expr_in_place(Expr& expr,
+                           const Expr& receiver,
+                           const std::unordered_set<std::string>& field_names,
+                           uint32_t depth) {
+    if (depth > kMaxIrDepth) {
+        return;
+    }
+    if (const auto* v = std::get_if<Expr::Var>(&expr.node)) {
+        if (field_names.contains(v->name)) {
+            expr = Expr::make_field_get(receiver.clone(), v->name);
+        }
+        return;
+    }
+    std::visit(
+        [&](auto& node) {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, Expr::Unary> ||
+                          std::is_same_v<T, Expr::Deref> ||
+                          std::is_same_v<T, Expr::Cast> ||
+                          std::is_same_v<T, Expr::BitCast> ||
+                          std::is_same_v<T, Expr::FnPtrIsNull> ||
+                          std::is_same_v<T, Expr::HandleIsNull> ||
+                          std::is_same_v<T, Expr::StrzAsSlice>) {
+                if (node.operand) qualify_expr_in_place(*node.operand, receiver, field_names, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::Binary>) {
+                if (node.lhs) qualify_expr_in_place(*node.lhs, receiver, field_names, depth + 1);
+                if (node.rhs) qualify_expr_in_place(*node.rhs, receiver, field_names, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::Call>) {
+                for (auto& a : node.args) {
+                    qualify_expr_in_place(a, receiver, field_names, depth + 1);
+                }
+            } else if constexpr (std::is_same_v<T, Expr::StructInit>) {
+                for (auto& fv : node.field_values) {
+                    qualify_expr_in_place(fv, receiver, field_names, depth + 1);
+                }
+            } else if constexpr (std::is_same_v<T, Expr::FieldGet>) {
+                if (node.base) qualify_expr_in_place(*node.base, receiver, field_names, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::EnumInit>) {
+                if (node.payload) qualify_expr_in_place(*node.payload, receiver, field_names, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::OkExpr> ||
+                                 std::is_same_v<T, Expr::ErrExpr> ||
+                                 std::is_same_v<T, Expr::BoxNew>) {
+                if (node.value) qualify_expr_in_place(*node.value, receiver, field_names, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::SliceLen>) {
+                if (node.slice) qualify_expr_in_place(*node.slice, receiver, field_names, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
+                if (node.slice) qualify_expr_in_place(*node.slice, receiver, field_names, depth + 1);
+                if (node.index) qualify_expr_in_place(*node.index, receiver, field_names, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
+                if (node.slice) qualify_expr_in_place(*node.slice, receiver, field_names, depth + 1);
+                if (node.start) qualify_expr_in_place(*node.start, receiver, field_names, depth + 1);
+                if (node.len) qualify_expr_in_place(*node.len, receiver, field_names, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::SliceLoadLe> ||
+                                 std::is_same_v<T, Expr::SliceLoadBe> ||
+                                 std::is_same_v<T, Expr::SliceLoadU16>) {
+                if (node.slice) qualify_expr_in_place(*node.slice, receiver, field_names, depth + 1);
+                if (node.offset) qualify_expr_in_place(*node.offset, receiver, field_names, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::SliceCmp> ||
+                                 std::is_same_v<T, Expr::SliceEq>) {
+                if (node.a) qualify_expr_in_place(*node.a, receiver, field_names, depth + 1);
+                if (node.b) qualify_expr_in_place(*node.b, receiver, field_names, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::SliceFindByte>) {
+                if (node.slice) qualify_expr_in_place(*node.slice, receiver, field_names, depth + 1);
+                if (node.needle) qualify_expr_in_place(*node.needle, receiver, field_names, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
+                if (node.buf) qualify_expr_in_place(*node.buf, receiver, field_names, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::ArenaUsed> ||
+                                 std::is_same_v<T, Expr::ArenaCap>) {
+                if (node.arena) qualify_expr_in_place(*node.arena, receiver, field_names, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::ArcDeref> ||
+                                 std::is_same_v<T, Expr::ArcStrongCount>) {
+                if (node.arc) qualify_expr_in_place(*node.arc, receiver, field_names, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::VecLen> ||
+                                 std::is_same_v<T, Expr::VecCap> ||
+                                 std::is_same_v<T, Expr::VecAsSlice> ||
+                                 std::is_same_v<T, Expr::VecAsMutSlice>) {
+                if (node.vec) qualify_expr_in_place(*node.vec, receiver, field_names, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::VecGet> ||
+                                 std::is_same_v<T, Expr::VecBorrow> ||
+                                 std::is_same_v<T, Expr::VecBorrowMut>) {
+                if (node.vec) qualify_expr_in_place(*node.vec, receiver, field_names, depth + 1);
+                if (node.index) qualify_expr_in_place(*node.index, receiver, field_names, depth + 1);
+            }
+        },
+        expr.node);
+}
+
+Expr qualify_struct_invariant_expr(const Expr& inv,
+                                   const Expr& receiver,
+                                   const std::unordered_set<std::string>& field_names) {
+    Expr out = inv.clone();
+    qualify_expr_in_place(out, receiver, field_names, 0);
+    return out;
+}
+
+struct CollectedStructInvariant {
+    std::string prefix;
+    Expr qualified_expr;
+    std::string english;
+    std::string sexpr;
+};
+
+void collect_type_struct_invariants(
+    const TelosType& type,
+    const Expr& receiver,
+    const std::string& target_desc,
+    const std::unordered_map<std::string, const StructDecl*>& structs_by_name,
+    std::vector<CollectedStructInvariant>& out,
+    std::unordered_set<const StructDecl*>& active,
+    uint32_t depth = 0) {
+    if (depth > 4) {
+        return;
+    }
+    const TelosType* cur = unwrap_to_struct_type(type);
+    if (cur == nullptr || cur->kind != TypeKind::Struct) {
+        return;
+    }
+    const auto it = structs_by_name.find(cur->name);
+    if (it == structs_by_name.end() || it->second == nullptr) {
+        return;
+    }
+    const StructDecl* sd = it->second;
+    if (active.contains(sd)) {
+        return;
+    }
+    active.insert(sd);
+
+    std::unordered_set<std::string> field_names;
+    field_names.reserve(sd->fields.size());
+    for (const auto& f : sd->fields) {
+        field_names.insert(f.name);
+    }
+
+    const std::string prefix = "[type " + sd->name + " on " + target_desc + "] ";
+    for (const auto& inv : sd->invariants) {
+        Expr qual = qualify_struct_invariant_expr(inv, receiver, field_names);
+        std::string eng = prefix + render_expr_english(qual);
+        std::string sexp = encode_expr_sexpr(qual);
+        out.push_back(CollectedStructInvariant{
+            prefix, std::move(qual), std::move(eng), std::move(sexp)});
+    }
+
+    for (const auto& f : sd->fields) {
+        Expr field_recv = Expr::make_field_get(receiver.clone(), f.name);
+        collect_type_struct_invariants(
+            f.type, field_recv, target_desc + "." + f.name, structs_by_name, out, active, depth + 1);
+    }
+
+    active.erase(sd);
+}
 
 struct ContractZ3Env {
     z3::context& ctx;
@@ -669,11 +865,10 @@ struct ContractZ3Env {
     std::unordered_map<std::string, SymParamVal> vars;
     std::unordered_map<std::string, const StructDecl*> structs_by_name;
 
-    ContractZ3Env(z3::context& c, const TelosModule& m) : ctx(c), mod(m) {
-        for (const auto& st : mod.structs) {
-            structs_by_name.emplace(st.name, &st);
-        }
-    }
+    ContractZ3Env(z3::context& c,
+                  const TelosModule& m,
+                  const ImportedSymbolTable* imports = nullptr)
+        : ctx(c), mod(m), structs_by_name(build_struct_lookup(m, imports)) {}
 
     SymParamVal make_param_sym(const std::string& name,
                                const TelosType& ty,
@@ -1138,31 +1333,71 @@ struct TrackedParam {
     SymParamVal sym;
 };
 
+void collect_blocking_eqs(const z3::model& m,
+                          const SymParamVal& sv,
+                          z3::expr_vector& eqs,
+                          uint32_t depth = 0) {
+    if (depth > 4) {
+        return;
+    }
+    if (sv.scalar.has_value()) {
+        const z3::expr val = m.eval(*sv.scalar, /*model_completion=*/true);
+        eqs.push_back(*sv.scalar == val);
+    } else if (sv.slice_len.has_value() && sv.type.kind != TypeKind::StackBuf) {
+        const z3::expr val = m.eval(*sv.slice_len, /*model_completion=*/true);
+        eqs.push_back(*sv.slice_len == val);
+    } else if (!sv.struct_fields.empty()) {
+        for (const auto& [_, fv] : sv.struct_fields) {
+            collect_blocking_eqs(m, fv, eqs, depth + 1);
+        }
+    }
+}
+
 // Build a blocking clause !(p0 == v0 && p1 == v1 && ...) from a Z3 model.
 std::optional<z3::expr> build_blocking_clause(z3::context& ctx,
                                               const z3::model& m,
                                               const std::vector<TrackedParam>& tracked) {
     z3::expr_vector eqs(ctx);
     for (const auto& tp : tracked) {
-        if (tp.sym.scalar.has_value()) {
-            const z3::expr val = m.eval(*tp.sym.scalar, /*model_completion=*/true);
-            eqs.push_back(*tp.sym.scalar == val);
-        } else if (tp.sym.slice_len.has_value() && tp.decl->type.kind != TypeKind::StackBuf) {
-            const z3::expr val = m.eval(*tp.sym.slice_len, /*model_completion=*/true);
-            eqs.push_back(*tp.sym.slice_len == val);
-        } else if (!tp.sym.struct_fields.empty()) {
-            for (const auto& [_, fv] : tp.sym.struct_fields) {
-                if (fv.scalar.has_value()) {
-                    const z3::expr val = m.eval(*fv.scalar, /*model_completion=*/true);
-                    eqs.push_back(*fv.scalar == val);
-                }
-            }
-        }
+        collect_blocking_eqs(m, tp.sym, eqs, 0);
     }
     if (eqs.empty()) {
         return std::nullopt;
     }
     return !z3::mk_and(eqs);
+}
+
+std::string format_model_symval(const z3::model& m,
+                                const SymParamVal& sv,
+                                uint32_t depth = 0) {
+    if (depth > 4) {
+        return "...";
+    }
+    const TelosType* unwrapped = unwrap_to_struct_type(sv.type);
+    const TypeKind eff_kind = unwrapped != nullptr ? unwrapped->kind : sv.type.kind;
+    if (sv.scalar.has_value() && is_witness_scalar(eff_kind)) {
+        return format_model_scalar(m, *sv.scalar, eff_kind);
+    }
+    if (sv.slice_len.has_value() && is_length_bearing(eff_kind)) {
+        return "<len=" + format_model_scalar(m, *sv.slice_len, TypeKind::I64) + ">";
+    }
+    if (!sv.struct_fields.empty()) {
+        const std::string& sname = (unwrapped != nullptr && !unwrapped->name.empty())
+                                       ? unwrapped->name
+                                       : sv.type.name;
+        std::string s_str = sname + "{ ";
+        bool first = true;
+        for (const auto& [fname, fv] : sv.struct_fields) {
+            if (!first) {
+                s_str += ", ";
+            }
+            first = false;
+            s_str += fname + ": " + format_model_symval(m, fv, depth + 1);
+        }
+        s_str += " }";
+        return s_str;
+    }
+    return "<" + type_to_string(sv.type) + ">";
 }
 
 ConcreteWitnessExample extract_example_from_model(const z3::model& m,
@@ -1205,18 +1440,7 @@ ConcreteWitnessExample extract_example_from_model(const z3::model& m,
             args_str += pname + ".len = " + len_str;
         } else if (!tp.sym.struct_fields.empty()) {
             all_scalar_exprs = false;
-            std::string s_str = tp.decl->type.name + "{ ";
-            bool first = true;
-            for (const auto& [fname, fv] : tp.sym.struct_fields) {
-                if (fv.scalar.has_value()) {
-                    if (!first) {
-                        s_str += ", ";
-                    }
-                    first = false;
-                    s_str += fname + ": " + format_model_scalar(m, *fv.scalar, fv.type.kind);
-                }
-            }
-            s_str += " }";
+            const std::string s_str = format_model_symval(m, tp.sym, 0);
             ex.args.emplace_back(pname, s_str);
             if (!args_str.empty()) {
                 args_str += ", ";
@@ -1247,6 +1471,61 @@ ConcreteWitnessExample extract_example_from_model(const z3::model& m,
     return ex;
 }
 
+void add_small_range_for_symval(z3::context& ctx,
+                                const SymParamVal& sv,
+                                int64_t lo_signed,
+                                int64_t hi_signed,
+                                uint64_t lo_unsigned,
+                                uint64_t hi_unsigned,
+                                z3::expr_vector& cs,
+                                uint32_t depth = 0) {
+    if (depth > 4) {
+        return;
+    }
+    const TelosType* unwrapped = unwrap_to_struct_type(sv.type);
+    const TypeKind k = unwrapped != nullptr ? unwrapped->kind : sv.type.kind;
+    if (sv.scalar.has_value()) {
+        if (k == TypeKind::I32) {
+            const int32_t lo = static_cast<int32_t>(
+                std::clamp<int64_t>(lo_signed, std::numeric_limits<int32_t>::min(),
+                                    std::numeric_limits<int32_t>::max()));
+            const int32_t hi = static_cast<int32_t>(
+                std::clamp<int64_t>(hi_signed, std::numeric_limits<int32_t>::min(),
+                                    std::numeric_limits<int32_t>::max()));
+            cs.push_back(z3::sge(*sv.scalar, ctx.bv_val(static_cast<uint32_t>(lo), 32)));
+            cs.push_back(z3::sle(*sv.scalar, ctx.bv_val(static_cast<uint32_t>(hi), 32)));
+        } else if (k == TypeKind::I64) {
+            cs.push_back(z3::sge(*sv.scalar, ctx.bv_val(static_cast<uint64_t>(lo_signed), 64)));
+            cs.push_back(z3::sle(*sv.scalar, ctx.bv_val(static_cast<uint64_t>(hi_signed), 64)));
+        } else if (k == TypeKind::U8) {
+            const uint32_t lo = static_cast<uint32_t>(std::min<uint64_t>(lo_unsigned, 255u));
+            const uint32_t hi = static_cast<uint32_t>(std::min<uint64_t>(hi_unsigned, 255u));
+            cs.push_back(z3::uge(*sv.scalar, ctx.bv_val(lo, 8)));
+            cs.push_back(z3::ule(*sv.scalar, ctx.bv_val(hi, 8)));
+        } else if (k == TypeKind::U32) {
+            const uint32_t lo = static_cast<uint32_t>(
+                std::min<uint64_t>(lo_unsigned, std::numeric_limits<uint32_t>::max()));
+            const uint32_t hi = static_cast<uint32_t>(
+                std::min<uint64_t>(hi_unsigned, std::numeric_limits<uint32_t>::max()));
+            cs.push_back(z3::uge(*sv.scalar, ctx.bv_val(lo, 32)));
+            cs.push_back(z3::ule(*sv.scalar, ctx.bv_val(hi, 32)));
+        } else if (k == TypeKind::U64) {
+            cs.push_back(z3::uge(*sv.scalar, ctx.bv_val(lo_unsigned, 64)));
+            cs.push_back(z3::ule(*sv.scalar, ctx.bv_val(hi_unsigned, 64)));
+        }
+    } else if (sv.slice_len.has_value() && k != TypeKind::StackBuf) {
+        const int64_t lo = std::max<int64_t>(0, lo_signed);
+        const int64_t hi = std::max<int64_t>(lo, std::min<int64_t>(hi_signed, 64));
+        cs.push_back(z3::sge(*sv.slice_len, ctx.bv_val(static_cast<uint64_t>(lo), 64)));
+        cs.push_back(z3::sle(*sv.slice_len, ctx.bv_val(static_cast<uint64_t>(hi), 64)));
+    } else if (!sv.struct_fields.empty()) {
+        for (const auto& [_, fv] : sv.struct_fields) {
+            add_small_range_for_symval(
+                ctx, fv, lo_signed, hi_signed, lo_unsigned, hi_unsigned, cs, depth + 1);
+        }
+    }
+}
+
 z3::expr make_small_range_constraint(z3::context& ctx,
                                      const std::vector<TrackedParam>& tracked,
                                      int64_t lo_signed,
@@ -1255,42 +1534,8 @@ z3::expr make_small_range_constraint(z3::context& ctx,
                                      uint64_t hi_unsigned) {
     z3::expr_vector cs(ctx);
     for (const auto& tp : tracked) {
-        if (tp.sym.scalar.has_value()) {
-            const TypeKind k = tp.decl->type.kind;
-            if (k == TypeKind::I32) {
-                const int32_t lo = static_cast<int32_t>(
-                    std::clamp<int64_t>(lo_signed, std::numeric_limits<int32_t>::min(),
-                                        std::numeric_limits<int32_t>::max()));
-                const int32_t hi = static_cast<int32_t>(
-                    std::clamp<int64_t>(hi_signed, std::numeric_limits<int32_t>::min(),
-                                        std::numeric_limits<int32_t>::max()));
-                cs.push_back(z3::sge(*tp.sym.scalar, ctx.bv_val(static_cast<uint32_t>(lo), 32)));
-                cs.push_back(z3::sle(*tp.sym.scalar, ctx.bv_val(static_cast<uint32_t>(hi), 32)));
-            } else if (k == TypeKind::I64) {
-                cs.push_back(z3::sge(*tp.sym.scalar, ctx.bv_val(static_cast<uint64_t>(lo_signed), 64)));
-                cs.push_back(z3::sle(*tp.sym.scalar, ctx.bv_val(static_cast<uint64_t>(hi_signed), 64)));
-            } else if (k == TypeKind::U8) {
-                const uint32_t lo = static_cast<uint32_t>(std::min<uint64_t>(lo_unsigned, 255u));
-                const uint32_t hi = static_cast<uint32_t>(std::min<uint64_t>(hi_unsigned, 255u));
-                cs.push_back(z3::uge(*tp.sym.scalar, ctx.bv_val(lo, 8)));
-                cs.push_back(z3::ule(*tp.sym.scalar, ctx.bv_val(hi, 8)));
-            } else if (k == TypeKind::U32) {
-                const uint32_t lo = static_cast<uint32_t>(
-                    std::min<uint64_t>(lo_unsigned, std::numeric_limits<uint32_t>::max()));
-                const uint32_t hi = static_cast<uint32_t>(
-                    std::min<uint64_t>(hi_unsigned, std::numeric_limits<uint32_t>::max()));
-                cs.push_back(z3::uge(*tp.sym.scalar, ctx.bv_val(lo, 32)));
-                cs.push_back(z3::ule(*tp.sym.scalar, ctx.bv_val(hi, 32)));
-            } else if (k == TypeKind::U64) {
-                cs.push_back(z3::uge(*tp.sym.scalar, ctx.bv_val(lo_unsigned, 64)));
-                cs.push_back(z3::ule(*tp.sym.scalar, ctx.bv_val(hi_unsigned, 64)));
-            }
-        } else if (tp.sym.slice_len.has_value() && tp.decl->type.kind != TypeKind::StackBuf) {
-            const int64_t lo = std::max<int64_t>(0, lo_signed);
-            const int64_t hi = std::max<int64_t>(lo, std::min<int64_t>(hi_signed, 64));
-            cs.push_back(z3::sge(*tp.sym.slice_len, ctx.bv_val(static_cast<uint64_t>(lo), 64)));
-            cs.push_back(z3::sle(*tp.sym.slice_len, ctx.bv_val(static_cast<uint64_t>(hi), 64)));
-        }
+        add_small_range_for_symval(
+            ctx, tp.sym, lo_signed, hi_signed, lo_unsigned, hi_unsigned, cs, 0);
     }
     return cs.empty() ? ctx.bool_val(true) : z3::mk_and(cs);
 }
@@ -1301,18 +1546,21 @@ struct AtomicClause {
     std::string english;
 };
 
-void flatten_and_clauses(const Expr& expr, std::vector<AtomicClause>& out, uint32_t depth = 0) {
+void flatten_and_clauses(const Expr& expr,
+                         std::vector<AtomicClause>& out,
+                         const std::string& label_prefix = {},
+                         uint32_t depth = 0) {
     if (depth > kMaxIrDepth) {
-        out.push_back(AtomicClause{&expr, render_expr_english(expr)});
+        out.push_back(AtomicClause{&expr, label_prefix + render_expr_english(expr)});
         return;
     }
     if (const auto* bin = std::get_if<Expr::Binary>(&expr.node);
         bin != nullptr && bin->op == BinaryOp::And && bin->lhs != nullptr && bin->rhs != nullptr) {
-        flatten_and_clauses(*bin->lhs, out, depth + 1);
-        flatten_and_clauses(*bin->rhs, out, depth + 1);
+        flatten_and_clauses(*bin->lhs, out, label_prefix, depth + 1);
+        flatten_and_clauses(*bin->rhs, out, label_prefix, depth + 1);
         return;
     }
-    out.push_back(AtomicClause{&expr, render_expr_english(expr)});
+    out.push_back(AtomicClause{&expr, label_prefix + render_expr_english(expr)});
 }
 
 // Build a near-miss hint right outside a comparison boundary (e.g. for `x >= 0`, prefer `x == -1`;
@@ -1386,12 +1634,16 @@ std::optional<z3::expr> build_near_miss_hint(const ContractZ3Env& env, const Exp
     }
 }
 
-void synthesize_witnesses_and_grade(const TelosModule& mod,
-                                    const FuncDecl& fn,
-                                    const ContractExplainOptions& opts,
-                                    FunctionContractExplanation& out) {
+void synthesize_witnesses_and_grade(
+    const TelosModule& mod,
+    const FuncDecl& fn,
+    const ContractExplainOptions& opts,
+    const ImportedSymbolTable* imports,
+    const std::vector<CollectedStructInvariant>& param_struct_invs,
+    const std::vector<CollectedStructInvariant>& ret_struct_invs,
+    FunctionContractExplanation& out) {
     z3::context ctx;
-    ContractZ3Env env(ctx, mod);
+    ContractZ3Env env(ctx, mod, imports);
     z3::expr domain_cond = ctx.bool_val(true);
 
     std::vector<TrackedParam> tracked;
@@ -1406,14 +1658,15 @@ void synthesize_witnesses_and_grade(const TelosModule& mod,
         tracked.push_back(TrackedParam{&p, std::move(sv)});
     }
 
-    // Encode all requires clauses
+    // Encode all explicit requires clauses AND refined struct parameter invariants
+    const size_t total_req_count = fn.requires_exprs.size() + param_struct_invs.size();
     std::vector<std::optional<z3::expr>> req_z3;
     std::vector<z3::expr> req_safe;
-    req_z3.reserve(fn.requires_exprs.size());
-    req_safe.reserve(fn.requires_exprs.size());
+    req_z3.reserve(total_req_count);
+    req_safe.reserve(total_req_count);
     bool all_requires_encoded = true;
 
-    for (const auto& req : fn.requires_exprs) {
+    auto encode_req_expr = [&](const Expr& req) {
         z3::expr safe = ctx.bool_val(true);
         SymParamVal rv = env.eval_expr(req, safe);
         if (rv.scalar.has_value() && rv.type.kind == TypeKind::Bool) {
@@ -1424,6 +1677,12 @@ void synthesize_witnesses_and_grade(const TelosModule& mod,
             req_safe.push_back(ctx.bool_val(true));
             all_requires_encoded = false;
         }
+    };
+    for (const auto& req : fn.requires_exprs) {
+        encode_req_expr(req);
+    }
+    for (const auto& sinv : param_struct_invs) {
+        encode_req_expr(sinv.qualified_expr);
     }
 
     z3::solver solver(ctx);
@@ -1439,12 +1698,12 @@ void synthesize_witnesses_and_grade(const TelosModule& mod,
         }
     }
 
-    // 1. Check satisfiability of requires (Vacuous detection)
+    // 1. Check satisfiability of effective preconditions (Vacuous detection)
     const z3::check_result base_check = solver.check();
-    if (!fn.requires_exprs.empty() && all_requires_encoded && base_check == z3::unsat) {
+    if (total_req_count > 0 && all_requires_encoded && base_check == z3::unsat) {
         out.strength = ContractStrength::Vacuous;
         out.strength_reason =
-            "Preconditions (requires) are unsatisfiable; function can never be validly called";
+            "Preconditions (requires / struct invariants) are unsatisfiable; function can never be validly called";
         return;
     }
 
@@ -1459,6 +1718,9 @@ void synthesize_witnesses_and_grade(const TelosModule& mod,
             MinedHints hints;
             for (const auto& req : fn.requires_exprs) {
                 mine_hints_from_expr(req, hints);
+            }
+            for (const auto& sinv : param_struct_invs) {
+                mine_hints_from_expr(sinv.qualified_expr, hints);
             }
             for (const auto& ens : fn.ensures_exprs) {
                 mine_hints_from_expr(ens, hints);
@@ -1667,11 +1929,14 @@ void synthesize_witnesses_and_grade(const TelosModule& mod,
         }
     }
 
-    // 3. Synthesize near-miss rejected examples for requires clauses
-    if (!fn.requires_exprs.empty() && opts.max_rejected_examples > 0 && has_any_representable_param) {
+    // 3. Synthesize near-miss rejected examples for explicit requires & struct invariant clauses
+    if (total_req_count > 0 && opts.max_rejected_examples > 0 && has_any_representable_param) {
         std::vector<AtomicClause> atomic_clauses;
         for (const auto& req : fn.requires_exprs) {
             flatten_and_clauses(req, atomic_clauses);
+        }
+        for (const auto& sinv : param_struct_invs) {
+            flatten_and_clauses(sinv.qualified_expr, atomic_clauses, sinv.prefix);
         }
 
         std::vector<std::optional<z3::expr>> atom_z3;
@@ -1752,6 +2017,12 @@ void synthesize_witnesses_and_grade(const TelosModule& mod,
 
     // 4. Initial strength grading
     if (fn.ensures_exprs.empty()) {
+        if (!ret_struct_invs.empty()) {
+            out.strength = ContractStrength::Strong;
+            out.strength_reason =
+                "Verified refined return type invariant(s) (run Audit Spec Strength for mutation check)";
+            return;
+        }
         out.strength = ContractStrength::Unconstrained;
         out.strength_reason =
             "No postcondition (ensures) declared; only type, borrow, and safety properties are proved";
@@ -1811,11 +2082,14 @@ std::string render_expr_english(const Expr& expr) {
 }
 
 ContractExplanationReport explain_module_contracts_static(const VerifiedTelosModule& verified,
-                                                          const ContractExplainOptions& opts) {
+                                                          const ContractExplainOptions& opts,
+                                                          const ImportedSymbolTable* imports) {
     ContractExplanationReport report;
     const TelosModule& mod = verified.module();
     report.ok = true;
     report.workspace_or_module = mod.module_name;
+
+    const auto structs_by_name = build_struct_lookup(mod, imports);
 
     bool has_public = false;
     for (const auto& fn : mod.functions) {
@@ -1845,18 +2119,42 @@ ContractExplanationReport explain_module_contracts_static(const VerifiedTelosMod
         fexp.is_public = is_pub;
         fexp.export_c = fn.export_c;
 
-        fexp.requires_english.reserve(fn.requires_exprs.size());
-        fexp.requires_sexpr.reserve(fn.requires_exprs.size());
+        // Collect Flux-style struct refinement invariants from parameters & return type
+        std::vector<CollectedStructInvariant> param_struct_invs;
+        for (const auto& p : fn.params) {
+            std::unordered_set<const StructDecl*> active;
+            collect_type_struct_invariants(
+                p.type, Expr::make_var(p.name), "param " + p.name, structs_by_name,
+                param_struct_invs, active, 0);
+        }
+        std::vector<CollectedStructInvariant> ret_struct_invs;
+        {
+            std::unordered_set<const StructDecl*> active;
+            collect_type_struct_invariants(
+                fn.ret_type, Expr::make_var("result"), "return value", structs_by_name,
+                ret_struct_invs, active, 0);
+        }
+
+        fexp.requires_english.reserve(fn.requires_exprs.size() + param_struct_invs.size());
+        fexp.requires_sexpr.reserve(fn.requires_exprs.size() + param_struct_invs.size());
         for (const auto& req : fn.requires_exprs) {
             fexp.requires_english.push_back(render_expr_english(req));
             fexp.requires_sexpr.push_back(encode_expr_sexpr(req));
         }
+        for (const auto& sinv : param_struct_invs) {
+            fexp.requires_english.push_back(sinv.english);
+            fexp.requires_sexpr.push_back(sinv.sexpr);
+        }
 
-        fexp.ensures_english.reserve(fn.ensures_exprs.size());
-        fexp.ensures_sexpr.reserve(fn.ensures_exprs.size());
+        fexp.ensures_english.reserve(fn.ensures_exprs.size() + ret_struct_invs.size());
+        fexp.ensures_sexpr.reserve(fn.ensures_exprs.size() + ret_struct_invs.size());
         for (const auto& ens : fn.ensures_exprs) {
             fexp.ensures_english.push_back(render_expr_english(ens));
             fexp.ensures_sexpr.push_back(encode_expr_sexpr(ens));
+        }
+        for (const auto& sinv : ret_struct_invs) {
+            fexp.ensures_english.push_back(sinv.english);
+            fexp.ensures_sexpr.push_back(sinv.sexpr);
         }
 
         classify_effects(fn.effects, fexp.allowed_effects, fexp.forbidden_effects);
@@ -1870,7 +2168,8 @@ ContractExplanationReport explain_module_contracts_static(const VerifiedTelosMod
         }
 
         collect_security_notes(fn, fexp.security_notes);
-        synthesize_witnesses_and_grade(mod, fn, opts, fexp);
+        synthesize_witnesses_and_grade(
+            mod, fn, opts, imports, param_struct_invs, ret_struct_invs, fexp);
 
         report.functions.push_back(std::move(fexp));
     }

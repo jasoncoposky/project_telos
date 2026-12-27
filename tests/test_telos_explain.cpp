@@ -841,6 +841,173 @@ void test_vacuous_tautological_and_zero_arg() {
     CHECK(rep.functions[2].valid_examples[0].observed_output == "42");
 }
 
+// ============================================================================
+// 6. Flux-Style Struct Refinement Invariant Surfacing & Witness Synthesis
+// ============================================================================
+
+void test_struct_refinement_invariants_explain() {
+    TelosModule mod;
+    mod.ir_version = 12;
+    mod.module_name = "refined_explain_mod";
+
+    {
+        StructDecl span;
+        span.name = "StrSpan";
+        span.visibility = Visibility::Public;
+        span.fields = {
+            FieldDecl{"off", TelosType{TypeKind::I64}},
+            FieldDecl{"len", TelosType{TypeKind::I64}},
+        };
+        span.invariants = {
+            Expr::make_binary(BinaryOp::Gte, Expr::make_var("off"), Expr::make_i64(0)),
+            Expr::make_binary(BinaryOp::Gte, Expr::make_var("len"), Expr::make_i64(0)),
+        };
+        mod.structs.push_back(std::move(span));
+    }
+
+    {
+        StructDecl rng;
+        rng.name = "Range";
+        rng.visibility = Visibility::Public;
+        rng.fields = {
+            FieldDecl{"lo", TelosType{TypeKind::I64}},
+            FieldDecl{"hi", TelosType{TypeKind::I64}},
+        };
+        rng.invariants = {
+            Expr::make_binary(BinaryOp::Gte, Expr::make_var("lo"), Expr::make_i64(0)),
+            Expr::make_binary(BinaryOp::Lte, Expr::make_var("lo"), Expr::make_var("hi")),
+        };
+        mod.structs.push_back(std::move(rng));
+    }
+
+    // Function taking StrSpan with NO explicit requires; returns i64 with ensures result >= 0
+    {
+        FuncDecl fn;
+        fn.id = "fn:span_len";
+        fn.name = "span_len";
+        fn.visibility = Visibility::Public;
+        fn.params = {ParamDecl{"span", TelosType::make_struct("StrSpan")}};
+        fn.ret_type = TelosType{TypeKind::I64};
+        fn.effects = EffectBits::Pure;
+        fn.ensures_exprs.push_back(
+            Expr::make_binary(BinaryOp::Gte, Expr::make_var("result"), Expr::make_i64(0)));
+        fn.body.push_back(Stmt::Return{Expr::make_field_get(Expr::make_var("span"), "len")});
+        mod.functions.push_back(std::move(fn));
+    }
+
+    // Function returning refined Range with NO explicit ensures -> still graded Strong!
+    {
+        FuncDecl fn;
+        fn.id = "fn:make_unit_range";
+        fn.name = "make_unit_range";
+        fn.visibility = Visibility::Public;
+        fn.params = {ParamDecl{"x", TelosType{TypeKind::I64}}};
+        fn.ret_type = TelosType::make_struct("Range");
+        fn.effects = EffectBits::Pure;
+        fn.requires_exprs.push_back(
+            Expr::make_binary(BinaryOp::Gte, Expr::make_var("x"), Expr::make_i64(0)));
+        fn.body.push_back(Stmt::Return{
+            Expr::make_struct_init("Range", {Expr::make_var("x"), Expr::make_var("x")})});
+        mod.functions.push_back(std::move(fn));
+    }
+
+    const auto ver = TelosVerifier::verify(mod);
+    CHECK(ver.ok);
+    CHECK(ver.verified.has_value());
+    if (!ver.verified.has_value()) {
+        return;
+    }
+
+    const ContractExplanationReport rep = explain_module_contracts_static(*ver.verified);
+    CHECK(rep.ok);
+    CHECK(rep.functions.size() == 2);
+
+    // 1. span_len: parameter struct invariants surfaced in requires_english / requires_sexpr + witnesses
+    const auto& f_span = rep.functions[0];
+    CHECK(f_span.fn_name == "span_len");
+    CHECK(f_span.requires_english.size() == 2);
+    CHECK(f_span.requires_sexpr.size() == 2);
+    bool has_off_inv = false;
+    bool has_len_inv = false;
+    for (const auto& s : f_span.requires_english) {
+        if (s.find("[type StrSpan on param span] span.off >= 0") != std::string::npos) {
+            has_off_inv = true;
+        }
+        if (s.find("[type StrSpan on param span] span.len >= 0") != std::string::npos) {
+            has_len_inv = true;
+        }
+    }
+    CHECK(has_off_inv);
+    CHECK(has_len_inv);
+    CHECK(!f_span.valid_examples.empty());
+    for (const auto& vex : f_span.valid_examples) {
+        // Every synthesized valid example must satisfy StrSpan's off >= 0 && len >= 0 invariants
+        CHECK(vex.summary.find("-") == std::string::npos);
+    }
+    CHECK(!f_span.rejected_examples.empty());
+    bool has_struct_boundary_rej = false;
+    for (const auto& rex : f_span.rejected_examples) {
+        if (rex.violated_clause.find("[type StrSpan on param span]") != std::string::npos) {
+            has_struct_boundary_rej = true;
+        }
+    }
+    CHECK(has_struct_boundary_rej);
+
+    // 2. make_unit_range: return type struct invariants surfaced in ensures_english + Strong grade
+    const auto& f_mk = rep.functions[1];
+    CHECK(f_mk.fn_name == "make_unit_range");
+    CHECK(f_mk.ensures_english.size() == 2);
+    CHECK(f_mk.ensures_sexpr.size() == 2);
+    CHECK(f_mk.strength == ContractStrength::Strong);
+    bool has_ret_inv = false;
+    for (const auto& s : f_mk.ensures_english) {
+        if (s.find("[type Range on return value]") != std::string::npos) {
+            has_ret_inv = true;
+        }
+    }
+    CHECK(has_ret_inv);
+
+    // 3. Markdown output contains both param and return struct invariants
+    const std::string md = contract_explanation_to_markdown(rep);
+    CHECK(md.find("[type StrSpan on param span] span.off >= 0") != std::string::npos);
+    CHECK(md.find("[type Range on return value]") != std::string::npos);
+
+    // 4. Cross-module workspace explain surfaces imported struct invariants
+    TelosModule consumer;
+    consumer.ir_version = 12;
+    consumer.module_name = "refined_consumer_mod";
+    consumer.imports.push_back(ImportDecl{"refined_explain_mod", "re", {}});
+    {
+        FuncDecl fn;
+        fn.id = "fn:id_range";
+        fn.name = "id_range";
+        fn.visibility = Visibility::Public;
+        fn.params = {ParamDecl{"r", TelosType::make_struct("re::Range")}};
+        fn.ret_type = TelosType::make_struct("re::Range");
+        fn.effects = EffectBits::Pure;
+        fn.body.push_back(Stmt::Return{Expr::make_var("r")});
+        consumer.functions.push_back(std::move(fn));
+    }
+
+    const auto ws_ver = TelosVerifier::verify_workspace({mod, consumer});
+    CHECK(ws_ver.ok);
+    CHECK(ws_ver.verified.has_value());
+    if (ws_ver.verified.has_value()) {
+        const ContractExplanationReport ws_rep =
+            TelosLlvmBackend::explain_workspace_contracts_jit(*ws_ver.verified, "refined_consumer_mod");
+        CHECK(ws_rep.ok);
+        CHECK(ws_rep.functions.size() == 1);
+        if (!ws_rep.functions.empty()) {
+            const auto& fid = ws_rep.functions[0];
+            CHECK(fid.strength == ContractStrength::Strong);
+            CHECK(fid.requires_english.size() == 2);
+            CHECK(fid.ensures_english.size() == 2);
+            CHECK(fid.requires_english[0].find("[type Range on param r]") != std::string::npos);
+            CHECK(fid.ensures_english[0].find("[type Range on return value]") != std::string::npos);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -849,6 +1016,7 @@ int main() {
     test_strength_grading_and_spec_ambiguity_qa();
     test_workspace_explain_jit();
     test_vacuous_tautological_and_zero_arg();
+    test_struct_refinement_invariants_explain();
 
     std::cout << "test_telos_explain: " << g_pass << " passed, " << g_fail << " failed\n";
     return g_fail == 0 ? 0 : 1;
