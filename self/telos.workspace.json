@@ -6,6 +6,14 @@
     {
       "name": "telos_sh_shim",
       "path": "modules/telos_sh_shim.telos"
+    },
+    {
+      "name": "telos_sh_buf",
+      "path": "modules/telos_sh_buf.telos"
+    },
+    {
+      "name": "telos_sh_ir",
+      "path": "modules/telos_sh_ir.telos"
     }
   ]
 }
