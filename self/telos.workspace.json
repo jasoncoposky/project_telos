@@ -30,6 +30,14 @@
     {
       "name": "telos_sh_borrow",
       "path": "modules/telos_sh_borrow.telos"
+    },
+    {
+      "name": "telos_sh_vc_smt",
+      "path": "modules/telos_sh_vc_smt.telos"
+    },
+    {
+      "name": "telos_sh_vc",
+      "path": "modules/telos_sh_vc.telos"
     }
   ]
 }
