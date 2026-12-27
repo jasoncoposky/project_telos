@@ -80,7 +80,7 @@ int32_t telos_sh_argc(void) {
 }
 
 int64_t telos_sh_argv_copy(int32_t idx, void* out_ptr, int64_t out_cap) {
-    if (idx < 0 || idx >= g_argc || g_argv == NULL || g_argv[idx] == NULL) return -1;
+    if (idx < 0 || idx >= g_argc || g_argv == NULL || g_argv[idx] == NULL || out_cap < 0) return -1;
     size_t len = strlen(g_argv[idx]);
     if (out_ptr != NULL && out_cap > 0) {
         size_t to_copy = len < (size_t)out_cap ? len : (size_t)out_cap;
