@@ -22,6 +22,7 @@
     (field param_sec (vec i32))
     (field in_ct_ctx (vec i32))
     (field ret_sec (vec i32))
+    (field has_sec_var (vec i32))
     (field fn_mod (vec i32))
     (field let_sids (vec i32))
     (field let_sec (vec i32)))
@@ -504,6 +505,9 @@
       (if (and (lt (var fi) (vec_len (field (deref (var ctx)) in_ct_ctx)))
                (neq (deref (vec_borrow (field (deref (var ctx)) in_ct_ctx) (var fi))) (i32 0)))
         (then (ret (bool true))))
+      (if (and (lt (var fi) (vec_len (field (deref (var ctx)) has_sec_var)))
+               (neq (deref (vec_borrow (field (deref (var ctx)) has_sec_var) (var fi))) (i32 0)))
+        (then (ret (bool true))))
       (let f (struct "ir::IrFn") (deref (vec_borrow (field (deref (var ws)) fns) (var fi))))
       (let poff i64 (cast i64 (field (var f) params_off)))
       (let plen i64 (cast i64 (field (var f) params_len)))
@@ -565,6 +569,31 @@
                       (expr (vec_push (var vars) (struct_init "CtVar" (field (var pr) name) (i32 -1) (var ps))))))
                   (set pi (add (var pi) (i64 1)))))))
           (expr (call "fn:ct_walk_block" (var ws) (var ctx) (borrow_mut vars) (field (var f) body_off) (field (var f) body_len) (i64 128)))
+          (let saw_sec bool (bool false))
+          (let nvs i64 (vec_len (var vars)))
+          (let vi i64 (i64 0))
+          (while (lt (var vi) (var nvs))
+            (invariant (gte (var vi) (i64 0)) (lte (var vi) (var nvs)))
+            (decreases (sub (var nvs) (var vi)))
+            (body
+              (if (neq (field (deref (vec_borrow (var vars) (var vi))) is_sec) (i32 0))
+                (then (set saw_sec (bool true))))
+              (set vi (add (var vi) (i64 1)))))
+          (let nls i64 (vec_len (field (deref (var ctx)) let_sec)))
+          (let li i64 (i64 0))
+          (while (lt (var li) (var nls))
+            (invariant (gte (var li) (i64 0)) (lte (var li) (var nls)))
+            (decreases (sub (var nls) (var li)))
+            (body
+              (if (neq (deref (vec_borrow (field (deref (var ctx)) let_sec) (var li))) (i32 0))
+                (then (set saw_sec (bool true))))
+              (set li (add (var li) (i64 1)))))
+          (if (and (var saw_sec) (lt (var fi) (vec_len (field (deref (var ctx)) has_sec_var))))
+            (then
+              (if (eq (deref (vec_borrow (field (deref (var ctx)) has_sec_var) (var fi))) (i32 0))
+                (then
+                  (vec_set (field (var ctx) has_sec_var) (var fi) (i32 1))
+                  (field_set ctx changed (i32 1))))))
           (if (eq (field (deref (var ctx)) local_changed) (i32 0)) (then (set cont (bool false))))
           (set iter (add (var iter) (i64 1)))))
 
@@ -603,7 +632,8 @@
 
       (let ctx (struct "CtCtx")
         (struct_init "CtCtx" (i32 0) (i32 0) (i32 0) (i32 -1) (i32 0) (i32 0) (i32 0)
-          (vec_new i32) (vec_new i32) (vec_new i32) (vec_new i32) (vec_new i32) (vec_new i32)))
+          (vec_new i32) (vec_new i32) (vec_new i32) (vec_new i32) (vec_new i32) (vec_new i32) (vec_new i32)))
+      (let ws_has_secret bool (bool false))
 
       ;; Initialize param_sec from explicit (secret true) annotations
       (let pi i64 (i64 0))
@@ -615,7 +645,7 @@
           (if (lt (var pi) (vec_len (field (deref (var ws)) params)))
             (then
               (if (neq (field (deref (vec_borrow (field (deref (var ws)) params) (var pi))) is_secret) (i32 0))
-                (then (set ps (i32 1))))))
+                (then (set ps (i32 1)) (set ws_has_secret (bool true))))))
           (expr (vec_push (field (var ctx) param_sec) (var ps)))
           (set pi (add (var pi) (i64 1)))))
 
@@ -632,6 +662,7 @@
               (if (neq (field (var f) is_constant_time) (i32 0))
                 (then
                   (set ct_flag (i32 1))
+                  (set ws_has_secret (bool true))
                   (let poff i64 (cast i64 (field (var f) params_off)))
                   (let plen i64 (cast i64 (field (var f) params_len)))
                   (let any_exp bool (bool false))
@@ -660,8 +691,11 @@
                               (set j2 (add (var j2) (i64 1)))))))))))))
           (expr (vec_push (field (var ctx) in_ct_ctx) (var ct_flag)))
           (expr (vec_push (field (var ctx) ret_sec) (i32 0)))
+          (expr (vec_push (field (var ctx) has_sec_var) (i32 0)))
           (expr (vec_push (field (var ctx) fn_mod) (i32 0)))
           (set fi (add (var fi) (i64 1)))))
+
+      (if (not (var ws_has_secret)) (then (ret (i32 0))))
 
       ;; Map each function to its owning module
       (let nmods i64 (vec_len (field (deref (var ws)) modules)))
@@ -688,7 +722,7 @@
                       (set k (add (var k) (i64 1)))))))))
           (set mi (add (var mi) (i64 1)))))
 
-      ;; Phase 1: Interprocedural fixed-point propagation
+      ;; Phase 1: Interprocedural fixed-point propagation (runs across all fns so callers of secret-returning fns are tainted)
       (let g_iter i64 (i64 0))
       (let g_cont bool (bool true))
       (while (and (lt (var g_iter) (i64 16)) (var g_cont))
@@ -701,8 +735,7 @@
             (invariant (gte (var f1) (i64 0)) (lte (var f1) (var nfns)))
             (decreases (sub (var nfns) (var f1)))
             (body
-              (if (call "fn:ct_fn_has_any_secret" (var ws) (borrow_mut ctx) (var f1))
-                (then (expr (call "fn:ct_analyze_fn" (var ws) (borrow_mut ctx) (var f1) (i32 0)))))
+              (expr (call "fn:ct_analyze_fn" (var ws) (borrow_mut ctx) (var f1) (i32 0)))
               (set f1 (add (var f1) (i64 1)))))
           (if (eq (field (var ctx) changed) (i32 0)) (then (set g_cont (bool false))))
           (set g_iter (add (var g_iter) (i64 1)))))

@@ -561,7 +561,10 @@
             (then (expr (call "fn:print_err" (strz_as_slice (str_z "unknown --entry-module")))) (ret (i32 1))))))
       (let ef_v (vec u8) (vec_new u8))
       (if (var has_ef)
-        (then (set ef_v (call "fn:opts_copy_span" (var opts) (field (deref (var opts)) entry_fn))))
+        (then
+          (set ef_v (call "fn:opts_copy_span" (var opts) (field (deref (var opts)) entry_fn)))
+          (if (not (slice_eq (vec_as_slice (var ef_v)) (strz_as_slice (str_z "main"))))
+            (then (expr (call "fn:print_err" (strz_as_slice (str_z "--entry-fn must be 'main' for --emit-exe")))) (ret (i32 1)))))
         (else (expr (call "buf::fn:buf_push_slice" (borrow_mut ef_v) (strz_as_slice (str_z "main"))))))
       (let found_fn bool (bool false))
       (let mi2 i64 (i64 0))
