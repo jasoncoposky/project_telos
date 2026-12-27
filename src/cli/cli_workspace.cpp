@@ -501,7 +501,9 @@ OrderedJson workspace_patch_outcome_to_json(const telos::WorkspacePatchOutcome& 
     obj["proof_cache_hits"] = po.proof_cache_hits;
     obj["proof_cache_misses"] = po.proof_cache_misses;
     obj["blast_radius"] = workspace_blast_radius_to_json(po.blast_radius);
-    if (po.verified.has_value()) {
+    if (po.report.has_value()) {
+        obj["report"] = report_to_json(*po.report);
+    } else if (po.verified.has_value()) {
         obj["report"] = report_to_json(po.verified->report());
     }
     obj["diagnostics"] = diagnostics_to_json(po.diagnostics);

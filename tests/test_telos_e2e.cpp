@@ -6567,6 +6567,25 @@ void test_b1_5_graph_gates_cli_ws_and_mcp() {
                 CHECK(jo["report"]["graph_gates"]["max_call_depth"].get<size_t>() == 3);
             }
         }
+
+        // Failing `telos ws patch --json --max-stack-depth 1` MUST still surface report.graph_gates
+        const auto patch_path = tmp.dir / "ws_patch_fail.json";
+        CHECK(write_text_file(patch_path, R"({"module_patches":{}})"));
+        const ProcResult r_pfail = run_telos({
+            "ws", "patch", "--dir", ws_dir.string(), "--patch", patch_path.string(),
+            "--dry-run", "--json", "--max-stack-depth", "1",
+        });
+        CHECK(r_pfail.spawned && r_pfail.exit_code == 2);
+        const auto jpf = nlohmann::json::parse(r_pfail.stdout_data, nullptr, false);
+        CHECK(!jpf.is_discarded() && jpf.is_object());
+        if (!jpf.is_discarded() && jpf.is_object()) {
+            CHECK(jpf["ok"] == false);
+            CHECK(jpf.contains("report") && jpf["report"].is_object());
+            CHECK(jpf["report"].contains("graph_gates") && jpf["report"]["graph_gates"].is_object());
+            if (jpf["report"].contains("graph_gates")) {
+                CHECK(jpf["report"]["graph_gates"]["max_call_depth"].get<size_t>() == 3);
+            }
+        }
     }
 
     // 23c. MCP `telos_verify`: returns "graph_gates" telemetry and rejects hot-loop alloc module

@@ -213,6 +213,7 @@ struct WorkspacePatchOutcome {
     bool committed = false;
     bool dry_run = false;
     std::optional<VerifiedWorkspace> verified;
+    std::optional<TelosVerificationReport> report;
     WorkspaceBlastRadius blast_radius;
     size_t proof_cache_hits = 0;
     size_t proof_cache_misses = 0;

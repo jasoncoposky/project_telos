@@ -2052,8 +2052,7 @@ OrderedJson tool_ws_refactor(const Json& args, WarmWorkspaceMap& open_workspaces
     telos::TelosVerifyOptions verify_opts;
     std::string err;
     if (!parse_optional_bool(args, "dry_run", dry_run, err) ||
-        !parse_ws_verify_opts(args, verify_opts, err) ||
-        !parse_graph_gate_opts(args, verify_opts, err)) {
+        !parse_ws_verify_opts(args, verify_opts, err)) {
         return make_tool_error(err);
     }
 

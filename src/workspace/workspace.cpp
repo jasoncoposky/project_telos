@@ -2797,6 +2797,7 @@ WorkspacePatchOutcome TelosWorkspace::apply_and_verify_patch(const WorkspacePatc
     // 4. Verify staged workspace against staging proof cache (ZERO l3kvg mutation on failure/dry_run!)
     StagingProofCache staging_cache(*store_);
     WorkspaceVerifyOutcome vres = TelosVerifier::verify_workspace(staged, opts, &staging_cache);
+    out.report = vres.report;
     out.proof_cache_hits = vres.proof_cache_hits;
     out.proof_cache_misses = vres.proof_cache_misses;
     out.diagnostics = std::move(vres.diagnostics);
