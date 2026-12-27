@@ -1,0 +1,319 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <llvm-c/Analysis.h>
+#include <llvm-c/Core.h>
+#include <llvm-c/Error.h>
+#include <llvm-c/IRReader.h>
+#include <llvm-c/Target.h>
+#include <llvm-c/TargetMachine.h>
+#include <llvm-c/Transforms/PassBuilder.h>
+#include <z3.h>
+
+static int32_t g_argc = 0;
+static char** g_argv = NULL;
+static int g_llvm_initialized = 0;
+
+static char* dup_cstr(const void* ptr, int64_t len) {
+    if (len < 0 || (len > 0 && ptr == NULL)) return NULL;
+    char* s = (char*)malloc((size_t)len + 1u);
+    if (s == NULL) return NULL;
+    if (len > 0) memcpy(s, ptr, (size_t)len);
+    s[len] = '\0';
+    return s;
+}
+
+static void copy_err_msg(void* err_ptr, int64_t err_cap, const char* msg) {
+    if (err_ptr == NULL || err_cap <= 0) return;
+    char* dst = (char*)err_ptr;
+    if (msg == NULL) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t n = strlen(msg);
+    size_t max_copy = (size_t)err_cap - 1u;
+    if (n > max_copy) n = max_copy;
+    if (n > 0) memcpy(dst, msg, n);
+    dst[n] = '\0';
+}
+
+static int32_t run_exec(const char* prog, char* const argv[]) {
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        execvp(prog, argv);
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno == EINTR) continue;
+        return -2;
+    }
+    return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -3;
+}
+
+static void z3_noop_error_handler(Z3_context c, Z3_error_code e) {
+    (void)c;
+    (void)e;
+}
+
+void telos_sh_set_argv(int32_t argc, void* argv) {
+    if (argc < 0 || argv == NULL) {
+        g_argc = 0;
+        g_argv = NULL;
+        return;
+    }
+    g_argc = argc;
+    g_argv = (char**)argv;
+}
+
+int32_t telos_sh_argc(void) {
+    return g_argc;
+}
+
+int64_t telos_sh_argv_copy(int32_t idx, void* out_ptr, int64_t out_cap) {
+    if (idx < 0 || idx >= g_argc || g_argv == NULL || g_argv[idx] == NULL) return -1;
+    size_t len = strlen(g_argv[idx]);
+    if (out_ptr != NULL && out_cap > 0) {
+        size_t to_copy = len < (size_t)out_cap ? len : (size_t)out_cap;
+        if (to_copy > 0) memcpy(out_ptr, g_argv[idx], to_copy);
+    }
+    return (int64_t)len;
+}
+
+int64_t telos_sh_read_file(const void* path_ptr, int64_t path_len,
+                           void* out_ptr, int64_t out_cap) {
+    if (path_ptr == NULL || path_len <= 0 || out_cap < 0) return -1;
+    char* path = dup_cstr(path_ptr, path_len);
+    if (path == NULL) return -1;
+    FILE* f = fopen(path, "rb");
+    free(path);
+    if (f == NULL) return -1;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
+    long sz = ftell(f);
+    if (sz < 0 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return -1; }
+    if (out_cap == 0) { fclose(f); return (int64_t)sz; }
+    if (out_ptr == NULL) { fclose(f); return -1; }
+    size_t to_read = (size_t)sz < (size_t)out_cap ? (size_t)sz : (size_t)out_cap;
+    size_t nread = to_read > 0 ? fread(out_ptr, 1, to_read, f) : 0;
+    int ferr = ferror(f);
+    fclose(f);
+    return ferr ? -1 : (int64_t)nread;
+}
+
+int32_t telos_sh_write_file(const void* path_ptr, int64_t path_len,
+                            const void* data_ptr, int64_t data_len) {
+    if (path_ptr == NULL || path_len <= 0 || data_len < 0) return -1;
+    if (data_len > 0 && data_ptr == NULL) return -1;
+    char* path = dup_cstr(path_ptr, path_len);
+    if (path == NULL) return -1;
+    FILE* f = fopen(path, "wb");
+    free(path);
+    if (f == NULL) return -1;
+    if (data_len > 0 && fwrite(data_ptr, 1, (size_t)data_len, f) != (size_t)data_len) {
+        fclose(f);
+        return -1;
+    }
+    return fclose(f) == 0 ? 0 : -1;
+}
+
+void telos_sh_stdout_write(const void* ptr, int64_t len) {
+    if (ptr != NULL && len > 0) (void)fwrite(ptr, 1, (size_t)len, stdout);
+    fflush(stdout);
+}
+
+void telos_sh_stderr_write(const void* ptr, int64_t len) {
+    if (ptr != NULL && len > 0) (void)fwrite(ptr, 1, (size_t)len, stderr);
+    fflush(stderr);
+}
+
+int32_t telos_sh_z3_check_smt2(const void* smt_ptr, int64_t smt_len,
+                               int32_t timeout_ms, void* model_ptr,
+                               int64_t model_cap, int64_t* model_len_out) {
+    if (model_len_out != NULL) *model_len_out = 0;
+    char* smt_str = dup_cstr(smt_ptr, smt_len);
+    if (smt_str == NULL) return -1;
+    Z3_config cfg = Z3_mk_config();
+    if (timeout_ms > 0) {
+        char tbuf[32];
+        snprintf(tbuf, sizeof(tbuf), "%d", timeout_ms);
+        Z3_set_param_value(cfg, "timeout", tbuf);
+    }
+    Z3_context ctx = Z3_mk_context(cfg);
+    Z3_del_config(cfg);
+    Z3_set_error_handler(ctx, z3_noop_error_handler);
+    Z3_solver solver = Z3_mk_solver(ctx);
+    Z3_solver_inc_ref(ctx, solver);
+    Z3_solver_from_string(ctx, solver, smt_str);
+    free(smt_str);
+    int32_t rc = -2;
+    if (Z3_get_error_code(ctx) == Z3_OK) {
+        Z3_lbool res = Z3_solver_check(ctx, solver);
+        if (Z3_get_error_code(ctx) != Z3_OK) {
+            rc = -3;
+        } else if (res == Z3_L_FALSE) {
+            rc = 0;
+        } else if (res == Z3_L_TRUE) {
+            rc = 1;
+            Z3_model m = Z3_solver_get_model(ctx, solver);
+            if (m != NULL) {
+                Z3_model_inc_ref(ctx, m);
+                Z3_string ms = Z3_model_to_string(ctx, m);
+                if (ms != NULL && model_ptr != NULL && model_cap > 0) {
+                    size_t mlen = strlen(ms);
+                    size_t to_copy = mlen < (size_t)model_cap ? mlen : (size_t)model_cap;
+                    if (to_copy > 0) memcpy(model_ptr, ms, to_copy);
+                    if (model_len_out != NULL) *model_len_out = (int64_t)to_copy;
+                }
+                Z3_model_dec_ref(ctx, m);
+            }
+        } else {
+            rc = 2;
+        }
+    }
+    Z3_solver_dec_ref(ctx, solver);
+    Z3_del_context(ctx);
+    return rc;
+}
+
+int32_t telos_sh_llvm_emit_object(const void* ll_ptr, int64_t ll_len,
+                                  int32_t opt_level,
+                                  const void* out_path_ptr, int64_t out_path_len,
+                                  void* err_ptr, int64_t err_cap) {
+    copy_err_msg(err_ptr, err_cap, "");
+    if (ll_ptr == NULL || ll_len <= 0 || out_path_ptr == NULL || out_path_len <= 0) {
+        copy_err_msg(err_ptr, err_cap, "invalid arguments to telos_sh_llvm_emit_object");
+        return -1;
+    }
+    if (!g_llvm_initialized) {
+        LLVMInitializeNativeTarget();
+        LLVMInitializeNativeAsmPrinter();
+        LLVMInitializeNativeAsmParser();
+        g_llvm_initialized = 1;
+    }
+    char* out_path = dup_cstr(out_path_ptr, out_path_len);
+    if (out_path == NULL) return -1;
+
+    LLVMContextRef ctx = LLVMContextCreate();
+    LLVMModuleRef mod = NULL;
+    char* triple = NULL;
+    LLVMTargetMachineRef tm = NULL;
+    char* msg = NULL;
+    int32_t rc = 0;
+
+    LLVMMemoryBufferRef mb = LLVMCreateMemoryBufferWithMemoryRangeCopy(
+        (const char*)ll_ptr, (size_t)ll_len, "telos_mod");
+    if (LLVMParseIRInContext(ctx, mb, &mod, &msg) != 0) {
+        copy_err_msg(err_ptr, err_cap, msg ? msg : "LLVM IR parse failed");
+        rc = -2;
+        goto cleanup;
+    }
+    if (LLVMVerifyModule(mod, LLVMReturnStatusAction, &msg) != 0) {
+        copy_err_msg(err_ptr, err_cap, msg ? msg : "LLVM module verify failed");
+        rc = -3;
+        goto cleanup;
+    }
+    if (msg) { LLVMDisposeMessage(msg); msg = NULL; }
+
+    triple = LLVMGetDefaultTargetTriple();
+    LLVMTargetRef target = NULL;
+    if (LLVMGetTargetFromTriple(triple, &target, &msg) != 0) {
+        copy_err_msg(err_ptr, err_cap, msg ? msg : "LLVM target lookup failed");
+        rc = -4;
+        goto cleanup;
+    }
+
+    const char* pass_str = "default<O2>";
+    LLVMCodeGenOptLevel cg_opt = LLVMCodeGenLevelDefault;
+    if (opt_level <= 0) { pass_str = "default<O0>"; cg_opt = LLVMCodeGenLevelNone; }
+    else if (opt_level == 1) { pass_str = "default<O1>"; cg_opt = LLVMCodeGenLevelLess; }
+    else if (opt_level >= 3) { pass_str = "default<O3>"; cg_opt = LLVMCodeGenLevelAggressive; }
+
+    tm = LLVMCreateTargetMachine(
+        target, triple, "generic", "", cg_opt, LLVMRelocPIC, LLVMCodeModelDefault);
+    if (tm == NULL) {
+        copy_err_msg(err_ptr, err_cap, "LLVMCreateTargetMachine failed");
+        rc = -5;
+        goto cleanup;
+    }
+    const char* cur_triple = LLVMGetTarget(mod);
+    if (cur_triple == NULL || cur_triple[0] == '\0') LLVMSetTarget(mod, triple);
+    const char* cur_dl = LLVMGetDataLayoutStr(mod);
+    if (cur_dl == NULL || cur_dl[0] == '\0') {
+        LLVMTargetDataRef dl = LLVMCreateTargetDataLayout(tm);
+        LLVMSetModuleDataLayout(mod, dl);
+        LLVMDisposeTargetData(dl);
+    }
+
+    LLVMPassBuilderOptionsRef pb_opts = LLVMCreatePassBuilderOptions();
+    LLVMErrorRef perr = LLVMRunPasses(mod, pass_str, tm, pb_opts);
+    LLVMDisposePassBuilderOptions(pb_opts);
+    if (perr != LLVMErrorSuccess) {
+        char* emsg = LLVMGetErrorMessage(perr);
+        copy_err_msg(err_ptr, err_cap, emsg ? emsg : "LLVMRunPasses failed");
+        if (emsg) LLVMDisposeErrorMessage(emsg);
+        rc = -6;
+    } else if (LLVMTargetMachineEmitToFile(tm, mod, out_path, LLVMObjectFile, &msg) != 0) {
+        copy_err_msg(err_ptr, err_cap, msg ? msg : "LLVMTargetMachineEmitToFile failed");
+        rc = -7;
+    }
+
+cleanup:
+    if (msg) LLVMDisposeMessage(msg);
+    if (tm) LLVMDisposeTargetMachine(tm);
+    if (triple) LLVMDisposeMessage(triple);
+    if (mod) LLVMDisposeModule(mod);
+    LLVMContextDispose(ctx);
+    free(out_path);
+    return rc;
+}
+
+int32_t telos_sh_link_archive(const void* obj_path_ptr, int64_t obj_path_len,
+                              const void* out_a_ptr, int64_t out_a_len) {
+    if (obj_path_ptr == NULL || obj_path_len <= 0 || out_a_ptr == NULL || out_a_len <= 0) return -1;
+    char* obj_path = dup_cstr(obj_path_ptr, obj_path_len);
+    char* out_a = dup_cstr(out_a_ptr, out_a_len);
+    if (obj_path == NULL || out_a == NULL) { free(obj_path); free(out_a); return -1; }
+    char* argv[5] = { "ar", "rcs", out_a, obj_path, NULL };
+    int32_t rc = run_exec("ar", argv);
+    free(obj_path);
+    free(out_a);
+    return rc;
+}
+
+/* Convention: args_buf_ptr[0..args_buf_len) contains NUL-delimited arguments
+ * passed to `cc` AFTER argv[0] = "cc" (e.g. "foo.o\0-o\0foo\0"). Zero shell
+ * interpolation; executes `cc` directly via fork() + execvp() + waitpid(). */
+int32_t telos_sh_link_exe(const void* args_buf_ptr, int64_t args_buf_len) {
+    if (args_buf_ptr == NULL || args_buf_len <= 0) return -1;
+    char* buf = dup_cstr(args_buf_ptr, args_buf_len);
+    if (buf == NULL) return -1;
+    size_t count = 0;
+    for (int64_t pos = 0; pos < args_buf_len; ) {
+        while (pos < args_buf_len && buf[pos] != '\0') pos++;
+        count++;
+        pos++;
+    }
+    char** argv = (char**)malloc((count + 2u) * sizeof(char*));
+    if (argv == NULL) { free(buf); return -1; }
+    argv[0] = "cc";
+    size_t idx = 1;
+    for (int64_t pos = 0; pos < args_buf_len; ) {
+        argv[idx++] = &buf[pos];
+        while (pos < args_buf_len && buf[pos] != '\0') pos++;
+        pos++;
+    }
+    argv[idx] = NULL;
+    int32_t rc = run_exec("cc", argv);
+    free(argv);
+    free(buf);
+    return rc;
+}
