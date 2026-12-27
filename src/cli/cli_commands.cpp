@@ -31,13 +31,16 @@ void print_usage(std::ostream& os) {
        << "Usage:\n"
        << "  telos schema [--format json-schema|sexpr-spec]\n"
        << "  telos fmt --input <file|-> --to json|sexpr|lite3 [--out <file>]\n"
-       << "  telos verify --input <file|-> [--author <id>] [--key-file <path> | --allow-unkeyed]\n"
+       << "  telos verify --input <file|-> [--json] [--author <id>] [--key-file <path> | --allow-unkeyed]\n"
        << "               [--key-id <id>] [--out <bundle.l3b>]\n"
        << "               [--require-path-complete] [--require-zero-spec-ambiguity]\n"
        << "               [--max-mutants <1..128>] [-O0|-O2|-O3] [--cpu <name>]\n"
        << "               [--strict-overflow-all] [--no-strict-tautological-ensures]\n"
        << "               [--no-strict-taint] [--no-strict-typestate] [--no-strict-concurrency]\n"
        << "               [--no-strict-dead-branches] [--no-strict-dead-code] [--no-synth-invariants]\n"
+       << "               [--no-constant-time] [--no-mutual-recursion] [--no-lock-hazards]\n"
+       << "               [--strict-lock-blocking] [--strict-lock-alloc] [--strict-hot-loops]\n"
+       << "               [--max-stack-depth <N>] [--max-coupling <N>]\n"
        << "  telos patch --base <file> --patch <file> [--to json|sexpr] [--out <file>]\n"
        << "              [--no-strict-taint] [--no-strict-typestate] [--no-strict-concurrency]\n"
        << "              [--no-strict-dead-branches] [--no-strict-dead-code] [--no-synth-invariants]\n"
@@ -302,7 +305,19 @@ int cmd_verify(int argc, char** argv) {
             verify_opts.strict_dead_code = false;
         } else if (arg == "--no-synth-invariants") {
             verify_opts.auto_synth_invariants = false;
+        } else if (arg == "--json") {
+            // `telos verify` emits JSON by default; accept explicit --json flag.
         } else {
+            std::string flag_err;
+            const CliFlagParseStatus status =
+                try_parse_graph_gate_cli_flag(argc, argv, i, verify_opts, flag_err);
+            if (status == CliFlagParseStatus::Matched) {
+                continue;
+            }
+            if (status == CliFlagParseStatus::Error) {
+                std::cerr << "Error: " << flag_err << "\n";
+                return 1;
+            }
             std::cerr << "Error: unknown argument '" << arg << "' for 'verify'\n";
             return 1;
         }

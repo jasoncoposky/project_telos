@@ -86,6 +86,17 @@ bool try_parse_strictness_flag(std::string_view arg, telos::TelosVerifyOptions& 
     return false;
 }
 
+CliFlagParseStatus try_parse_ws_verify_flag(int argc,
+                                            char** argv,
+                                            int& idx,
+                                            telos::TelosVerifyOptions& opts,
+                                            std::string& err_out) {
+    if (try_parse_strictness_flag(argv[idx], opts)) {
+        return CliFlagParseStatus::Matched;
+    }
+    return try_parse_graph_gate_cli_flag(argc, argv, idx, opts, err_out);
+}
+
 std::optional<std::filesystem::path> resolve_ws_root_for_cli(
     const std::optional<std::string>& dir_opt,
     std::string& err_out) {
@@ -120,11 +131,14 @@ void print_ws_usage(std::ostream& os = std::cerr) {
        << "  telos ws init [--dir <path>] [--name <name>] [--format sexpr|json]\n"
        << "  telos ws sync [--dir <path>] [--rebuild]\n"
        << "  telos ws status [--dir <path>]\n"
-       << "  telos ws verify [--dir <path>] [--require-path-complete] [--strict-overflow-all]\n"
+       << "  telos ws verify [--dir <path>] [--json] [--require-path-complete] [--strict-overflow-all]\n"
        << "                  [--no-strict-tautological-ensures] [--no-strict-taint]\n"
        << "                  [--no-strict-typestate] [--no-strict-concurrency]\n"
        << "                  [--no-strict-dead-branches] [--no-strict-dead-code]\n"
-       << "                  [--no-synth-invariants]\n"
+       << "                  [--no-synth-invariants] [--no-constant-time]\n"
+       << "                  [--no-mutual-recursion] [--no-lock-hazards]\n"
+       << "                  [--strict-lock-blocking] [--strict-lock-alloc] [--strict-hot-loops]\n"
+       << "                  [--max-stack-depth <N>] [--max-coupling <N>]\n"
        << "  telos ws build [--dir <path>] [-O0|-O2|-O3] [--cpu <name>] [--target <triple>]\n"
        << "                 [--emit-exe <path>] [--emit-lib <path.a>] [--emit-shared <path.so>] [--emit-header <path.h>]\n"
        << "                 [-l <lib>] [-L <dir>] [--pkg-config <pkg>] [--link-obj <path.o>]\n"
@@ -134,7 +148,7 @@ void print_ws_usage(std::ostream& os = std::cerr) {
        << "               [--cpu <name>] [strictness flags]\n"
        << "  telos ws test [--dir <path>] [--require-path-complete] [-O0|-O2|-O3] [--cpu <name>]\n"
        << "                [strictness flags]\n"
-       << "  telos ws patch [--dir <path>] --patch <workspace_patch.json|-> [--dry-run]\n"
+       << "  telos ws patch [--dir <path>] --patch <workspace_patch.json|-> [--dry-run] [--json]\n"
        << "                 [strictness flags]\n"
        << "  telos ws refactor [--dir <path>] <rename|move|extract|inline|dce|cluster>\n"
        << "                    [op flags] [--dry-run] [strictness flags]\n"
@@ -1498,9 +1512,19 @@ int ws_action_verify(int argc, char** argv) {
                 return 1;
             }
             dir_opt = argv[++i];
-        } else if (try_parse_strictness_flag(arg, verify_opts)) {
-            // parsed
+        } else if (arg == "--json") {
+            // `telos ws verify` emits JSON by default; accept explicit --json flag.
         } else {
+            std::string flag_err;
+            const CliFlagParseStatus status =
+                try_parse_ws_verify_flag(argc, argv, i, verify_opts, flag_err);
+            if (status == CliFlagParseStatus::Matched) {
+                continue;
+            }
+            if (status == CliFlagParseStatus::Error) {
+                std::cerr << "Error: " << flag_err << "\n";
+                return 1;
+            }
             std::cerr << "Error: unknown argument '" << arg << "' for 'ws verify'\n";
             return 1;
         }
@@ -2005,9 +2029,19 @@ int ws_action_patch(int argc, char** argv) {
             patch_path = argv[++i];
         } else if (arg == "--dry-run") {
             dry_run = true;
-        } else if (try_parse_strictness_flag(arg, verify_opts)) {
-            // parsed
+        } else if (arg == "--json") {
+            // `telos ws patch` emits JSON by default; accept explicit --json flag.
         } else {
+            std::string flag_err;
+            const CliFlagParseStatus status =
+                try_parse_ws_verify_flag(argc, argv, i, verify_opts, flag_err);
+            if (status == CliFlagParseStatus::Matched) {
+                continue;
+            }
+            if (status == CliFlagParseStatus::Error) {
+                std::cerr << "Error: " << flag_err << "\n";
+                return 1;
+            }
             std::cerr << "Error: unknown argument '" << arg << "' for 'ws patch'\n";
             return 1;
         }

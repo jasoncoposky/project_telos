@@ -47,6 +47,19 @@ bool parse_opt_level(std::string_view value, telos::OptLevel& out, bool cli_flag
 bool is_valid_cpu_name(std::string_view cpu) noexcept;
 bool parse_max_mutants_value(std::string_view sv, size_t& out) noexcept;
 bool parse_bounded_size_t(std::string_view sv, size_t min_val, size_t max_val, size_t& out) noexcept;
+bool parse_non_negative_size_t(std::string_view sv, size_t& out) noexcept;
+
+enum class CliFlagParseStatus : uint8_t {
+    NotMatched,
+    Matched,
+    Error,
+};
+
+CliFlagParseStatus try_parse_graph_gate_cli_flag(int argc,
+                                                 char** argv,
+                                                 int& idx,
+                                                 telos::TelosVerifyOptions& opts,
+                                                 std::string& err_out);
 bool has_mutation_jit_infra_error(const telos::MutationAuditReport& report) noexcept;
 std::string format_mutation_jit_infra_errors(const telos::MutationAuditReport& report);
 

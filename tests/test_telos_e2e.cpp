@@ -6420,6 +6420,275 @@ void test_a2_4_synth_invariants_cli_ws_and_mcp19() {
     }
 }
 
+// ============================================================================
+// Test 23: Milestone B1.5 — Graph Safety Gates CLI / Workspace / MCP Wiring
+// ============================================================================
+
+void test_b1_5_graph_gates_cli_ws_and_mcp() {
+    TempDirGuard tmp("telos_e2e_b1_5_graph_gates");
+
+    // 23a. `telos verify --json`: emits "graph_gates" telemetry, rejects secret-branching
+    //      (constant_time true) module with ConstantTimeViolation by default, and passes with
+    //      `--no-constant-time`.
+    {
+        const std::string ct_bad_sexpr = R"sexpr((module "ct_cli_e2e"
+  (ir_version 13)
+  (fn "fn:bad_ct" (name "bad_ct") (export_c true) (vis public) (constant_time true)
+    (params (k i64)) (ret i32) (effects pure)
+    (body
+      (if (eq (var k) (i64 0))
+        (then (ret (i32 1)))
+        (else (ret (i32 0))))))
+))sexpr";
+        const auto ct_path = tmp.dir / "ct_bad.telos";
+        CHECK(write_text_file(ct_path, ct_bad_sexpr));
+
+        // Default strict_constant_time = true -> exit 2, ConstantTimeViolation + graph_gates
+        const ProcResult r_fail = run_telos({
+            "verify", "--json", "--allow-unkeyed", "--input", ct_path.string(),
+        });
+        CHECK(r_fail.spawned && r_fail.exit_code == 2);
+        const auto jf = nlohmann::json::parse(r_fail.stdout_data, nullptr, false);
+        CHECK(!jf.is_discarded() && jf.is_object());
+        if (!jf.is_discarded() && jf.is_object()) {
+            CHECK(jf["ok"] == false);
+            CHECK(jf.contains("report") && jf["report"].is_object());
+            CHECK(jf["report"].contains("graph_gates") && jf["report"]["graph_gates"].is_object());
+            if (jf["report"].contains("graph_gates") && jf["report"]["graph_gates"].is_object()) {
+                const auto& gg = jf["report"]["graph_gates"];
+                CHECK(gg["constant_time_violations"].get<size_t>() >= 1);
+                CHECK(gg["constant_time_fns_verified"].get<size_t>() == 0);
+                CHECK(gg["cdg_edges_materialized"].get<size_t>() > 0);
+                CHECK(gg.contains("provenance_findings") && gg["provenance_findings"].is_array());
+                CHECK(gg.contains("lock_hazard_findings") && gg["lock_hazard_findings"].is_array());
+                CHECK(gg.contains("hot_loop_findings") && gg["hot_loop_findings"].is_array());
+            }
+            bool saw_ct = false;
+            for (const auto& d : jf["diagnostics"]) {
+                if (d.contains("code") && d["code"] == "ConstantTimeViolation") {
+                    saw_ct = true;
+                }
+            }
+            CHECK(saw_ct);
+        }
+
+        // Opt-out via --no-constant-time -> exit 0, still emits graph_gates telemetry
+        const ProcResult r_ok = run_telos({
+            "verify", "--json", "--allow-unkeyed", "--no-constant-time", "--input",
+            ct_path.string(),
+        });
+        CHECK(r_ok.spawned && r_ok.exit_code == 0);
+        const auto jo = nlohmann::json::parse(r_ok.stdout_data, nullptr, false);
+        CHECK(!jo.is_discarded() && jo.is_object());
+        if (!jo.is_discarded() && jo.is_object()) {
+            CHECK(jo["ok"] == true);
+            CHECK(jo["report"].contains("graph_gates") && jo["report"]["graph_gates"].is_object());
+            if (jo["report"].contains("graph_gates")) {
+                CHECK(jo["report"]["graph_gates"]["constant_time_violations"].get<size_t>() >= 1);
+            }
+        }
+
+        // Invalid --max-stack-depth / --max-coupling -> exit 1 with clear error
+        const ProcResult r_bad_sd = run_telos({
+            "verify", "--allow-unkeyed", "--max-stack-depth", "-1", "--input", ct_path.string(),
+        });
+        CHECK(r_bad_sd.spawned && r_bad_sd.exit_code == 1);
+        CHECK(r_bad_sd.stderr_data.find("--max-stack-depth") != std::string::npos);
+
+        const ProcResult r_bad_cp = run_telos({
+            "verify", "--allow-unkeyed", "--max-coupling", "abc", "--input", ct_path.string(),
+        });
+        CHECK(r_bad_cp.spawned && r_bad_cp.exit_code == 1);
+        CHECK(r_bad_cp.stderr_data.find("--max-coupling") != std::string::npos);
+    }
+
+    // 23b. `telos ws verify --max-stack-depth 1` rejects 3-deep call chain with
+    //      StackDepthBudgetExceeded, and `--max-stack-depth 5` passes with graph_gates.
+    {
+        const auto ws_dir = tmp.dir / "ws_stack_depth";
+        std::filesystem::create_directories(ws_dir / "src");
+        CHECK(write_text_file(ws_dir / "telos.workspace.json", R"({
+  "schema_version": 1,
+  "workspace_name": "stack_depth_ws",
+  "default_format": "sexpr",
+  "modules": [
+    { "name": "depth_lib", "path": "src/depth_lib.telos" },
+    { "name": "depth_app", "path": "src/depth_app.telos" }
+  ]
+})"));
+        CHECK(write_text_file(ws_dir / "src" / "depth_lib.telos", R"sexpr((module "depth_lib"
+  (ir_version 13)
+  (fn "fn:leaf" (name "leaf") (vis public) (export_c false)
+    (params (x i64)) (ret i64) (effects pure)
+    (body (ret (var x))))
+))sexpr"));
+        CHECK(write_text_file(ws_dir / "src" / "depth_app.telos", R"sexpr((module "depth_app"
+  (ir_version 13)
+  (import "depth_lib" (as "lib"))
+  (fn "fn:mid" (name "mid") (vis private) (export_c false)
+    (params (x i64)) (ret i64) (effects pure)
+    (body (ret (call "lib::fn:leaf" (var x)))))
+  (fn "fn:entry" (name "entry") (vis public) (export_c true)
+    (params (x i64)) (ret i64) (effects pure)
+    (body (ret (call "fn:mid" (var x)))))
+))sexpr"));
+
+        const ProcResult r_fail = run_telos({
+            "ws", "verify", "--dir", ws_dir.string(), "--json", "--max-stack-depth", "1",
+        });
+        CHECK(r_fail.spawned && r_fail.exit_code == 2);
+        const auto jf = nlohmann::json::parse(r_fail.stdout_data, nullptr, false);
+        CHECK(!jf.is_discarded() && jf.is_object());
+        if (!jf.is_discarded() && jf.is_object()) {
+            CHECK(jf["ok"] == false);
+            CHECK(jf["report"].contains("graph_gates") && jf["report"]["graph_gates"].is_object());
+            if (jf["report"].contains("graph_gates")) {
+                CHECK(jf["report"]["graph_gates"]["max_call_depth"].get<size_t>() == 3);
+            }
+            bool saw_depth = false;
+            for (const auto& d : jf["diagnostics"]) {
+                if (d.contains("code") && d["code"] == "StackDepthBudgetExceeded") {
+                    saw_depth = true;
+                }
+            }
+            CHECK(saw_depth);
+        }
+
+        const ProcResult r_ok = run_telos({
+            "ws", "verify", "--dir", ws_dir.string(), "--json", "--max-stack-depth", "5",
+        });
+        CHECK(r_ok.spawned && r_ok.exit_code == 0);
+        const auto jo = nlohmann::json::parse(r_ok.stdout_data, nullptr, false);
+        CHECK(!jo.is_discarded() && jo.is_object());
+        if (!jo.is_discarded() && jo.is_object()) {
+            CHECK(jo["ok"] == true);
+            CHECK(jo["report"].contains("graph_gates") && jo["report"]["graph_gates"].is_object());
+            if (jo["report"].contains("graph_gates")) {
+                CHECK(jo["report"]["graph_gates"]["max_call_depth"].get<size_t>() == 3);
+            }
+        }
+    }
+
+    // 23c. MCP `telos_verify`: returns "graph_gates" telemetry and rejects hot-loop alloc module
+    //      when `strict_hot_loop_hazards: true` (while passing by default), plus schema check.
+    {
+        const std::string hot_loop_sexpr = R"sexpr((module "hot_loop_mcp_e2e"
+  (ir_version 13)
+  (fn "fn:loop_alloc" (name "loop_alloc") (export_c true) (vis public)
+    (params (n i64)) (ret i64) (effects alloc)
+    (requires (and (gte (var n) (i64 0)) (lte (var n) (i64 100))))
+    (body
+      (let i i64 (i64 0))
+      (let acc i64 (i64 0))
+      (while (lt (var i) (var n))
+        (invariant (and (gte (var i) (i64 0)) (lte (var i) (var n))))
+        (decreases (sub (var n) (var i)))
+        (body
+          (let br (result (box i64) i32) (box_new i64 (var i)))
+          (match (var br)
+            (arm "Ok" b (set acc (deref (var b))))
+            (arm "Err" _ (set acc (i64 -1))))
+          (set i (add (var i) (i64 1)))))
+      (ret (var acc))))
+))sexpr";
+
+        McpSession mcp;
+        CHECK(mcp.start({"--allow-unkeyed"}, /*use_mcp_subcommand=*/true));
+
+        const auto init = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 1},
+            {"method", "initialize"},
+            {"params", {{"protocolVersion", "2024-11-05"}, {"clientInfo", {{"name", "b1-5-e2e"}}}}},
+        });
+        CHECK(init.has_value());
+
+        // Verify schema properties on telos_verify, telos_ws_verify, telos_ws_patch
+        const auto tl = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 2},
+            {"method", "tools/list"},
+        });
+        CHECK(tl.has_value());
+        if (tl.has_value()) {
+            int checked_tools = 0;
+            for (const auto& t : (*tl)["result"]["tools"]) {
+                const std::string name = t["name"].get<std::string>();
+                if (name == "telos_verify" || name == "telos_ws_verify" || name == "telos_ws_patch") {
+                    ++checked_tools;
+                    const auto& props = t["inputSchema"]["properties"];
+                    CHECK(props.contains("strict_constant_time"));
+                    CHECK(props.contains("strict_mutual_recursion"));
+                    CHECK(props.contains("strict_lock_hazards"));
+                    CHECK(props.contains("strict_lock_blocking"));
+                    CHECK(props.contains("strict_lock_alloc"));
+                    CHECK(props.contains("strict_hot_loop_hazards"));
+                    CHECK(props.contains("max_stack_depth"));
+                    CHECK(props.contains("max_modref_clusters"));
+                }
+            }
+            CHECK(checked_tools == 3);
+        }
+
+        // Default strict_hot_loop_hazards = false -> passes and reports hot_loop_hazards >= 1
+        const auto v_def = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 3},
+            {"method", "tools/call"},
+            {"params",
+             {{"name", "telos_verify"},
+              {"arguments", {{"input", hot_loop_sexpr}}}}},
+        });
+        CHECK(v_def.has_value());
+        if (v_def.has_value()) {
+            CHECK((*v_def)["result"]["isError"] == false);
+            const auto inner = nlohmann::json::parse(
+                (*v_def)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+            CHECK(!inner.is_discarded() && inner.is_object());
+            if (!inner.is_discarded() && inner.is_object()) {
+                CHECK(inner["ok"] == true);
+                CHECK(inner["report"].contains("graph_gates") &&
+                      inner["report"]["graph_gates"].is_object());
+                if (inner["report"].contains("graph_gates")) {
+                    const auto& gg = inner["report"]["graph_gates"];
+                    CHECK(gg["hot_loop_hazards"].get<size_t>() >= 1);
+                    CHECK(gg["hot_loop_findings"].is_array() && !gg["hot_loop_findings"].empty());
+                }
+            }
+        }
+
+        // strict_hot_loop_hazards = true -> rejects with HotLoopHazard
+        const auto v_strict = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 4},
+            {"method", "tools/call"},
+            {"params",
+             {{"name", "telos_verify"},
+              {"arguments",
+               {{"input", hot_loop_sexpr}, {"strict_hot_loop_hazards", true}}}}},
+        });
+        CHECK(v_strict.has_value());
+        if (v_strict.has_value()) {
+            CHECK((*v_strict)["result"]["isError"] == false);
+            const auto inner = nlohmann::json::parse(
+                (*v_strict)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+            CHECK(!inner.is_discarded() && inner.is_object());
+            if (!inner.is_discarded() && inner.is_object()) {
+                CHECK(inner["ok"] == false);
+                CHECK(inner["report"].contains("graph_gates") &&
+                      inner["report"]["graph_gates"].is_object());
+                bool saw_hot_loop = false;
+                for (const auto& d : inner["diagnostics"]) {
+                    if (d.contains("code") && d["code"] == "HotLoopHazard") {
+                        saw_hot_loop = true;
+                    }
+                }
+                CHECK(saw_hot_loop);
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -6448,6 +6717,7 @@ int main() {
     test_m7_ws_lto_build_cache_and_manifest();
     test_a1_3_explain_cli_ws_and_mcp18();
     test_a2_4_synth_invariants_cli_ws_and_mcp19();
+    test_b1_5_graph_gates_cli_ws_and_mcp();
 
     std::cout << "test_telos_e2e: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

@@ -8,6 +8,7 @@
 #include <array>
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -209,6 +210,82 @@ bool parse_bounded_size_t(std::string_view sv, size_t min_val, size_t max_val, s
 
 bool parse_max_mutants_value(std::string_view sv, size_t& out) noexcept {
     return parse_bounded_size_t(sv, 1, kMaxMutantsUpperBound, out);
+}
+
+bool parse_non_negative_size_t(std::string_view sv, size_t& out) noexcept {
+    if (sv.empty()) {
+        return false;
+    }
+    size_t val = 0;
+    const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), val);
+    if (ec != std::errc{} || ptr != sv.data() + sv.size()) {
+        return false;
+    }
+    out = val;
+    return true;
+}
+
+CliFlagParseStatus try_parse_graph_gate_cli_flag(int argc,
+                                                 char** argv,
+                                                 int& idx,
+                                                 telos::TelosVerifyOptions& opts,
+                                                 std::string& err_out) {
+    const std::string_view arg = argv[idx];
+    if (arg == "--no-constant-time") {
+        opts.strict_constant_time = false;
+        return CliFlagParseStatus::Matched;
+    }
+    if (arg == "--no-mutual-recursion") {
+        opts.strict_mutual_recursion = false;
+        return CliFlagParseStatus::Matched;
+    }
+    if (arg == "--no-lock-hazards") {
+        opts.strict_lock_hazards = false;
+        return CliFlagParseStatus::Matched;
+    }
+    if (arg == "--strict-lock-blocking") {
+        opts.strict_lock_blocking = true;
+        return CliFlagParseStatus::Matched;
+    }
+    if (arg == "--strict-lock-alloc") {
+        opts.strict_lock_alloc = true;
+        return CliFlagParseStatus::Matched;
+    }
+    if (arg == "--strict-hot-loops") {
+        opts.strict_hot_loop_hazards = true;
+        return CliFlagParseStatus::Matched;
+    }
+    if (arg == "--max-stack-depth") {
+        if (idx + 1 >= argc) {
+            err_out = "--max-stack-depth requires a non-negative integer";
+            return CliFlagParseStatus::Error;
+        }
+        const std::string_view val_sv = argv[++idx];
+        size_t val = 0;
+        if (!parse_non_negative_size_t(val_sv, val)) {
+            err_out = "invalid --max-stack-depth value '" + std::string(val_sv) +
+                      "' (expected non-negative integer)";
+            return CliFlagParseStatus::Error;
+        }
+        opts.max_stack_depth = val;
+        return CliFlagParseStatus::Matched;
+    }
+    if (arg == "--max-coupling") {
+        if (idx + 1 >= argc) {
+            err_out = "--max-coupling requires a non-negative integer";
+            return CliFlagParseStatus::Error;
+        }
+        const std::string_view val_sv = argv[++idx];
+        size_t val = 0;
+        if (!parse_non_negative_size_t(val_sv, val)) {
+            err_out = "invalid --max-coupling value '" + std::string(val_sv) +
+                      "' (expected non-negative integer)";
+            return CliFlagParseStatus::Error;
+        }
+        opts.max_modref_clusters = val;
+        return CliFlagParseStatus::Matched;
+    }
+    return CliFlagParseStatus::NotMatched;
 }
 
 bool has_mutation_jit_infra_error(const telos::MutationAuditReport& report) noexcept {
@@ -469,6 +546,64 @@ OrderedJson synthesized_invariants_to_json(
     return arr;
 }
 
+OrderedJson graph_gates_to_json(const telos::TelosVerificationReport& r) {
+    OrderedJson gg = OrderedJson::object();
+    gg["lcp_constants_found"] = r.lcp_constants_found;
+    gg["lcp_branches_pruned"] = r.lcp_branches_pruned;
+    gg["alias_edges_materialized"] = r.alias_edges_materialized;
+    gg["memory_ssa_annotations"] = r.memory_ssa_annotations;
+    gg["svfg_edges_materialized"] = r.svfg_edges_materialized;
+    gg["cdg_edges_materialized"] = r.cdg_edges_materialized;
+    gg["constant_time_fns_verified"] = r.constant_time_fns_verified;
+    gg["constant_time_violations"] = r.constant_time_violations;
+    gg["mutual_recursion_sccs"] = r.mutual_recursion_sccs;
+    gg["lock_hazards"] = r.lock_hazards;
+    gg["hot_loop_hazards"] = r.hot_loop_hazards;
+    gg["max_call_depth"] = r.max_call_depth;
+    gg["modref_cluster_count"] = r.modref_cluster_count;
+
+    OrderedJson prov = OrderedJson::array();
+    for (const auto& f : r.provenance_findings) {
+        OrderedJson item = OrderedJson::object();
+        item["module_name"] = f.module_name;
+        item["fn_id"] = f.fn_id;
+        item["alloc_kind"] = f.alloc_kind;
+        item["json_path"] = f.json_path;
+        item["recommended_type"] = f.recommended_type;
+        item["escapes_scope"] = f.escapes_scope;
+        item["has_shared_ownership"] = f.has_shared_ownership;
+        item["is_read_only"] = f.is_read_only;
+        prov.push_back(std::move(item));
+    }
+    gg["provenance_findings"] = std::move(prov);
+
+    OrderedJson lock_h = OrderedJson::array();
+    for (const auto& f : r.lock_hazard_findings) {
+        OrderedJson item = OrderedJson::object();
+        item["module_name"] = f.module_name;
+        item["fn_id"] = f.fn_id;
+        item["json_path"] = f.json_path;
+        item["hazard_kind"] = f.hazard_kind;
+        item["detail"] = f.detail;
+        lock_h.push_back(std::move(item));
+    }
+    gg["lock_hazard_findings"] = std::move(lock_h);
+
+    OrderedJson hot_h = OrderedJson::array();
+    for (const auto& f : r.hot_loop_findings) {
+        OrderedJson item = OrderedJson::object();
+        item["module_name"] = f.module_name;
+        item["fn_id"] = f.fn_id;
+        item["json_path"] = f.json_path;
+        item["hazard_kind"] = f.hazard_kind;
+        item["detail"] = f.detail;
+        hot_h.push_back(std::move(item));
+    }
+    gg["hot_loop_findings"] = std::move(hot_h);
+
+    return gg;
+}
+
 OrderedJson report_to_json(const telos::TelosVerificationReport& r) {
     OrderedJson obj = OrderedJson::object();
     obj["graph_nodes"] = r.graph_nodes;
@@ -493,6 +628,7 @@ OrderedJson report_to_json(const telos::TelosVerificationReport& r) {
     if (!r.synthesized_invariants.empty()) {
         obj["synthesized_invariants"] = synthesized_invariants_to_json(r.synthesized_invariants);
     }
+    obj["graph_gates"] = graph_gates_to_json(r);
     return obj;
 }
 

@@ -191,6 +191,14 @@ OrderedJson build_tools_list() {
                   {"strict_typestate", {{"type", "boolean"}, {"default", true}}},
                   {"strict_concurrency", {{"type", "boolean"}, {"default", true}}},
                   {"auto_synth_invariants", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_constant_time", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_mutual_recursion", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_lock_hazards", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_lock_blocking", {{"type", "boolean"}, {"default", false}}},
+                  {"strict_lock_alloc", {{"type", "boolean"}, {"default", false}}},
+                  {"strict_hot_loop_hazards", {{"type", "boolean"}, {"default", false}}},
+                  {"max_stack_depth", {{"type", "integer"}, {"minimum", 0}, {"default", 0}}},
+                  {"max_modref_clusters", {{"type", "integer"}, {"minimum", 0}, {"default", 0}}},
                   {"require_zero_spec_ambiguity", {{"type", "boolean"}, {"default", false}}},
                   {"max_mutants",
                    {{"type", "integer"}, {"minimum", 1}, {"maximum", 128}, {"default", 32}}},
@@ -431,6 +439,14 @@ OrderedJson build_tools_list() {
                   {"strict_typestate", {{"type", "boolean"}, {"default", true}}},
                   {"strict_concurrency", {{"type", "boolean"}, {"default", true}}},
                   {"auto_synth_invariants", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_constant_time", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_mutual_recursion", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_lock_hazards", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_lock_blocking", {{"type", "boolean"}, {"default", false}}},
+                  {"strict_lock_alloc", {{"type", "boolean"}, {"default", false}}},
+                  {"strict_hot_loop_hazards", {{"type", "boolean"}, {"default", false}}},
+                  {"max_stack_depth", {{"type", "integer"}, {"minimum", 0}, {"default", 0}}},
+                  {"max_modref_clusters", {{"type", "integer"}, {"minimum", 0}, {"default", 0}}},
               }},
              {"required", OrderedJson::array({"workspace_dir"})},
              {"additionalProperties", false},
@@ -462,6 +478,14 @@ OrderedJson build_tools_list() {
                   {"strict_typestate", {{"type", "boolean"}, {"default", true}}},
                   {"strict_concurrency", {{"type", "boolean"}, {"default", true}}},
                   {"auto_synth_invariants", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_constant_time", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_mutual_recursion", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_lock_hazards", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_lock_blocking", {{"type", "boolean"}, {"default", false}}},
+                  {"strict_lock_alloc", {{"type", "boolean"}, {"default", false}}},
+                  {"strict_hot_loop_hazards", {{"type", "boolean"}, {"default", false}}},
+                  {"max_stack_depth", {{"type", "integer"}, {"minimum", 0}, {"default", 0}}},
+                  {"max_modref_clusters", {{"type", "integer"}, {"minimum", 0}, {"default", 0}}},
               }},
              {"required", OrderedJson::array({"workspace_dir", "patch"})},
              {"additionalProperties", false},
@@ -767,6 +791,52 @@ bool parse_optional_bool(const Json& args, const char* key, bool& dst, std::stri
     return true;
 }
 
+bool parse_optional_size_t(const Json& args,
+                           const char* key,
+                           std::optional<size_t>& dst,
+                           std::string& err) {
+    if (!args.contains(key)) {
+        return true;
+    }
+    if (!args[key].is_number_integer()) {
+        err = std::string("'") + key + "' must be a non-negative integer";
+        return false;
+    }
+    if (args[key].is_number_unsigned()) {
+        dst = static_cast<size_t>(args[key].get<uint64_t>());
+        return true;
+    }
+    const int64_t v = args[key].get<int64_t>();
+    if (v < 0) {
+        err = std::string("'") + key + "' must be a non-negative integer";
+        return false;
+    }
+    dst = static_cast<size_t>(v);
+    return true;
+}
+
+bool parse_graph_gate_opts(const Json& args, telos::TelosVerifyOptions& opts, std::string& err) {
+    std::optional<size_t> max_stack;
+    std::optional<size_t> max_clusters;
+    if (!parse_optional_bool(args, "strict_constant_time", opts.strict_constant_time, err) ||
+        !parse_optional_bool(args, "strict_mutual_recursion", opts.strict_mutual_recursion, err) ||
+        !parse_optional_bool(args, "strict_lock_hazards", opts.strict_lock_hazards, err) ||
+        !parse_optional_bool(args, "strict_lock_blocking", opts.strict_lock_blocking, err) ||
+        !parse_optional_bool(args, "strict_lock_alloc", opts.strict_lock_alloc, err) ||
+        !parse_optional_bool(args, "strict_hot_loop_hazards", opts.strict_hot_loop_hazards, err) ||
+        !parse_optional_size_t(args, "max_stack_depth", max_stack, err) ||
+        !parse_optional_size_t(args, "max_modref_clusters", max_clusters, err)) {
+        return false;
+    }
+    if (max_stack.has_value()) {
+        opts.max_stack_depth = *max_stack;
+    }
+    if (max_clusters.has_value()) {
+        opts.max_modref_clusters = *max_clusters;
+    }
+    return true;
+}
+
 bool parse_mcp_opt_level(const Json& args, telos::OptLevel& dst, std::string& err) {
     if (!args.contains("opt_level")) {
         return true;
@@ -930,6 +1000,7 @@ OrderedJson tool_verify(const Json& args,
         !parse_optional_bool(args, "strict_typestate", verify_opts.strict_typestate, err) ||
         !parse_optional_bool(args, "strict_concurrency", verify_opts.strict_concurrency, err) ||
         !parse_optional_bool(args, "auto_synth_invariants", verify_opts.auto_synth_invariants, err) ||
+        !parse_graph_gate_opts(args, verify_opts, err) ||
         !parse_optional_bool(
             args, "require_zero_spec_ambiguity", verify_opts.require_zero_spec_ambiguity, err) ||
         !parse_optional_max_mutants(args, max_mutants, err) ||
@@ -1709,30 +1780,6 @@ bool parse_ws_verify_opts(const Json& args, telos::TelosVerifyOptions& opts, std
            parse_optional_bool(args, "auto_synth_invariants", opts.auto_synth_invariants, err);
 }
 
-bool parse_optional_size_t(const Json& args,
-                           const char* key,
-                           std::optional<size_t>& dst,
-                           std::string& err) {
-    if (!args.contains(key)) {
-        return true;
-    }
-    if (!args[key].is_number_integer()) {
-        err = std::string("'") + key + "' must be a non-negative integer";
-        return false;
-    }
-    if (args[key].is_number_unsigned()) {
-        dst = static_cast<size_t>(args[key].get<uint64_t>());
-        return true;
-    }
-    const int64_t v = args[key].get<int64_t>();
-    if (v < 0) {
-        err = std::string("'") + key + "' must be a non-negative integer";
-        return false;
-    }
-    dst = static_cast<size_t>(v);
-    return true;
-}
-
 bool parse_optional_string(const Json& args,
                            const char* key,
                            std::optional<std::string>& dst,
@@ -1854,7 +1901,8 @@ OrderedJson tool_ws_status(const Json& args, WarmWorkspaceMap& open_workspaces) 
 OrderedJson tool_ws_verify(const Json& args, WarmWorkspaceMap& open_workspaces) {
     telos::TelosVerifyOptions verify_opts;
     std::string err;
-    if (!parse_ws_verify_opts(args, verify_opts, err)) {
+    if (!parse_ws_verify_opts(args, verify_opts, err) ||
+        !parse_graph_gate_opts(args, verify_opts, err)) {
         return make_tool_error(err);
     }
 
@@ -1882,7 +1930,8 @@ OrderedJson tool_ws_patch(const Json& args, WarmWorkspaceMap& open_workspaces) {
     telos::TelosVerifyOptions verify_opts;
     std::string err;
     if (!parse_optional_bool(args, "dry_run", dry_run, err) ||
-        !parse_ws_verify_opts(args, verify_opts, err)) {
+        !parse_ws_verify_opts(args, verify_opts, err) ||
+        !parse_graph_gate_opts(args, verify_opts, err)) {
         return make_tool_error(err);
     }
 
@@ -2003,7 +2052,8 @@ OrderedJson tool_ws_refactor(const Json& args, WarmWorkspaceMap& open_workspaces
     telos::TelosVerifyOptions verify_opts;
     std::string err;
     if (!parse_optional_bool(args, "dry_run", dry_run, err) ||
-        !parse_ws_verify_opts(args, verify_opts, err)) {
+        !parse_ws_verify_opts(args, verify_opts, err) ||
+        !parse_graph_gate_opts(args, verify_opts, err)) {
         return make_tool_error(err);
     }
 
