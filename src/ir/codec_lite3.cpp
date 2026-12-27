@@ -1019,6 +1019,9 @@ OrderedJson encode_param_json(const ParamDecl& p) {
     OrderedJson obj = OrderedJson::object();
     obj["name"] = p.name;
     obj["type"] = encode_type_json(p.type);
+    if (p.secret) {
+        obj["secret"] = true;
+    }
     return obj;
 }
 
@@ -1085,6 +1088,9 @@ OrderedJson encode_func_json(const FuncDecl& fn, bool emit_vis = false) {
     obj["id"] = fn.id;
     obj["name"] = fn.name;
     obj["export_c"] = fn.export_c;
+    if (fn.constant_time) {
+        obj["constant_time"] = true;
+    }
     if (emit_vis || fn.visibility != Visibility::Private ||
         (fn.export_c && fn.visibility_explicit)) {
         obj["visibility"] = std::string(visibility_to_string(fn.visibility));
@@ -4550,7 +4556,7 @@ bool decode_params_field(const Json& obj,
             it->type_name()));
         return false;
     }
-    static constexpr std::array<std::string_view, 2> kParamKeys = {{"name", "type"}};
+    static constexpr std::array<std::string_view, 3> kParamKeys = {{"name", "type", "secret"}};
     bool ok = true;
     out.reserve(it->size());
     for (size_t i = 0; i < it->size(); ++i) {
@@ -4578,6 +4584,20 @@ bool decode_params_field(const Json& obj,
             p_ok = false;
         } else {
             p_ok = decode_type_value(*t_it, p_path + ".type", decl.type, diags) && p_ok;
+        }
+        if (auto sec_it = p.find("secret"); sec_it != p.end()) {
+            if (!sec_it->is_boolean()) {
+                diags.push_back(make_diag(
+                    ErrorCode::AttrTypeMismatch,
+                    "TypeMismatch",
+                    p_path + ".secret",
+                    "Field 'secret' must be a boolean",
+                    "bool",
+                    sec_it->type_name()));
+                p_ok = false;
+            } else {
+                decl.secret = sec_it->get<bool>();
+            }
         }
         if (p_ok) {
             out.push_back(std::move(decl));
@@ -4729,8 +4749,8 @@ bool decode_func_json(const Json& j,
             j.type_name()));
         return false;
     }
-    static constexpr std::array<std::string_view, 15> kKeys = {{
-        "id", "name", "export_c", "visibility", "type_params", "params", "ret_type",
+    static constexpr std::array<std::string_view, 16> kKeys = {{
+        "id", "name", "export_c", "constant_time", "visibility", "type_params", "params", "ret_type",
         "effects", "origin", "requires", "ensures", "decreases", "body",
         "taint_role", "typestate_op",
     }};
@@ -4753,6 +4773,22 @@ bool decode_func_json(const Json& j,
             ok = false;
         } else {
             out.export_c = exp_it->get<bool>();
+        }
+    }
+
+    auto ct_it = j.find("constant_time");
+    if (ct_it != j.end()) {
+        if (!ct_it->is_boolean()) {
+            diags.push_back(make_diag(
+                ErrorCode::AttrTypeMismatch,
+                "TypeMismatch",
+                path + ".constant_time",
+                "Field 'constant_time' must be a boolean",
+                "bool",
+                ct_it->type_name()));
+            ok = false;
+        } else {
+            out.constant_time = ct_it->get<bool>();
         }
     }
 
@@ -4851,6 +4887,8 @@ inline constexpr lite3cpp::HashedKey kL3Id("id");
 inline constexpr lite3cpp::HashedKey kL3CName("c_name");
 inline constexpr lite3cpp::HashedKey kL3Name("name");
 inline constexpr lite3cpp::HashedKey kL3ExportC("export_c");
+inline constexpr lite3cpp::HashedKey kL3ConstantTime("constant_time");
+inline constexpr lite3cpp::HashedKey kL3Secret("secret");
 inline constexpr lite3cpp::HashedKey kL3Params("params");
 inline constexpr lite3cpp::HashedKey kL3RetType("ret_type");
 inline constexpr lite3cpp::HashedKey kL3Effects("effects");
@@ -6476,6 +6514,9 @@ bool encode_params_l3(lite3cpp::Buffer& buf,
                             path + ".params[" + std::to_string(i) + "].type", 0, diags)) {
             return false;
         }
+        if (params[i].secret) {
+            buf.set_bool(p_ofs, kL3Secret, true);
+        }
     }
     return true;
 }
@@ -6582,6 +6623,9 @@ bool encode_func_l3(lite3cpp::Buffer& buf,
     buf.set_str(obj_ofs, kL3Id, fn.id);
     buf.set_str(obj_ofs, kL3Name, fn.name);
     buf.set_bool(obj_ofs, kL3ExportC, fn.export_c);
+    if (fn.constant_time) {
+        buf.set_bool(obj_ofs, kL3ConstantTime, true);
+    }
     if (emit_vis || fn.visibility != Visibility::Private ||
         (fn.export_c && fn.visibility_explicit)) {
         buf.set_str(obj_ofs, kL3Visibility, visibility_to_string(fn.visibility));
@@ -7632,7 +7676,7 @@ bool decode_params_l3(Lite3DecodeCtx& ctx,
             "Corrupted Lite3 'params' array length"));
         return false;
     }
-    static constexpr std::array<std::string_view, 2> kParamKeys = {{"name", "type"}};
+    static constexpr std::array<std::string_view, 3> kParamKeys = {{"name", "type", "secret"}};
     bool ok = true;
     out.reserve(std::min<size_t>(count, 64));
     for (uint32_t i = 0; i < count; ++i) {
@@ -7655,6 +7699,19 @@ bool decode_params_l3(Lite3DecodeCtx& ctx,
         ParamDecl decl;
         p_ok = decode_required_string_l3(view, *p_ofs, kL3Name, p_path, decl.name, diags) && p_ok;
         p_ok = decode_type_field_l3(ctx, *p_ofs, kL3Type, p_path, decl.type) && p_ok;
+        const lite3cpp::Type sec_t = view.get_type_noexcept(*p_ofs, kL3Secret);
+        if (sec_t != lite3cpp::Type::Invalid) {
+            const auto sec_v = view.try_get_bool(*p_ofs, kL3Secret);
+            if (!sec_v.has_value()) {
+                diags.push_back(make_diag(
+                    ErrorCode::AttrTypeMismatch, "TypeMismatch", p_path + ".secret",
+                    "Field 'secret' must be a boolean", "bool",
+                    std::string(l3_type_name(sec_t))));
+                p_ok = false;
+            } else {
+                decl.secret = *sec_v;
+            }
+        }
         if (p_ok) {
             out.push_back(std::move(decl));
         } else {
@@ -10261,8 +10318,8 @@ bool decode_func_l3(Lite3DecodeCtx& ctx,
     if (!ctx.consume_node(path)) {
         return false;
     }
-    static constexpr std::array<std::string_view, 15> kKeys = {{
-        "id", "name", "export_c", "visibility", "type_params", "params", "ret_type",
+    static constexpr std::array<std::string_view, 16> kKeys = {{
+        "id", "name", "export_c", "constant_time", "visibility", "type_params", "params", "ret_type",
         "effects", "origin", "requires", "ensures", "decreases", "body",
         "taint_role", "typestate_op",
     }};
@@ -10283,6 +10340,20 @@ bool decode_func_l3(Lite3DecodeCtx& ctx,
             ok = false;
         } else {
             out.export_c = *exp_v;
+        }
+    }
+
+    const lite3cpp::Type ct_t = view.get_type_noexcept(obj_ofs, kL3ConstantTime);
+    if (ct_t != lite3cpp::Type::Invalid) {
+        const auto ct_v = view.try_get_bool(obj_ofs, kL3ConstantTime);
+        if (!ct_v.has_value()) {
+            diags.push_back(make_diag(
+                ErrorCode::AttrTypeMismatch, "TypeMismatch", path + ".constant_time",
+                "Field 'constant_time' must be a boolean", "bool",
+                std::string(l3_type_name(ct_t))));
+            ok = false;
+        } else {
+            out.constant_time = *ct_v;
         }
     }
 
@@ -10433,13 +10504,13 @@ CodecResult<TelosModule> decode_lite3_view(const lite3cpp::BufferView& view) {
     if (ver_t == lite3cpp::Type::Invalid) {
         res.diagnostics.push_back(make_diag(
             ErrorCode::MissingRequiredAttr, "MissingField", "$.ir_version",
-            "Missing required field 'ir_version'", "1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12"));
+            "Missing required field 'ir_version'", "1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13"));
     } else {
         const auto ver = view.try_get_i64(0, kL3IrVersion);
         if (!ver.has_value() || (*ver < 1 || *ver > static_cast<int64_t>(kMaxIrVersion))) {
             res.diagnostics.push_back(make_diag(
                 ErrorCode::EnumConstraintViolation, "UnsupportedIrVersion", "$.ir_version",
-                "Unsupported TelosIR version; expected 1..12", "1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12",
+                "Unsupported TelosIR version; expected 1..13", "1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13",
                 ver.has_value() ? std::to_string(*ver) : std::string(l3_type_name(ver_t))));
         } else {
             res.value.ir_version = static_cast<uint32_t>(*ver);
@@ -10832,14 +10903,14 @@ CodecResult<TelosModule> decode_json(std::string_view json) {
             "MissingField",
             "$.ir_version",
             "Missing required field 'ir_version'",
-            "1 | 2 | 3 | 4 | 5 | 6 | 7"));
+            "1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13"));
     } else if (!ver_it->is_number_integer()) {
         res.diagnostics.push_back(make_diag(
             ErrorCode::EnumConstraintViolation,
             "UnsupportedIrVersion",
             "$.ir_version",
-            "Unsupported TelosIR version; expected 1..7",
-            "1 | 2 | 3 | 4 | 5 | 6 | 7",
+            "Unsupported TelosIR version; expected 1..13",
+            "1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13",
             ver_it->dump()));
     } else {
         const auto check_ver = [&](int64_t expected) {
@@ -10871,13 +10942,15 @@ CodecResult<TelosModule> decode_json(std::string_view json) {
             res.value.ir_version = 11U;
         } else if (check_ver(12)) {
             res.value.ir_version = 12U;
+        } else if (check_ver(13)) {
+            res.value.ir_version = 13U;
         } else {
             res.diagnostics.push_back(make_diag(
                 ErrorCode::EnumConstraintViolation,
                 "UnsupportedIrVersion",
                 "$.ir_version",
-                "Unsupported TelosIR version; expected 1..12",
-                "1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12",
+                "Unsupported TelosIR version; expected 1..13",
+                "1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13",
                 ver_it->dump()));
         }
     }

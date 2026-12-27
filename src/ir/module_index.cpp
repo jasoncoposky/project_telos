@@ -683,12 +683,14 @@ void add_func_to_view(ImportedModuleView& view,
     fv.name = src.name;
     fv.owner_module = target.module_name;
     fv.export_c = src.export_c;
+    fv.constant_time = src.constant_time;
     fv.visibility = src.visibility;
     fv.params.reserve(src.params.size());
     for (const auto& p : src.params) {
         ParamDecl qp;
         qp.name = p.name;
         qp.type = closure.canonicalize_type(p.type, target, 0);
+        qp.secret = p.secret;
         fv.params.push_back(std::move(qp));
     }
     fv.ret_type = closure.canonicalize_type(src.ret_type, target, 0);
@@ -1046,6 +1048,7 @@ std::string compute_interface_sha256(const TelosModule& mod) {
             f_iface.id = fn.id;
             f_iface.name = fn.name;
             f_iface.export_c = fn.export_c;
+            f_iface.constant_time = fn.constant_time;
             f_iface.type_params = fn.type_params;
             f_iface.params = fn.params;
             f_iface.ret_type = fn.ret_type;
@@ -1082,7 +1085,9 @@ std::string compute_interface_sha256(const TelosModule& mod) {
                   return a.module_name < b.module_name;
               });
 
-    if (uses_v12_features(iface)) {
+    if (uses_v13_features(iface)) {
+        iface.ir_version = 13;
+    } else if (uses_v12_features(iface)) {
         iface.ir_version = 12;
     } else if (uses_v6_features(iface)) {
         iface.ir_version = 6;

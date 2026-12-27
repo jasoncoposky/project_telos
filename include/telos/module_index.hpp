@@ -48,6 +48,7 @@ struct ImportedFuncView {
     TaintRole taint_role = TaintRole::None;
     TypestateOp typestate_op = TypestateOp::None;
     std::string linkage_name;  // export_c ? name : "__telos_m_<mod_len>_<sanitized_mod>_<name>"
+    bool constant_time = false;
 
     bool operator==(const ImportedFuncView&) const = default;
 };

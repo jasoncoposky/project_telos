@@ -4602,6 +4602,27 @@ bool uses_v12_features(const TelosModule& mod) noexcept {
     return false;
 }
 
+bool uses_v13_features(const TelosModule& mod) noexcept {
+    for (const auto& fn : mod.functions) {
+        if (fn.constant_time) {
+            return true;
+        }
+        for (const auto& p : fn.params) {
+            if (p.secret) {
+                return true;
+            }
+        }
+    }
+    for (const auto& ext : mod.externs) {
+        for (const auto& p : ext.params) {
+            if (p.secret) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 TelosModule make_hello_world_module() {
     TelosModule mod;
     mod.ir_version = 1;

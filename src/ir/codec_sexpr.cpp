@@ -75,9 +75,9 @@ inline constexpr std::array<std::string_view, 8> kExternClauseVocab = {{
     "c_name", "params", "ret", "effects", "taint", "typestate", "requires", "ensures",
 }};
 
-inline constexpr std::array<std::string_view, 14> kFnClauseVocab = {{
-    "name", "export_c", "vis", "type_params", "origin", "params", "ret", "effects", "taint", "typestate",
-    "requires", "ensures", "decreases", "body",
+inline constexpr std::array<std::string_view, 15> kFnClauseVocab = {{
+    "name", "export_c", "constant_time", "vis", "type_params", "origin", "params", "ret", "effects",
+    "taint", "typestate", "requires", "ensures", "decreases", "body",
 }};
 
 inline constexpr std::array<std::string_view, 3> kWhileClauseVocab = {{
@@ -1385,6 +1385,9 @@ void encode_params_sexpr(const std::vector<ParamDecl>& params, std::string& out)
         out.append(p.name);
         out.push_back(' ');
         encode_type_sexpr(p.type, out);
+        if (p.secret) {
+            out.append(" (secret true)");
+        }
         out.push_back(')');
     }
     out.push_back(')');
@@ -4720,16 +4723,52 @@ bool decode_params_clause(const SExpr& clause,
     for (size_t i = 1; i < clause.items.size(); ++i) {
         const auto& p = clause.items[i];
         const std::string p_path = path + ".params[" + std::to_string(i - 1) + "]";
-        if (p.kind != SExpr::Kind::List || p.items.size() != 2) {
+        if (p.kind != SExpr::Kind::List || (p.items.size() != 2 && p.items.size() != 3)) {
             diags.push_back(make_diag(
                 ErrorCode::WireDecodeError, "InvalidParam", p_path,
-                "Parameter must have form (<name> <type>)", "(<name> <type>)"));
+                "Parameter must have form (<name> <type>) or (<name> <type> (secret true|false))",
+                "(<name> <type>) | (<name> <type> (secret true|false))"));
             ok = false;
             continue;
         }
         ParamDecl decl;
         bool p_ok = expect_atom(p.items[0], p_path + ".name", decl.name, diags);
         p_ok = decode_type_sexpr(p.items[1], p_path + ".type", decl.type, diags) && p_ok;
+        if (p.items.size() == 3) {
+            const auto& attr = p.items[2];
+            if (attr.kind != SExpr::Kind::List || attr.items.empty() ||
+                attr.items[0].kind != SExpr::Kind::Atom || attr.items[0].text != "secret") {
+                diags.push_back(make_diag(
+                    ErrorCode::WireDecodeError, "InvalidParamAttr", p_path + ".secret",
+                    "Optional 3rd item in parameter tuple must be (secret true|false)",
+                    "(secret true|false)"));
+                p_ok = false;
+            } else if (attr.items.size() != 2) {
+                diags.push_back(make_diag(
+                    ErrorCode::WireDecodeError, "InvalidClause", p_path + ".secret",
+                    "(secret true|false) expects exactly 1 boolean argument",
+                    "(secret true|false)"));
+                p_ok = false;
+            } else {
+                std::string b;
+                if (expect_atom(attr.items[1], p_path + ".secret", b, diags)) {
+                    if (b == "true") {
+                        decl.secret = true;
+                    } else if (b == "false") {
+                        decl.secret = false;
+                    } else {
+                        static constexpr std::array<std::string_view, 2> kBoolVocab = {
+                            {"true", "false"}};
+                        diags.push_back(make_diag(
+                            ErrorCode::AttrTypeMismatch, "InvalidBool", p_path + ".secret",
+                            "Expected 'true' or 'false' in secret", "true | false", b, kBoolVocab));
+                        p_ok = false;
+                    }
+                } else {
+                    p_ok = false;
+                }
+            }
+        }
         if (p_ok) {
             out.push_back(std::move(decl));
         } else {
@@ -4971,6 +5010,7 @@ bool decode_fn_sexpr(const SExpr& node,
     bool ok = expect_string(node.items[1], path + ".id", out.id, diags);
     bool seen_name = false;
     bool seen_export_c = false;
+    bool seen_constant_time = false;
     bool seen_vis = false;
     bool seen_type_params = false;
     bool seen_origin = false;
@@ -5025,6 +5065,32 @@ bool decode_fn_sexpr(const SExpr& node,
                         diags.push_back(make_diag(
                             ErrorCode::AttrTypeMismatch, "InvalidBool", path + ".export_c",
                             "Expected 'true' or 'false' in export_c", "true | false", b, kBoolVocab));
+                        ok = false;
+                    }
+                } else {
+                    ok = false;
+                }
+            }
+        } else if (cname == "constant_time") {
+            if (seen_constant_time || clause.items.size() != 2) {
+                diags.push_back(make_diag(
+                    ErrorCode::WireDecodeError, "InvalidClause", path + ".constant_time",
+                    "(constant_time true|false) must appear once with 1 boolean argument"));
+                ok = false;
+            } else {
+                seen_constant_time = true;
+                std::string b;
+                if (expect_atom(clause.items[1], path + ".constant_time", b, diags)) {
+                    if (b == "true") {
+                        out.constant_time = true;
+                    } else if (b == "false") {
+                        out.constant_time = false;
+                    } else {
+                        static constexpr std::array<std::string_view, 2> kBoolVocab = {
+                            {"true", "false"}};
+                        diags.push_back(make_diag(
+                            ErrorCode::AttrTypeMismatch, "InvalidBool", path + ".constant_time",
+                            "Expected 'true' or 'false' in constant_time", "true | false", b, kBoolVocab));
                         ok = false;
                     }
                 } else {
@@ -5242,7 +5308,7 @@ bool decode_fn_sexpr(const SExpr& node,
             diags.push_back(make_diag(
                 ErrorCode::UnknownAttr, "UnknownClause", path + "." + cname,
                 "Unknown function clause '" + cname + "'",
-                "name | export_c | vis | type_params | origin | params | ret | effects | taint | typestate | requires | ensures | body",
+                "name | export_c | constant_time | vis | type_params | origin | params | ret | effects | taint | typestate | requires | ensures | decreases | body",
                 cname,
                 kFnClauseVocab));
             ok = false;
@@ -5410,6 +5476,7 @@ std::string encode_sexpr(const TelosModule& mod) {
     out.append("(module ");
     append_escaped_string(out, mod.module_name);
 
+    const bool has_v13 = uses_v13_features(mod);
     const bool has_v12 = uses_v12_features(mod);
     const bool has_v11 = uses_v11_features(mod);
     const bool has_v10 = uses_v10_features(mod);
@@ -5422,8 +5489,8 @@ std::string encode_sexpr(const TelosModule& mod) {
     const bool has_v3 = uses_v3_features(mod);
     const bool has_v2 = uses_v2_features(mod);
     const uint32_t inferred_ver =
-        has_v12 ? 12U : (has_v11 ? 11U : (has_v10 ? 10U : (has_v9 ? 9U : (has_v8 ? 8U : (has_v7 ? 7U :
-        (has_v6 ? 6U : (has_v5 ? 5U : (has_v4 ? 4U : (has_v3 ? 3U : (has_v2 ? 2U : 1U))))))))));
+        has_v13 ? 13U : (has_v12 ? 12U : (has_v11 ? 11U : (has_v10 ? 10U : (has_v9 ? 9U : (has_v8 ? 8U : (has_v7 ? 7U :
+        (has_v6 ? 6U : (has_v5 ? 5U : (has_v4 ? 4U : (has_v3 ? 3U : (has_v2 ? 2U : 1U)))))))))));
     if (mod.ir_version != inferred_ver) {
         out.append("\n  (ir_version ");
         out.append(std::to_string(mod.ir_version));
@@ -5584,6 +5651,9 @@ std::string encode_sexpr(const TelosModule& mod) {
         out.append(") (export_c ");
         out.append(fn.export_c ? "true" : "false");
         out.append(") ");
+        if (fn.constant_time) {
+            out.append("(constant_time true) ");
+        }
         if (fn.visibility != Visibility::Private ||
             (fn.export_c && (mod.ir_version >= 5 || fn.visibility_explicit))) {
             out.append("(vis ");
@@ -5753,7 +5823,7 @@ CodecResult<TelosModule> decode_sexpr(std::string_view sexpr) {
                     ErrorCode::ArityMismatch,
                     "ArityMismatch",
                     "$.ir_version",
-                    "(ir_version <1..12>) expects exactly 1 integer argument",
+                    "(ir_version <1..13>) expects exactly 1 integer argument",
                     "1",
                     std::to_string(decl.items.size() - 1)));
                 continue;
@@ -5767,8 +5837,8 @@ CodecResult<TelosModule> decode_sexpr(std::string_view sexpr) {
                     ErrorCode::EnumConstraintViolation,
                     "UnsupportedIrVersion",
                     "$.ir_version",
-                    "Unsupported TelosIR version; expected 1..12",
-                    "1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12",
+                    "Unsupported TelosIR version; expected 1..13",
+                    "1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13",
                     std::to_string(v)));
                 continue;
             }
@@ -5838,27 +5908,29 @@ CodecResult<TelosModule> decode_sexpr(std::string_view sexpr) {
         res.value.ir_version = *explicit_ir_version;
     } else {
         res.value.ir_version =
-            uses_v12_features(res.value)
-                ? 12U
-                : (uses_v11_features(res.value)
-                       ? 11U
-                       : (uses_v10_features(res.value)
-                              ? 10U
-                              : (uses_v9_features(res.value)
-                                     ? 9U
-                                     : (uses_v8_features(res.value)
-                                            ? 8U
-                                            : (uses_v7_features(res.value)
-                                                   ? 7U
-                                                   : (uses_v6_features(res.value)
-                                                          ? 6U
-                                                          : (uses_v5_features(res.value)
-                                                                 ? 5U
-                                                                 : (uses_v4_features(res.value)
-                                                                        ? 4U
-                                                                        : (uses_v3_features(res.value)
-                                                                               ? 3U
-                                                                               : (uses_v2_features(res.value) ? 2U : 1U))))))))));
+            uses_v13_features(res.value)
+                ? 13U
+                : (uses_v12_features(res.value)
+                       ? 12U
+                       : (uses_v11_features(res.value)
+                              ? 11U
+                              : (uses_v10_features(res.value)
+                                     ? 10U
+                                     : (uses_v9_features(res.value)
+                                            ? 9U
+                                            : (uses_v8_features(res.value)
+                                                   ? 8U
+                                                   : (uses_v7_features(res.value)
+                                                          ? 7U
+                                                          : (uses_v6_features(res.value)
+                                                                 ? 6U
+                                                                 : (uses_v5_features(res.value)
+                                                                        ? 5U
+                                                                        : (uses_v4_features(res.value)
+                                                                               ? 4U
+                                                                               : (uses_v3_features(res.value)
+                                                                                      ? 3U
+                                                                                      : (uses_v2_features(res.value) ? 2U : 1U)))))))))));
     }
 
     if (res.value.ir_version >= 5) {
@@ -5950,6 +6022,7 @@ extern   := "(extern" STRING
 fn       := "(fn" STRING
               "(name" STRING ")"
               "(export_c" BOOL ")"
+              ("(constant_time" BOOL ")")?
               vis?
               tparams?
               origin?
@@ -5975,7 +6048,7 @@ taint     := "(taint" ("source" | "sink" | "sanitizer") ")"
 typestate := "(typestate" ("open" | "use" | "close") ")"
 requires  := "(requires" expr* ")"
 ensures   := "(ensures" expr* ")"
-param     := "(" IDENT type ")"
+param     := "(" IDENT type ("(secret" BOOL ")")? ")"
 
 stmt     := "(let" IDENT type expr? ")"
           | "(set" IDENT expr ")"

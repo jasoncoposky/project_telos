@@ -333,7 +333,7 @@ private:
         std::vector<ParamDecl> out;
         out.reserve(params.size());
         for (const auto& p : params) {
-            out.push_back(ParamDecl{p.name, canonicalize_local_type(p.type)});
+            out.push_back(ParamDecl{p.name, canonicalize_local_type(p.type), p.secret});
         }
         return out;
     }
@@ -1642,7 +1642,17 @@ private:
                 "InvalidIrVersion",
                 "$.ir_version",
                 "Unsupported Telos IR version " + std::to_string(mod_.ir_version),
-                "1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12",
+                "1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13",
+                std::to_string(mod_.ir_version)));
+        }
+        if (uses_v13_features(mod_) && mod_.ir_version < 13) {
+            diags_.push_back(make_diag(
+                ErrorCode::EnumConstraintViolation,
+                "IrVersionFeatureUnsupported",
+                "$.ir_version",
+                "Constant-time and secret parameter annotations require ir_version >= 13 (found ir_version " +
+                    std::to_string(mod_.ir_version) + ")",
+                "13",
                 std::to_string(mod_.ir_version)));
         }
         if (uses_v12_features(mod_) && mod_.ir_version < 12) {

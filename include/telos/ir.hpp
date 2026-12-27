@@ -13,7 +13,7 @@
 namespace telos {
 
 inline constexpr std::string_view kTelosVersion = "1.0.0";
-inline constexpr uint32_t kMaxIrVersion = 12;
+inline constexpr uint32_t kMaxIrVersion = 13;
 inline constexpr uint32_t kMaxTypeDepth = 16;
 
 enum class TypeKind : uint8_t {
@@ -1533,6 +1533,7 @@ struct GlobalDecl {
 struct ParamDecl {
     std::string name;
     TelosType type{};
+    bool secret = false;
 
     bool operator==(const ParamDecl&) const = default;
 };
@@ -1568,9 +1569,11 @@ struct FuncDecl {
     bool visibility_explicit = false;
     std::vector<std::string> type_params{};
     std::optional<Expr> decreases_expr{};
+    bool constant_time = false;
 
     bool operator==(const FuncDecl& other) const {
         return id == other.id && name == other.name && export_c == other.export_c &&
+               constant_time == other.constant_time &&
                params == other.params && ret_type == other.ret_type && effects == other.effects &&
                origin == other.origin && requires_exprs == other.requires_exprs &&
                ensures_exprs == other.ensures_exprs && decreases_expr == other.decreases_expr &&
@@ -1670,6 +1673,7 @@ struct TelosPatch {
 [[nodiscard]] bool uses_v10_features(const TelosModule& mod) noexcept;
 [[nodiscard]] bool uses_v11_features(const TelosModule& mod) noexcept;
 [[nodiscard]] bool uses_v12_features(const TelosModule& mod) noexcept;
+[[nodiscard]] bool uses_v13_features(const TelosModule& mod) noexcept;
 
 [[nodiscard]] TelosModule make_hello_world_module();
 

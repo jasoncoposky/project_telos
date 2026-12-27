@@ -1790,6 +1790,7 @@ private:
         specialized.id = mangled_id;
         specialized.name = mangled_name;
         specialized.export_c = false;
+        specialized.constant_time = resolved.decl->constant_time;
         specialized.visibility = Visibility::Private;
         specialized.visibility_explicit = false;
         specialized.effects = resolved.decl->effects;
@@ -1804,6 +1805,7 @@ private:
             p.type = substitute_type(
                 resolved.decl->params[i].type, subst, child_ctx,
                 path + ".param(" + p.name + ")", 0, mono_depth + 1);
+            p.secret = resolved.decl->params[i].secret;
             specialized.params.push_back(std::move(p));
         }
 

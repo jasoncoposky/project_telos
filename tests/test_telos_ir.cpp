@@ -2040,16 +2040,16 @@ void test_v2_while_extern_contracts_and_tests_bijection() {
         check_bijection(deep_while);
     }
 
-    // 5. Invalid ir_version (0, 13) & duplicate (ir_version ...) rejected
+    // 5. Invalid ir_version (0, 14) & duplicate (ir_version ...) rejected
     {
-        const auto rj = decode_json(R"({"ir_version":13,"module_name":"bad","externs":[],"functions":[]})");
+        const auto rj = decode_json(R"({"ir_version":14,"module_name":"bad","externs":[],"functions":[]})");
         CHECK(!rj.ok);
         CHECK(!rj.diagnostics.empty());
         if (!rj.diagnostics.empty()) {
             CHECK(rj.diagnostics[0].code == "UnsupportedIrVersion");
         }
 
-        const auto rs9 = decode_sexpr(R"lisp((module "bad" (ir_version 13)))lisp");
+        const auto rs9 = decode_sexpr(R"lisp((module "bad" (ir_version 14)))lisp");
         CHECK(!rs9.ok);
         CHECK(!rs9.diagnostics.empty());
         if (!rs9.diagnostics.empty()) {
@@ -6406,6 +6406,381 @@ void test_v12_struct_refinement_invariants() {
     }
 }
 
+void test_v13_constant_time_and_secret_params() {
+    using namespace telos;
+
+    auto has_diag = [](const std::vector<dendron::synth::RepairDiagnostic>& diags,
+                       std::string_view code,
+                       std::string_view path_substr = {}) {
+        for (const auto& d : diags) {
+            if (d.code == code &&
+                (path_substr.empty() || d.json_path.find(path_substr) != std::string::npos)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // (a) Bijective S-expr <-> JSON <-> Lite3 round-trip of ir_version 13 module with
+    //     (constant_time true) and (a (slice u8) (secret true)) + (n i64).
+    {
+        const std::string src = R"lisp(
+(module "v13_ct_crypto"
+  (extern "extern:wipe" (c_name "wipe_mem")
+    (params (buf (slice u8) (secret true)) (len i64))
+    (ret void)
+    (effects write_mem ffi))
+  (fn "fn:ct_eq" (name "ct_eq") (export_c false) (constant_time true) (vis public)
+    (params (a (slice u8) (secret true)) (n i64))
+    (ret bool)
+    (effects read_mem)
+    (body
+      (ret (eq (slice_len (var a)) (var n)))))
+  (fn "fn:plain" (name "plain") (export_c false) (constant_time false)
+    (params (x i64 (secret false)))
+    (ret i64)
+    (effects pure)
+    (body
+      (ret (var x))))
+)
+)lisp";
+        const auto d_s = decode_sexpr(src);
+        CHECK(d_s.ok);
+        CHECK(d_s.value.ir_version == 13);
+        CHECK(uses_v13_features(d_s.value));
+        CHECK(d_s.value.externs.size() == 1);
+        if (d_s.value.externs.size() == 1 && d_s.value.externs[0].params.size() == 2) {
+            CHECK(d_s.value.externs[0].params[0].secret == true);
+            CHECK(d_s.value.externs[0].params[1].secret == false);
+        }
+        CHECK(d_s.value.functions.size() == 2);
+        if (d_s.value.functions.size() == 2) {
+            CHECK(d_s.value.functions[0].constant_time == true);
+            CHECK(d_s.value.functions[0].params.size() == 2);
+            if (d_s.value.functions[0].params.size() == 2) {
+                CHECK(d_s.value.functions[0].params[0].secret == true);
+                CHECK(d_s.value.functions[0].params[1].secret == false);
+            }
+            CHECK(d_s.value.functions[1].constant_time == false);
+            CHECK(d_s.value.functions[1].params.size() == 1);
+            if (d_s.value.functions[1].params.size() == 1) {
+                CHECK(d_s.value.functions[1].params[0].secret == false);
+            }
+        }
+
+        // S-expr round-trip
+        const std::string re_sexpr = encode_sexpr(d_s.value);
+        CHECK(re_sexpr.find("(constant_time true)") != std::string::npos);
+        CHECK(re_sexpr.find("(constant_time false)") == std::string::npos);
+        CHECK(re_sexpr.find("(a (slice u8) (secret true))") != std::string::npos);
+        CHECK(re_sexpr.find("(n i64)") != std::string::npos);
+        CHECK(re_sexpr.find("(secret false)") == std::string::npos);
+        const auto d_s2 = decode_sexpr(re_sexpr);
+        CHECK(d_s2.ok);
+        CHECK(d_s2.value == d_s.value);
+
+        // JSON round-trip
+        const std::string j = encode_json(d_s.value);
+        CHECK(j.find("\"constant_time\":true") != std::string::npos);
+        CHECK(j.find("\"secret\":true") != std::string::npos);
+        const auto d_j = decode_json(j);
+        CHECK(d_j.ok);
+        CHECK(d_j.value == d_s.value);
+
+        // Lite3 round-trip
+        const auto l3 = encode_lite3(d_s.value);
+        CHECK(l3.ok);
+        const auto d_l3 = decode_lite3(l3.value);
+        CHECK(d_l3.ok);
+        CHECK(d_l3.value == d_s.value);
+
+        // Typechecker accepts valid ir_version 13 module
+        const auto tc = TelosTypeChecker{}.check(d_s.value);
+        CHECK(tc.ok);
+
+        // ImportedFuncView propagates constant_time and param.secret
+        const std::string consumer_src = R"lisp(
+(module "consumer"
+  (ir_version 13)
+  (import "v13_ct_crypto" (as "crypto"))
+  (fn "fn:main" (name "main") (export_c false)
+    (params)
+    (ret i32)
+    (effects pure)
+    (body (ret (i32 0))))
+)
+)lisp";
+        const auto d_cons = decode_sexpr(consumer_src);
+        CHECK(d_cons.ok);
+        std::unordered_map<std::string, const TelosModule*> avail;
+        avail.emplace(d_s.value.module_name, &d_s.value);
+        const auto imp_res = build_imported_symbol_table(d_cons.value, avail);
+        CHECK(imp_res.ok);
+        const auto* fv = imp_res.table.find_func("crypto::fn:ct_eq");
+        CHECK(fv != nullptr);
+        if (fv != nullptr) {
+            CHECK(fv->constant_time == true);
+            CHECK(fv->params.size() == 2);
+            if (fv->params.size() == 2) {
+                CHECK(fv->params[0].secret == true);
+                CHECK(fv->params[1].secret == false);
+            }
+        }
+    }
+
+    // (b) ir_version 12 module setting constant_time = true or param.secret = true
+    //     is rejected by TelosTypeChecker with IrVersionFeatureUnsupported.
+    {
+        const std::string v12_ct = R"lisp(
+(module "v12_bad_ct"
+  (ir_version 12)
+  (fn "fn:f" (name "f") (export_c false) (constant_time true)
+    (params (x i64))
+    (ret i64)
+    (effects pure)
+    (body (ret (var x))))
+)
+)lisp";
+        const auto d1 = decode_sexpr(v12_ct);
+        CHECK(d1.ok);
+        CHECK(d1.value.ir_version == 12);
+        const auto tc1 = TelosTypeChecker{}.check(d1.value);
+        CHECK(!tc1.ok);
+        CHECK(has_diag(tc1.diagnostics, "IrVersionFeatureUnsupported", "$.ir_version"));
+
+        const std::string v12_sec_fn = R"lisp(
+(module "v12_bad_sec_fn"
+  (ir_version 12)
+  (fn "fn:f" (name "f") (export_c false)
+    (params (k i64 (secret true)))
+    (ret i64)
+    (effects pure)
+    (body (ret (var k))))
+)
+)lisp";
+        const auto d2 = decode_sexpr(v12_sec_fn);
+        CHECK(d2.ok);
+        const auto tc2 = TelosTypeChecker{}.check(d2.value);
+        CHECK(!tc2.ok);
+        CHECK(has_diag(tc2.diagnostics, "IrVersionFeatureUnsupported", "$.ir_version"));
+
+        const std::string v12_sec_ext = R"lisp(
+(module "v12_bad_sec_ext"
+  (ir_version 12)
+  (extern "extern:e" (c_name "c_e")
+    (params (k i64 (secret true)))
+    (ret void)
+    (effects ffi))
+)
+)lisp";
+        const auto d3 = decode_sexpr(v12_sec_ext);
+        CHECK(d3.ok);
+        const auto tc3 = TelosTypeChecker{}.check(d3.value);
+        CHECK(!tc3.ok);
+        CHECK(has_diag(tc3.diagnostics, "IrVersionFeatureUnsupported", "$.ir_version"));
+    }
+
+    // (c) compute_interface_sha256 changes when constant_time or param.secret changes,
+    //     and ir_version <= 12 modules where both are false remain byte-identical.
+    {
+        const std::string base_v12_src = R"lisp(
+(module "iface_v13"
+  (ir_version 12)
+  (fn "fn:op" (name "op") (export_c false) (vis public)
+    (params (a i64) (b i64))
+    (ret i64)
+    (effects pure)
+    (body (ret (add (var a) (var b)))))
+)
+)lisp";
+        const std::string ct_src = R"lisp(
+(module "iface_v13"
+  (ir_version 13)
+  (fn "fn:op" (name "op") (export_c false) (constant_time true) (vis public)
+    (params (a i64) (b i64))
+    (ret i64)
+    (effects pure)
+    (body (ret (add (var a) (var b)))))
+)
+)lisp";
+        const std::string sec_src = R"lisp(
+(module "iface_v13"
+  (ir_version 13)
+  (fn "fn:op" (name "op") (export_c false) (vis public)
+    (params (a i64 (secret true)) (b i64))
+    (ret i64)
+    (effects pure)
+    (body (ret (add (var a) (var b)))))
+)
+)lisp";
+        const std::string both_src = R"lisp(
+(module "iface_v13"
+  (ir_version 13)
+  (fn "fn:op" (name "op") (export_c false) (constant_time true) (vis public)
+    (params (a i64 (secret true)) (b i64))
+    (ret i64)
+    (effects pure)
+    (body (ret (add (var a) (var b)))))
+)
+)lisp";
+        const auto m_base = decode_sexpr(base_v12_src);
+        const auto m_ct = decode_sexpr(ct_src);
+        const auto m_sec = decode_sexpr(sec_src);
+        const auto m_both = decode_sexpr(both_src);
+        CHECK(m_base.ok && m_ct.ok && m_sec.ok && m_both.ok);
+
+        // Backward-compatibility: v12 module with false flags omits constant_time and secret
+        CHECK(!uses_v13_features(m_base.value));
+        const std::string base_sexpr = encode_sexpr(m_base.value);
+        CHECK(base_sexpr.find("constant_time") == std::string::npos);
+        CHECK(base_sexpr.find("secret") == std::string::npos);
+        const std::string base_json = encode_json(m_base.value);
+        CHECK(base_json.find("constant_time") == std::string::npos);
+        CHECK(base_json.find("secret") == std::string::npos);
+
+        // Identical module at ir_version 13 with both false has same interface_sha256 as v12
+        TelosModule m_base_v13 = m_base.value;
+        m_base_v13.ir_version = 13;
+        const std::string h_base = compute_interface_sha256(m_base.value);
+        const std::string h_base_v13 = compute_interface_sha256(m_base_v13);
+        const std::string h_ct = compute_interface_sha256(m_ct.value);
+        const std::string h_sec = compute_interface_sha256(m_sec.value);
+        const std::string h_both = compute_interface_sha256(m_both.value);
+        CHECK(!h_base.empty());
+        CHECK(h_base == h_base_v13);
+        CHECK(h_base != h_ct);
+        CHECK(h_base != h_sec);
+        CHECK(h_base != h_both);
+        CHECK(h_ct != h_sec);
+        CHECK(h_ct != h_both);
+        CHECK(h_sec != h_both);
+    }
+
+    // (d) Monomorphizing a generic (constant_time true) function with a (secret true) param
+    //     preserves both flags on the concrete specialization.
+    {
+        const std::string gen_src = R"lisp(
+(module "v13_mono_ct"
+  (ir_version 13)
+  (fn "fn:ct_id" (name "ct_id") (export_c false) (constant_time true) (vis public)
+    (type_params T)
+    (params (k (type_param T) (secret true)) (tag i64))
+    (ret (type_param T))
+    (effects pure)
+    (body
+      (ret (var k))))
+  (fn "fn:caller" (name "caller") (export_c false) (vis public)
+    (params (x i64 (secret true)))
+    (ret i64)
+    (effects pure)
+    (body
+      (ret (call "fn:ct_id" (type_args i64) (var x) (i64 1)))))
+)
+)lisp";
+        const auto d_gen = decode_sexpr(gen_src);
+        CHECK(d_gen.ok);
+        const auto mono = TelosMonomorphizer{}.monomorphize(d_gen.value);
+        CHECK(mono.ok);
+        CHECK(mono.module.functions.size() == 2);
+        const FuncDecl* spec = nullptr;
+        for (const auto& fn : mono.module.functions) {
+            if (fn.id != "fn:caller") {
+                spec = &fn;
+                break;
+            }
+        }
+        CHECK(spec != nullptr);
+        if (spec != nullptr) {
+            CHECK(spec->constant_time == true);
+            CHECK(spec->params.size() == 2);
+            if (spec->params.size() == 2) {
+                CHECK(spec->params[0].secret == true);
+                CHECK(spec->params[1].secret == false);
+            }
+        }
+        const auto tc = TelosTypeChecker{}.check(mono.module);
+        CHECK(tc.ok);
+    }
+
+    // (e) Malformed (constant_time maybe), duplicate constant_time, malformed (secret nope),
+    //     unknown 3rd param form, >3 param items, and non-bool JSON fields are cleanly rejected.
+    {
+        const auto bad_ct = decode_sexpr(R"lisp(
+(module "bad_ct"
+  (ir_version 13)
+  (fn "fn:f" (name "f") (export_c false) (constant_time maybe)
+    (params) (ret void) (effects pure) (body (ret)))
+)
+)lisp");
+        CHECK(!bad_ct.ok);
+        CHECK(has_diag(bad_ct.diagnostics, "InvalidBool", ".constant_time"));
+
+        const auto dup_ct = decode_sexpr(R"lisp(
+(module "dup_ct"
+  (ir_version 13)
+  (fn "fn:f" (name "f") (export_c false) (constant_time true) (constant_time false)
+    (params) (ret void) (effects pure) (body (ret)))
+)
+)lisp");
+        CHECK(!dup_ct.ok);
+        CHECK(has_diag(dup_ct.diagnostics, "InvalidClause", ".constant_time"));
+
+        const auto bad_sec = decode_sexpr(R"lisp(
+(module "bad_sec"
+  (ir_version 13)
+  (fn "fn:f" (name "f") (export_c false)
+    (params (x i64 (secret nope)))
+    (ret void) (effects pure) (body (ret)))
+)
+)lisp");
+        CHECK(!bad_sec.ok);
+        CHECK(has_diag(bad_sec.diagnostics, "InvalidBool", ".params[0].secret"));
+
+        const auto bad_attr = decode_sexpr(R"lisp(
+(module "bad_attr"
+  (ir_version 13)
+  (fn "fn:f" (name "f") (export_c false)
+    (params (x i64 (unknown true)))
+    (ret void) (effects pure) (body (ret)))
+)
+)lisp");
+        CHECK(!bad_attr.ok);
+        CHECK(has_diag(bad_attr.diagnostics, "InvalidParamAttr", ".params[0]"));
+
+        const auto too_many = decode_sexpr(R"lisp(
+(module "too_many"
+  (ir_version 13)
+  (fn "fn:f" (name "f") (export_c false)
+    (params (x i64 (secret true) extra))
+    (ret void) (effects pure) (body (ret)))
+)
+)lisp");
+        CHECK(!too_many.ok);
+        CHECK(has_diag(too_many.diagnostics, "InvalidParam", ".params[0]"));
+
+        const auto bad_json_ct = decode_json(R"({
+          "ir_version": 13,
+          "module_name": "bad_j",
+          "externs": [],
+          "functions": [{
+            "id": "fn:f",
+            "name": "f",
+            "export_c": false,
+            "constant_time": "yes",
+            "params": [{"name": "x", "type": "i64", "secret": 123}],
+            "ret_type": "void",
+            "effects": [],
+            "requires": [],
+            "ensures": [],
+            "body": [{"kind": "return"}]
+          }]
+        })");
+        CHECK(!bad_json_ct.ok);
+        CHECK(has_diag(bad_json_ct.diagnostics, "TypeMismatch", ".constant_time"));
+        CHECK(has_diag(bad_json_ct.diagnostics, "TypeMismatch", ".params[0].secret"));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -6447,6 +6822,7 @@ int main() {
     test_v6_review_owner_scoped_generics_and_limits();
     test_v8_ir_tri_format_bijection();
     test_v12_struct_refinement_invariants();
+    test_v13_constant_time_and_secret_params();
 
     std::cout << "test_telos_ir: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;
