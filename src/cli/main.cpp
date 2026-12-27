@@ -75,6 +75,9 @@ int main(int argc, char** argv) {
     if (cmd == "mutate") {
         return telos::cli::cmd_mutate(argc, argv);
     }
+    if (cmd == "explain") {
+        return telos::cli::cmd_explain(argc, argv);
+    }
     if (cmd == "ws") {
         return telos::cli::cmd_workspace(argc, argv);
     }

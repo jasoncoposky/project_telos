@@ -29,6 +29,7 @@ inline constexpr size_t kMaxMcpJsonNestingDepth =
     static_cast<size_t>(telos::kMaxIrDepth) * 4 + 64;
 inline constexpr size_t kMaxKeyFileBytes = 65536;
 inline constexpr size_t kMaxMutantsUpperBound = 128;
+inline constexpr size_t kMaxExplainExamplesUpperBound = 64;
 inline constexpr std::string_view kTelosVersion = telos::kTelosVersion;
 
 bool check_mcp_json_nesting(std::string_view line, size_t max_depth) noexcept;
@@ -44,6 +45,7 @@ bool has_matching_function(const telos::TelosModule& mod, std::string_view fn_fi
 bool parse_opt_level(std::string_view value, telos::OptLevel& out, bool cli_flag = false) noexcept;
 bool is_valid_cpu_name(std::string_view cpu) noexcept;
 bool parse_max_mutants_value(std::string_view sv, size_t& out) noexcept;
+bool parse_bounded_size_t(std::string_view sv, size_t min_val, size_t max_val, size_t& out) noexcept;
 bool has_mutation_jit_infra_error(const telos::MutationAuditReport& report) noexcept;
 std::string format_mutation_jit_infra_errors(const telos::MutationAuditReport& report);
 
@@ -160,6 +162,24 @@ struct CapturedMutationAuditResult {
 CapturedMutationAuditResult audit_mutations_jit_capturing_stdout(
     const telos::VerifiedTelosModule& verified,
     const telos::MutationAuditOptions& mut_opts,
+    const telos::CodegenOptions& cg_opts);
+
+struct CapturedContractExplainResult {
+    telos::ContractExplanationReport report;
+    std::string captured_stdout;
+    bool capture_ok = true;
+    std::string capture_error;
+};
+
+CapturedContractExplainResult explain_module_contracts_jit_capturing_stdout(
+    const telos::VerifiedTelosModule& verified,
+    const telos::ContractExplainOptions& opts,
+    const telos::CodegenOptions& cg_opts);
+
+CapturedContractExplainResult explain_workspace_contracts_jit_capturing_stdout(
+    const telos::VerifiedWorkspace& ws,
+    std::string_view module_filter,
+    const telos::ContractExplainOptions& opts,
     const telos::CodegenOptions& cg_opts);
 
 // ============================================================================

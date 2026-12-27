@@ -908,7 +908,7 @@ void test_mcp_stdio_agent_self_repair_loop() {
         }
     }
 
-    // 4d. tools/list — assert all 17 tools present (including baseline 10)
+    // 4d. tools/list — assert all 18 tools present (including baseline 10)
     {
         const auto resp = mcp.rpc_call({
             {"jsonrpc", "2.0"},
@@ -918,7 +918,7 @@ void test_mcp_stdio_agent_self_repair_loop() {
         CHECK(resp.has_value());
         if (resp.has_value()) {
             const auto& tools = (*resp)["result"]["tools"];
-            CHECK(tools.is_array() && tools.size() == 17);
+            CHECK(tools.is_array() && tools.size() == 18);
             std::vector<std::string> names;
             for (const auto& t : tools) {
                 names.push_back(t["name"].get<std::string>());
@@ -2337,7 +2337,7 @@ void test_mcp_ten_tools_and_mutate_audit_loop() {
         }
     }
 
-    // 10b. tools/list -> 17 tools including telos_mutate_audit
+    // 10b. tools/list -> 18 tools including telos_mutate_audit
     {
         const auto resp = mcp.rpc_call({
             {"jsonrpc", "2.0"},
@@ -2347,7 +2347,7 @@ void test_mcp_ten_tools_and_mutate_audit_loop() {
         CHECK(resp.has_value());
         if (resp.has_value()) {
             const auto& tools = (*resp)["result"]["tools"];
-            CHECK(tools.is_array() && tools.size() == 17);
+            CHECK(tools.is_array() && tools.size() == 18);
             bool found_mutate = false;
             for (const auto& t : tools) {
                 if (t["name"] == "telos_mutate_audit") {
@@ -3101,7 +3101,7 @@ void test_mcp_m4_concurrency_verify_and_jit() {
         }
     }
 
-    // 13b. tools/list -> 17 tools & strict_concurrency on telos_verify, telos_patch_and_verify,
+    // 13b. tools/list -> 18 tools & strict_concurrency on telos_verify, telos_patch_and_verify,
     //      telos_mutate_audit; resources/list -> v1/v2/v3/v4/v5 schema display name
     {
         const auto resp = mcp.rpc_call({
@@ -3112,7 +3112,7 @@ void test_mcp_m4_concurrency_verify_and_jit() {
         CHECK(resp.has_value());
         if (resp.has_value()) {
             const auto& tools = (*resp)["result"]["tools"];
-            CHECK(tools.is_array() && tools.size() == 17);
+            CHECK(tools.is_array() && tools.size() == 18);
             bool verify_has_sc = false;
             bool patch_has_sc = false;
             bool mutate_has_sc = false;
@@ -3821,7 +3821,7 @@ void test_mcp_m5a_fifteen_tools_warm_workspace_loop() {
         }
     }
 
-    // 15b. tools/list -> exactly 17 tools (10 existing + 7 telos_ws_*)
+    // 15b. tools/list -> exactly 18 tools (10 existing + 7 telos_ws_* + telos_explain_contracts)
     {
         const auto resp = mcp.rpc_call({
             {"jsonrpc", "2.0"},
@@ -3831,7 +3831,7 @@ void test_mcp_m5a_fifteen_tools_warm_workspace_loop() {
         CHECK(resp.has_value());
         if (resp.has_value()) {
             const auto& tools = (*resp)["result"]["tools"];
-            CHECK(tools.is_array() && tools.size() == 17);
+            CHECK(tools.is_array() && tools.size() == 18);
             std::vector<std::string> names;
             for (const auto& t : tools) {
                 names.push_back(t["name"].get<std::string>());
@@ -3854,6 +3854,7 @@ void test_mcp_m5a_fifteen_tools_warm_workspace_loop() {
                      "telos_ws_refactor",
                      "telos_ws_run",
                      "telos_ws_lock",
+                     "telos_explain_contracts",
                  }) {
                 CHECK(std::find(names.begin(), names.end(), expected) != names.end());
             }
@@ -5149,7 +5150,7 @@ void test_m6a_cross_ws_deps_lockfile_mcp17_and_onboarding() {
         CHECK(tl.has_value());
         if (tl.has_value()) {
             const auto& tools = (*tl)["result"]["tools"];
-            CHECK(tools.is_array() && tools.size() == 17);
+            CHECK(tools.is_array() && tools.size() == 18);
             bool found_lock = false;
             for (const auto& t : tools) {
                 if (t["name"] == "telos_ws_lock") {
@@ -5533,6 +5534,352 @@ void test_m7_ws_lto_build_cache_and_manifest() {
     }
 }
 
+// ============================================================================
+// Test 21: Task A1.3 — `telos explain`, `telos ws explain`, & MCP #18 `telos_explain_contracts`
+// ============================================================================
+
+void test_a1_3_explain_cli_ws_and_mcp18() {
+    TempDirGuard tmp("telos_e2e_a1_3_explain");
+
+    // Module with a bounded contract (requires + ensures + pure)
+    const std::string clamp_sexpr = R"sexpr((module "explain_demo"
+  (ir_version 5)
+  (fn "fn:clamp_pct" (name "clamp_pct") (vis public) (export_c true)
+    (params (x i64) (lo i64) (hi i64)) (ret i64) (effects pure)
+    (requires
+      (and (gte (var lo) (i64 0)) (lte (var lo) (i64 100)))
+      (and (gte (var hi) (var lo)) (lte (var hi) (i64 100))))
+    (ensures
+      (and (gte (var result) (var lo)) (lte (var result) (var hi))))
+    (body
+      (if (lt (var x) (var lo))
+        (then (ret (var lo)))
+        (else
+          (if (gt (var x) (var hi))
+            (then (ret (var hi)))
+            (else (ret (var x))))))))
+))sexpr";
+
+    // Module with an intentional under-specified function so mutation audit finds ambiguity
+    const std::string weak_abs_sexpr = R"sexpr((module "weak_abs_demo"
+  (ir_version 5)
+  (fn "fn:weak_abs" (name "weak_abs") (vis public) (export_c true)
+    (params (x i64)) (ret i64) (effects pure)
+    (requires (and (gte (var x) (i64 -1000)) (lte (var x) (i64 1000))))
+    (ensures (gte (var result) (i64 0)))
+    (body
+      (if (lt (var x) (i64 0))
+        (then (ret (neg (var x))))
+        (else (ret (var x))))))
+))sexpr";
+
+    const auto clamp_path = tmp.dir / "clamp_pct.telos";
+    const auto weak_path = tmp.dir / "weak_abs.telos";
+    const auto bad_path = tmp.dir / "bad_mod.telos";
+    CHECK(write_text_file(clamp_path, clamp_sexpr));
+    CHECK(write_text_file(weak_path, weak_abs_sexpr));
+    CHECK(write_text_file(bad_path, R"sexpr((module "bad"
+  (ir_version 5)
+  (fn "fn:bad" (name "bad") (vis public)
+    (params (x i64)) (ret i64) (effects pure)
+    (ensures (gt (var result) (i64 100)))
+    (body (ret (var x))))
+))sexpr"));
+
+    // 21a. `telos explain --input ... --json`
+    {
+        const ProcResult r = run_telos({"explain", "--input", clamp_path.string(), "--json"});
+        CHECK(r.spawned && r.exit_code == 0);
+        const auto j = nlohmann::json::parse(r.stdout_data, nullptr, false);
+        CHECK(!j.is_discarded());
+        if (!j.is_discarded() && j.is_object()) {
+            CHECK(j["ok"] == true);
+            CHECK(j["functions"].is_array() && j["functions"].size() == 1);
+            const auto& fn = j["functions"][0];
+            CHECK(fn["fn_name"] == "clamp_pct");
+            CHECK(fn["strength"] == "strong");
+            CHECK(fn["requires_english"].is_array() && fn["requires_english"].size() == 2);
+            CHECK(fn["ensures_english"].is_array() && fn["ensures_english"].size() == 1);
+            CHECK(fn["valid_examples"].is_array() && !fn["valid_examples"].empty());
+            bool any_jit = false;
+            for (const auto& ex : fn["valid_examples"]) {
+                if (ex.value("evaluated_jit", false)) {
+                    any_jit = true;
+                    CHECK(!ex["observed_output"].get<std::string>().empty());
+                }
+            }
+            CHECK(any_jit);
+            CHECK(fn["rejected_examples"].is_array() && !fn["rejected_examples"].empty());
+        }
+    }
+
+    // 21b. `telos explain --input ... --with-mutations --json` -> ambiguity_questions & suggested_test_sexpr
+    {
+        const ProcResult r = run_telos({
+            "explain", "--input", weak_path.string(), "--with-mutations", "--json",
+        });
+        CHECK(r.spawned && r.exit_code == 0);
+        const auto j = nlohmann::json::parse(r.stdout_data, nullptr, false);
+        CHECK(!j.is_discarded());
+        if (!j.is_discarded() && j.is_object()) {
+            CHECK(j["ok"] == true);
+            CHECK(j["functions"].is_array() && j["functions"].size() == 1);
+            const auto& fn = j["functions"][0];
+            CHECK(fn["mutations_audited"] == true);
+            CHECK(fn["strength"] == "partial");
+            CHECK(fn["ambiguity_questions"].is_array() && !fn["ambiguity_questions"].empty());
+            if (!fn["ambiguity_questions"].empty()) {
+                const auto& q = fn["ambiguity_questions"][0];
+                CHECK(!q["question_text"].get<std::string>().empty());
+                CHECK(!q["suggested_test_sexpr"].get<std::string>().empty());
+                CHECK(q["suggested_test_sexpr"].get<std::string>().find("(test ") != std::string::npos);
+            }
+        }
+    }
+
+    // 21c. `telos explain --input ... --markdown` (and default output is Markdown)
+    {
+        const ProcResult r_md = run_telos({"explain", "--input", clamp_path.string(), "--markdown"});
+        CHECK(r_md.spawned && r_md.exit_code == 0);
+        CHECK(r_md.stdout_data.find("# Contract Explanation: explain_demo") != std::string::npos);
+        CHECK(r_md.stdout_data.find("fn clamp_pct(") != std::string::npos);
+        CHECK(r_md.stdout_data.find("### Preconditions (`requires`)") != std::string::npos);
+        CHECK(r_md.stdout_data.find("### Postconditions (`ensures`)") != std::string::npos);
+        CHECK(r_md.stdout_data.find("### Concrete Examples (Valid Inputs)") != std::string::npos);
+
+        const ProcResult r_def = run_telos({"explain", "--input", clamp_path.string()});
+        CHECK(r_def.spawned && r_def.exit_code == 0);
+        CHECK(r_def.stdout_data == r_md.stdout_data);
+    }
+
+    // 21d. `telos explain` on unverified module -> exits non-zero & emits verification diagnostics JSON to stderr
+    {
+        const ProcResult r = run_telos({"explain", "--input", bad_path.string(), "--json"});
+        CHECK(r.spawned && r.exit_code != 0);
+        CHECK(r.stdout_data.empty());
+        const auto err_j = nlohmann::json::parse(r.stderr_data, nullptr, false);
+        CHECK(!err_j.is_discarded());
+        if (!err_j.is_discarded() && err_j.is_object()) {
+            CHECK(err_j["ok"] == false);
+            CHECK(err_j["diagnostics"].is_array() && !err_j["diagnostics"].empty());
+        }
+    }
+
+    // 21e. `telos ws explain --dir ... --module ... --json` & `--markdown`
+    const auto ws_dir = tmp.dir / "ws_explain";
+    std::filesystem::create_directories(ws_dir / "src");
+    CHECK(write_text_file(ws_dir / "telos.workspace.json", R"({
+  "schema_version": 1,
+  "workspace_name": "explain_ws",
+  "default_format": "sexpr",
+  "modules": [
+    { "name": "math_core", "path": "src/math_core.telos" },
+    { "name": "rate_calc", "path": "src/rate_calc.telos" }
+  ]
+})"));
+    CHECK(write_text_file(ws_dir / "src" / "math_core.telos", R"sexpr((module "math_core"
+  (ir_version 5)
+  (fn "fn:double_bounded" (name "double_bounded") (vis public) (export_c false)
+    (params (x i64)) (ret i64) (effects pure)
+    (requires (and (gte (var x) (i64 0)) (lte (var x) (i64 500))))
+    (ensures (eq (var result) (mul (var x) (i64 2))))
+    (body (ret (mul (var x) (i64 2)))))
+))sexpr"));
+    CHECK(write_text_file(ws_dir / "src" / "rate_calc.telos", R"sexpr((module "rate_calc"
+  (ir_version 5)
+  (import "math_core" (as "mc"))
+  (fn "fn:scaled_fee" (name "scaled_fee") (vis public) (export_c true)
+    (params (base i64)) (ret i64) (effects pure)
+    (requires (and (gte (var base) (i64 1)) (lte (var base) (i64 250))))
+    (ensures (and (gte (var result) (i64 12)) (lte (var result) (i64 510))))
+    (body
+      (let d i64 (call "mc::fn:double_bounded" (var base)))
+      (ret (add (var d) (i64 10)))))
+))sexpr"));
+
+    {
+        const ProcResult r = run_telos({
+            "ws", "explain", "--dir", ws_dir.string(), "--module", "rate_calc", "--json",
+        });
+        CHECK(r.spawned && r.exit_code == 0);
+        const auto j = nlohmann::json::parse(r.stdout_data, nullptr, false);
+        CHECK(!j.is_discarded());
+        if (!j.is_discarded() && j.is_object()) {
+            CHECK(j["ok"] == true);
+            CHECK(j["workspace_or_module"] == "rate_calc");
+            CHECK(j["functions"].is_array() && j["functions"].size() == 1);
+            const auto& fn = j["functions"][0];
+            CHECK(fn["module_name"] == "rate_calc");
+            CHECK(fn["fn_name"] == "scaled_fee");
+            CHECK(fn["valid_examples"].is_array() && !fn["valid_examples"].empty());
+            bool saw_cross_mod_jit = false;
+            for (const auto& ex : fn["valid_examples"]) {
+                if (ex.value("evaluated_jit", false)) {
+                    saw_cross_mod_jit = true;
+                    const int64_t b = std::stoll(ex["args"][0]["value"].get<std::string>());
+                    const int64_t obs = std::stoll(ex["observed_output"].get<std::string>());
+                    CHECK(obs == b * 2 + 10);
+                }
+            }
+            CHECK(saw_cross_mod_jit);
+        }
+
+        const ProcResult r_md = run_telos({
+            "ws", "explain", "--dir", ws_dir.string(), "--module", "rate_calc", "--markdown",
+        });
+        CHECK(r_md.spawned && r_md.exit_code == 0);
+        CHECK(r_md.stdout_data.find("fn scaled_fee(base: i64) -> i64") != std::string::npos);
+    }
+
+    // 21f. MCP #18 `telos_explain_contracts` (tools/list + single-module + warm workspace mode)
+    {
+        McpSession mcp;
+        CHECK(mcp.start({"--allow-unkeyed"}, /*use_mcp_subcommand=*/true));
+
+        const auto init = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 1},
+            {"method", "initialize"},
+            {"params", {{"protocolVersion", "2024-11-05"}, {"clientInfo", {{"name", "a1-3-e2e"}}}}},
+        });
+        CHECK(init.has_value());
+
+        const auto tl = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 2},
+            {"method", "tools/list"},
+        });
+        CHECK(tl.has_value());
+        if (tl.has_value()) {
+            const auto& tools = (*tl)["result"]["tools"];
+            CHECK(tools.is_array() && tools.size() == 18);
+            bool found_explain = false;
+            for (const auto& t : tools) {
+                if (t["name"] == "telos_explain_contracts") {
+                    found_explain = true;
+                    CHECK(t["inputSchema"]["additionalProperties"] == false);
+                }
+            }
+            CHECK(found_explain);
+        }
+
+        // Single-module inline S-expr with mutations
+        const auto single_resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 3},
+            {"method", "tools/call"},
+            {"params",
+             {
+                 {"name", "telos_explain_contracts"},
+                 {"arguments",
+                  {
+                      {"input", weak_abs_sexpr},
+                      {"with_mutations", true},
+                      {"max_examples", 3},
+                      {"max_rejected", 2},
+                      {"max_mutants", 16},
+                  }},
+             }},
+        });
+        CHECK(single_resp.has_value());
+        if (single_resp.has_value()) {
+            CHECK((*single_resp)["result"]["isError"] == false);
+            const auto inner = nlohmann::json::parse(
+                (*single_resp)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+            CHECK(!inner.is_discarded());
+            if (!inner.is_discarded() && inner.is_object() && inner.value("ok", false)) {
+                CHECK(inner.contains("report") && inner["report"].is_object());
+                CHECK(inner["report"]["ok"] == true);
+                CHECK(inner["report"]["functions"].size() == 1);
+                CHECK(!inner["report"]["functions"][0]["ambiguity_questions"].empty());
+                CHECK(inner.contains("markdown") && inner["markdown"].is_string());
+                CHECK(inner["markdown"].get<std::string>().find("weak_abs") != std::string::npos);
+            } else {
+                CHECK(false);
+            }
+        }
+
+        // Single-module via `source` file path
+        const auto file_resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 4},
+            {"method", "tools/call"},
+            {"params",
+             {
+                 {"name", "telos_explain_contracts"},
+                 {"arguments",
+                  {
+                      {"source", clamp_path.string()},
+                      {"fn", "clamp_pct"},
+                  }},
+             }},
+        });
+        CHECK(file_resp.has_value());
+        if (file_resp.has_value()) {
+            CHECK((*file_resp)["result"]["isError"] == false);
+            const auto inner = nlohmann::json::parse(
+                (*file_resp)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+            CHECK(!inner.is_discarded() && inner.value("ok", false));
+            if (!inner.is_discarded() && inner.value("ok", false)) {
+                CHECK(inner["report"]["functions"].size() == 1);
+                CHECK(inner["report"]["functions"][0]["fn_name"] == "clamp_pct");
+                CHECK(inner["markdown"].get<std::string>().find("clamp_pct") != std::string::npos);
+            }
+        }
+
+        // Workspace mode via warm workspace_dir + module
+        const auto ws_resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 5},
+            {"method", "tools/call"},
+            {"params",
+             {
+                 {"name", "telos_explain_contracts"},
+                 {"arguments",
+                  {
+                      {"workspace_dir", ws_dir.string()},
+                      {"module", "rate_calc"},
+                  }},
+             }},
+        });
+        CHECK(ws_resp.has_value());
+        if (ws_resp.has_value()) {
+            CHECK((*ws_resp)["result"]["isError"] == false);
+            const auto inner = nlohmann::json::parse(
+                (*ws_resp)["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+            CHECK(!inner.is_discarded());
+            if (!inner.is_discarded() && inner.value("ok", false)) {
+                CHECK(inner["report"]["workspace_or_module"] == "rate_calc");
+                CHECK(inner["report"]["functions"].size() == 1);
+                CHECK(inner["report"]["functions"][0]["fn_name"] == "scaled_fee");
+                CHECK(inner["markdown"].get<std::string>().find("scaled_fee") != std::string::npos);
+            } else {
+                CHECK(false);
+            }
+        }
+
+        // Invalid call: both workspace_dir and input -> isError: true
+        const auto bad_resp = mcp.rpc_call({
+            {"jsonrpc", "2.0"},
+            {"id", 6},
+            {"method", "tools/call"},
+            {"params",
+             {
+                 {"name", "telos_explain_contracts"},
+                 {"arguments",
+                  {
+                      {"workspace_dir", ws_dir.string()},
+                      {"input", clamp_sexpr},
+                  }},
+             }},
+        });
+        CHECK(bad_resp.has_value());
+        if (bad_resp.has_value()) {
+            CHECK((*bad_resp)["result"]["isError"] == true);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -5559,6 +5906,7 @@ int main() {
     test_m6a_cross_ws_deps_lockfile_mcp17_and_onboarding();
     test_m6_v6_generics_cli_verify_and_run();
     test_m7_ws_lto_build_cache_and_manifest();
+    test_a1_3_explain_cli_ws_and_mcp18();
 
     std::cout << "test_telos_e2e: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

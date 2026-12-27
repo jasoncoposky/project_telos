@@ -130,7 +130,11 @@ void print_ws_usage(std::ostream& os = std::cerr) {
        << "                 [strictness flags]\n"
        << "  telos ws refactor [--dir <path>] <rename|move|extract|inline|dce|cluster>\n"
        << "                    [op flags] [--dry-run] [strictness flags]\n"
-       << "  telos ws lock [--dir <path>] [--check]\n";
+       << "  telos ws lock [--dir <path>] [--check]\n"
+       << "  telos ws explain [--dir <path>] [--module <name>] [--fn <name_or_id>]\n"
+       << "                   [--include-private] [--with-mutations] [--max-examples <0..64>]\n"
+       << "                   [--max-rejected <0..64>] [--max-mutants <1..128>]\n"
+       << "                   [--json | --markdown] [strictness flags]\n";
 }
 
 bool has_depfile_forbidden_chars(std::string_view p) noexcept {
@@ -2202,12 +2206,226 @@ int ws_action_lock(int argc, char** argv) {
     return lres.ok ? 0 : 1;
 }
 
+int ws_action_explain(int argc, char** argv) {
+    std::optional<std::string> dir_opt;
+    std::string module_filter;
+    telos::ContractExplainOptions explain_opts;
+    telos::TelosVerifyOptions verify_opts;
+    telos::CodegenOptions cg_opts;
+    bool explicit_opt = false;
+    bool output_json = false;
+
+    for (int i = 3; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "-h" || arg == "--help") {
+            print_ws_usage(std::cout);
+            return 0;
+        } else if (arg == "--dir" || arg == "-d") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --dir requires a path\n";
+                return 1;
+            }
+            dir_opt = argv[++i];
+        } else if (arg == "--module" || arg == "-m") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --module requires a module name\n";
+                return 1;
+            }
+            const std::string_view m = argv[++i];
+            if (m.empty()) {
+                std::cerr << "Error: --module must not be empty\n";
+                return 1;
+            }
+            module_filter = std::string(m);
+        } else if (arg == "--fn") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --fn requires a function name or id\n";
+                return 1;
+            }
+            const std::string_view f = argv[++i];
+            if (f.empty()) {
+                std::cerr << "Error: --fn must not be empty\n";
+                return 1;
+            }
+            explain_opts.fn_filter = std::string(f);
+        } else if (arg == "--include-private") {
+            explain_opts.include_private = true;
+        } else if (arg == "--with-mutations") {
+            explain_opts.with_mutations = true;
+        } else if (arg == "--max-examples") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --max-examples requires an integer in [0, "
+                          << kMaxExplainExamplesUpperBound << "]\n";
+                return 1;
+            }
+            if (!parse_bounded_size_t(argv[++i], 0, kMaxExplainExamplesUpperBound,
+                                      explain_opts.max_valid_examples)) {
+                std::cerr << "Error: invalid --max-examples value (expected integer in [0, "
+                          << kMaxExplainExamplesUpperBound << "])\n";
+                return 1;
+            }
+        } else if (arg == "--max-rejected") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --max-rejected requires an integer in [0, "
+                          << kMaxExplainExamplesUpperBound << "]\n";
+                return 1;
+            }
+            if (!parse_bounded_size_t(argv[++i], 0, kMaxExplainExamplesUpperBound,
+                                      explain_opts.max_rejected_examples)) {
+                std::cerr << "Error: invalid --max-rejected value (expected integer in [0, "
+                          << kMaxExplainExamplesUpperBound << "])\n";
+                return 1;
+            }
+        } else if (arg == "--max-mutants") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --max-mutants requires an integer in [1, "
+                          << kMaxMutantsUpperBound << "]\n";
+                return 1;
+            }
+            if (!parse_max_mutants_value(argv[++i], explain_opts.max_mutants_per_fn)) {
+                std::cerr << "Error: invalid --max-mutants value (expected integer in [1, "
+                          << kMaxMutantsUpperBound << "])\n";
+                return 1;
+            }
+        } else if (arg == "--json") {
+            output_json = true;
+        } else if (arg == "--markdown") {
+            output_json = false;
+        } else if (parse_opt_level(arg, cg_opts.opt_level, /*cli_flag=*/true)) {
+            explicit_opt = true;
+        } else if (arg == "--cpu") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --cpu requires a CPU name\n";
+                return 1;
+            }
+            const std::string_view cpu_val = argv[++i];
+            if (!is_valid_cpu_name(cpu_val)) {
+                std::cerr << "Error: invalid --cpu value '" << cpu_val << "'\n";
+                return 1;
+            }
+            cg_opts.cpu = std::string(cpu_val);
+        } else if (arg == "-l" || arg == "--link-lib") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: " << arg << " requires a library name\n";
+                return 1;
+            }
+            cg_opts.jit_link_opts.link_libs.push_back(argv[++i]);
+        } else if (arg.size() > 2 && arg.rfind("-l", 0) == 0) {
+            cg_opts.jit_link_opts.link_libs.push_back(std::string(arg.substr(2)));
+        } else if (arg == "-L" || arg == "--link-dir") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: " << arg << " requires a directory path\n";
+                return 1;
+            }
+            cg_opts.jit_link_opts.link_dirs.push_back(argv[++i]);
+        } else if (arg.size() > 2 && arg.rfind("-L", 0) == 0) {
+            cg_opts.jit_link_opts.link_dirs.push_back(std::string(arg.substr(2)));
+        } else if (arg == "--pkg-config") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --pkg-config requires a package name\n";
+                return 1;
+            }
+            cg_opts.jit_link_opts.pkg_config.push_back(argv[++i]);
+        } else if (arg == "--link-obj") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --link-obj requires a file path\n";
+                return 1;
+            }
+            cg_opts.jit_link_opts.extra_objs.push_back(argv[++i]);
+        } else if (try_parse_strictness_flag(arg, verify_opts)) {
+            // parsed
+        } else {
+            std::cerr << "Error: unknown argument '" << arg << "' for 'ws explain'\n";
+            return 1;
+        }
+    }
+
+    std::string root_err;
+    const auto root = resolve_ws_root_for_cli(dir_opt, root_err);
+    if (!root.has_value()) {
+        std::cerr << "Error: " << root_err << "\n";
+        return 1;
+    }
+
+    auto open_res = telos::TelosWorkspace::open(*root);
+    if (!open_res.ok || !open_res.workspace) {
+        if (!open_res.diagnostics.empty()) {
+            OrderedJson err_out = OrderedJson::object();
+            err_out["ok"] = false;
+            err_out["error"] = open_res.error;
+            err_out["diagnostics"] = diagnostics_to_json(open_res.diagnostics);
+            std::cerr << err_out.dump(2) << "\n";
+            return 2;
+        }
+        std::cerr << "Error: " << open_res.error << "\n";
+        return 1;
+    }
+
+    if (!explicit_opt && !open_res.workspace->manifest().build.opt_level.empty()) {
+        if (!parse_opt_level(open_res.workspace->manifest().build.opt_level,
+                             cg_opts.opt_level, /*cli_flag=*/false)) {
+            std::cerr << "Error: Invalid manifest build.opt_level: '"
+                      << open_res.workspace->manifest().build.opt_level << "'\n";
+            return 1;
+        }
+    }
+    if (cg_opts.cpu.empty() && !open_res.workspace->manifest().build.cpu.empty()) {
+        if (!is_valid_cpu_name(open_res.workspace->manifest().build.cpu)) {
+            std::cerr << "Error: Invalid manifest build.cpu: '"
+                      << open_res.workspace->manifest().build.cpu << "'\n";
+            return 1;
+        }
+        cg_opts.cpu = open_res.workspace->manifest().build.cpu;
+    }
+    {
+        const auto& mb = open_res.workspace->manifest().build;
+        cg_opts.jit_link_opts.link_libs.insert(
+            cg_opts.jit_link_opts.link_libs.begin(), mb.link_libs.begin(), mb.link_libs.end());
+        cg_opts.jit_link_opts.link_dirs.insert(
+            cg_opts.jit_link_opts.link_dirs.begin(), mb.link_dirs.begin(), mb.link_dirs.end());
+        cg_opts.jit_link_opts.pkg_config.insert(
+            cg_opts.jit_link_opts.pkg_config.begin(), mb.pkg_config.begin(), mb.pkg_config.end());
+        cg_opts.jit_link_opts.extra_objs.insert(
+            cg_opts.jit_link_opts.extra_objs.begin(), mb.extra_objs.begin(), mb.extra_objs.end());
+    }
+
+    const auto vo = open_res.workspace->verify(verify_opts);
+    if (!vo.ok || !vo.verified.has_value()) {
+        OrderedJson err_out = workspace_verify_outcome_to_json(vo);
+        std::cerr << err_out.dump(2) << "\n";
+        return 2;
+    }
+
+    const CapturedContractExplainResult cap = explain_workspace_contracts_jit_capturing_stdout(
+        *vo.verified, module_filter, explain_opts, cg_opts);
+    if (!cap.capture_ok) {
+        std::cerr << "Error: Failed to capture JIT stdout during contract explanation: "
+                  << cap.capture_error << "\n";
+        return 1;
+    }
+    if (!cap.report.ok) {
+        std::cerr << "Error: " << cap.report.error << "\n";
+        return 1;
+    }
+
+    if (output_json) {
+        std::cout << telos::contract_explanation_to_json(cap.report).dump(2) << "\n";
+    } else {
+        const std::string md = telos::contract_explanation_to_markdown(cap.report);
+        std::cout << md;
+        if (!md.empty() && md.back() != '\n') {
+            std::cout << "\n";
+        }
+    }
+    return 0;
+}
+
 }  // namespace
 
 int cmd_workspace(int argc, char** argv) {
     if (argc < 3) {
         std::cerr << "Error: 'telos ws' requires an action "
-                     "(init|sync|status|verify|build|run|test|patch|refactor|lock)\n";
+                     "(init|sync|status|verify|build|run|test|patch|refactor|lock|explain)\n";
         print_ws_usage(std::cerr);
         return 1;
     }
@@ -2247,9 +2465,12 @@ int cmd_workspace(int argc, char** argv) {
     if (action == "lock") {
         return ws_action_lock(argc, argv);
     }
+    if (action == "explain") {
+        return ws_action_explain(argc, argv);
+    }
 
     std::cerr << "Error: unknown workspace action '" << action
-              << "' (expected init|sync|status|verify|build|run|test|patch|refactor|lock)\n";
+              << "' (expected init|sync|status|verify|build|run|test|patch|refactor|lock|explain)\n";
     print_ws_usage(std::cerr);
     return 1;
 }

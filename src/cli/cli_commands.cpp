@@ -53,7 +53,10 @@ void print_usage(std::ostream& os) {
        << "  telos mutate --input <file|bundle.l3b> [--fn <symbol_id>] [--max-mutants <1..128>]\n"
        << "               [--fail-on-ambiguity] [-O0|-O2|-O3] [--cpu <name>] [--no-strict-concurrency]\n"
        << "               [--key-file <path> | --allow-unkeyed] [--key-id <id>]\n"
-       << "  telos ws <init|sync|status|verify|build|run|test|patch|refactor|lock> [--dir <path>] [options]\n"
+       << "  telos explain --input <file.telos|.json|bundle.l3b> [--fn <name_or_id>] [--include-private]\n"
+       << "                [--with-mutations] [--max-examples <0..64>] [--max-rejected <0..64>]\n"
+       << "                [--max-mutants <1..128>] [--json | --markdown]\n"
+       << "  telos ws <init|sync|status|verify|build|run|test|patch|refactor|lock|explain> [--dir <path>] [options]\n"
        << "  telos [mcp] --stdio [--key-file <path> | --allow-unkeyed] [--key-id <id>]\n";
 }
 
@@ -1300,6 +1303,179 @@ int cmd_mutate(int argc, char** argv) {
         mutation_report_to_json(cap.report, std::string_view(cap.captured_stdout));
     std::cout << out.dump(2) << "\n";
     return cap.report.ok ? 0 : 2;
+}
+
+// ============================================================================
+// Subcommand 10: telos explain
+// ============================================================================
+
+int cmd_explain(int argc, char** argv) {
+    std::string input;
+    SealerConfig sealer_cfg;
+    telos::ContractExplainOptions explain_opts;
+    telos::CodegenOptions codegen_opts;
+    telos::TelosVerifyOptions verify_opts;
+    bool output_json = false;
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "-h" || arg == "--help") {
+            print_usage(std::cout);
+            return 0;
+        } else if (arg == "--input" || arg == "-i") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --input requires a file path\n";
+                return 1;
+            }
+            input = argv[++i];
+        } else if (arg == "--fn") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --fn requires a function name or id\n";
+                return 1;
+            }
+            const std::string_view fn_val = argv[++i];
+            if (fn_val.empty()) {
+                std::cerr << "Error: --fn must not be empty\n";
+                return 1;
+            }
+            explain_opts.fn_filter = std::string(fn_val);
+        } else if (arg == "--include-private") {
+            explain_opts.include_private = true;
+        } else if (arg == "--with-mutations") {
+            explain_opts.with_mutations = true;
+        } else if (arg == "--max-examples") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --max-examples requires an integer in [0, "
+                          << kMaxExplainExamplesUpperBound << "]\n";
+                return 1;
+            }
+            if (!parse_bounded_size_t(argv[++i], 0, kMaxExplainExamplesUpperBound,
+                                      explain_opts.max_valid_examples)) {
+                std::cerr << "Error: invalid --max-examples value (expected integer in [0, "
+                          << kMaxExplainExamplesUpperBound << "])\n";
+                return 1;
+            }
+        } else if (arg == "--max-rejected") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --max-rejected requires an integer in [0, "
+                          << kMaxExplainExamplesUpperBound << "]\n";
+                return 1;
+            }
+            if (!parse_bounded_size_t(argv[++i], 0, kMaxExplainExamplesUpperBound,
+                                      explain_opts.max_rejected_examples)) {
+                std::cerr << "Error: invalid --max-rejected value (expected integer in [0, "
+                          << kMaxExplainExamplesUpperBound << "])\n";
+                return 1;
+            }
+        } else if (arg == "--max-mutants") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --max-mutants requires an integer in [1, "
+                          << kMaxMutantsUpperBound << "]\n";
+                return 1;
+            }
+            if (!parse_max_mutants_value(argv[++i], explain_opts.max_mutants_per_fn)) {
+                std::cerr << "Error: invalid --max-mutants value (expected integer in [1, "
+                          << kMaxMutantsUpperBound << "])\n";
+                return 1;
+            }
+        } else if (arg == "--json") {
+            output_json = true;
+        } else if (arg == "--markdown") {
+            output_json = false;
+        } else if (parse_opt_level(arg, codegen_opts.opt_level, /*cli_flag=*/true)) {
+            // parsed into codegen_opts.opt_level
+        } else if (arg == "--cpu") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --cpu requires a CPU name\n";
+                return 1;
+            }
+            const std::string_view cpu_val = argv[++i];
+            if (!is_valid_cpu_name(cpu_val)) {
+                std::cerr << "Error: invalid --cpu value '" << cpu_val << "'\n";
+                return 1;
+            }
+            codegen_opts.cpu = std::string(cpu_val);
+        } else if (arg == "--key-file") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --key-file requires a path\n";
+                return 1;
+            }
+            sealer_cfg.key_file = argv[++i];
+        } else if (arg == "--key-id") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --key-id requires a string\n";
+                return 1;
+            }
+            sealer_cfg.key_id = argv[++i];
+        } else if (arg == "--allow-unkeyed") {
+            sealer_cfg.allow_unkeyed = true;
+        } else if (arg == "--strict-overflow-all") {
+            verify_opts.verify_all_functions_overflow = true;
+        } else if (arg == "--no-strict-tautological-ensures") {
+            verify_opts.strict_tautological_ensures = false;
+        } else if (arg == "--no-strict-taint") {
+            verify_opts.strict_taint = false;
+        } else if (arg == "--no-strict-typestate") {
+            verify_opts.strict_typestate = false;
+        } else if (arg == "--no-strict-concurrency") {
+            verify_opts.strict_concurrency = false;
+        } else if (arg == "--no-strict-dead-branches") {
+            verify_opts.strict_dead_branches = false;
+        } else if (arg == "--no-strict-dead-code") {
+            verify_opts.strict_dead_code = false;
+        } else {
+            std::cerr << "Error: unknown argument '" << arg << "' for 'explain'\n";
+            return 1;
+        }
+    }
+
+    if (input.empty()) {
+        std::cerr << "Error: 'telos explain' requires --input <file.telos|.json>\n";
+        return 1;
+    }
+
+    const LoadedVerifiedModule loaded = load_and_verify_input(input, sealer_cfg, verify_opts);
+    if (!loaded.ok) {
+        if (loaded.exit_code == 2) {
+            OrderedJson err_out = OrderedJson::object();
+            err_out["ok"] = false;
+            err_out["diagnostics"] = diagnostics_to_json(loaded.diagnostics);
+            std::cerr << err_out.dump(2) << "\n";
+            return 2;
+        }
+        std::cerr << "Error: " << loaded.error << "\n";
+        return 1;
+    }
+
+    if (!explain_opts.fn_filter.empty() &&
+        !has_matching_function(loaded.verified->module(), explain_opts.fn_filter)) {
+        std::cerr << "Error: Unknown function filter '" << explain_opts.fn_filter
+                  << "' (no matching function id or name in module)\n";
+        return 1;
+    }
+
+    const CapturedContractExplainResult cap =
+        explain_module_contracts_jit_capturing_stdout(*loaded.verified, explain_opts, codegen_opts);
+    if (!cap.capture_ok) {
+        std::cerr << "Error: Failed to capture JIT stdout during contract explanation: "
+                  << cap.capture_error << "\n";
+        return 1;
+    }
+    if (!cap.report.ok) {
+        std::cerr << "Error: Contract explanation failed: " << cap.report.error << "\n";
+        return 1;
+    }
+
+    if (output_json) {
+        std::cout << telos::contract_explanation_to_json(cap.report).dump(2) << "\n";
+    } else {
+        const std::string md = telos::contract_explanation_to_markdown(cap.report);
+        std::cout << md;
+        if (!md.empty() && md.back() != '\n') {
+            std::cout << "\n";
+        }
+    }
+    return 0;
 }
 
 }  // namespace telos::cli

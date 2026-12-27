@@ -611,11 +611,66 @@ OrderedJson build_tools_list() {
                    {{"type", "string"}, {"description", "Workspace directory or path inside workspace"}}},
                   {"check",
                    {{"type", "boolean"},
-                    {"default", false},
-                    {"description",
-                     "When true, verify existing telos.lock matches workspace dependencies without writing"}}},
+                     {"default", false},
+                     {"description",
+                      "When true, verify existing telos.lock matches workspace dependencies without writing"}}},
               }},
              {"required", OrderedJson::array({"workspace_dir"})},
+             {"additionalProperties", false},
+         }},
+    });
+
+    // 18. telos_explain_contracts
+    tools.push_back(OrderedJson{
+        {"name", "telos_explain_contracts"},
+        {"description",
+         "Explain verified Telos contracts in plain English + Markdown with Z3-synthesized valid "
+         "and near-miss rejected concrete witness examples evaluated via LLVM 18 ORC JIT, "
+         "contract strength grading, and optional mutation-based SpecAmbiguity Q&A cards. "
+         "Supports both warm multi-module workspaces (workspace_dir + optional module) and "
+         "single modules (input/source S-expr, JSON, or file path)."},
+        {"inputSchema",
+         {
+             {"type", "object"},
+             {"properties",
+              {
+                  {"workspace_dir",
+                   {{"type", "string"},
+                    {"description", "Workspace directory or path inside workspace (mutually exclusive with input/source)"}}},
+                  {"module",
+                   {{"type", "string"},
+                    {"description", "Optional module name filter in workspace mode"}}},
+                  {"input",
+                   {{"type", "string"},
+                    {"description", "TelosModule in S-expr/JSON or path to a module/bundle file"}}},
+                  {"source",
+                   {{"type", "string"},
+                    {"description", "Alias for 'input': TelosModule in S-expr/JSON or file path"}}},
+                  {"fn",
+                   {{"type", "string"},
+                    {"description", "Optional function name or symbol ID filter"}}},
+                  {"include_private", {{"type", "boolean"}, {"default", false}}},
+                  {"with_mutations", {{"type", "boolean"}, {"default", false}}},
+                  {"max_examples",
+                   {{"type", "integer"}, {"minimum", 0}, {"maximum", 64}, {"default", 5}}},
+                  {"max_rejected",
+                   {{"type", "integer"}, {"minimum", 0}, {"maximum", 64}, {"default", 3}}},
+                  {"max_mutants",
+                   {{"type", "integer"}, {"minimum", 1}, {"maximum", 128}, {"default", 16}}},
+                  {"opt_level",
+                   {{"type", "string"},
+                    {"enum", OrderedJson::array({"O0", "O2", "O3"})},
+                    {"default", "O2"}}},
+                  {"cpu", {{"type", "string"}, {"description", "Optional target CPU name"}}},
+                  {"strict_dead_branches", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_dead_code", {{"type", "boolean"}, {"default", true}}},
+                  {"require_path_complete", {{"type", "boolean"}, {"default", false}}},
+                  {"strict_overflow_all", {{"type", "boolean"}, {"default", false}}},
+                  {"strict_tautological_ensures", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_taint", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_typestate", {{"type", "boolean"}, {"default", true}}},
+                  {"strict_concurrency", {{"type", "boolean"}, {"default", true}}},
+              }},
              {"additionalProperties", false},
          }},
     });
@@ -2175,6 +2230,248 @@ OrderedJson tool_ws_lock(const Json& args,
     return make_tool_result(workspace_lock_result_to_json(lres, check_only), false);
 }
 
+OrderedJson tool_explain_contracts(const Json& args,
+                                   const SealerConfig& server_sealer_cfg,
+                                   WarmWorkspaceMap& open_workspaces) {
+    // Reject unknown properties strictly (additionalProperties: false)
+    for (auto it = args.begin(); it != args.end(); ++it) {
+        const std::string& k = it.key();
+        if (k != "workspace_dir" && k != "module" && k != "input" && k != "source" &&
+            k != "fn" && k != "include_private" && k != "with_mutations" &&
+            k != "max_examples" && k != "max_rejected" && k != "max_mutants" &&
+            k != "opt_level" && k != "cpu" && k != "strict_dead_branches" &&
+            k != "strict_dead_code" && k != "require_path_complete" &&
+            k != "strict_overflow_all" && k != "strict_tautological_ensures" &&
+            k != "strict_taint" && k != "strict_typestate" && k != "strict_concurrency") {
+            return make_tool_error("Unknown parameter '" + k + "' for telos_explain_contracts");
+        }
+    }
+
+    std::optional<std::string> workspace_dir_opt;
+    std::optional<std::string> module_opt;
+    std::optional<std::string> input_opt;
+    std::optional<std::string> source_opt;
+    std::optional<std::string> fn_opt;
+    std::optional<size_t> max_examples_opt;
+    std::optional<size_t> max_rejected_opt;
+
+    telos::ContractExplainOptions explain_opts;
+    telos::TelosVerifyOptions verify_opts;
+    telos::CodegenOptions cg_opts;
+    bool explicit_opt = false;
+    std::string err;
+
+    if (!parse_optional_string(args, "workspace_dir", workspace_dir_opt, err) ||
+        !parse_optional_string(args, "module", module_opt, err) ||
+        !parse_optional_string(args, "input", input_opt, err) ||
+        !parse_optional_string(args, "source", source_opt, err) ||
+        !parse_optional_string(args, "fn", fn_opt, err) ||
+        !parse_optional_bool(args, "include_private", explain_opts.include_private, err) ||
+        !parse_optional_bool(args, "with_mutations", explain_opts.with_mutations, err) ||
+        !parse_optional_size_t(args, "max_examples", max_examples_opt, err) ||
+        !parse_optional_size_t(args, "max_rejected", max_rejected_opt, err) ||
+        !parse_optional_max_mutants(args, explain_opts.max_mutants_per_fn, err) ||
+        !parse_optional_cpu(args, cg_opts.cpu, err) ||
+        !parse_ws_verify_opts(args, verify_opts, err)) {
+        return make_tool_error(err);
+    }
+
+    if (args.contains("opt_level")) {
+        if (!parse_mcp_opt_level(args, cg_opts.opt_level, err)) {
+            return make_tool_error(err);
+        }
+        explicit_opt = true;
+    }
+
+    if (max_examples_opt.has_value()) {
+        if (*max_examples_opt > kMaxExplainExamplesUpperBound) {
+            return make_tool_error("'max_examples' must be an integer in [0, " +
+                                   std::to_string(kMaxExplainExamplesUpperBound) + "]");
+        }
+        explain_opts.max_valid_examples = *max_examples_opt;
+    }
+    if (max_rejected_opt.has_value()) {
+        if (*max_rejected_opt > kMaxExplainExamplesUpperBound) {
+            return make_tool_error("'max_rejected' must be an integer in [0, " +
+                                   std::to_string(kMaxExplainExamplesUpperBound) + "]");
+        }
+        explain_opts.max_rejected_examples = *max_rejected_opt;
+    }
+
+    if (fn_opt.has_value()) {
+        if (fn_opt->empty()) {
+            return make_tool_error("'fn' must be a non-empty string");
+        }
+        explain_opts.fn_filter = *fn_opt;
+    }
+    if (module_opt.has_value() && module_opt->empty()) {
+        return make_tool_error("'module' must be a non-empty string");
+    }
+
+    const bool has_ws = workspace_dir_opt.has_value();
+    const bool has_input = input_opt.has_value();
+    const bool has_source = source_opt.has_value();
+
+    if (has_input && has_source) {
+        return make_tool_error("Specify either 'input' or 'source', not both");
+    }
+    const bool has_single = has_input || has_source;
+    if (has_ws && has_single) {
+        return make_tool_error(
+            "Specify either 'workspace_dir' (workspace mode) or 'input'/'source' (single-module mode), not both");
+    }
+    if (!has_ws && !has_single) {
+        return make_tool_error(
+            "telos_explain_contracts requires either 'workspace_dir' or 'input'/'source'");
+    }
+    if (!has_ws && module_opt.has_value()) {
+        return make_tool_error("'module' is only valid when 'workspace_dir' is specified");
+    }
+
+    if (has_ws) {
+        if (workspace_dir_opt->empty()) {
+            return make_tool_error("'workspace_dir' must be a non-empty string");
+        }
+        WarmWorkspaceLookup lk =
+            get_or_open_warm_workspace(args, open_workspaces, /*force_rebuild=*/false);
+        if (!lk.ws) {
+            if (!lk.diagnostics.empty()) {
+                return make_tool_result(
+                    OrderedJson{{"ok", false},
+                                {"error", lk.error},
+                                {"diagnostics", diagnostics_to_json(lk.diagnostics)}},
+                    true);
+            }
+            return make_tool_error(lk.error);
+        }
+
+        if (!explicit_opt && !lk.ws->manifest().build.opt_level.empty()) {
+            if (!parse_opt_level(lk.ws->manifest().build.opt_level, cg_opts.opt_level,
+                                 /*cli_flag=*/false)) {
+                return make_tool_error("Invalid manifest build.opt_level: '" +
+                                       lk.ws->manifest().build.opt_level + "'");
+            }
+        }
+        if (cg_opts.cpu.empty() && !lk.ws->manifest().build.cpu.empty()) {
+            if (!is_valid_cpu_name(lk.ws->manifest().build.cpu)) {
+                return make_tool_error("Invalid manifest build.cpu: '" +
+                                       lk.ws->manifest().build.cpu + "'");
+            }
+            cg_opts.cpu = lk.ws->manifest().build.cpu;
+        }
+        {
+            const auto& mb = lk.ws->manifest().build;
+            cg_opts.jit_link_opts.link_libs.insert(
+                cg_opts.jit_link_opts.link_libs.begin(), mb.link_libs.begin(), mb.link_libs.end());
+            cg_opts.jit_link_opts.link_dirs.insert(
+                cg_opts.jit_link_opts.link_dirs.begin(), mb.link_dirs.begin(), mb.link_dirs.end());
+            cg_opts.jit_link_opts.pkg_config.insert(
+                cg_opts.jit_link_opts.pkg_config.begin(), mb.pkg_config.begin(),
+                mb.pkg_config.end());
+            cg_opts.jit_link_opts.extra_objs.insert(
+                cg_opts.jit_link_opts.extra_objs.begin(), mb.extra_objs.begin(),
+                mb.extra_objs.end());
+        }
+
+        const auto vo = lk.ws->verify(verify_opts);
+        if (!vo.ok || !vo.verified.has_value()) {
+            return make_tool_result(workspace_verify_outcome_to_json(vo), true);
+        }
+
+        const std::string_view mod_filter =
+            module_opt.has_value() ? std::string_view(*module_opt) : std::string_view{};
+        const CapturedContractExplainResult cap = explain_workspace_contracts_jit_capturing_stdout(
+            *vo.verified, mod_filter, explain_opts, cg_opts);
+        if (!cap.capture_ok) {
+            return make_tool_error("Failed to capture JIT stdout during contract explanation: " +
+                                   cap.capture_error);
+        }
+        if (!cap.report.ok) {
+            return make_tool_error(cap.report.error);
+        }
+
+        const nlohmann::json report_j = telos::contract_explanation_to_json(cap.report);
+        const std::string markdown = telos::contract_explanation_to_markdown(cap.report);
+
+        OrderedJson out = OrderedJson::object();
+        out["ok"] = true;
+        out["report"] = OrderedJson::parse(
+            report_j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
+        out["markdown"] = markdown;
+        out["proof_cache_hits"] = vo.proof_cache_hits;
+        out["proof_cache_misses"] = vo.proof_cache_misses;
+        return make_tool_result(out, false);
+    }
+
+    // Single-module mode via 'input' or 'source'
+    const std::string raw_input = has_input ? *input_opt : *source_opt;
+    const std::string trimmed_input = trim_whitespace(raw_input);
+    if (trimmed_input.empty()) {
+        return make_tool_error("telos_explain_contracts requires non-empty 'input'/'source'");
+    }
+
+    std::optional<telos::VerifiedTelosModule> verified;
+    const bool is_inline_text =
+        trimmed_input.front() == '(' || trimmed_input.front() == ';' || trimmed_input.front() == '{';
+
+    if (is_inline_text) {
+        const auto dec = telos::decode_telos_auto(raw_input);
+        if (!dec.ok) {
+            OrderedJson out = OrderedJson::object();
+            out["ok"] = false;
+            out["diagnostics"] = diagnostics_to_json(dec.diagnostics);
+            return make_tool_result(out, true);
+        }
+        auto ver = telos::TelosVerifier::verify(dec.value, verify_opts);
+        if (!ver.ok || !ver.verified.has_value()) {
+            OrderedJson out = OrderedJson::object();
+            out["ok"] = false;
+            out["diagnostics"] = diagnostics_to_json(ver.diagnostics);
+            return make_tool_result(out, true);
+        }
+        verified = std::move(ver.verified);
+    } else {
+        LoadedVerifiedModule loaded =
+            load_and_verify_input(raw_input, server_sealer_cfg, verify_opts, /*allow_stdin=*/false);
+        if (!loaded.ok) {
+            if (loaded.exit_code == 2) {
+                OrderedJson out = OrderedJson::object();
+                out["ok"] = false;
+                out["diagnostics"] = diagnostics_to_json(loaded.diagnostics);
+                return make_tool_result(out, true);
+            }
+            return make_tool_error(loaded.error);
+        }
+        verified = std::move(loaded.verified);
+    }
+
+    if (!explain_opts.fn_filter.empty() &&
+        !has_matching_function(verified->module(), explain_opts.fn_filter)) {
+        return make_tool_error("Unknown function filter '" + explain_opts.fn_filter +
+                               "' (no matching function id or name in module)");
+    }
+
+    const CapturedContractExplainResult cap =
+        explain_module_contracts_jit_capturing_stdout(*verified, explain_opts, cg_opts);
+    if (!cap.capture_ok) {
+        return make_tool_error("Failed to capture JIT stdout during contract explanation: " +
+                               cap.capture_error);
+    }
+    if (!cap.report.ok) {
+        return make_tool_error(cap.report.error);
+    }
+
+    const nlohmann::json report_j = telos::contract_explanation_to_json(cap.report);
+    const std::string markdown = telos::contract_explanation_to_markdown(cap.report);
+
+    OrderedJson out = OrderedJson::object();
+    out["ok"] = true;
+    out["report"] = OrderedJson::parse(
+        report_j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
+    out["markdown"] = markdown;
+    return make_tool_result(out, false);
+}
+
 OrderedJson handle_tool_call(const std::string& name,
                              const Json& args,
                              const dendron::synth::IBundleSealer* sealer,
@@ -2243,6 +2540,9 @@ OrderedJson handle_tool_call(const std::string& name,
     }
     if (name == "telos_ws_lock") {
         return tool_ws_lock(args, open_workspaces, invalid_params_out);
+    }
+    if (name == "telos_explain_contracts") {
+        return tool_explain_contracts(args, server_sealer_cfg, open_workspaces);
     }
 
     unknown_tool_out = true;

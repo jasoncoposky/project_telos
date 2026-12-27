@@ -189,7 +189,7 @@ bool is_valid_cpu_name(std::string_view cpu) noexcept {
     return true;
 }
 
-bool parse_max_mutants_value(std::string_view sv, size_t& out) noexcept {
+bool parse_bounded_size_t(std::string_view sv, size_t min_val, size_t max_val, size_t& out) noexcept {
     if (sv.empty() || sv.size() > 6) {
         return false;
     }
@@ -200,11 +200,15 @@ bool parse_max_mutants_value(std::string_view sv, size_t& out) noexcept {
         }
         val = val * 10 + static_cast<size_t>(c - '0');
     }
-    if (val < 1 || val > kMaxMutantsUpperBound) {
+    if (val < min_val || val > max_val) {
         return false;
     }
     out = val;
     return true;
+}
+
+bool parse_max_mutants_value(std::string_view sv, size_t& out) noexcept {
+    return parse_bounded_size_t(sv, 1, kMaxMutantsUpperBound, out);
 }
 
 bool has_mutation_jit_infra_error(const telos::MutationAuditReport& report) noexcept {
@@ -881,6 +885,37 @@ CapturedMutationAuditResult audit_mutations_jit_capturing_stdout(
         [&]() {
             res.report =
                 telos::TelosLlvmBackend::audit_mutations_jit(verified, mut_opts, cg_opts);
+        },
+        res.captured_stdout,
+        res.capture_error);
+    return res;
+}
+
+CapturedContractExplainResult explain_module_contracts_jit_capturing_stdout(
+    const telos::VerifiedTelosModule& verified,
+    const telos::ContractExplainOptions& opts,
+    const telos::CodegenOptions& cg_opts) {
+    CapturedContractExplainResult res;
+    res.capture_ok = capture_stdout_during(
+        [&]() {
+            res.report = telos::TelosLlvmBackend::explain_module_contracts_jit(
+                verified, opts, cg_opts);
+        },
+        res.captured_stdout,
+        res.capture_error);
+    return res;
+}
+
+CapturedContractExplainResult explain_workspace_contracts_jit_capturing_stdout(
+    const telos::VerifiedWorkspace& ws,
+    std::string_view module_filter,
+    const telos::ContractExplainOptions& opts,
+    const telos::CodegenOptions& cg_opts) {
+    CapturedContractExplainResult res;
+    res.capture_ok = capture_stdout_during(
+        [&]() {
+            res.report = telos::TelosLlvmBackend::explain_workspace_contracts_jit(
+                ws, module_filter, opts, cg_opts);
         },
         res.captured_stdout,
         res.capture_error);
