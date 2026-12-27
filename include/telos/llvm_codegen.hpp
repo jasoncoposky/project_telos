@@ -1,5 +1,6 @@
 #pragma once
 
+#include "telos/contract_explainer.hpp"
 #include "telos/mutator.hpp"
 #include "telos/test_engine.hpp"
 #include "telos/verifier.hpp"
@@ -170,6 +171,17 @@ public:
     [[nodiscard]] static MutationAuditReport audit_mutations_jit(
         const VerifiedTelosModule& verified,
         const MutationAuditOptions& opts = {},
+        const CodegenOptions& cg_opts = {});
+
+    [[nodiscard]] static ContractExplanationReport explain_module_contracts_jit(
+        const VerifiedTelosModule& verified,
+        const ContractExplainOptions& opts = {},
+        const CodegenOptions& cg_opts = {});
+
+    [[nodiscard]] static ContractExplanationReport explain_workspace_contracts_jit(
+        const VerifiedWorkspace& ws,
+        std::string_view module_filter = {},
+        const ContractExplainOptions& opts = {},
         const CodegenOptions& cg_opts = {});
 };
 

@@ -1,4 +1,7 @@
 #include "llvm_codegen_internal.hpp"
+#include "telos/codec.hpp"
+
+#include <nlohmann/json.hpp>
 
 #include <llvm/ADT/StringMap.h>
 #include <llvm/Analysis/CGSCCPassManager.h>
@@ -2491,5 +2494,605 @@ MutationAuditReport TelosLlvmBackend::audit_mutations_jit(const VerifiedTelosMod
     return report;
 }
 
+namespace {
+
+bool is_jit_explain_scalar_param(TypeKind k) noexcept {
+    switch (k) {
+        case TypeKind::Bool:
+        case TypeKind::I32:
+        case TypeKind::I64:
+        case TypeKind::U8:
+        case TypeKind::U32:
+        case TypeKind::U64:
+        case TypeKind::F32:
+        case TypeKind::F64:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool is_jit_explain_ret_type(TypeKind k) noexcept {
+    return k == TypeKind::Void || k == TypeKind::StrZ || is_jit_explain_scalar_param(k);
+}
+
+bool is_jit_explain_callable_fn(const FuncDecl& fn) noexcept {
+    if ((fn.effects & (EffectBits::Io | EffectBits::Ffi | EffectBits::Thread | EffectBits::Lock)) !=
+        0u) {
+        return false;
+    }
+    if (!is_jit_explain_ret_type(fn.ret_type.kind)) {
+        return false;
+    }
+    for (const auto& p : fn.params) {
+        if (!is_jit_explain_scalar_param(p.type.kind)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string sanitize_pin_ident(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_') {
+            out.push_back(c);
+        } else {
+            out.push_back('_');
+        }
+    }
+    return out;
+}
+
+std::string escape_sexpr_str(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 2);
+    out.push_back('"');
+    for (char c : s) {
+        if (c == '"' || c == '\\') {
+            out.push_back('\\');
+        }
+        out.push_back(c);
+    }
+    out.push_back('"');
+    return out;
+}
+
+std::optional<Expr> json_val_to_typed_expr(const nlohmann::json& jv, TypeKind kind) {
+    switch (kind) {
+        case TypeKind::Bool:
+            if (jv.is_boolean()) {
+                return Expr::make_bool(jv.get<bool>());
+            }
+            return std::nullopt;
+        case TypeKind::I32:
+            if (jv.is_number_integer()) {
+                return Expr::make_i32(static_cast<int32_t>(jv.get<int64_t>()));
+            }
+            return std::nullopt;
+        case TypeKind::I64:
+            if (jv.is_number_integer()) {
+                return Expr::make_i64(jv.get<int64_t>());
+            }
+            return std::nullopt;
+        case TypeKind::U8:
+            if (jv.is_number_integer()) {
+                const int64_t v = jv.get<int64_t>();
+                if (v >= 0 && v <= 255) {
+                    return Expr::make_i32(static_cast<int32_t>(v));
+                }
+            }
+            return std::nullopt;
+        case TypeKind::U32:
+            if (jv.is_number_unsigned() ||
+                (jv.is_number_integer() && jv.get<int64_t>() >= 0)) {
+                return Expr::make_u32(static_cast<uint32_t>(jv.get<uint64_t>()));
+            }
+            return std::nullopt;
+        case TypeKind::U64:
+            if (jv.is_number_unsigned() ||
+                (jv.is_number_integer() && jv.get<int64_t>() >= 0)) {
+                return Expr::make_u64(jv.get<uint64_t>());
+            }
+            return std::nullopt;
+        case TypeKind::F32:
+            if (jv.is_number()) {
+                return Expr::make_f32(static_cast<float>(jv.get<double>()));
+            }
+            return std::nullopt;
+        case TypeKind::F64:
+            if (jv.is_number()) {
+                return Expr::make_f64(jv.get<double>());
+            }
+            return std::nullopt;
+        default:
+            return std::nullopt;
+    }
+}
+
+std::optional<Expr> output_str_to_typed_expr(const std::string& s, TypeKind kind) {
+    if (s.empty()) {
+        return std::nullopt;
+    }
+    switch (kind) {
+        case TypeKind::Bool:
+            if (s == "true") {
+                return Expr::make_bool(true);
+            }
+            if (s == "false") {
+                return Expr::make_bool(false);
+            }
+            return std::nullopt;
+        case TypeKind::I32: {
+            int32_t v = 0;
+            const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+            if (ec == std::errc{} && ptr == s.data() + s.size()) {
+                return Expr::make_i32(v);
+            }
+            return std::nullopt;
+        }
+        case TypeKind::I64: {
+            int64_t v = 0;
+            const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+            if (ec == std::errc{} && ptr == s.data() + s.size()) {
+                return Expr::make_i64(v);
+            }
+            return std::nullopt;
+        }
+        case TypeKind::U8: {
+            uint32_t v = 0;
+            const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+            if (ec == std::errc{} && ptr == s.data() + s.size() && v <= 255u) {
+                return Expr::make_i32(static_cast<int32_t>(v));
+            }
+            return std::nullopt;
+        }
+        case TypeKind::U32: {
+            uint32_t v = 0;
+            const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+            if (ec == std::errc{} && ptr == s.data() + s.size()) {
+                return Expr::make_u32(v);
+            }
+            return std::nullopt;
+        }
+        case TypeKind::U64: {
+            uint64_t v = 0;
+            const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+            if (ec == std::errc{} && ptr == s.data() + s.size()) {
+                return Expr::make_u64(v);
+            }
+            return std::nullopt;
+        }
+        case TypeKind::F32: {
+            float v = 0.0f;
+            const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+            if (ec == std::errc{} && ptr == s.data() + s.size()) {
+                return Expr::make_f32(v);
+            }
+            return std::nullopt;
+        }
+        case TypeKind::F64: {
+            double v = 0.0;
+            const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+            if (ec == std::errc{} && ptr == s.data() + s.size()) {
+                return Expr::make_f64(v);
+            }
+            return std::nullopt;
+        }
+        case TypeKind::StrZ:
+            if (s == "<null>") {
+                return std::nullopt;
+            }
+            return Expr::make_str_z(s);
+        default:
+            return std::nullopt;
+    }
+}
+
+SpecAmbiguityQuestion build_ambiguity_question(const SpecAmbiguityRecord& rec,
+                                               const FuncDecl* fn) {
+    SpecAmbiguityQuestion q;
+    q.mutant_id = rec.mutant_id;
+    q.json_path = rec.json_path;
+    q.operator_name = rec.operator_name;
+    q.original_sexpr = rec.original_sexpr;
+    q.mutated_sexpr = rec.mutated_sexpr;
+    q.distinguishing_args_json = rec.distinguishing_args_json;
+    q.current_output = rec.orig_output;
+    q.mutant_output = rec.mutant_output;
+
+    std::string inputs_display;
+    nlohmann::json parsed_args;
+    bool parsed_args_ok = false;
+    if (!rec.distinguishing_args_json.empty()) {
+        try {
+            parsed_args = nlohmann::json::parse(rec.distinguishing_args_json);
+            if (parsed_args.is_object()) {
+                parsed_args_ok = true;
+                if (fn != nullptr) {
+                    for (const auto& p : fn->params) {
+                        if (parsed_args.contains(p.name)) {
+                            if (!inputs_display.empty()) {
+                                inputs_display += ", ";
+                            }
+                            inputs_display += p.name + " = " + parsed_args[p.name].dump();
+                        }
+                    }
+                }
+                if (inputs_display.empty()) {
+                    for (const auto& [k, v] : parsed_args.items()) {
+                        if (!inputs_display.empty()) {
+                            inputs_display += ", ";
+                        }
+                        inputs_display += k + " = " + v.dump();
+                    }
+                }
+            }
+        } catch (...) {
+            parsed_args_ok = false;
+        }
+    }
+
+    if (!inputs_display.empty() && !rec.orig_output.empty() && !rec.mutant_output.empty()) {
+        q.question_text = "On input " + inputs_display + ", current code returns " +
+                          rec.orig_output + ", while a contract-valid mutant (" +
+                          rec.original_sexpr + " -> " + rec.mutated_sexpr + ") returns " +
+                          rec.mutant_output + ". Both satisfy your ensures. Should " +
+                          inputs_display + " return " + rec.orig_output + "?";
+    } else if (!inputs_display.empty()) {
+        q.question_text = "On input " + inputs_display + ", a contract-valid mutant (" +
+                          rec.original_sexpr + " -> " + rec.mutated_sexpr +
+                          ") diverges while still satisfying your ensures. Should current behavior on " +
+                          inputs_display + " be pinned?";
+    } else {
+        q.question_text = "A contract-valid mutant (" + rec.operator_name + ": " +
+                          rec.original_sexpr + " -> " + rec.mutated_sexpr +
+                          ") survived verification and tests. Should your ensures contract or test suite be tightened?";
+    }
+
+    // Build ready-to-paste, valid parseable (test ...) S-expr pinning current behavior.
+    if (fn != nullptr && parsed_args_ok) {
+        std::vector<Expr> arg_exprs;
+        arg_exprs.reserve(fn->params.size());
+        bool args_ok = true;
+        for (const auto& p : fn->params) {
+            if (!parsed_args.contains(p.name)) {
+                args_ok = false;
+                break;
+            }
+            auto ae = json_val_to_typed_expr(parsed_args[p.name], p.type.kind);
+            if (!ae.has_value()) {
+                args_ok = false;
+                break;
+            }
+            arg_exprs.push_back(std::move(*ae));
+        }
+
+        const bool is_void = (fn->ret_type.kind == TypeKind::Void);
+        std::optional<Expr> expect_expr;
+        if (!is_void) {
+            expect_expr = output_str_to_typed_expr(rec.orig_output, fn->ret_type.kind);
+        }
+
+        if (args_ok && (is_void || expect_expr.has_value())) {
+            const std::string test_id =
+                "test:pin_" + sanitize_pin_ident(fn->name) + "_" + sanitize_pin_ident(rec.mutant_id);
+            std::string sexpr = "(test " + escape_sexpr_str(test_id) + " (target " +
+                                escape_sexpr_str(fn->id) + ") (args";
+            for (const auto& ae : arg_exprs) {
+                sexpr.push_back(' ');
+                sexpr += encode_expr_sexpr(ae);
+            }
+            sexpr.push_back(')');
+            if (expect_expr.has_value()) {
+                sexpr += " (expect " + encode_expr_sexpr(*expect_expr) + ")";
+            }
+            sexpr.push_back(')');
+            q.suggested_test_sexpr = std::move(sexpr);
+        }
+    }
+
+    return q;
+}
+
+void enrich_function_with_mutations(const VerifiedTelosModule& verified,
+                                    const FuncDecl* target_fn,
+                                    const ContractExplainOptions& opts,
+                                    const CodegenOptions& cg_opts,
+                                    FunctionContractExplanation& fexp) {
+    if (fexp.strength == ContractStrength::Vacuous) {
+        return;
+    }
+    MutationAuditOptions mopts;
+    mopts.fn_filter = fexp.fn_id;
+    mopts.max_mutants_per_fn = opts.max_mutants_per_fn;
+    mopts.smt_timeout_ms = opts.smt_timeout_ms;
+    mopts.fail_on_ambiguity = false;
+
+    const MutationAuditReport mrep = TelosLlvmBackend::audit_mutations_jit(verified, mopts, cg_opts);
+    fexp.mutations_audited = true;
+    fexp.total_mutants = mrep.total_mutants;
+    fexp.killed_by_contract = mrep.killed_by_contract;
+    fexp.killed_by_test = mrep.killed_by_test;
+    fexp.ambiguity_questions.reserve(mrep.spec_ambiguities.size());
+    for (const auto& rec : mrep.spec_ambiguities) {
+        fexp.ambiguity_questions.push_back(build_ambiguity_question(rec, target_fn));
+    }
+
+    if (fexp.strength != ContractStrength::Unconstrained &&
+        fexp.strength != ContractStrength::Vacuous &&
+        fexp.strength != ContractStrength::Tautological) {
+        if (fexp.ambiguity_questions.empty()) {
+            fexp.strength = ContractStrength::Strong;
+            fexp.strength_reason =
+                "Verified postconditions with 0 spec ambiguities (" +
+                std::to_string(fexp.total_mutants) + " mutants audited)";
+        } else {
+            fexp.strength = ContractStrength::Partial;
+            fexp.strength_reason =
+                std::to_string(fexp.ambiguity_questions.size()) +
+                " contract-valid mutant(s) survived verification and tests (SpecAmbiguity)";
+        }
+    }
+}
+
+}  // namespace
+
+ContractExplanationReport TelosLlvmBackend::explain_module_contracts_jit(
+    const VerifiedTelosModule& verified,
+    const ContractExplainOptions& opts,
+    const CodegenOptions& cg_opts) {
+    ContractExplanationReport report = explain_module_contracts_static(verified, opts);
+    if (!report.ok) {
+        return report;
+    }
+
+    const TelosModule& mod = verified.module();
+    std::unordered_map<std::string, const FuncDecl*> fn_by_id;
+    fn_by_id.reserve(mod.functions.size());
+    for (const auto& fn : mod.functions) {
+        fn_by_id.emplace(fn.id, &fn);
+    }
+
+    // 1. Batch-evaluate all JIT-callable valid witness examples in one LLJIT session.
+    struct WitnessSlot {
+        size_t fn_idx = 0;
+        size_t ex_idx = 0;
+    };
+    std::vector<ThunkSpec> thunks;
+    std::vector<WitnessSlot> slots;
+    for (size_t fi = 0; fi < report.functions.size(); ++fi) {
+        const auto& fexp = report.functions[fi];
+        const auto fit = fn_by_id.find(fexp.fn_id);
+        if (fit == fn_by_id.end()) {
+            continue;
+        }
+        const FuncDecl& fn = *fit->second;
+        if (!is_jit_explain_callable_fn(fn)) {
+            continue;
+        }
+        for (size_t ei = 0; ei < fexp.valid_examples.size(); ++ei) {
+            const auto& ex = fexp.valid_examples[ei];
+            if (ex.arg_exprs.size() != fn.params.size()) {
+                continue;
+            }
+            thunks.push_back(ThunkSpec{
+                "__telos_explain_thunk_" + std::to_string(thunks.size()),
+                fn.id,
+                ex.arg_exprs,
+            });
+            slots.push_back(WitnessSlot{fi, ei});
+        }
+    }
+
+    if (!thunks.empty()) {
+        const ThunkBatchResult batch = execute_thunks_jit(verified, thunks, cg_opts);
+        if (batch.ok && batch.values.size() == slots.size()) {
+            for (size_t k = 0; k < slots.size(); ++k) {
+                auto& ex = report.functions[slots[k].fn_idx].valid_examples[slots[k].ex_idx];
+                ex.evaluated_jit = true;
+                ex.observed_output = format_concrete_value(batch.values[k]);
+            }
+        }
+    }
+
+    // 2. Optional mutation audit for SpecAmbiguity Q&A cards and Strong vs Partial grading.
+    if (opts.with_mutations) {
+        for (auto& fexp : report.functions) {
+            const auto fit = fn_by_id.find(fexp.fn_id);
+            const FuncDecl* target_fn = (fit != fn_by_id.end()) ? fit->second : nullptr;
+            enrich_function_with_mutations(verified, target_fn, opts, cg_opts, fexp);
+        }
+    }
+
+    return report;
+}
+
+ContractExplanationReport TelosLlvmBackend::explain_workspace_contracts_jit(
+    const VerifiedWorkspace& ws,
+    std::string_view module_filter,
+    const ContractExplainOptions& opts,
+    const CodegenOptions& cg_opts) {
+    ContractExplanationReport report;
+    report.workspace_or_module =
+        module_filter.empty() ? std::string("workspace") : std::string(module_filter);
+
+    if (!module_filter.empty() && ws.find_module(module_filter) == nullptr) {
+        report.ok = false;
+        report.error = "Unknown module '" + std::string(module_filter) + "' in workspace";
+        return report;
+    }
+
+    const auto& ordered = ws.ordered_modules();
+    struct FnOwner {
+        size_t mod_idx = 0;
+        const FuncDecl* fn = nullptr;
+    };
+    std::vector<FnOwner> fn_owners;
+
+    for (size_t m_idx = 0; m_idx < ordered.size(); ++m_idx) {
+        const auto& vm = ordered[m_idx];
+        if (!module_filter.empty() && vm.module().module_name != module_filter) {
+            continue;
+        }
+        ContractExplanationReport mrep = explain_module_contracts_static(vm, opts);
+        if (!mrep.ok) {
+            report.ok = false;
+            report.error = mrep.error;
+            return report;
+        }
+
+        std::unordered_map<std::string, const FuncDecl*> fn_by_id;
+        fn_by_id.reserve(vm.module().functions.size());
+        for (const auto& fn : vm.module().functions) {
+            fn_by_id.emplace(fn.id, &fn);
+        }
+
+        for (auto& fexp : mrep.functions) {
+            const auto fit = fn_by_id.find(fexp.fn_id);
+            const FuncDecl* fn_ptr = (fit != fn_by_id.end()) ? fit->second : nullptr;
+            fn_owners.push_back(FnOwner{m_idx, fn_ptr});
+            report.functions.push_back(std::move(fexp));
+        }
+    }
+
+    // Batch-evaluate all JIT-callable valid witness examples across the whole workspace in ONE LLJIT session.
+    struct WsWitnessSlot {
+        size_t fn_idx = 0;
+        size_t ex_idx = 0;
+        std::string thunk_name;
+        TypeKind ret_kind = TypeKind::Void;
+    };
+    std::vector<std::vector<ThunkSpec>> per_mod_thunks(ordered.size());
+    std::vector<WsWitnessSlot> ws_slots;
+
+    for (size_t fi = 0; fi < report.functions.size(); ++fi) {
+        const FnOwner& owner = fn_owners[fi];
+        if (owner.fn == nullptr || !is_jit_explain_callable_fn(*owner.fn)) {
+            continue;
+        }
+        const auto& fexp = report.functions[fi];
+        for (size_t ei = 0; ei < fexp.valid_examples.size(); ++ei) {
+            const auto& ex = fexp.valid_examples[ei];
+            if (ex.arg_exprs.size() != owner.fn->params.size()) {
+                continue;
+            }
+            const std::string thunk_name =
+                "__telos_ws_explain_thunk_" + std::to_string(ws_slots.size());
+            per_mod_thunks[owner.mod_idx].push_back(ThunkSpec{
+                thunk_name,
+                owner.fn->id,
+                ex.arg_exprs,
+            });
+            ws_slots.push_back(WsWitnessSlot{fi, ei, thunk_name, owner.fn->ret_type.kind});
+        }
+    }
+
+    if (!ws_slots.empty()) {
+        init_llvm_targets_once();
+        bool arch_ok = true;
+        if (!cg_opts.target_triple.empty()) {
+            const llvm::Triple requested(cg_opts.target_triple);
+            const llvm::Triple host(llvm::sys::getDefaultTargetTriple());
+            if (requested.getArch() != host.getArch()) {
+                arch_ok = false;
+            }
+        }
+        if (arch_ok) {
+            auto jit_expected = llvm::orc::LLJITBuilder().create();
+            if (jit_expected) {
+                auto jit = std::move(*jit_expected);
+                auto gen_expected =
+                    llvm::orc::DynamicLibrarySearchGenerator::GetForCurrentProcess(
+                        jit->getDataLayout().getGlobalPrefix());
+                if (gen_expected) {
+                    jit->getMainJITDylib().addGenerator(std::move(*gen_expected));
+                    const std::string jit_triple = jit->getTargetTriple().str();
+                    TargetSetup ts = create_target_machine(cg_opts, jit_triple);
+                    if (ts.ok) {
+                        const auto all_hints = build_workspace_proof_hints(ws);
+                        bool load_ok = true;
+                        for (size_t m_idx = 0; m_idx < ordered.size(); ++m_idx) {
+                            const auto& vm = ordered[m_idx];
+                            const auto imp_it = ws.import_tables().find(vm.module().module_name);
+                            const ImportedSymbolTable* imports =
+                                (imp_it == ws.import_tables().end()) ? nullptr : &imp_it->second;
+
+                            auto ts_ctx = std::make_unique<llvm::LLVMContext>();
+                            ModuleLowerer::LowerResult lowered;
+                            {
+                                ModuleLowerer lowerer(
+                                    vm,
+                                    *ts_ctx,
+                                    jit_triple,
+                                    ts.cpu,
+                                    jit->getDataLayout(),
+                                    cg_opts.emit_node_metadata,
+                                    std::nullopt,
+                                    std::span<const ThunkSpec>(per_mod_thunks[m_idx]),
+                                    imports,
+                                    &all_hints,
+                                    /*multimodule_mode=*/true);
+                                lowered = lowerer.run();
+                            }
+                            std::string opt_err;
+                            if (!lowered.ok ||
+                                !run_optimization_pipeline(
+                                    *lowered.module, *ts.tm, cg_opts.opt_level, opt_err)) {
+                                load_ok = false;
+                                break;
+                            }
+                            if (auto add_err = jit->addIRModule(llvm::orc::ThreadSafeModule(
+                                    std::move(lowered.module), std::move(ts_ctx)))) {
+                                llvm::consumeError(std::move(add_err));
+                                load_ok = false;
+                                break;
+                            }
+                        }
+                        if (load_ok) {
+                            for (const auto& slot : ws_slots) {
+                                auto sym_expected = jit->lookup(slot.thunk_name);
+                                if (!sym_expected) {
+                                    llvm::consumeError(sym_expected.takeError());
+                                    continue;
+                                }
+                                ConcreteValue actual;
+                                std::string invoke_err;
+                                if (invoke_jit_thunk_addr(
+                                        *sym_expected, slot.ret_kind, actual, invoke_err)) {
+                                    auto& ex =
+                                        report.functions[slot.fn_idx].valid_examples[slot.ex_idx];
+                                    ex.evaluated_jit = true;
+                                    ex.observed_output = format_concrete_value(actual);
+                                }
+                            }
+                            std::fflush(stdout);
+                        }
+                    }
+                } else {
+                    llvm::consumeError(gen_expected.takeError());
+                }
+            } else {
+                llvm::consumeError(jit_expected.takeError());
+            }
+        }
+    }
+
+    if (opts.with_mutations) {
+        for (size_t fi = 0; fi < report.functions.size(); ++fi) {
+            const auto& vm = ordered[fn_owners[fi].mod_idx];
+            if (!vm.module().imports.empty()) {
+                continue;
+            }
+            enrich_function_with_mutations(
+                vm, fn_owners[fi].fn, opts, cg_opts, report.functions[fi]);
+        }
+    }
+
+    report.ok = true;
+    return report;
+}
 
 }  // namespace telos
