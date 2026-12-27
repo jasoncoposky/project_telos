@@ -184,13 +184,14 @@ int32_t telos_sh_z3_check_smt2(const void* smt_ptr, int64_t smt_len,
     return rc;
 }
 
-int32_t telos_sh_llvm_emit_object(const void* ll_ptr, int64_t ll_len,
-                                  int32_t opt_level,
-                                  const void* out_path_ptr, int64_t out_path_len,
-                                  void* err_ptr, int64_t err_cap) {
+int32_t telos_sh_llvm_emit_object_ex(const void* ll_ptr, int64_t ll_len,
+                                     int32_t opt_level,
+                                     const void* cpu_ptr, int64_t cpu_len,
+                                     const void* out_path_ptr, int64_t out_path_len,
+                                     void* err_ptr, int64_t err_cap) {
     copy_err_msg(err_ptr, err_cap, "");
     if (ll_ptr == NULL || ll_len <= 0 || out_path_ptr == NULL || out_path_len <= 0) {
-        copy_err_msg(err_ptr, err_cap, "invalid arguments to telos_sh_llvm_emit_object");
+        copy_err_msg(err_ptr, err_cap, "invalid arguments to telos_sh_llvm_emit_object_ex");
         return -1;
     }
     if (!g_llvm_initialized) {
@@ -207,6 +208,9 @@ int32_t telos_sh_llvm_emit_object(const void* ll_ptr, int64_t ll_len,
     char* triple = NULL;
     LLVMTargetMachineRef tm = NULL;
     char* msg = NULL;
+    char* host_cpu = NULL;
+    char* host_features = NULL;
+    char* cpu_dup = NULL;
     int32_t rc = 0;
 
     LLVMMemoryBufferRef mb = LLVMCreateMemoryBufferWithMemoryRangeCopy(
@@ -237,8 +241,31 @@ int32_t telos_sh_llvm_emit_object(const void* ll_ptr, int64_t ll_len,
     else if (opt_level == 1) { pass_str = "default<O1>"; cg_opt = LLVMCodeGenLevelLess; }
     else if (opt_level >= 3) { pass_str = "default<O3>"; cg_opt = LLVMCodeGenLevelAggressive; }
 
+    const char* cpu_str = "generic";
+    const char* feat_str = "";
+    if (cpu_ptr != NULL && cpu_len > 0) {
+        if (cpu_len == 7 && memcmp(cpu_ptr, "generic", 7) == 0) {
+            cpu_str = "generic";
+            feat_str = "";
+        } else if (cpu_len == 6 && memcmp(cpu_ptr, "native", 6) == 0) {
+            host_cpu = LLVMGetHostCPUName();
+            host_features = LLVMGetHostCPUFeatures();
+            cpu_str = (host_cpu != NULL && host_cpu[0] != '\0') ? host_cpu : "generic";
+            feat_str = (host_features != NULL) ? host_features : "";
+        } else {
+            cpu_dup = dup_cstr(cpu_ptr, cpu_len);
+            if (cpu_dup == NULL) {
+                copy_err_msg(err_ptr, err_cap, "out of memory copying cpu name");
+                rc = -1;
+                goto cleanup;
+            }
+            cpu_str = cpu_dup;
+            feat_str = "";
+        }
+    }
+
     tm = LLVMCreateTargetMachine(
-        target, triple, "generic", "", cg_opt, LLVMRelocPIC, LLVMCodeModelDefault);
+        target, triple, cpu_str, feat_str, cg_opt, LLVMRelocPIC, LLVMCodeModelDefault);
     if (tm == NULL) {
         copy_err_msg(err_ptr, err_cap, "LLVMCreateTargetMachine failed");
         rc = -5;
@@ -270,10 +297,58 @@ cleanup:
     if (msg) LLVMDisposeMessage(msg);
     if (tm) LLVMDisposeTargetMachine(tm);
     if (triple) LLVMDisposeMessage(triple);
+    if (host_cpu) LLVMDisposeMessage(host_cpu);
+    if (host_features) LLVMDisposeMessage(host_features);
+    free(cpu_dup);
     if (mod) LLVMDisposeModule(mod);
     LLVMContextDispose(ctx);
     free(out_path);
     return rc;
+}
+
+int32_t telos_sh_llvm_emit_object(const void* ll_ptr, int64_t ll_len,
+                                  int32_t opt_level,
+                                  const void* out_path_ptr, int64_t out_path_len,
+                                  void* err_ptr, int64_t err_cap) {
+    return telos_sh_llvm_emit_object_ex(
+        ll_ptr, ll_len, opt_level, "generic", 7, out_path_ptr, out_path_len, err_ptr, err_cap);
+}
+
+int32_t telos_sh_run_exe(const void* path_ptr, int64_t path_len) {
+    if (path_ptr == NULL || path_len <= 0) return -1;
+    char* path = dup_cstr(path_ptr, path_len);
+    if (path == NULL) return -1;
+    char* argv[2] = { path, NULL };
+    pid_t pid = fork();
+    if (pid < 0) {
+        free(path);
+        return -1;
+    }
+    if (pid == 0) {
+        execv(path, argv);
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno == EINTR) continue;
+        free(path);
+        return -1;
+    }
+    free(path);
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return -1;
+}
+
+int32_t telos_sh_unlink(const void* path_ptr, int64_t path_len) {
+    if (path_ptr == NULL || path_len <= 0) return -1;
+    char* path = dup_cstr(path_ptr, path_len);
+    if (path == NULL) return -1;
+    int r = unlink(path);
+    int saved_errno = errno;
+    free(path);
+    if (r == 0 || saved_errno == ENOENT) return 0;
+    return -1;
 }
 
 int32_t telos_sh_link_archive(const void* obj_path_ptr, int64_t obj_path_len,

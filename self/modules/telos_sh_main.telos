@@ -20,12 +20,19 @@
     (field emit_ir (struct "buf::StrSpan"))
     (field emit_obj (struct "buf::StrSpan"))
     (field emit_lib (struct "buf::StrSpan"))
+    (field emit_shared (struct "buf::StrSpan"))
     (field emit_hdr (struct "buf::StrSpan"))
     (field emit_exe (struct "buf::StrSpan"))
+    (field primary_output (struct "buf::StrSpan"))
+    (field cpu_name (struct "buf::StrSpan"))
+    (field depfile_path (struct "buf::StrSpan"))
+    (field entry_module (struct "buf::StrSpan"))
+    (field entry_fn (struct "buf::StrSpan"))
     (field link_objs (vec (struct "buf::StrSpan")))
     (field link_dirs (vec (struct "buf::StrSpan")))
     (field link_libs (vec (struct "buf::StrSpan")))
     (field opt_level i32)
+    (field lto i32)
     (field strict_overflow i32)
     (field timeout_ms i32))
 
@@ -36,10 +43,11 @@
       (ret (struct_init "CliOpts"
         (vec_new u8) (i32 0)
         (var emp) (var emp) (var emp) (var emp) (var emp) (var emp) (var emp)
+        (var emp) (var emp) (var emp) (var emp) (var emp) (var emp)
         (vec_new (struct "buf::StrSpan"))
         (vec_new (struct "buf::StrSpan"))
         (vec_new (struct "buf::StrSpan"))
-        (i32 2) (i32 0) (i32 3000)))))
+        (i32 2) (i32 0) (i32 0) (i32 3000)))))
 
   (fn "fn:opts_intern" (name "opts_intern") (export_c false) (vis private)
     (params (opts (mut_ref (struct "CliOpts"))) (s (slice u8)))
@@ -100,7 +108,7 @@
     (params (to_stderr i32)) (ret void) (effects ffi io read_mem)
     (body
       (expr (call "fn:print_stream" (var to_stderr)
-        (strz_as_slice (str_z "Usage:\n  telos-self --version | -V\n  telos-self [ws] verify (--dir <ws> | --input <file>) [--strict-overflow] [--timeout-ms <N>]\n  telos-self [ws] build (--dir <ws> | --input <file>) [-O0|-O1|-O2|-O3] [--strict-overflow] [--timeout-ms <N>]\n                        [--emit-ir <p.ll>] [--emit-obj <p.o>] [--emit-lib <p.a>] [--emit-header <p.h>] [--emit-exe <p>]\n                        [--link-obj <p.o>] [-L <dir> | -L<dir>] [-l <lib> | -l<lib>]\n"))))
+        (strz_as_slice (str_z "Usage:\n  telos-self --version | -V\n  telos-self [ws] verify (--dir <ws> | --input <file>) [--strict-overflow] [--timeout-ms <N>]\n  telos-self [ws] build (--dir <ws> | --input <file>) [-O0|-O1|-O2|-O3] [--lto] [--cpu <name>] [--strict-overflow] [--timeout-ms <N>]\n                        [--emit-ir <p.ll>] [--emit-obj <p.o>] [--emit-lib|--emit-archive <p.a>] [--emit-shared <p.so>] [--emit-header <p.h>] [--emit-exe <p>]\n                        [--depfile <p.d>] [--entry-module <m>] [--entry-fn <f>] [--link-obj <p.o>] [-L <dir> | -L<dir>] [-l <lib> | -l<lib>]\n"))))
       (ret)))
 
   (fn "fn:push_stage_name" (name "push_stage_name") (export_c false) (vis private)
@@ -207,7 +215,8 @@
       (if (slice_eq (var arg) (strz_as_slice (str_z "--timeout-ms"))) (then (ret (i32 3))))
       (if (slice_eq (var arg) (strz_as_slice (str_z "--emit-ir"))) (then (ret (i32 4))))
       (if (slice_eq (var arg) (strz_as_slice (str_z "--emit-obj"))) (then (ret (i32 5))))
-      (if (slice_eq (var arg) (strz_as_slice (str_z "--emit-lib"))) (then (ret (i32 6))))
+      (if (or (slice_eq (var arg) (strz_as_slice (str_z "--emit-lib")))
+              (slice_eq (var arg) (strz_as_slice (str_z "--emit-archive")))) (then (ret (i32 6))))
       (if (or (slice_eq (var arg) (strz_as_slice (str_z "--emit-header")))
               (slice_eq (var arg) (strz_as_slice (str_z "--header")))) (then (ret (i32 7))))
       (if (or (slice_eq (var arg) (strz_as_slice (str_z "--emit-exe")))
@@ -218,13 +227,30 @@
               (slice_eq (var arg) (strz_as_slice (str_z "--link-dir")))) (then (ret (i32 10))))
       (if (or (slice_eq (var arg) (strz_as_slice (str_z "-l")))
               (slice_eq (var arg) (strz_as_slice (str_z "--link-lib")))) (then (ret (i32 11))))
+      (if (slice_eq (var arg) (strz_as_slice (str_z "--emit-shared"))) (then (ret (i32 12))))
+      (if (slice_eq (var arg) (strz_as_slice (str_z "--cpu"))) (then (ret (i32 13))))
+      (if (slice_eq (var arg) (strz_as_slice (str_z "--depfile"))) (then (ret (i32 14))))
+      (if (slice_eq (var arg) (strz_as_slice (str_z "--entry-module"))) (then (ret (i32 15))))
+      (if (slice_eq (var arg) (strz_as_slice (str_z "--entry-fn"))) (then (ret (i32 16))))
       (if (slice_eq (var arg) (strz_as_slice (str_z "-O0"))) (then (ret (i32 100))))
       (if (slice_eq (var arg) (strz_as_slice (str_z "-O1"))) (then (ret (i32 101))))
       (if (slice_eq (var arg) (strz_as_slice (str_z "-O2"))) (then (ret (i32 102))))
       (if (slice_eq (var arg) (strz_as_slice (str_z "-O3"))) (then (ret (i32 103))))
       (if (or (slice_eq (var arg) (strz_as_slice (str_z "--strict-overflow")))
               (slice_eq (var arg) (strz_as_slice (str_z "--strict-overflow-all")))) (then (ret (i32 104))))
+      (if (slice_eq (var arg) (strz_as_slice (str_z "--lto"))) (then (ret (i32 105))))
+      (if (or (slice_eq (var arg) (strz_as_slice (str_z "--allow-unkeyed")))
+              (or (slice_eq (var arg) (strz_as_slice (str_z "--no-strict-dead-branches")))
+                  (slice_eq (var arg) (strz_as_slice (str_z "--no-strict-dead-code"))))) (then (ret (i32 106))))
       (ret (i32 0))))
+
+  (fn "fn:set_primary_if_empty" (name "set_primary_if_empty") (export_c false) (vis private)
+    (params (opts (mut_ref (struct "CliOpts"))) (sp (struct "buf::StrSpan")))
+    (ret void) (effects read_mem write_mem)
+    (body
+      (if (lte (field (field (deref (var opts)) primary_output) len) (i32 0))
+        (then (field_set opts primary_output (var sp))))
+      (ret)))
 
   (fn "fn:apply_val_flag" (name "apply_val_flag") (export_c false) (vis private)
     (params (opts (mut_ref (struct "CliOpts"))) (kind i32) (val (slice u8)))
@@ -243,14 +269,19 @@
       (let vsp (struct "buf::StrSpan") (call "fn:opts_intern" (var opts) (var val)))
       (if (eq (var kind) (i32 1)) (then (field_set opts dir_path (var vsp)) (ret (i32 0))))
       (if (eq (var kind) (i32 2)) (then (field_set opts input_path (var vsp)) (ret (i32 0))))
-      (if (eq (var kind) (i32 4)) (then (field_set opts emit_ir (var vsp)) (ret (i32 0))))
-      (if (eq (var kind) (i32 5)) (then (field_set opts emit_obj (var vsp)) (ret (i32 0))))
-      (if (eq (var kind) (i32 6)) (then (field_set opts emit_lib (var vsp)) (ret (i32 0))))
+      (if (eq (var kind) (i32 4)) (then (field_set opts emit_ir (var vsp)) (expr (call "fn:set_primary_if_empty" (var opts) (var vsp))) (ret (i32 0))))
+      (if (eq (var kind) (i32 5)) (then (field_set opts emit_obj (var vsp)) (expr (call "fn:set_primary_if_empty" (var opts) (var vsp))) (ret (i32 0))))
+      (if (eq (var kind) (i32 6)) (then (field_set opts emit_lib (var vsp)) (expr (call "fn:set_primary_if_empty" (var opts) (var vsp))) (ret (i32 0))))
       (if (eq (var kind) (i32 7)) (then (field_set opts emit_hdr (var vsp)) (ret (i32 0))))
-      (if (eq (var kind) (i32 8)) (then (field_set opts emit_exe (var vsp)) (ret (i32 0))))
+      (if (eq (var kind) (i32 8)) (then (field_set opts emit_exe (var vsp)) (expr (call "fn:set_primary_if_empty" (var opts) (var vsp))) (ret (i32 0))))
       (if (eq (var kind) (i32 9)) (then (expr (vec_push (field (var opts) link_objs) (var vsp))) (ret (i32 0))))
       (if (eq (var kind) (i32 10)) (then (expr (vec_push (field (var opts) link_dirs) (var vsp))) (ret (i32 0))))
       (if (eq (var kind) (i32 11)) (then (expr (vec_push (field (var opts) link_libs) (var vsp))) (ret (i32 0))))
+      (if (eq (var kind) (i32 12)) (then (field_set opts emit_shared (var vsp)) (expr (call "fn:set_primary_if_empty" (var opts) (var vsp))) (ret (i32 0))))
+      (if (eq (var kind) (i32 13)) (then (field_set opts cpu_name (var vsp)) (ret (i32 0))))
+      (if (eq (var kind) (i32 14)) (then (field_set opts depfile_path (var vsp)) (ret (i32 0))))
+      (if (eq (var kind) (i32 15)) (then (field_set opts entry_module (var vsp)) (ret (i32 0))))
+      (if (eq (var kind) (i32 16)) (then (field_set opts entry_fn (var vsp)) (ret (i32 0))))
       (ret (i32 1))))
 
   (fn "fn:apply_noarg_flag" (name "apply_noarg_flag") (export_c false) (vis private)
@@ -262,6 +293,8 @@
       (if (eq (var kind) (i32 102)) (then (field_set opts opt_level (i32 2)) (ret (i32 0))))
       (if (eq (var kind) (i32 103)) (then (field_set opts opt_level (i32 3)) (ret (i32 0))))
       (if (eq (var kind) (i32 104)) (then (field_set opts strict_overflow (i32 1)) (ret (i32 0))))
+      (if (eq (var kind) (i32 105)) (then (field_set opts lto (i32 1)) (ret (i32 0))))
+      (if (eq (var kind) (i32 106)) (then (ret (i32 0))))
       (let alen i64 (slice_len (var arg)))
       (if (gt (var alen) (i64 2))
         (then
@@ -417,15 +450,74 @@
       (expr (vec_push (var args) (cast u8 (i32 0))))
       (ret)))
 
+  (fn "fn:run_cc_link" (name "run_cc_link") (export_c false) (vis private)
+    (params (opts (ref (struct "CliOpts"))) (obj_path (slice u8)) (out_path (slice u8)) (is_shared i32))
+    (ret i32) (effects ffi io read_mem write_mem alloc)
+    (body
+      (let cc_args (vec u8) (vec_new u8))
+      (if (neq (var is_shared) (i32 0))
+        (then (expr (call "fn:push_c_arg" (borrow_mut cc_args) (strz_as_slice (str_z "-shared"))))))
+      (expr (call "fn:push_c_arg" (borrow_mut cc_args) (var obj_path)))
+
+      (let n_lo i64 (vec_len (field (deref (var opts)) link_objs)))
+      (let i_lo i64 (i64 0))
+      (while (lt (var i_lo) (var n_lo))
+        (invariant (gte (var i_lo) (i64 0)) (lte (var i_lo) (var n_lo)))
+        (decreases (sub (var n_lo) (var i_lo)))
+        (body
+          (let sp (struct "buf::StrSpan") (deref (vec_borrow (field (deref (var opts)) link_objs) (var i_lo))))
+          (if (gt (field (var sp) len) (i32 0))
+            (then
+              (expr (call "fn:opts_push_span" (borrow_mut cc_args) (var opts) (var sp)))
+              (expr (vec_push (var cc_args) (cast u8 (i32 0))))))
+          (set i_lo (add (var i_lo) (i64 1)))))
+
+      (expr (call "fn:push_c_arg" (borrow_mut cc_args) (strz_as_slice (str_z "-o"))))
+      (expr (call "fn:push_c_arg" (borrow_mut cc_args) (var out_path)))
+
+      (let n_ld i64 (vec_len (field (deref (var opts)) link_dirs)))
+      (let i_ld i64 (i64 0))
+      (while (lt (var i_ld) (var n_ld))
+        (invariant (gte (var i_ld) (i64 0)) (lte (var i_ld) (var n_ld)))
+        (decreases (sub (var n_ld) (var i_ld)))
+        (body
+          (let sp (struct "buf::StrSpan") (deref (vec_borrow (field (deref (var opts)) link_dirs) (var i_ld))))
+          (if (gt (field (var sp) len) (i32 0))
+            (then
+              (expr (call "buf::fn:buf_push_slice" (borrow_mut cc_args) (strz_as_slice (str_z "-L"))))
+              (expr (call "fn:opts_push_span" (borrow_mut cc_args) (var opts) (var sp)))
+              (expr (vec_push (var cc_args) (cast u8 (i32 0))))
+              (expr (call "buf::fn:buf_push_slice" (borrow_mut cc_args) (strz_as_slice (str_z "-Wl,-rpath,"))))
+              (expr (call "fn:opts_push_span" (borrow_mut cc_args) (var opts) (var sp)))
+              (expr (vec_push (var cc_args) (cast u8 (i32 0))))))
+          (set i_ld (add (var i_ld) (i64 1)))))
+
+      (let n_ll i64 (vec_len (field (deref (var opts)) link_libs)))
+      (let i_ll i64 (i64 0))
+      (while (lt (var i_ll) (var n_ll))
+        (invariant (gte (var i_ll) (i64 0)) (lte (var i_ll) (var n_ll)))
+        (decreases (sub (var n_ll) (var i_ll)))
+        (body
+          (let sp (struct "buf::StrSpan") (deref (vec_borrow (field (deref (var opts)) link_libs) (var i_ll))))
+          (if (gt (field (var sp) len) (i32 0))
+            (then
+              (expr (call "buf::fn:buf_push_slice" (borrow_mut cc_args) (strz_as_slice (str_z "-l"))))
+              (expr (call "fn:opts_push_span" (borrow_mut cc_args) (var opts) (var sp)))
+              (expr (vec_push (var cc_args) (cast u8 (i32 0))))))
+          (set i_ll (add (var i_ll) (i64 1)))))
+
+      (ret (call "shim::fn:sh_link_exe" (vec_as_slice (var cc_args))))))
+
   (fn "fn:run_build" (name "run_build") (export_c false) (vis private)
     (params (opts (ref (struct "CliOpts")))) (ret i32) (effects ffi io read_mem write_mem alloc)
     (body
       (let has_ir bool (gt (field (field (deref (var opts)) emit_ir) len) (i32 0)))
       (let has_obj bool (gt (field (field (deref (var opts)) emit_obj) len) (i32 0)))
       (let has_lib bool (gt (field (field (deref (var opts)) emit_lib) len) (i32 0)))
+      (let has_shared bool (gt (field (field (deref (var opts)) emit_shared) len) (i32 0)))
       (let has_hdr bool (gt (field (field (deref (var opts)) emit_hdr) len) (i32 0)))
       (let has_exe bool (gt (field (field (deref (var opts)) emit_exe) len) (i32 0)))
-      (if (not (or (var has_ir) (or (var has_obj) (or (var has_lib) (or (var has_hdr) (var has_exe))))))
+      (if (not (or (var has_ir) (or (var has_obj) (or (var has_lib) (or (var has_shared) (or (var has_hdr) (var has_exe)))))))
         (then (expr (call "fn:print_err" (strz_as_slice (str_z "build requires at least one --emit-* flag")))) (ret (i32 1))))
 
       (let ws (struct "ir::WorkspaceIr") (call "ir::fn:ws_new"))
@@ -452,21 +544,30 @@
           (if (lt (call "shim::fn:sh_write_file_slice" (vec_as_slice (var h_path)) (vec_as_slice (var h_buf))) (i32 0))
             (then (expr (call "fn:print_err" (strz_as_slice (str_z "failed to write C header file")))) (ret (i32 1))))))
 
-      (if (or (var has_obj) (or (var has_lib) (var has_exe)))
+      (if (or (var has_obj) (or (var has_lib) (or (var has_shared) (var has_exe))))
         (then
+          (let is_tmp_obj bool (not (var has_obj)))
           (let obj_path (vec u8) (vec_new u8))
           (if (var has_obj)
             (then (expr (call "fn:opts_push_span" (borrow_mut obj_path) (var opts) (field (deref (var opts)) emit_obj))))
             (else
               (if (var has_exe)
                 (then (expr (call "fn:opts_push_span" (borrow_mut obj_path) (var opts) (field (deref (var opts)) emit_exe))))
-                (else (expr (call "fn:opts_push_span" (borrow_mut obj_path) (var opts) (field (deref (var opts)) emit_lib)))))
+                (else
+                  (if (var has_shared)
+                    (then (expr (call "fn:opts_push_span" (borrow_mut obj_path) (var opts) (field (deref (var opts)) emit_shared))))
+                    (else (expr (call "fn:opts_push_span" (borrow_mut obj_path) (var opts) (field (deref (var opts)) emit_lib)))))))
               (expr (call "buf::fn:buf_push_slice" (borrow_mut obj_path) (strz_as_slice (str_z ".tmp.o"))))))
 
+          (let cpu_buf (vec u8) (call "fn:opts_copy_span" (var opts) (field (deref (var opts)) cpu_name)))
+          (if (lte (vec_len (var cpu_buf)) (i64 0))
+            (then (expr (call "buf::fn:buf_push_slice" (borrow_mut cpu_buf) (strz_as_slice (str_z "generic"))))))
+
           (let err_buf (vec u8) (vec_new u8))
-          (if (neq (call "shim::fn:sh_llvm_emit_obj" (vec_as_slice (var ll_buf)) (field (deref (var opts)) opt_level)
-                     (vec_as_slice (var obj_path)) (borrow_mut err_buf)) (i32 0))
+          (if (neq (call "shim::fn:sh_llvm_emit_obj_ex" (vec_as_slice (var ll_buf)) (field (deref (var opts)) opt_level)
+                     (vec_as_slice (var cpu_buf)) (vec_as_slice (var obj_path)) (borrow_mut err_buf)) (i32 0))
             (then
+              (if (var is_tmp_obj) (then (expr (call "shim::fn:sh_unlink" (vec_as_slice (var obj_path))))))
               (expr (call "shim::fn:sh_stderr_slice" (strz_as_slice (str_z "error: LLVM object emit failed: "))))
               (expr (call "shim::fn:sh_stderr_slice" (vec_as_slice (var err_buf))))
               (expr (call "shim::fn:sh_stderr_slice" (strz_as_slice (str_z "\n"))))
@@ -476,63 +577,54 @@
             (then
               (let lib_path (vec u8) (call "fn:opts_copy_span" (var opts) (field (deref (var opts)) emit_lib)))
               (if (neq (call "shim::fn:sh_link_archive" (vec_as_slice (var obj_path)) (vec_as_slice (var lib_path))) (i32 0))
-                (then (expr (call "fn:print_err" (strz_as_slice (str_z "static archive link failed")))) (ret (i32 1))))))
+                (then
+                  (if (var is_tmp_obj) (then (expr (call "shim::fn:sh_unlink" (vec_as_slice (var obj_path))))))
+                  (expr (call "fn:print_err" (strz_as_slice (str_z "static archive link failed"))))
+                  (ret (i32 1))))))
+
+          (if (var has_shared)
+            (then
+              (let so_path (vec u8) (call "fn:opts_copy_span" (var opts) (field (deref (var opts)) emit_shared)))
+              (if (neq (call "fn:run_cc_link" (var opts) (vec_as_slice (var obj_path)) (vec_as_slice (var so_path)) (i32 1)) (i32 0))
+                (then
+                  (if (var is_tmp_obj) (then (expr (call "shim::fn:sh_unlink" (vec_as_slice (var obj_path))))))
+                  (expr (call "fn:print_err" (strz_as_slice (str_z "shared library link failed"))))
+                  (ret (i32 1))))))
 
           (if (var has_exe)
             (then
               (let exe_path (vec u8) (call "fn:opts_copy_span" (var opts) (field (deref (var opts)) emit_exe)))
-              (let cc_args (vec u8) (vec_new u8))
-              (expr (call "fn:push_c_arg" (borrow_mut cc_args) (vec_as_slice (var obj_path))))
+              (if (neq (call "fn:run_cc_link" (var opts) (vec_as_slice (var obj_path)) (vec_as_slice (var exe_path)) (i32 0)) (i32 0))
+                (then
+                  (if (var is_tmp_obj) (then (expr (call "shim::fn:sh_unlink" (vec_as_slice (var obj_path))))))
+                  (expr (call "fn:print_err" (strz_as_slice (str_z "executable link failed"))))
+                  (ret (i32 1))))))
 
-              (let n_lo i64 (vec_len (field (deref (var opts)) link_objs)))
-              (let i_lo i64 (i64 0))
-              (while (lt (var i_lo) (var n_lo))
-                (invariant (gte (var i_lo) (i64 0)) (lte (var i_lo) (var n_lo)))
-                (decreases (sub (var n_lo) (var i_lo)))
-                (body
-                  (let sp (struct "buf::StrSpan") (deref (vec_borrow (field (deref (var opts)) link_objs) (var i_lo))))
-                  (if (gt (field (var sp) len) (i32 0))
-                    (then
-                      (expr (call "fn:opts_push_span" (borrow_mut cc_args) (var opts) (var sp)))
-                      (expr (vec_push (var cc_args) (cast u8 (i32 0))))))
-                  (set i_lo (add (var i_lo) (i64 1)))))
+          (if (var is_tmp_obj)
+            (then (expr (call "shim::fn:sh_unlink" (vec_as_slice (var obj_path))))))))
 
-              (expr (call "fn:push_c_arg" (borrow_mut cc_args) (strz_as_slice (str_z "-o"))))
-              (expr (call "fn:push_c_arg" (borrow_mut cc_args) (vec_as_slice (var exe_path))))
-
-              (let n_ld i64 (vec_len (field (deref (var opts)) link_dirs)))
-              (let i_ld i64 (i64 0))
-              (while (lt (var i_ld) (var n_ld))
-                (invariant (gte (var i_ld) (i64 0)) (lte (var i_ld) (var n_ld)))
-                (decreases (sub (var n_ld) (var i_ld)))
-                (body
-                  (let sp (struct "buf::StrSpan") (deref (vec_borrow (field (deref (var opts)) link_dirs) (var i_ld))))
-                  (if (gt (field (var sp) len) (i32 0))
-                    (then
-                      (expr (call "buf::fn:buf_push_slice" (borrow_mut cc_args) (strz_as_slice (str_z "-L"))))
-                      (expr (call "fn:opts_push_span" (borrow_mut cc_args) (var opts) (var sp)))
-                      (expr (vec_push (var cc_args) (cast u8 (i32 0))))
-                      (expr (call "buf::fn:buf_push_slice" (borrow_mut cc_args) (strz_as_slice (str_z "-Wl,-rpath,"))))
-                      (expr (call "fn:opts_push_span" (borrow_mut cc_args) (var opts) (var sp)))
-                      (expr (vec_push (var cc_args) (cast u8 (i32 0))))))
-                  (set i_ld (add (var i_ld) (i64 1)))))
-
-              (let n_ll i64 (vec_len (field (deref (var opts)) link_libs)))
-              (let i_ll i64 (i64 0))
-              (while (lt (var i_ll) (var n_ll))
-                (invariant (gte (var i_ll) (i64 0)) (lte (var i_ll) (var n_ll)))
-                (decreases (sub (var n_ll) (var i_ll)))
-                (body
-                  (let sp (struct "buf::StrSpan") (deref (vec_borrow (field (deref (var opts)) link_libs) (var i_ll))))
-                  (if (gt (field (var sp) len) (i32 0))
-                    (then
-                      (expr (call "buf::fn:buf_push_slice" (borrow_mut cc_args) (strz_as_slice (str_z "-l"))))
-                      (expr (call "fn:opts_push_span" (borrow_mut cc_args) (var opts) (var sp)))
-                      (expr (vec_push (var cc_args) (cast u8 (i32 0))))))
-                  (set i_ll (add (var i_ll) (i64 1)))))
-
-              (if (neq (call "shim::fn:sh_link_exe" (vec_as_slice (var cc_args))) (i32 0))
-                (then (expr (call "fn:print_err" (strz_as_slice (str_z "executable link failed")))) (ret (i32 1))))))))
+      (if (gt (field (field (deref (var opts)) depfile_path) len) (i32 0))
+        (then
+          (let prim_sp (struct "buf::StrSpan") (field (deref (var opts)) primary_output))
+          (if (lte (field (var prim_sp) len) (i32 0))
+            (then (set prim_sp (field (deref (var opts)) emit_hdr))))
+          (let prim_v (vec u8) (call "fn:opts_copy_span" (var opts) (var prim_sp)))
+          (let dep_buf (vec u8) (vec_new u8))
+          (expr (call "parse::fn:append_depfile_escaped" (borrow_mut dep_buf) (vec_as_slice (var prim_v))))
+          (expr (call "buf::fn:buf_push_u8" (borrow_mut dep_buf) (cast u8 (i32 58))))
+          (if (gt (field (field (deref (var opts)) dir_path) len) (i32 0))
+            (then
+              (let dp (vec u8) (call "fn:opts_copy_span" (var opts) (field (deref (var opts)) dir_path)))
+              (if (neq (call "parse::fn:append_workspace_dep_paths" (vec_as_slice (var dp)) (borrow_mut dep_buf)) (i32 0))
+                (then (expr (call "fn:print_err" (strz_as_slice (str_z "failed to collect depfile paths")))) (ret (i32 1)))))
+            (else
+              (let ip (vec u8) (call "fn:opts_copy_span" (var opts) (field (deref (var opts)) input_path)))
+              (expr (call "buf::fn:buf_push_u8" (borrow_mut dep_buf) (cast u8 (i32 32))))
+              (expr (call "parse::fn:append_depfile_escaped" (borrow_mut dep_buf) (vec_as_slice (var ip))))))
+          (expr (call "buf::fn:buf_push_u8" (borrow_mut dep_buf) (cast u8 (i32 10))))
+          (let df_path (vec u8) (call "fn:opts_copy_span" (var opts) (field (deref (var opts)) depfile_path)))
+          (if (lt (call "shim::fn:sh_write_file_slice" (vec_as_slice (var df_path)) (vec_as_slice (var dep_buf))) (i32 0))
+            (then (expr (call "fn:print_err" (strz_as_slice (str_z "failed to write depfile")))) (ret (i32 1))))))
 
       (let out (vec u8) (vec_new u8))
       (expr (call "buf::fn:buf_push_slice" (borrow_mut out) (strz_as_slice (str_z "{\"ok\":true,\"opt_level\":"))))

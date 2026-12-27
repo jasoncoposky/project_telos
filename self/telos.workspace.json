@@ -20,6 +20,10 @@
       "path": "modules/telos_sh_lexer.telos"
     },
     {
+      "name": "telos_sh_parser_expr",
+      "path": "modules/telos_sh_parser_expr.telos"
+    },
+    {
       "name": "telos_sh_parser",
       "path": "modules/telos_sh_parser.telos"
     },

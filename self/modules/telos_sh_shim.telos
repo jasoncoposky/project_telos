@@ -50,6 +50,14 @@
     (ret i32)
     (effects ffi io read_mem write_mem alloc))
 
+  (extern "ext:telos_sh_llvm_emit_object_ex" (c_name "telos_sh_llvm_emit_object_ex")
+    (params (ll_ptr (handle "RawBuf")) (ll_len i64) (opt_level i32)
+            (cpu_ptr (handle "RawBuf")) (cpu_len i64)
+            (out_path_ptr (handle "RawBuf")) (out_path_len i64)
+            (err_ptr (handle "RawBuf")) (err_cap i64))
+    (ret i32)
+    (effects ffi io read_mem write_mem alloc))
+
   (extern "ext:telos_sh_link_archive" (c_name "telos_sh_link_archive")
     (params (obj_path_ptr (handle "RawBuf")) (obj_path_len i64)
             (out_a_ptr (handle "RawBuf")) (out_a_len i64))
@@ -58,6 +66,16 @@
 
   (extern "ext:telos_sh_link_exe" (c_name "telos_sh_link_exe")
     (params (args_buf_ptr (handle "RawBuf")) (args_buf_len i64))
+    (ret i32)
+    (effects ffi io read_mem))
+
+  (extern "ext:telos_sh_run_exe" (c_name "telos_sh_run_exe")
+    (params (path_ptr (handle "RawBuf")) (path_len i64))
+    (ret i32)
+    (effects ffi io read_mem))
+
+  (extern "ext:telos_sh_unlink" (c_name "telos_sh_unlink")
+    (params (path_ptr (handle "RawBuf")) (path_len i64))
     (ret i32)
     (effects ffi io read_mem))
 
@@ -301,4 +319,56 @@
       (ret (call "ext:telos_sh_link_exe"
         (slice_as_raw_ptr (var args_buf))
         (slice_len (var args_buf))))))
+
+  ;; Emit native ELF object from LLVM 18 .ll text with explicit CPU target; appends error to err_out on failure
+  (fn "fn:sh_llvm_emit_obj_ex" (name "sh_llvm_emit_obj_ex") (export_c false) (vis public)
+    (params (ll (slice u8)) (opt_level i32) (cpu (slice u8)) (out_path (slice u8)) (err_out (mut_ref (vec u8))))
+    (ret i32)
+    (effects ffi io read_mem write_mem alloc)
+    (body
+      (let ebuf (stack_buf u8 1024) (stack_buf_zero u8 1024))
+      (let rc i32 (call "ext:telos_sh_llvm_emit_object_ex"
+        (slice_as_raw_ptr (var ll))
+        (slice_len (var ll))
+        (var opt_level)
+        (slice_as_raw_ptr (var cpu))
+        (slice_len (var cpu))
+        (slice_as_raw_ptr (var out_path))
+        (slice_len (var out_path))
+        (slice_as_raw_ptr (buf_as_mut_slice ebuf))
+        (i64 1024)))
+      (if (lt (var rc) (i32 0))
+        (then
+          (let elen i64 (i64 0))
+          (while (and (lt (var elen) (i64 1024)) (neq (cast i32 (slice_index (buf_as_slice ebuf) (var elen))) (i32 0)))
+            (invariant (gte (var elen) (i64 0)) (lte (var elen) (i64 1024)))
+            (decreases (sub (i64 1024) (var elen)))
+            (body
+              (set elen (add (var elen) (i64 1)))))
+          (if (gt (var elen) (i64 0))
+            (then
+              (expr (vec_extend_slice (var err_out) (subslice (buf_as_slice ebuf) (i64 0) (var elen)))))
+            (else)))
+        (else))
+      (ret (var rc))))
+
+  ;; Execute native binary directly (fork+execv+waitpid); returns exit code or -1 on error
+  (fn "fn:sh_run_exe" (name "sh_run_exe") (export_c false) (vis public)
+    (params (path (slice u8)))
+    (ret i32)
+    (effects ffi io read_mem)
+    (body
+      (ret (call "ext:telos_sh_run_exe"
+        (slice_as_raw_ptr (var path))
+        (slice_len (var path))))))
+
+  ;; Remove file if present; returns 0 on success or ENOENT, -1 on error
+  (fn "fn:sh_unlink" (name "sh_unlink") (export_c false) (vis public)
+    (params (path (slice u8)))
+    (ret i32)
+    (effects ffi io read_mem)
+    (body
+      (ret (call "ext:telos_sh_unlink"
+        (slice_as_raw_ptr (var path))
+        (slice_len (var path))))))
 )
