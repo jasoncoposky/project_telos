@@ -393,3 +393,13 @@ if(TELOS_BUILD_BENCHMARKS)
     target_include_directories(bench_telos_vs_clang PRIVATE "${TELOS_BENCH_OUT_DIR}")
     target_compile_options(bench_telos_vs_clang PRIVATE -O3 -march=native -Wall -Wextra)
 endif()
+
+option(TELOS_BUILD_SELF_HOST "Build and verify 3-stage self-hosting Telos compiler (project_telos/self)" OFF)
+if(TELOS_BUILD_SELF_HOST)
+    add_test(NAME test_telos_self_host
+        COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_telos_self_host.sh"
+                "$<TARGET_FILE:telos>"
+                "${CMAKE_CURRENT_SOURCE_DIR}/self"
+                "${CMAKE_CURRENT_BINARY_DIR}/self_host"
+    )
+endif()

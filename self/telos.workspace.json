@@ -50,6 +50,10 @@
     {
       "name": "telos_sh_codegen",
       "path": "modules/telos_sh_codegen.telos"
+    },
+    {
+      "name": "telos_sh_main",
+      "path": "modules/telos_sh_main.telos"
     }
   ]
 }

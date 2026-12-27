@@ -1,0 +1,570 @@
+(module "telos_sh_main"
+  (ir_version 10)
+  (import "telos_sh_shim" (as "shim"))
+  (import "telos_sh_buf" (as "buf"))
+  (import "telos_sh_ir" (as "ir"))
+  (import "telos_sh_parser" (as "parse"))
+  (import "telos_sh_typecheck" (as "tc"))
+  (import "telos_sh_borrow" (as "bc"))
+  (import "telos_sh_vc" (as "vc"))
+  (import "telos_sh_codegen" (as "cg"))
+
+  ;; ============================================================================
+  ;; CLI Options State (cmd: 0=invalid, 1=version, 2=verify, 3=build, 4=help)
+  ;; ============================================================================
+  (struct "CliOpts" (vis private)
+    (field pool (vec u8))
+    (field cmd i32)
+    (field input_path (struct "buf::StrSpan"))
+    (field dir_path (struct "buf::StrSpan"))
+    (field emit_ir (struct "buf::StrSpan"))
+    (field emit_obj (struct "buf::StrSpan"))
+    (field emit_lib (struct "buf::StrSpan"))
+    (field emit_hdr (struct "buf::StrSpan"))
+    (field emit_exe (struct "buf::StrSpan"))
+    (field link_objs (vec (struct "buf::StrSpan")))
+    (field link_dirs (vec (struct "buf::StrSpan")))
+    (field link_libs (vec (struct "buf::StrSpan")))
+    (field opt_level i32)
+    (field strict_overflow i32)
+    (field timeout_ms i32))
+
+  (fn "fn:opts_new" (name "opts_new") (export_c false) (vis private)
+    (params) (ret (struct "CliOpts")) (effects)
+    (body
+      (let emp (struct "buf::StrSpan") (call "buf::fn:span_empty"))
+      (ret (struct_init "CliOpts"
+        (vec_new u8) (i32 0)
+        (var emp) (var emp) (var emp) (var emp) (var emp) (var emp) (var emp)
+        (vec_new (struct "buf::StrSpan"))
+        (vec_new (struct "buf::StrSpan"))
+        (vec_new (struct "buf::StrSpan"))
+        (i32 2) (i32 0) (i32 3000)))))
+
+  (fn "fn:opts_intern" (name "opts_intern") (export_c false) (vis private)
+    (params (opts (mut_ref (struct "CliOpts"))) (s (slice u8)))
+    (ret (struct "buf::StrSpan")) (effects read_mem write_mem alloc)
+    (body
+      (let off64 i64 (vec_len (field (deref (var opts)) pool)))
+      (let slen64 i64 (slice_len (var s)))
+      (if (or (lt (var off64) (i64 0))
+              (or (gt (var off64) (i64 2147483647))
+                  (or (lte (var slen64) (i64 0))
+                      (gt (var slen64) (sub (i64 2147483647) (var off64))))))
+        (then (ret (call "buf::fn:span_empty"))))
+      (expr (vec_extend_slice (field (var opts) pool) (var s)))
+      (if (eq (vec_len (field (deref (var opts)) pool)) (var off64))
+        (then (ret (call "buf::fn:span_empty"))))
+      (ret (struct_init "buf::StrSpan" (cast i32 (var off64)) (cast i32 (var slen64))))))
+
+  (fn "fn:opts_push_span" (name "opts_push_span") (export_c false) (vis private)
+    (params (out (mut_ref (vec u8))) (opts (ref (struct "CliOpts"))) (sp (struct "buf::StrSpan")))
+    (ret void) (effects read_mem write_mem alloc)
+    (body
+      (let plen i64 (vec_len (field (deref (var opts)) pool)))
+      (let off i64 (cast i64 (field (var sp) off)))
+      (let len i64 (cast i64 (field (var sp) len)))
+      (if (and (gte (var off) (i64 0)) (and (gt (var len) (i64 0)) (lte (add (var off) (var len)) (var plen))))
+        (then
+          (expr (vec_extend_slice (var out) (subslice (vec_as_slice (field (deref (var opts)) pool)) (var off) (var len))))))
+      (ret)))
+
+  (fn "fn:opts_copy_span" (name "opts_copy_span") (export_c false) (vis private)
+    (params (opts (ref (struct "CliOpts"))) (sp (struct "buf::StrSpan")))
+    (ret (vec u8)) (effects read_mem write_mem alloc)
+    (body
+      (let v (vec u8) (vec_new u8))
+      (expr (call "fn:opts_push_span" (borrow_mut v) (var opts) (var sp)))
+      (ret (var v))))
+
+  ;; ============================================================================
+  ;; Diagnostics & Output Formatting Helpers
+  ;; ============================================================================
+  (fn "fn:print_err" (name "print_err") (export_c false) (vis private)
+    (params (msg (slice u8))) (ret void) (effects ffi io read_mem)
+    (body
+      (expr (call "shim::fn:sh_stderr_slice" (strz_as_slice (str_z "error: "))))
+      (expr (call "shim::fn:sh_stderr_slice" (var msg)))
+      (expr (call "shim::fn:sh_stderr_slice" (strz_as_slice (str_z "\n"))))
+      (ret)))
+
+  (fn "fn:print_stream" (name "print_stream") (export_c false) (vis private)
+    (params (to_stderr i32) (msg (slice u8))) (ret void) (effects ffi io read_mem)
+    (body
+      (if (neq (var to_stderr) (i32 0))
+        (then (expr (call "shim::fn:sh_stderr_slice" (var msg))))
+        (else (expr (call "shim::fn:sh_stdout_slice" (var msg)))))
+      (ret)))
+
+  (fn "fn:print_usage" (name "print_usage") (export_c false) (vis private)
+    (params (to_stderr i32)) (ret void) (effects ffi io read_mem)
+    (body
+      (expr (call "fn:print_stream" (var to_stderr)
+        (strz_as_slice (str_z "Usage:\n  telos-self --version | -V\n  telos-self [ws] verify (--dir <ws> | --input <file>) [--strict-overflow] [--timeout-ms <N>]\n  telos-self [ws] build (--dir <ws> | --input <file>) [-O0|-O1|-O2|-O3] [--strict-overflow] [--timeout-ms <N>]\n                        [--emit-ir <p.ll>] [--emit-obj <p.o>] [--emit-lib <p.a>] [--emit-header <p.h>] [--emit-exe <p>]\n                        [--link-obj <p.o>] [-L <dir> | -L<dir>] [-l <lib> | -l<lib>]\n"))))
+      (ret)))
+
+  (fn "fn:push_stage_name" (name "push_stage_name") (export_c false) (vis private)
+    (params (out (mut_ref (vec u8))) (stage i32)) (ret void) (effects read_mem write_mem alloc)
+    (body
+      (if (eq (var stage) (call "ir::fn:diag_stage_lex")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "lex")))) (ret)))
+      (if (eq (var stage) (call "ir::fn:diag_stage_parse")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "parse")))) (ret)))
+      (if (eq (var stage) (call "ir::fn:diag_stage_type")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "type")))) (ret)))
+      (if (eq (var stage) (call "ir::fn:diag_stage_borrow")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "borrow")))) (ret)))
+      (if (eq (var stage) (call "ir::fn:diag_stage_vc")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "vc")))) (ret)))
+      (if (eq (var stage) (call "ir::fn:diag_stage_codegen")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "codegen")))) (ret)))
+      (if (eq (var stage) (call "ir::fn:diag_stage_io")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "io")))) (ret)))
+      (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "unknown"))))
+      (ret)))
+
+  (fn "fn:push_code_name" (name "push_code_name") (export_c false) (vis private)
+    (params (out (mut_ref (vec u8))) (code i32)) (ret void) (effects read_mem write_mem alloc)
+    (body
+      (if (eq (var code) (call "ir::fn:diag_parse_err")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "parse_err")))) (ret)))
+      (if (eq (var code) (call "ir::fn:diag_import_cycle")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "import_cycle")))) (ret)))
+      (if (eq (var code) (call "ir::fn:diag_undef_sym")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "undef_sym")))) (ret)))
+      (if (eq (var code) (call "ir::fn:diag_type_mismatch")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "type_mismatch")))) (ret)))
+      (if (eq (var code) (call "ir::fn:diag_visibility")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "visibility")))) (ret)))
+      (if (eq (var code) (call "ir::fn:diag_effect")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "effect")))) (ret)))
+      (if (eq (var code) (call "ir::fn:diag_missing_ret")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "missing_ret")))) (ret)))
+      (if (eq (var code) (call "ir::fn:diag_use_after_move")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "use_after_move")))) (ret)))
+      (if (eq (var code) (call "ir::fn:diag_use_after_move_loop")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "use_after_move_loop")))) (ret)))
+      (if (eq (var code) (call "ir::fn:diag_borrow_conflict")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "borrow_conflict")))) (ret)))
+      (if (eq (var code) (call "ir::fn:diag_move_out_borrow")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "move_out_borrow")))) (ret)))
+      (if (eq (var code) (call "ir::fn:diag_escaping_borrow")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "escaping_borrow")))) (ret)))
+      (if (eq (var code) (call "ir::fn:diag_signed_overflow")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "signed_overflow")))) (ret)))
+      (if (eq (var code) (call "ir::fn:diag_div_by_zero")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "div_by_zero")))) (ret)))
+      (if (eq (var code) (call "ir::fn:diag_slice_oob")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "slice_oob")))) (ret)))
+      (if (eq (var code) (call "ir::fn:diag_contract")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "contract")))) (ret)))
+      (if (eq (var code) (call "ir::fn:diag_loop_inv")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "loop_inv")))) (ret)))
+      (if (eq (var code) (call "ir::fn:diag_loop_term")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "loop_term")))) (ret)))
+      (if (eq (var code) (call "ir::fn:diag_vc_timeout")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "vc_timeout")))) (ret)))
+      (if (eq (var code) (call "ir::fn:diag_codegen")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "codegen")))) (ret)))
+      (expr (call "buf::fn:buf_push_i64_dec" (var out) (cast i64 (var code))))
+      (ret)))
+
+  (fn "fn:ws_push_pool_span" (name "ws_push_pool_span") (export_c false) (vis private)
+    (params (out (mut_ref (vec u8))) (ws (mut_ref (struct "ir::WorkspaceIr"))) (sp (struct "buf::StrSpan")))
+    (ret void) (effects read_mem write_mem alloc)
+    (body
+      (let plen i64 (vec_len (field (deref (var ws)) pool)))
+      (let off i64 (cast i64 (field (var sp) off)))
+      (let len i64 (cast i64 (field (var sp) len)))
+      (if (and (gte (var off) (i64 0)) (and (gt (var len) (i64 0)) (lte (add (var off) (var len)) (var plen))))
+        (then
+          (expr (vec_extend_slice (var out) (subslice (vec_as_slice (field (deref (var ws)) pool)) (var off) (var len))))))
+      (ret)))
+
+  (fn "fn:print_diags" (name "print_diags") (export_c false) (vis private)
+    (params (ws (mut_ref (struct "ir::WorkspaceIr")))) (ret void) (effects ffi io read_mem write_mem alloc)
+    (body
+      (let n i64 (vec_len (field (deref (var ws)) diags)))
+      (let out (vec u8) (vec_new u8))
+      (let i i64 (i64 0))
+      (while (lt (var i) (var n))
+        (invariant (gte (var i) (i64 0)) (lte (var i) (var n)))
+        (decreases (sub (var n) (var i)))
+        (body
+          (if (lt (var i) (vec_len (field (deref (var ws)) diags)))
+            (then
+              (let d (struct "ir::Diag") (deref (vec_borrow (field (deref (var ws)) diags) (var i))))
+              (expr (call "buf::fn:buf_push_u8" (borrow_mut out) (cast u8 (i32 91))))
+              (expr (call "fn:push_stage_name" (borrow_mut out) (field (var d) stage)))
+              (expr (call "buf::fn:buf_push_u8" (borrow_mut out) (cast u8 (i32 61))))
+              (expr (call "fn:push_code_name" (borrow_mut out) (field (var d) code)))
+              (expr (call "buf::fn:buf_push_slice" (borrow_mut out) (strz_as_slice (str_z "] "))))
+              (expr (call "buf::fn:buf_push_i64_dec" (borrow_mut out) (cast i64 (field (var d) line))))
+              (expr (call "buf::fn:buf_push_u8" (borrow_mut out) (cast u8 (i32 58))))
+              (expr (call "buf::fn:buf_push_i64_dec" (borrow_mut out) (cast i64 (field (var d) col))))
+              (expr (call "buf::fn:buf_push_u8" (borrow_mut out) (cast u8 (i32 32))))
+              (expr (call "fn:ws_push_pool_span" (borrow_mut out) (var ws) (field (var d) msg)))
+              (if (gt (field (field (var d) detail) len) (i32 0))
+                (then
+                  (expr (call "buf::fn:buf_push_slice" (borrow_mut out) (strz_as_slice (str_z " | "))))
+                  (expr (call "fn:ws_push_pool_span" (borrow_mut out) (var ws) (field (var d) detail)))))
+              (expr (call "buf::fn:buf_push_u8" (borrow_mut out) (cast u8 (i32 10))))))
+          (set i (add (var i) (i64 1)))))
+      (if (gt (vec_len (var out)) (i64 0))
+        (then (expr (call "shim::fn:sh_stderr_slice" (vec_as_slice (var out))))))
+      (ret)))
+
+  ;; ============================================================================
+  ;; CLI Argument Parser
+  ;; ============================================================================
+  (fn "fn:read_arg" (name "read_arg") (export_c false) (vis private)
+    (params (idx i64) (argc i64) (out (mut_ref (vec u8))))
+    (ret i32) (effects ffi read_mem write_mem alloc)
+    (body
+      (vec_clear (var out))
+      (if (or (lt (var idx) (i64 0)) (or (gte (var idx) (var argc)) (gt (var idx) (i64 2147483647))))
+        (then (ret (i32 -1))))
+      (ret (call "shim::fn:sh_argv_get_vec" (cast i32 (var idx)) (var out)))))
+
+  (fn "fn:classify_flag" (name "classify_flag") (export_c false) (vis private)
+    (params (arg (slice u8))) (ret i32) (effects read_mem)
+    (body
+      (if (slice_eq (var arg) (strz_as_slice (str_z "--dir"))) (then (ret (i32 1))))
+      (if (slice_eq (var arg) (strz_as_slice (str_z "--input"))) (then (ret (i32 2))))
+      (if (slice_eq (var arg) (strz_as_slice (str_z "--timeout-ms"))) (then (ret (i32 3))))
+      (if (slice_eq (var arg) (strz_as_slice (str_z "--emit-ir"))) (then (ret (i32 4))))
+      (if (slice_eq (var arg) (strz_as_slice (str_z "--emit-obj"))) (then (ret (i32 5))))
+      (if (slice_eq (var arg) (strz_as_slice (str_z "--emit-lib"))) (then (ret (i32 6))))
+      (if (or (slice_eq (var arg) (strz_as_slice (str_z "--emit-header")))
+              (slice_eq (var arg) (strz_as_slice (str_z "--header")))) (then (ret (i32 7))))
+      (if (or (slice_eq (var arg) (strz_as_slice (str_z "--emit-exe")))
+              (or (slice_eq (var arg) (strz_as_slice (str_z "--out")))
+                  (slice_eq (var arg) (strz_as_slice (str_z "-o"))))) (then (ret (i32 8))))
+      (if (slice_eq (var arg) (strz_as_slice (str_z "--link-obj"))) (then (ret (i32 9))))
+      (if (or (slice_eq (var arg) (strz_as_slice (str_z "-L")))
+              (slice_eq (var arg) (strz_as_slice (str_z "--link-dir")))) (then (ret (i32 10))))
+      (if (or (slice_eq (var arg) (strz_as_slice (str_z "-l")))
+              (slice_eq (var arg) (strz_as_slice (str_z "--link-lib")))) (then (ret (i32 11))))
+      (if (slice_eq (var arg) (strz_as_slice (str_z "-O0"))) (then (ret (i32 100))))
+      (if (slice_eq (var arg) (strz_as_slice (str_z "-O1"))) (then (ret (i32 101))))
+      (if (slice_eq (var arg) (strz_as_slice (str_z "-O2"))) (then (ret (i32 102))))
+      (if (slice_eq (var arg) (strz_as_slice (str_z "-O3"))) (then (ret (i32 103))))
+      (if (or (slice_eq (var arg) (strz_as_slice (str_z "--strict-overflow")))
+              (slice_eq (var arg) (strz_as_slice (str_z "--strict-overflow-all")))) (then (ret (i32 104))))
+      (ret (i32 0))))
+
+  (fn "fn:apply_val_flag" (name "apply_val_flag") (export_c false) (vis private)
+    (params (opts (mut_ref (struct "CliOpts"))) (kind i32) (val (slice u8)))
+    (ret i32) (effects ffi io read_mem write_mem alloc)
+    (body
+      (if (lte (slice_len (var val)) (i64 0))
+        (then (expr (call "fn:print_err" (strz_as_slice (str_z "flag value must not be empty")))) (ret (i32 1))))
+      (if (eq (var kind) (i32 3))
+        (then
+          (let ok i32 (i32 0))
+          (let tv i64 (call "buf::fn:parse_i64_slice" (var val) (borrow_mut ok)))
+          (if (or (eq (var ok) (i32 0)) (or (lte (var tv) (i64 0)) (gt (var tv) (i64 600000))))
+            (then (expr (call "fn:print_err" (strz_as_slice (str_z "invalid --timeout-ms")))) (ret (i32 1))))
+          (field_set opts timeout_ms (cast i32 (var tv)))
+          (ret (i32 0))))
+      (let vsp (struct "buf::StrSpan") (call "fn:opts_intern" (var opts) (var val)))
+      (if (eq (var kind) (i32 1)) (then (field_set opts dir_path (var vsp)) (ret (i32 0))))
+      (if (eq (var kind) (i32 2)) (then (field_set opts input_path (var vsp)) (ret (i32 0))))
+      (if (eq (var kind) (i32 4)) (then (field_set opts emit_ir (var vsp)) (ret (i32 0))))
+      (if (eq (var kind) (i32 5)) (then (field_set opts emit_obj (var vsp)) (ret (i32 0))))
+      (if (eq (var kind) (i32 6)) (then (field_set opts emit_lib (var vsp)) (ret (i32 0))))
+      (if (eq (var kind) (i32 7)) (then (field_set opts emit_hdr (var vsp)) (ret (i32 0))))
+      (if (eq (var kind) (i32 8)) (then (field_set opts emit_exe (var vsp)) (ret (i32 0))))
+      (if (eq (var kind) (i32 9)) (then (expr (vec_push (field (var opts) link_objs) (var vsp))) (ret (i32 0))))
+      (if (eq (var kind) (i32 10)) (then (expr (vec_push (field (var opts) link_dirs) (var vsp))) (ret (i32 0))))
+      (if (eq (var kind) (i32 11)) (then (expr (vec_push (field (var opts) link_libs) (var vsp))) (ret (i32 0))))
+      (ret (i32 1))))
+
+  (fn "fn:apply_noarg_flag" (name "apply_noarg_flag") (export_c false) (vis private)
+    (params (opts (mut_ref (struct "CliOpts"))) (kind i32) (arg (slice u8)))
+    (ret i32) (effects ffi io read_mem write_mem alloc)
+    (body
+      (if (eq (var kind) (i32 100)) (then (field_set opts opt_level (i32 0)) (ret (i32 0))))
+      (if (eq (var kind) (i32 101)) (then (field_set opts opt_level (i32 1)) (ret (i32 0))))
+      (if (eq (var kind) (i32 102)) (then (field_set opts opt_level (i32 2)) (ret (i32 0))))
+      (if (eq (var kind) (i32 103)) (then (field_set opts opt_level (i32 3)) (ret (i32 0))))
+      (if (eq (var kind) (i32 104)) (then (field_set opts strict_overflow (i32 1)) (ret (i32 0))))
+      (let alen i64 (slice_len (var arg)))
+      (if (gt (var alen) (i64 2))
+        (then
+          (let c0 i32 (cast i32 (slice_index (var arg) (i64 0))))
+          (let c1 i32 (cast i32 (slice_index (var arg) (i64 1))))
+          (if (and (eq (var c0) (i32 45)) (eq (var c1) (i32 76)))
+            (then
+              (let dsp (struct "buf::StrSpan") (call "fn:opts_intern" (var opts) (subslice (var arg) (i64 2) (sub (var alen) (i64 2)))))
+              (expr (vec_push (field (var opts) link_dirs) (var dsp)))
+              (ret (i32 0))))
+          (if (and (eq (var c0) (i32 45)) (eq (var c1) (i32 108)))
+            (then
+              (let lsp (struct "buf::StrSpan") (call "fn:opts_intern" (var opts) (subslice (var arg) (i64 2) (sub (var alen) (i64 2)))))
+              (expr (vec_push (field (var opts) link_libs) (var lsp)))
+              (ret (i32 0))))))
+      (expr (call "fn:print_err" (var arg)))
+      (ret (i32 1))))
+
+  (fn "fn:parse_cli" (name "parse_cli") (export_c false) (vis private)
+    (params (opts (mut_ref (struct "CliOpts"))))
+    (ret i32) (effects ffi io read_mem write_mem alloc)
+    (body
+      (let argc i64 (cast i64 (call "shim::fn:sh_argc")))
+      (if (lte (var argc) (i64 1))
+        (then (expr (call "fn:print_usage" (i32 1))) (ret (i32 1))))
+      (if (gt (var argc) (i64 100000))
+        (then (expr (call "fn:print_err" (strz_as_slice (str_z "too many arguments")))) (ret (i32 1))))
+
+      (let a1 (vec u8) (vec_new u8))
+      (if (neq (call "fn:read_arg" (i64 1) (var argc) (borrow_mut a1)) (i32 0)) (then (ret (i32 1))))
+      (if (or (slice_eq (vec_as_slice (var a1)) (strz_as_slice (str_z "--version")))
+              (slice_eq (vec_as_slice (var a1)) (strz_as_slice (str_z "-V"))))
+        (then (field_set opts cmd (i32 1)) (ret (i32 0))))
+      (if (or (slice_eq (vec_as_slice (var a1)) (strz_as_slice (str_z "--help")))
+              (slice_eq (vec_as_slice (var a1)) (strz_as_slice (str_z "-h"))))
+        (then (field_set opts cmd (i32 4)) (ret (i32 0))))
+
+      (let idx i64 (i64 2))
+      (if (slice_eq (vec_as_slice (var a1)) (strz_as_slice (str_z "verify")))
+        (then (field_set opts cmd (i32 2)))
+        (else
+          (if (slice_eq (vec_as_slice (var a1)) (strz_as_slice (str_z "build")))
+            (then (field_set opts cmd (i32 3)))
+            (else
+              (if (slice_eq (vec_as_slice (var a1)) (strz_as_slice (str_z "ws")))
+                (then
+                  (if (lte (var argc) (i64 2))
+                    (then (expr (call "fn:print_err" (strz_as_slice (str_z "missing ws subcommand")))) (ret (i32 1))))
+                  (let a2 (vec u8) (vec_new u8))
+                  (if (neq (call "fn:read_arg" (i64 2) (var argc) (borrow_mut a2)) (i32 0)) (then (ret (i32 1))))
+                  (set idx (i64 3))
+                  (if (slice_eq (vec_as_slice (var a2)) (strz_as_slice (str_z "verify")))
+                    (then (field_set opts cmd (i32 2)))
+                    (else
+                      (if (slice_eq (vec_as_slice (var a2)) (strz_as_slice (str_z "build")))
+                        (then (field_set opts cmd (i32 3)))
+                        (else (expr (call "fn:print_err" (strz_as_slice (str_z "unknown ws subcommand")))) (ret (i32 1)))))))
+                (else (expr (call "fn:print_err" (strz_as_slice (str_z "unknown command")))) (ret (i32 1))))))))
+
+      (let arg (vec u8) (vec_new u8))
+      (let val (vec u8) (vec_new u8))
+      (while (lt (var idx) (var argc))
+        (invariant (gte (var idx) (i64 0)) (lte (var idx) (var argc)))
+        (decreases (sub (var argc) (var idx)))
+        (body
+          (if (neq (call "fn:read_arg" (var idx) (var argc) (borrow_mut arg)) (i32 0)) (then (ret (i32 1))))
+          (let kind i32 (call "fn:classify_flag" (vec_as_slice (var arg))))
+          (if (and (gt (var kind) (i32 0)) (lt (var kind) (i32 100)))
+            (then
+              (let next_i i64 (add (var idx) (i64 1)))
+              (if (gte (var next_i) (var argc))
+                (then (expr (call "fn:print_err" (strz_as_slice (str_z "flag missing value")))) (ret (i32 1))))
+              (if (neq (call "fn:read_arg" (var next_i) (var argc) (borrow_mut val)) (i32 0)) (then (ret (i32 1))))
+              (if (neq (call "fn:apply_val_flag" (var opts) (var kind) (vec_as_slice (var val))) (i32 0)) (then (ret (i32 1))))
+              (set idx (add (var next_i) (i64 1))))
+            (else
+              (if (neq (call "fn:apply_noarg_flag" (var opts) (var kind) (vec_as_slice (var arg))) (i32 0)) (then (ret (i32 1))))
+              (set idx (add (var idx) (i64 1)))))))
+
+      (let has_dir bool (gt (field (field (deref (var opts)) dir_path) len) (i32 0)))
+      (let has_inp bool (gt (field (field (deref (var opts)) input_path) len) (i32 0)))
+      (if (and (not (var has_dir)) (not (var has_inp)))
+        (then (expr (call "fn:print_err" (strz_as_slice (str_z "missing --dir or --input")))) (ret (i32 1))))
+      (if (and (var has_dir) (var has_inp))
+        (then (expr (call "fn:print_err" (strz_as_slice (str_z "cannot specify both --dir and --input")))) (ret (i32 1))))
+      (ret (i32 0))))
+
+  ;; ============================================================================
+  ;; Shared Fail-Closed Verification Pipeline (0=ok, 1=parse/tc/bc/io, 2=vc)
+  ;; ============================================================================
+  (fn "fn:load_and_verify" (name "load_and_verify") (export_c false) (vis private)
+    (params (opts (ref (struct "CliOpts"))) (ws (mut_ref (struct "ir::WorkspaceIr")))
+            (tok_out (mut_ref (struct "ir::VerifiedToken"))))
+    (ret i32) (effects ffi io read_mem write_mem alloc)
+    (body
+      (if (gt (field (field (deref (var opts)) dir_path) len) (i32 0))
+        (then
+          (let dp (vec u8) (call "fn:opts_copy_span" (var opts) (field (deref (var opts)) dir_path)))
+          (if (neq (call "parse::fn:load_workspace_dir" (var ws) (vec_as_slice (var dp))) (i32 0))
+            (then (expr (call "fn:print_diags" (var ws))) (ret (i32 1)))))
+        (else
+          (let ip (vec u8) (call "fn:opts_copy_span" (var opts) (field (deref (var opts)) input_path)))
+          (let src (vec u8) (vec_new u8))
+          (if (lt (call "shim::fn:sh_read_file_vec" (vec_as_slice (var ip)) (borrow_mut src)) (i32 0))
+            (then
+              (expr (call "ir::fn:ws_add_diag" (var ws) (call "ir::fn:diag_stage_io") (call "ir::fn:diag_parse_err")
+                (i32 -1) (i32 0) (i32 0) (strz_as_slice (str_z "failed to read input file")) (vec_as_slice (var ip))))
+              (expr (call "fn:print_diags" (var ws)))
+              (ret (i32 1))))
+          (if (lt (call "parse::fn:parse_module_bytes" (var ws) (vec_as_slice (var src))) (i32 0))
+            (then (expr (call "fn:print_diags" (var ws))) (ret (i32 1))))
+          (if (neq (call "parse::fn:resolve_and_sort_workspace" (var ws)) (i32 0))
+            (then (expr (call "fn:print_diags" (var ws))) (ret (i32 1))))))
+
+      (if (neq (call "tc::fn:typecheck_workspace" (var ws)) (i32 0))
+        (then (expr (call "fn:print_diags" (var ws))) (ret (i32 1))))
+      (if (neq (call "bc::fn:borrowcheck_workspace" (var ws)) (i32 0))
+        (then (expr (call "fn:print_diags" (var ws))) (ret (i32 1))))
+
+      (let tok (struct "ir::VerifiedToken")
+        (call "vc::fn:verify_workspace_vcs_opts" (var ws) (field (deref (var opts)) timeout_ms) (field (deref (var opts)) strict_overflow)))
+      (if (eq (field (var tok) ok) (i32 0))
+        (then (expr (call "fn:print_diags" (var ws))) (ret (i32 2))))
+      (deref_set tok_out (var tok))
+      (ret (i32 0))))
+
+  ;; ============================================================================
+  ;; Command Drivers: verify & build
+  ;; ============================================================================
+  (fn "fn:run_verify" (name "run_verify") (export_c false) (vis private)
+    (params (opts (ref (struct "CliOpts")))) (ret i32) (effects ffi io read_mem write_mem alloc)
+    (body
+      (let ws (struct "ir::WorkspaceIr") (call "ir::fn:ws_new"))
+      (let tok (struct "ir::VerifiedToken") (call "ir::fn:verified_token_fail"))
+      (let rc i32 (call "fn:load_and_verify" (var opts) (borrow_mut ws) (borrow_mut tok)))
+      (if (neq (var rc) (i32 0)) (then (ret (var rc))))
+
+      (let out (vec u8) (vec_new u8))
+      (expr (call "buf::fn:buf_push_slice" (borrow_mut out) (strz_as_slice (str_z "{\"ok\":true,\"vc_checks_passed\":"))))
+      (expr (call "buf::fn:buf_push_i64_dec" (borrow_mut out) (field (var tok) vc_passed)))
+      (expr (call "buf::fn:buf_push_slice" (borrow_mut out) (strz_as_slice (str_z ",\"loops_proved\":"))))
+      (expr (call "buf::fn:buf_push_i64_dec" (borrow_mut out) (field (var tok) loops_proved)))
+      (expr (call "buf::fn:buf_push_slice" (borrow_mut out) (strz_as_slice (str_z ",\"slice_bounds_proved\":"))))
+      (expr (call "buf::fn:buf_push_i64_dec" (borrow_mut out) (field (var tok) bounds_proved)))
+      (expr (call "buf::fn:buf_push_slice" (borrow_mut out) (strz_as_slice (str_z "}\n"))))
+      (expr (call "shim::fn:sh_stdout_slice" (vec_as_slice (var out))))
+      (ret (i32 0))))
+
+  (fn "fn:push_c_arg" (name "push_c_arg") (export_c false) (vis private)
+    (params (args (mut_ref (vec u8))) (s (slice u8))) (ret void) (effects read_mem write_mem alloc)
+    (body
+      (expr (vec_extend_slice (var args) (var s)))
+      (expr (vec_push (var args) (cast u8 (i32 0))))
+      (ret)))
+
+  (fn "fn:run_build" (name "run_build") (export_c false) (vis private)
+    (params (opts (ref (struct "CliOpts")))) (ret i32) (effects ffi io read_mem write_mem alloc)
+    (body
+      (let has_ir bool (gt (field (field (deref (var opts)) emit_ir) len) (i32 0)))
+      (let has_obj bool (gt (field (field (deref (var opts)) emit_obj) len) (i32 0)))
+      (let has_lib bool (gt (field (field (deref (var opts)) emit_lib) len) (i32 0)))
+      (let has_hdr bool (gt (field (field (deref (var opts)) emit_hdr) len) (i32 0)))
+      (let has_exe bool (gt (field (field (deref (var opts)) emit_exe) len) (i32 0)))
+      (if (not (or (var has_ir) (or (var has_obj) (or (var has_lib) (or (var has_hdr) (var has_exe))))))
+        (then (expr (call "fn:print_err" (strz_as_slice (str_z "build requires at least one --emit-* flag")))) (ret (i32 1))))
+
+      (let ws (struct "ir::WorkspaceIr") (call "ir::fn:ws_new"))
+      (let tok (struct "ir::VerifiedToken") (call "ir::fn:verified_token_fail"))
+      (let rc i32 (call "fn:load_and_verify" (var opts) (borrow_mut ws) (borrow_mut tok)))
+      (if (neq (var rc) (i32 0)) (then (ret (var rc))))
+
+      (let ll_buf (vec u8) (vec_new u8))
+      (if (neq (call "cg::fn:emit_workspace_llvm_ir" (borrow ws) (borrow tok) (borrow_mut ll_buf)) (i32 0))
+        (then (expr (call "fn:print_err" (strz_as_slice (str_z "LLVM IR emission failed")))) (ret (i32 1))))
+
+      (if (var has_ir)
+        (then
+          (let ir_path (vec u8) (call "fn:opts_copy_span" (var opts) (field (deref (var opts)) emit_ir)))
+          (if (lt (call "shim::fn:sh_write_file_slice" (vec_as_slice (var ir_path)) (vec_as_slice (var ll_buf))) (i32 0))
+            (then (expr (call "fn:print_err" (strz_as_slice (str_z "failed to write LLVM IR file")))) (ret (i32 1))))))
+
+      (if (var has_hdr)
+        (then
+          (let h_buf (vec u8) (vec_new u8))
+          (if (neq (call "cg::fn:emit_workspace_c_header" (borrow ws) (borrow tok) (borrow_mut h_buf)) (i32 0))
+            (then (expr (call "fn:print_err" (strz_as_slice (str_z "C header emission failed")))) (ret (i32 1))))
+          (let h_path (vec u8) (call "fn:opts_copy_span" (var opts) (field (deref (var opts)) emit_hdr)))
+          (if (lt (call "shim::fn:sh_write_file_slice" (vec_as_slice (var h_path)) (vec_as_slice (var h_buf))) (i32 0))
+            (then (expr (call "fn:print_err" (strz_as_slice (str_z "failed to write C header file")))) (ret (i32 1))))))
+
+      (if (or (var has_obj) (or (var has_lib) (var has_exe)))
+        (then
+          (let obj_path (vec u8) (vec_new u8))
+          (if (var has_obj)
+            (then (expr (call "fn:opts_push_span" (borrow_mut obj_path) (var opts) (field (deref (var opts)) emit_obj))))
+            (else
+              (if (var has_exe)
+                (then (expr (call "fn:opts_push_span" (borrow_mut obj_path) (var opts) (field (deref (var opts)) emit_exe))))
+                (else (expr (call "fn:opts_push_span" (borrow_mut obj_path) (var opts) (field (deref (var opts)) emit_lib)))))
+              (expr (call "buf::fn:buf_push_slice" (borrow_mut obj_path) (strz_as_slice (str_z ".tmp.o"))))))
+
+          (let err_buf (vec u8) (vec_new u8))
+          (if (neq (call "shim::fn:sh_llvm_emit_obj" (vec_as_slice (var ll_buf)) (field (deref (var opts)) opt_level)
+                     (vec_as_slice (var obj_path)) (borrow_mut err_buf)) (i32 0))
+            (then
+              (expr (call "shim::fn:sh_stderr_slice" (strz_as_slice (str_z "error: LLVM object emit failed: "))))
+              (expr (call "shim::fn:sh_stderr_slice" (vec_as_slice (var err_buf))))
+              (expr (call "shim::fn:sh_stderr_slice" (strz_as_slice (str_z "\n"))))
+              (ret (i32 1))))
+
+          (if (var has_lib)
+            (then
+              (let lib_path (vec u8) (call "fn:opts_copy_span" (var opts) (field (deref (var opts)) emit_lib)))
+              (if (neq (call "shim::fn:sh_link_archive" (vec_as_slice (var obj_path)) (vec_as_slice (var lib_path))) (i32 0))
+                (then (expr (call "fn:print_err" (strz_as_slice (str_z "static archive link failed")))) (ret (i32 1))))))
+
+          (if (var has_exe)
+            (then
+              (let exe_path (vec u8) (call "fn:opts_copy_span" (var opts) (field (deref (var opts)) emit_exe)))
+              (let cc_args (vec u8) (vec_new u8))
+              (expr (call "fn:push_c_arg" (borrow_mut cc_args) (vec_as_slice (var obj_path))))
+
+              (let n_lo i64 (vec_len (field (deref (var opts)) link_objs)))
+              (let i_lo i64 (i64 0))
+              (while (lt (var i_lo) (var n_lo))
+                (invariant (gte (var i_lo) (i64 0)) (lte (var i_lo) (var n_lo)))
+                (decreases (sub (var n_lo) (var i_lo)))
+                (body
+                  (let sp (struct "buf::StrSpan") (deref (vec_borrow (field (deref (var opts)) link_objs) (var i_lo))))
+                  (if (gt (field (var sp) len) (i32 0))
+                    (then
+                      (expr (call "fn:opts_push_span" (borrow_mut cc_args) (var opts) (var sp)))
+                      (expr (vec_push (var cc_args) (cast u8 (i32 0))))))
+                  (set i_lo (add (var i_lo) (i64 1)))))
+
+              (expr (call "fn:push_c_arg" (borrow_mut cc_args) (strz_as_slice (str_z "-o"))))
+              (expr (call "fn:push_c_arg" (borrow_mut cc_args) (vec_as_slice (var exe_path))))
+
+              (let n_ld i64 (vec_len (field (deref (var opts)) link_dirs)))
+              (let i_ld i64 (i64 0))
+              (while (lt (var i_ld) (var n_ld))
+                (invariant (gte (var i_ld) (i64 0)) (lte (var i_ld) (var n_ld)))
+                (decreases (sub (var n_ld) (var i_ld)))
+                (body
+                  (let sp (struct "buf::StrSpan") (deref (vec_borrow (field (deref (var opts)) link_dirs) (var i_ld))))
+                  (if (gt (field (var sp) len) (i32 0))
+                    (then
+                      (expr (call "buf::fn:buf_push_slice" (borrow_mut cc_args) (strz_as_slice (str_z "-L"))))
+                      (expr (call "fn:opts_push_span" (borrow_mut cc_args) (var opts) (var sp)))
+                      (expr (vec_push (var cc_args) (cast u8 (i32 0))))
+                      (expr (call "buf::fn:buf_push_slice" (borrow_mut cc_args) (strz_as_slice (str_z "-Wl,-rpath,"))))
+                      (expr (call "fn:opts_push_span" (borrow_mut cc_args) (var opts) (var sp)))
+                      (expr (vec_push (var cc_args) (cast u8 (i32 0))))))
+                  (set i_ld (add (var i_ld) (i64 1)))))
+
+              (let n_ll i64 (vec_len (field (deref (var opts)) link_libs)))
+              (let i_ll i64 (i64 0))
+              (while (lt (var i_ll) (var n_ll))
+                (invariant (gte (var i_ll) (i64 0)) (lte (var i_ll) (var n_ll)))
+                (decreases (sub (var n_ll) (var i_ll)))
+                (body
+                  (let sp (struct "buf::StrSpan") (deref (vec_borrow (field (deref (var opts)) link_libs) (var i_ll))))
+                  (if (gt (field (var sp) len) (i32 0))
+                    (then
+                      (expr (call "buf::fn:buf_push_slice" (borrow_mut cc_args) (strz_as_slice (str_z "-l"))))
+                      (expr (call "fn:opts_push_span" (borrow_mut cc_args) (var opts) (var sp)))
+                      (expr (vec_push (var cc_args) (cast u8 (i32 0))))))
+                  (set i_ll (add (var i_ll) (i64 1)))))
+
+              (if (neq (call "shim::fn:sh_link_exe" (vec_as_slice (var cc_args))) (i32 0))
+                (then (expr (call "fn:print_err" (strz_as_slice (str_z "executable link failed")))) (ret (i32 1))))))))
+
+      (let out (vec u8) (vec_new u8))
+      (expr (call "buf::fn:buf_push_slice" (borrow_mut out) (strz_as_slice (str_z "{\"ok\":true,\"opt_level\":"))))
+      (expr (call "buf::fn:buf_push_i64_dec" (borrow_mut out) (cast i64 (field (deref (var opts)) opt_level))))
+      (expr (call "buf::fn:buf_push_slice" (borrow_mut out) (strz_as_slice (str_z ",\"vc_checks_passed\":"))))
+      (expr (call "buf::fn:buf_push_i64_dec" (borrow_mut out) (field (var tok) vc_passed)))
+      (expr (call "buf::fn:buf_push_slice" (borrow_mut out) (strz_as_slice (str_z ",\"loops_proved\":"))))
+      (expr (call "buf::fn:buf_push_i64_dec" (borrow_mut out) (field (var tok) loops_proved)))
+      (expr (call "buf::fn:buf_push_slice" (borrow_mut out) (strz_as_slice (str_z ",\"slice_bounds_proved\":"))))
+      (expr (call "buf::fn:buf_push_i64_dec" (borrow_mut out) (field (var tok) bounds_proved)))
+      (expr (call "buf::fn:buf_push_slice" (borrow_mut out) (strz_as_slice (str_z "}\n"))))
+      (expr (call "shim::fn:sh_stdout_slice" (vec_as_slice (var out))))
+      (ret (i32 0))))
+
+  ;; ============================================================================
+  ;; Native C Entry Point
+  ;; ============================================================================
+  (fn "fn:main" (name "main") (export_c true) (vis public)
+    (params (argc i32) (argv (handle "RawBuf")))
+    (ret i32) (effects ffi io read_mem write_mem alloc)
+    (body
+      (expr (call "shim::fn:sh_set_argv" (var argc) (var argv)))
+      (let opts (struct "CliOpts") (call "fn:opts_new"))
+      (if (neq (call "fn:parse_cli" (borrow_mut opts)) (i32 0)) (then (ret (i32 1))))
+      (let c i32 (field (var opts) cmd))
+      (if (eq (var c) (i32 1))
+        (then
+          (expr (call "shim::fn:sh_stdout_slice" (strz_as_slice (str_z "telos-self 1.0.0 (Telos-in-Telos self-hosted)\n"))))
+          (ret (i32 0))))
+      (if (eq (var c) (i32 4))
+        (then (expr (call "fn:print_usage" (i32 0))) (ret (i32 0))))
+      (if (eq (var c) (i32 2)) (then (ret (call "fn:run_verify" (borrow opts)))))
+      (if (eq (var c) (i32 3)) (then (ret (call "fn:run_build" (borrow opts)))))
+      (ret (i32 1))))
+)
