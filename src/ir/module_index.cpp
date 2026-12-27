@@ -993,6 +993,9 @@ std::string compute_interface_sha256(const TelosModule& mod) {
             for (const auto& f : s.fields) {
                 collect_type_aliases(f.type, referenced_aliases);
             }
+            for (const auto& inv : s.invariants) {
+                collect_expr_aliases(inv, referenced_aliases);
+            }
             iface.structs.push_back(s);
         }
     }
@@ -1079,7 +1082,9 @@ std::string compute_interface_sha256(const TelosModule& mod) {
                   return a.module_name < b.module_name;
               });
 
-    if (uses_v6_features(iface)) {
+    if (uses_v12_features(iface)) {
+        iface.ir_version = 12;
+    } else if (uses_v6_features(iface)) {
         iface.ir_version = 6;
     }
     return compute_module_sha256(iface);

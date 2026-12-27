@@ -13,7 +13,7 @@
 namespace telos {
 
 inline constexpr std::string_view kTelosVersion = "1.0.0";
-inline constexpr uint32_t kMaxIrVersion = 11;
+inline constexpr uint32_t kMaxIrVersion = 12;
 inline constexpr uint32_t kMaxTypeDepth = 16;
 
 enum class TypeKind : uint8_t {
@@ -145,18 +145,6 @@ struct FieldDecl {
     uint32_t align_bytes = 0;
 
     bool operator==(const FieldDecl&) const = default;
-};
-
-struct StructDecl {
-    std::string name;
-    std::vector<FieldDecl> fields;
-    Visibility visibility = Visibility::Private;
-    std::vector<std::string> type_params{};
-    uint32_t align_bytes = 0;
-    bool is_linear = false;
-    bool repr_c = false;
-
-    bool operator==(const StructDecl&) const = default;
 };
 
 struct VariantDecl {
@@ -1144,6 +1132,19 @@ struct Expr {
     static Expr make_sizeof_type(TelosType target_type);
 };
 
+struct StructDecl {
+    std::string name;
+    std::vector<FieldDecl> fields;
+    Visibility visibility = Visibility::Private;
+    std::vector<std::string> type_params{};
+    uint32_t align_bytes = 0;
+    bool is_linear = false;
+    bool repr_c = false;
+    std::vector<Expr> invariants{};
+
+    bool operator==(const StructDecl&) const = default;
+};
+
 struct Stmt;
 
 struct MatchArm {
@@ -1668,6 +1669,7 @@ struct TelosPatch {
 [[nodiscard]] bool uses_v9_features(const TelosModule& mod) noexcept;
 [[nodiscard]] bool uses_v10_features(const TelosModule& mod) noexcept;
 [[nodiscard]] bool uses_v11_features(const TelosModule& mod) noexcept;
+[[nodiscard]] bool uses_v12_features(const TelosModule& mod) noexcept;
 
 [[nodiscard]] TelosModule make_hello_world_module();
 

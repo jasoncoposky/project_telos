@@ -337,6 +337,8 @@ OrderedJson encode_import_json(const ImportDecl& imp) {
     return obj;
 }
 
+OrderedJson encode_expr_json(const Expr& expr);
+
 OrderedJson encode_struct_json(const StructDecl& s, bool emit_vis = false) {
     OrderedJson obj = OrderedJson::object();
     obj["name"] = s.name;
@@ -370,6 +372,13 @@ OrderedJson encode_struct_json(const StructDecl& s, bool emit_vis = false) {
         fields.push_back(std::move(fobj));
     }
     obj["fields"] = std::move(fields);
+    if (!s.invariants.empty()) {
+        OrderedJson invs = OrderedJson::array();
+        for (const auto& inv : s.invariants) {
+            invs.push_back(encode_expr_json(inv));
+        }
+        obj["invariants"] = std::move(invs);
+    }
     return obj;
 }
 
@@ -1687,6 +1696,12 @@ bool decode_import_json(const Json& j,
     return ok;
 }
 
+bool decode_expr_json(const Json& j,
+                      const std::string& path,
+                      uint32_t depth,
+                      Expr& out,
+                      std::vector<RepairDiagnostic>& diags);
+
 bool decode_struct_json(const Json& j,
                         const std::string& path,
                         StructDecl& out,
@@ -1697,8 +1712,8 @@ bool decode_struct_json(const Json& j,
             "StructDecl must be a JSON object", "object", j.type_name()));
         return false;
     }
-    static constexpr std::array<std::string_view, 7> kKeys = {
-        {"name", "fields", "visibility", "type_params", "align", "linear", "repr_c"}};
+    static constexpr std::array<std::string_view, 8> kKeys = {
+        {"name", "fields", "visibility", "type_params", "align", "linear", "repr_c", "invariants"}};
     bool ok = reject_unknown_keys(j, kKeys, path, diags);
     ok = decode_required_string(j, "name", path, out.name, diags) && ok;
     ok = decode_visibility_field(j, path, out.visibility, nullptr, diags) && ok;
@@ -1782,6 +1797,26 @@ bool decode_struct_json(const Json& j,
             out.fields.push_back(std::move(decl));
         } else {
             ok = false;
+        }
+    }
+    if (auto inv_it = j.find("invariants"); inv_it != j.end()) {
+        if (!inv_it->is_array()) {
+            diags.push_back(make_diag(
+                ErrorCode::AttrTypeMismatch, "TypeMismatch", path + ".invariants",
+                "StructDecl 'invariants' must be an array", "array<Expr>", inv_it->type_name()));
+            ok = false;
+        } else {
+            out.invariants.reserve(inv_it->size());
+            for (size_t i = 0; i < inv_it->size(); ++i) {
+                Expr inv;
+                if (decode_expr_json(
+                        (*inv_it)[i], path + ".invariants[" + std::to_string(i) + "]",
+                        0, inv, diags)) {
+                    out.invariants.push_back(std::move(inv));
+                } else {
+                    ok = false;
+                }
+            }
         }
     }
     return ok;
@@ -5170,6 +5205,13 @@ bool encode_import_l3(lite3cpp::Buffer& buf,
     return check_encode_size_l3(buf, 0, path, diags);
 }
 
+bool encode_expr_l3(lite3cpp::Buffer& buf,
+                    size_t obj_ofs,
+                    const Expr& expr,
+                    const std::string& path,
+                    uint32_t depth,
+                    std::vector<RepairDiagnostic>& diags);
+
 bool encode_struct_l3(lite3cpp::Buffer& buf,
                       size_t obj_ofs,
                       const StructDecl& s,
@@ -5208,6 +5250,16 @@ bool encode_struct_l3(lite3cpp::Buffer& buf,
         }
         if (s.fields[i].align_bytes > 0) {
             buf.set_i64(f_ofs, kL3Align, static_cast<int64_t>(s.fields[i].align_bytes));
+        }
+    }
+    if (!s.invariants.empty()) {
+        const size_t inv_ofs = buf.set_arr(obj_ofs, kL3Invariants);
+        for (size_t i = 0; i < s.invariants.size(); ++i) {
+            const size_t elem_ofs = buf.arr_append_obj(inv_ofs);
+            if (!encode_expr_l3(buf, elem_ofs, s.invariants[i],
+                                path + ".invariants[" + std::to_string(i) + "]", 0, diags)) {
+                return false;
+            }
         }
     }
     return check_encode_size_l3(buf, 0, path, diags);
@@ -7272,6 +7324,12 @@ bool decode_import_l3(Lite3DecodeCtx& ctx,
     return ok;
 }
 
+bool decode_expr_l3(Lite3DecodeCtx& ctx,
+                    size_t obj_ofs,
+                    const std::string& path,
+                    uint32_t depth,
+                    Expr& out);
+
 bool decode_struct_l3(Lite3DecodeCtx& ctx,
                       size_t obj_ofs,
                       const std::string& path,
@@ -7279,8 +7337,8 @@ bool decode_struct_l3(Lite3DecodeCtx& ctx,
     const auto& view = ctx.view;
     auto& diags = ctx.diags;
     if (!ctx.consume_node(path)) return false;
-    static constexpr std::array<std::string_view, 7> kKeys = {
-        {"name", "fields", "visibility", "type_params", "align", "linear", "repr_c"}};
+    static constexpr std::array<std::string_view, 8> kKeys = {
+        {"name", "fields", "visibility", "type_params", "align", "linear", "repr_c", "invariants"}};
     bool ok = reject_unknown_keys_l3(view, obj_ofs, kKeys, path, diags);
     ok = decode_required_string_l3(view, obj_ofs, kL3Name, path, out.name, diags) && ok;
     ok = decode_visibility_l3(ctx, obj_ofs, path, out.visibility) && ok;
@@ -7365,6 +7423,43 @@ bool decode_struct_l3(Lite3DecodeCtx& ctx,
             out.fields.push_back(std::move(fd));
         } else {
             ok = false;
+        }
+    }
+    const lite3cpp::Type inv_t = view.get_type_noexcept(obj_ofs, kL3Invariants);
+    if (inv_t != lite3cpp::Type::Invalid) {
+        const auto inv_ofs = view.try_get_arr(obj_ofs, kL3Invariants);
+        if (!inv_ofs.has_value()) {
+            diags.push_back(make_diag(
+                ErrorCode::AttrTypeMismatch, "TypeMismatch", path + ".invariants",
+                "StructDecl 'invariants' must be an array", "array<Expr>"));
+            ok = false;
+        } else {
+            const uint32_t inv_count = view.arr_size(*inv_ofs);
+            if (inv_count > ctx.max_obj_array_elems) {
+                diags.push_back(make_diag(
+                    ErrorCode::WireDecodeError, "MalformedLite3", path + ".invariants",
+                    "Corrupted Lite3 'invariants' array length"));
+                return false;
+            }
+            out.invariants.reserve(std::min<size_t>(inv_count, 64));
+            for (uint32_t i = 0; i < inv_count; ++i) {
+                if (ctx.diag_limit_reached()) return false;
+                const std::string ipath = path + ".invariants[" + std::to_string(i) + "]";
+                const auto elem_ofs = view.arr_try_get_obj(*inv_ofs, i);
+                if (!elem_ofs.has_value()) {
+                    diags.push_back(make_diag(
+                        ErrorCode::AttrTypeMismatch, "TypeMismatch", ipath,
+                        "StructDecl invariant must be an Expr object", "object"));
+                    ok = false;
+                    continue;
+                }
+                Expr inv;
+                if (decode_expr_l3(ctx, *elem_ofs, ipath, 0, inv)) {
+                    out.invariants.push_back(std::move(inv));
+                } else {
+                    ok = false;
+                }
+            }
         }
     }
     return ok;
@@ -10338,13 +10433,13 @@ CodecResult<TelosModule> decode_lite3_view(const lite3cpp::BufferView& view) {
     if (ver_t == lite3cpp::Type::Invalid) {
         res.diagnostics.push_back(make_diag(
             ErrorCode::MissingRequiredAttr, "MissingField", "$.ir_version",
-            "Missing required field 'ir_version'", "1 | 2 | 3 | 4 | 5 | 6 | 7"));
+            "Missing required field 'ir_version'", "1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12"));
     } else {
         const auto ver = view.try_get_i64(0, kL3IrVersion);
         if (!ver.has_value() || (*ver < 1 || *ver > static_cast<int64_t>(kMaxIrVersion))) {
             res.diagnostics.push_back(make_diag(
                 ErrorCode::EnumConstraintViolation, "UnsupportedIrVersion", "$.ir_version",
-                "Unsupported TelosIR version; expected 1..7", "1 | 2 | 3 | 4 | 5 | 6 | 7",
+                "Unsupported TelosIR version; expected 1..12", "1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12",
                 ver.has_value() ? std::to_string(*ver) : std::string(l3_type_name(ver_t))));
         } else {
             res.value.ir_version = static_cast<uint32_t>(*ver);
@@ -10774,13 +10869,15 @@ CodecResult<TelosModule> decode_json(std::string_view json) {
             res.value.ir_version = 10U;
         } else if (check_ver(11)) {
             res.value.ir_version = 11U;
+        } else if (check_ver(12)) {
+            res.value.ir_version = 12U;
         } else {
             res.diagnostics.push_back(make_diag(
                 ErrorCode::EnumConstraintViolation,
                 "UnsupportedIrVersion",
                 "$.ir_version",
-                "Unsupported TelosIR version; expected 1..11",
-                "1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11",
+                "Unsupported TelosIR version; expected 1..12",
+                "1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12",
                 ver_it->dump()));
         }
     }

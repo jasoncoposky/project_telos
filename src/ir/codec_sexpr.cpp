@@ -2153,6 +2153,12 @@ bool decode_import_sexpr(const SExpr& node,
     return ok;
 }
 
+bool decode_expr_sexpr(const SExpr& node,
+                       const std::string& path,
+                       uint32_t depth,
+                       Expr& out,
+                       std::vector<RepairDiagnostic>& diags);
+
 bool decode_struct_sexpr(const SExpr& node,
                          const std::string& path,
                          StructDecl& out,
@@ -2273,6 +2279,20 @@ bool decode_struct_sexpr(const SExpr& node,
                     "(repr c) expects 1 argument", "1",
                     std::to_string(f.items.size() - 1)));
                 ok = false;
+            }
+            continue;
+        }
+        if (f.kind == SExpr::Kind::List && !f.items.empty() &&
+            f.items[0].kind == SExpr::Kind::Atom && f.items[0].text == "invariant") {
+            for (size_t j = 1; j < f.items.size(); ++j) {
+                Expr inv;
+                const std::string ipath =
+                    path + ".invariants[" + std::to_string(out.invariants.size()) + "]";
+                if (decode_expr_sexpr(f.items[j], ipath, 0, inv, diags)) {
+                    out.invariants.push_back(std::move(inv));
+                } else {
+                    ok = false;
+                }
             }
             continue;
         }
@@ -5390,6 +5410,7 @@ std::string encode_sexpr(const TelosModule& mod) {
     out.append("(module ");
     append_escaped_string(out, mod.module_name);
 
+    const bool has_v12 = uses_v12_features(mod);
     const bool has_v11 = uses_v11_features(mod);
     const bool has_v10 = uses_v10_features(mod);
     const bool has_v9 = uses_v9_features(mod);
@@ -5401,8 +5422,8 @@ std::string encode_sexpr(const TelosModule& mod) {
     const bool has_v3 = uses_v3_features(mod);
     const bool has_v2 = uses_v2_features(mod);
     const uint32_t inferred_ver =
-        has_v11 ? 11U : (has_v10 ? 10U : (has_v9 ? 9U : (has_v8 ? 8U : (has_v7 ? 7U :
-        (has_v6 ? 6U : (has_v5 ? 5U : (has_v4 ? 4U : (has_v3 ? 3U : (has_v2 ? 2U : 1U)))))))));
+        has_v12 ? 12U : (has_v11 ? 11U : (has_v10 ? 10U : (has_v9 ? 9U : (has_v8 ? 8U : (has_v7 ? 7U :
+        (has_v6 ? 6U : (has_v5 ? 5U : (has_v4 ? 4U : (has_v3 ? 3U : (has_v2 ? 2U : 1U))))))))));
     if (mod.ir_version != inferred_ver) {
         out.append("\n  (ir_version ");
         out.append(std::to_string(mod.ir_version));
@@ -5464,6 +5485,14 @@ std::string encode_sexpr(const TelosModule& mod) {
                 out.append(" (align ");
                 out.append(std::to_string(f.align_bytes));
                 out.push_back(')');
+            }
+            out.push_back(')');
+        }
+        if (!s.invariants.empty()) {
+            out.append(" (invariant");
+            for (const auto& inv : s.invariants) {
+                out.push_back(' ');
+                encode_expr_sexpr(inv, out);
             }
             out.push_back(')');
         }
@@ -5724,7 +5753,7 @@ CodecResult<TelosModule> decode_sexpr(std::string_view sexpr) {
                     ErrorCode::ArityMismatch,
                     "ArityMismatch",
                     "$.ir_version",
-                    "(ir_version <1..7>) expects exactly 1 integer argument",
+                    "(ir_version <1..12>) expects exactly 1 integer argument",
                     "1",
                     std::to_string(decl.items.size() - 1)));
                 continue;
@@ -5738,8 +5767,8 @@ CodecResult<TelosModule> decode_sexpr(std::string_view sexpr) {
                     ErrorCode::EnumConstraintViolation,
                     "UnsupportedIrVersion",
                     "$.ir_version",
-                    "Unsupported TelosIR version; expected 1..7",
-                    "1 | 2 | 3 | 4 | 5 | 6 | 7",
+                    "Unsupported TelosIR version; expected 1..12",
+                    "1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12",
                     std::to_string(v)));
                 continue;
             }
@@ -5809,25 +5838,27 @@ CodecResult<TelosModule> decode_sexpr(std::string_view sexpr) {
         res.value.ir_version = *explicit_ir_version;
     } else {
         res.value.ir_version =
-            uses_v11_features(res.value)
-                ? 11U
-                : (uses_v10_features(res.value)
-                       ? 10U
-                       : (uses_v9_features(res.value)
-                              ? 9U
-                              : (uses_v8_features(res.value)
-                                     ? 8U
-                                     : (uses_v7_features(res.value)
-                                            ? 7U
-                                            : (uses_v6_features(res.value)
-                                                   ? 6U
-                                                   : (uses_v5_features(res.value)
-                                                          ? 5U
-                                                          : (uses_v4_features(res.value)
-                                                                 ? 4U
-                                                                 : (uses_v3_features(res.value)
-                                                                        ? 3U
-                                                                        : (uses_v2_features(res.value) ? 2U : 1U)))))))));
+            uses_v12_features(res.value)
+                ? 12U
+                : (uses_v11_features(res.value)
+                       ? 11U
+                       : (uses_v10_features(res.value)
+                              ? 10U
+                              : (uses_v9_features(res.value)
+                                     ? 9U
+                                     : (uses_v8_features(res.value)
+                                            ? 8U
+                                            : (uses_v7_features(res.value)
+                                                   ? 7U
+                                                   : (uses_v6_features(res.value)
+                                                          ? 6U
+                                                          : (uses_v5_features(res.value)
+                                                                 ? 5U
+                                                                 : (uses_v4_features(res.value)
+                                                                        ? 4U
+                                                                        : (uses_v3_features(res.value)
+                                                                               ? 3U
+                                                                               : (uses_v2_features(res.value) ? 2U : 1U))))))))));
     }
 
     if (res.value.ir_version >= 5) {

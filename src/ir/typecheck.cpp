@@ -265,6 +265,7 @@ public:
 
     TypeCheckResult run() {
         validate_module_and_build_symbols();
+        check_struct_invariants();
         check_extern_contracts();
         check_functions();
         check_tests();
@@ -1641,7 +1642,17 @@ private:
                 "InvalidIrVersion",
                 "$.ir_version",
                 "Unsupported Telos IR version " + std::to_string(mod_.ir_version),
-                "1 | 2 | 3 | 4 | 5 | 6 | 7",
+                "1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12",
+                std::to_string(mod_.ir_version)));
+        }
+        if (uses_v12_features(mod_) && mod_.ir_version < 12) {
+            diags_.push_back(make_diag(
+                ErrorCode::EnumConstraintViolation,
+                "InvalidIrVersion",
+                "$.ir_version",
+                "Struct refinement invariants require ir_version >= 12 (found ir_version " +
+                    std::to_string(mod_.ir_version) + ")",
+                "12",
                 std::to_string(mod_.ir_version)));
         }
         if (uses_v7_features(mod_) && mod_.ir_version < 7) {
@@ -2098,6 +2109,60 @@ private:
             vocab.emplace_back(n);
         }
         return dendron::synth::rank_candidates(query, vocab, 5);
+    }
+
+    void check_struct_invariants() {
+        if (uses_v6_features(mod_)) {
+            return;
+        }
+        for (size_t i = 0; i < mod_.structs.size(); ++i) {
+            const auto& s = mod_.structs[i];
+            if (s.invariants.empty()) {
+                continue;
+            }
+            const std::string spath = "$.structs[" + std::to_string(i) + "]";
+
+            clear_scopes();
+            push_scope();
+            std::unordered_set<std::string> field_names;
+            for (const auto& f : s.fields) {
+                if (!f.name.empty()) {
+                    field_names.insert(f.name);
+                    if (is_valid_value_type(f.type) && !scopes_.back().contains(f.name)) {
+                        scopes_.back().emplace(f.name, canonicalize_local_type(f.type));
+                    }
+                }
+            }
+
+            constexpr uint32_t kInvariantAllowedEffects = EffectBits::Pure | EffectBits::ReadMem;
+            for (size_t k = 0; k < s.invariants.size(); ++k) {
+                const std::string inv_path = spath + ".invariants[" + std::to_string(k) + "]";
+                const size_t diag_start = diags_.size();
+                const auto ty = check_expr(s.invariants[k], inv_path, 1, kInvariantAllowedEffects);
+                for (size_t d = diag_start; d < diags_.size(); ++d) {
+                    if (diags_[d].code == "MissingEffect") {
+                        diags_[d].code = "EffectViolation";
+                    } else if (diags_[d].code == "UnknownVariable") {
+                        diags_[d].code = "UndefinedSymbol";
+                    }
+                }
+                if (ty.has_value() && ty->kind != TypeKind::Bool) {
+                    diags_.push_back(make_diag(
+                        ErrorCode::TypeMismatch,
+                        "TypeMismatch",
+                        inv_path,
+                        "Struct '" + s.name + "' invariant expression must have type 'bool'",
+                        "bool",
+                        std::string(type_to_string(*ty))));
+                }
+                if (s.visibility == Visibility::Public) {
+                    check_public_contract_visibility(
+                        s.invariants[k], inv_path, "struct '" + s.name + "'", field_names);
+                }
+            }
+
+            clear_scopes();
+        }
     }
 
     void check_extern_contracts() {

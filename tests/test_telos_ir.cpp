@@ -2040,16 +2040,16 @@ void test_v2_while_extern_contracts_and_tests_bijection() {
         check_bijection(deep_while);
     }
 
-    // 5. Invalid ir_version (0, 12) & duplicate (ir_version ...) rejected
+    // 5. Invalid ir_version (0, 13) & duplicate (ir_version ...) rejected
     {
-        const auto rj = decode_json(R"({"ir_version":12,"module_name":"bad","externs":[],"functions":[]})");
+        const auto rj = decode_json(R"({"ir_version":13,"module_name":"bad","externs":[],"functions":[]})");
         CHECK(!rj.ok);
         CHECK(!rj.diagnostics.empty());
         if (!rj.diagnostics.empty()) {
             CHECK(rj.diagnostics[0].code == "UnsupportedIrVersion");
         }
 
-        const auto rs9 = decode_sexpr(R"lisp((module "bad" (ir_version 12)))lisp");
+        const auto rs9 = decode_sexpr(R"lisp((module "bad" (ir_version 13)))lisp");
         CHECK(!rs9.ok);
         CHECK(!rs9.diagnostics.empty());
         if (!rs9.diagnostics.empty()) {
@@ -6125,6 +6125,287 @@ void test_v8_ir_tri_format_bijection() {
     CHECK(d_l3.value == d_s.value);
 }
 
+void test_v12_struct_refinement_invariants() {
+    using namespace telos;
+
+    auto has_diag = [](const std::vector<dendron::synth::RepairDiagnostic>& diags,
+                       std::string_view code,
+                       std::string_view path = {}) {
+        for (const auto& d : diags) {
+            if (d.code == code && (path.empty() || d.json_path == path)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // 1. Bijective S-expr <-> JSON <-> Lite3 round-trip of ir_version 12 struct with (invariant ...)
+    {
+        const std::string src = R"lisp(
+(module "v12_refinements"
+  (struct "Range" (vis public)
+    (field lo i64)
+    (field hi i64)
+    (invariant (gte (var lo) (i64 0)) (lte (var lo) (var hi))))
+  (struct "MultiClause" (vis private)
+    (field n i32)
+    (invariant (gt (var n) (i32 0)))
+    (invariant (lt (var n) (i32 100))))
+)
+)lisp";
+
+        const auto d_s = decode_sexpr(src);
+        CHECK(d_s.ok);
+        CHECK(d_s.value.ir_version == 12);
+        CHECK(uses_v12_features(d_s.value));
+        CHECK(d_s.value.structs.size() == 2);
+        if (d_s.value.structs.size() == 2) {
+            CHECK(d_s.value.structs[0].invariants.size() == 2);
+            CHECK(d_s.value.structs[1].invariants.size() == 2);
+        }
+
+        // S-expr round-trip
+        const std::string re_sexpr = encode_sexpr(d_s.value);
+        CHECK(re_sexpr.find("(invariant ") != std::string::npos);
+        const auto d_s2 = decode_sexpr(re_sexpr);
+        CHECK(d_s2.ok);
+        CHECK(d_s2.value == d_s.value);
+
+        // JSON round-trip
+        const std::string j = encode_json(d_s.value);
+        CHECK(j.find("\"invariants\"") != std::string::npos);
+        const auto d_j = decode_json(j);
+        CHECK(d_j.ok);
+        CHECK(d_j.value == d_s.value);
+
+        // Lite3 round-trip
+        const auto l3 = encode_lite3(d_s.value);
+        CHECK(l3.ok);
+        const auto d_l3 = decode_lite3(l3.value);
+        CHECK(d_l3.ok);
+        CHECK(d_l3.value == d_s.value);
+
+        // Typechecker accepts valid ir_version 12 module
+        const auto tc = TelosTypeChecker{}.check(d_s.value);
+        CHECK(tc.ok);
+    }
+
+    // 2. ir_version <= 11 wire compatibility (structs without invariants serialize identically)
+    {
+        const std::string v11_src = R"lisp(
+(module "v11_compat"
+  (ir_version 11)
+  (struct "Plain" (vis public) (repr c)
+    (field a i32)
+    (field b i64))
+)
+)lisp";
+        const auto d_v11 = decode_sexpr(v11_src);
+        CHECK(d_v11.ok);
+        CHECK(d_v11.value.ir_version == 11);
+        CHECK(!uses_v12_features(d_v11.value));
+
+        const std::string sexpr_out = encode_sexpr(d_v11.value);
+        CHECK(sexpr_out.find("invariant") == std::string::npos);
+        const std::string json_out = encode_json(d_v11.value);
+        CHECK(json_out.find("\"invariants\"") == std::string::npos);
+
+        const auto d_j = decode_json(json_out);
+        CHECK(d_j.ok);
+        CHECK(d_j.value == d_v11.value);
+
+        const auto l3 = encode_lite3(d_v11.value);
+        CHECK(l3.ok);
+        const auto d_l3 = decode_lite3(l3.value);
+        CHECK(d_l3.ok);
+        CHECK(d_l3.value == d_v11.value);
+    }
+
+    // 3. Reject struct (invariant ...) when ir_version < 12
+    {
+        const std::string bad_ver_src = R"lisp(
+(module "v11_with_inv"
+  (ir_version 11)
+  (struct "Pos"
+    (field x i64)
+    (invariant (gt (var x) (i64 0))))
+)
+)lisp";
+        const auto d = decode_sexpr(bad_ver_src);
+        CHECK(d.ok);
+        CHECK(d.value.ir_version == 11);
+        const auto tc = TelosTypeChecker{}.check(d.value);
+        CHECK(!tc.ok);
+        CHECK(has_diag(tc.diagnostics, "InvalidIrVersion", "$.ir_version"));
+    }
+
+    // 4. Typechecker accepts valid bool invariants referencing struct fields
+    //    (gte, lte, and, slice_len, vec_len, nested field, pure & read_mem helper calls)
+    {
+        const std::string valid_src = R"lisp(
+(module "v12_valid_invs"
+  (ir_version 12)
+  (fn "fn:check_len" (name "check_len") (export_c false) (vis public)
+    (params (s (slice u8)))
+    (ret bool)
+    (effects read_mem)
+    (body (ret (gt (slice_len (var s)) (i64 0)))))
+  (struct "Bounds" (vis public)
+    (field lo i64)
+    (field hi i64)
+    (invariant (and (gte (var lo) (i64 0)) (lte (var lo) (var hi)))))
+  (struct "Window" (vis public)
+    (field bounds (struct "Bounds"))
+    (field data (slice u8))
+    (field items (vec i64))
+    (invariant
+      (and (lte (field (var bounds) hi) (slice_len (var data)))
+           (gte (vec_len (var items)) (i64 0)))
+      (call "fn:check_len" (var data))))
+)
+)lisp";
+        const auto d = decode_sexpr(valid_src);
+        CHECK(d.ok);
+        const auto tc = TelosTypeChecker{}.check(d.value);
+        CHECK(tc.ok);
+    }
+
+    // 5. Typechecker rejects non-bool invariant (TypeMismatch), unknown field (UndefinedSymbol with suggestions),
+    //    and side-effecting call / alloc / IO expression (EffectViolation) inside struct invariant
+    {
+        const std::string bad_src = R"lisp(
+(module "v12_bad_invs"
+  (ir_version 12)
+  (extern "extern:puts"
+    (c_name "puts")
+    (params (s str_z))
+    (ret i32)
+    (effects ffi io))
+  (fn "fn:impure_check" (name "impure_check") (export_c false) (vis private)
+    (params (x i64))
+    (ret bool)
+    (effects io)
+    (body
+      (expr (call "extern:puts" (str_z "side-effect")))
+      (ret (gt (var x) (i64 0)))))
+  (struct "BadStruct"
+    (field lo i64)
+    (field hi i64)
+    (invariant
+      (var lo)
+      (gt (var hix) (i64 0))
+      (call "fn:impure_check" (var lo))
+      (gt (clock_monotonic_ns) (i64 0))))
+)
+)lisp";
+        const auto d = decode_sexpr(bad_src);
+        CHECK(d.ok);
+        const auto tc = TelosTypeChecker{}.check(d.value);
+        CHECK(!tc.ok);
+        CHECK(has_diag(tc.diagnostics, "TypeMismatch", "$.structs[0].invariants[0]"));
+        CHECK(has_diag(tc.diagnostics, "UndefinedSymbol", "$.structs[0].invariants[1].lhs.name"));
+        CHECK(has_diag(tc.diagnostics, "EffectViolation", "$.structs[0].invariants[2]"));
+        CHECK(has_diag(tc.diagnostics, "EffectViolation", "$.structs[0].invariants[3].lhs"));
+
+        // Verify edit-distance suggestion for unknown field "hix" -> suggests "hi"
+        bool found_hi_candidate = false;
+        for (const auto& diag : tc.diagnostics) {
+            if (diag.code == "UndefinedSymbol" &&
+                diag.json_path == "$.structs[0].invariants[1].lhs.name") {
+                for (const auto& c : diag.candidates) {
+                    if (c == "hi") {
+                        found_hi_candidate = true;
+                    }
+                }
+            }
+        }
+        CHECK(found_hi_candidate);
+    }
+
+    // 6. Generic struct monomorphization preserves & substitutes invariants
+    {
+        const std::string gen_src = R"lisp(
+(module "v12_generic_inv"
+  (ir_version 12)
+  (struct "NonEmptyVec" (vis public) (type_params T)
+    (field items (vec (type_param T)))
+    (field min_count i64)
+    (invariant
+      (gte (vec_len (var items)) (var min_count))
+      (gt (sizeof_type (type_param T)) (u64 0))))
+  (fn "fn:use_it" (name "use_it") (export_c false) (vis public)
+    (params (v (type_app "NonEmptyVec" i64)))
+    (ret i64)
+    (effects pure)
+    (body (ret (field (var v) min_count))))
+)
+)lisp";
+        const auto d = decode_sexpr(gen_src);
+        CHECK(d.ok);
+        const auto mono = TelosMonomorphizer::monomorphize(d.value);
+        CHECK(mono.ok);
+        CHECK(mono.module.ir_version == 12);
+        CHECK(mono.module.structs.size() == 1);
+        if (mono.module.structs.size() == 1) {
+            const auto& spec = mono.module.structs[0];
+            CHECK(spec.type_params.empty());
+            CHECK(spec.invariants.size() == 2);
+            // Verify (type_param T) inside invariant[1] was substituted with i64
+            if (spec.invariants.size() == 2) {
+                const auto* bin = std::get_if<Expr::Binary>(&spec.invariants[1].node);
+                CHECK(bin != nullptr);
+                if (bin != nullptr && bin->lhs) {
+                    const auto* sz = std::get_if<Expr::SizeofType>(&bin->lhs->node);
+                    CHECK(sz != nullptr);
+                    if (sz != nullptr) {
+                        CHECK(sz->target_type == TelosType{TypeKind::I64});
+                    }
+                }
+            }
+        }
+        const auto tc = TelosTypeChecker{}.check(mono.module);
+        CHECK(tc.ok);
+    }
+
+    // 7. interface_sha256 changes when a public struct's invariants change
+    {
+        const std::string mod_a_src = R"lisp(
+(module "iface_inv"
+  (ir_version 12)
+  (struct "Port" (vis public)
+    (field num i32)
+    (invariant (and (gte (var num) (i32 1)) (lte (var num) (i32 65535)))))
+)
+)lisp";
+        const std::string mod_b_src = R"lisp(
+(module "iface_inv"
+  (ir_version 12)
+  (struct "Port" (vis public)
+    (field num i32)
+    (invariant (and (gte (var num) (i32 1024)) (lte (var num) (i32 65535)))))
+)
+)lisp";
+        const std::string mod_c_src = R"lisp(
+(module "iface_inv"
+  (ir_version 12)
+  (struct "Port" (vis public)
+    (field num i32))
+)
+)lisp";
+        const auto a = decode_sexpr(mod_a_src);
+        const auto b = decode_sexpr(mod_b_src);
+        const auto c = decode_sexpr(mod_c_src);
+        CHECK(a.ok && b.ok && c.ok);
+        const std::string hash_a = compute_interface_sha256(a.value);
+        const std::string hash_b = compute_interface_sha256(b.value);
+        const std::string hash_c = compute_interface_sha256(c.value);
+        CHECK(!hash_a.empty());
+        CHECK(hash_a != hash_b);
+        CHECK(hash_a != hash_c);
+        CHECK(hash_b != hash_c);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -6165,6 +6446,7 @@ int main() {
     test_v6_generics_bijection_and_monomorphization();
     test_v6_review_owner_scoped_generics_and_limits();
     test_v8_ir_tri_format_bijection();
+    test_v12_struct_refinement_invariants();
 
     std::cout << "test_telos_ir: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;

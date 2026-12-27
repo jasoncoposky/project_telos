@@ -328,6 +328,11 @@ public:
                     cs.fields[j].type, empty_subst, root_ctx_,
                     spath + ".fields[" + std::to_string(j) + "].type", 0, 0);
             }
+            for (size_t j = 0; j < cs.invariants.size(); ++j) {
+                cs.invariants[j] = substitute_expr(
+                    cs.invariants[j], empty_subst, root_ctx_,
+                    spath + ".invariants[" + std::to_string(j) + "]", 0, 0);
+            }
             concrete.structs.push_back(std::move(cs));
         }
 
@@ -1112,6 +1117,10 @@ private:
                 validate_type_refs(s.fields[j].type, scope, root_ctx_,
                                    spath + ".fields[" + std::to_string(j) + "].type");
             }
+            for (size_t j = 0; j < s.invariants.size(); ++j) {
+                validate_expr_refs(s.invariants[j], scope, root_ctx_,
+                                   spath + ".invariants[" + std::to_string(j) + "]");
+            }
         }
 
         for (size_t i = 0; i < mod_.enums.size(); ++i) {
@@ -1669,9 +1678,21 @@ private:
 
         ++active_template_counts_[tmpl_key];
 
+        auto saved_scopes = std::move(local_scopes_);
+        local_scopes_.clear();
+        if (!child_ctx.is_local) {
+            local_scopes_.emplace_back();
+            for (const auto& f : resolved.decl->fields) {
+                local_scopes_.back().insert(f.name);
+            }
+        }
+
         StructDecl specialized;
         specialized.name = mangled_name;
         specialized.visibility = resolved.is_local ? resolved.decl->visibility : Visibility::Public;
+        specialized.align_bytes = resolved.decl->align_bytes;
+        specialized.is_linear = resolved.decl->is_linear;
+        specialized.repr_c = resolved.decl->repr_c;
         specialized.fields.reserve(resolved.decl->fields.size());
         for (size_t i = 0; i < resolved.decl->fields.size(); ++i) {
             FieldDecl fd;
@@ -1679,9 +1700,17 @@ private:
             fd.type = substitute_type(
                 resolved.decl->fields[i].type, subst, child_ctx,
                 path + ".field(" + fd.name + ")", 0, mono_depth + 1);
+            fd.align_bytes = resolved.decl->fields[i].align_bytes;
             specialized.fields.push_back(std::move(fd));
         }
+        specialized.invariants.reserve(resolved.decl->invariants.size());
+        for (size_t i = 0; i < resolved.decl->invariants.size(); ++i) {
+            specialized.invariants.push_back(substitute_expr(
+                resolved.decl->invariants[i], subst, child_ctx,
+                path + ".invariants[" + std::to_string(i) + "]", 0, mono_depth + 1));
+        }
 
+        local_scopes_ = std::move(saved_scopes);
         decrement_active_template(tmpl_key);
 
         generated_structs_.push_back(std::move(specialized));

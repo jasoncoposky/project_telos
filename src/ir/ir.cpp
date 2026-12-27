@@ -4204,6 +4204,9 @@ bool uses_v4_features(const TelosModule& mod) noexcept {
         for (const auto& f : s.fields) {
             if (is_v4_type(f.type)) return true;
         }
+        for (const auto& inv : s.invariants) {
+            if (expr_uses_v4(inv)) return true;
+        }
     }
     for (const auto& e : mod.enums) {
         for (const auto& v : e.variants) {
@@ -4256,6 +4259,9 @@ bool uses_v5_features(const TelosModule& mod) noexcept {
         if (s.visibility != Visibility::Private) return true;
         for (const auto& f : s.fields) {
             if (has_qualified_ref_type(f.type)) return true;
+        }
+        for (const auto& inv : s.invariants) {
+            if (expr_uses_v5(inv)) return true;
         }
     }
     for (const auto& e : mod.enums) {
@@ -4313,6 +4319,9 @@ bool uses_v6_features(const TelosModule& mod) noexcept {
         for (const auto& f : s.fields) {
             if (has_v6_type(f.type)) return true;
         }
+        for (const auto& inv : s.invariants) {
+            if (expr_uses_v6(inv)) return true;
+        }
     }
     for (const auto& e : mod.enums) {
         for (const auto& v : e.variants) {
@@ -4363,6 +4372,9 @@ bool uses_v7_features(const TelosModule& mod) noexcept {
         for (const auto& f : s.fields) {
             if (f.align_bytes > 0 || has_v7_type(f.type)) return true;
         }
+        for (const auto& inv : s.invariants) {
+            if (expr_uses_v7(inv)) return true;
+        }
     }
     for (const auto& e : mod.enums) {
         for (const auto& v : e.variants) {
@@ -4410,6 +4422,9 @@ bool uses_v8_features(const TelosModule& mod) noexcept {
     for (const auto& s : mod.structs) {
         for (const auto& f : s.fields) {
             if (has_v8_type(f.type)) return true;
+        }
+        for (const auto& inv : s.invariants) {
+            if (expr_uses_v8(inv)) return true;
         }
     }
     for (const auto& e : mod.enums) {
@@ -4459,6 +4474,9 @@ bool uses_v9_features(const TelosModule& mod) noexcept {
         for (const auto& f : s.fields) {
             if (has_v9_type(f.type)) return true;
         }
+        for (const auto& inv : s.invariants) {
+            if (expr_uses_v9(inv)) return true;
+        }
     }
     for (const auto& e : mod.enums) {
         for (const auto& v : e.variants) {
@@ -4503,6 +4521,11 @@ bool uses_v9_features(const TelosModule& mod) noexcept {
 }
 
 bool uses_v10_features(const TelosModule& mod) noexcept {
+    for (const auto& s : mod.structs) {
+        for (const auto& inv : s.invariants) {
+            if (expr_uses_v10(inv)) return true;
+        }
+    }
     for (const auto& g : mod.globals) {
         if (expr_uses_v10(g.init)) return true;
     }
@@ -4536,6 +4559,9 @@ bool uses_v10_features(const TelosModule& mod) noexcept {
 bool uses_v11_features(const TelosModule& mod) noexcept {
     for (const auto& s : mod.structs) {
         if (s.repr_c) return true;
+        for (const auto& inv : s.invariants) {
+            if (expr_uses_v11(inv)) return true;
+        }
     }
     for (const auto& g : mod.globals) {
         if (expr_uses_v11(g.init)) return true;
@@ -4563,6 +4589,15 @@ bool uses_v11_features(const TelosModule& mod) noexcept {
             if (expr_uses_v11(a)) return true;
         }
         if (t.expected_ret.has_value() && expr_uses_v11(*t.expected_ret)) return true;
+    }
+    return false;
+}
+
+bool uses_v12_features(const TelosModule& mod) noexcept {
+    for (const auto& s : mod.structs) {
+        if (!s.invariants.empty()) {
+            return true;
+        }
     }
     return false;
 }
