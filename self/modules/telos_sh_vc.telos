@@ -422,7 +422,7 @@
                 (then (if (not (call "fn:is_shadowed" (var ws) (var sh) (field (var s) span)))
                         (then (expr (call "fn:mark_mod" (var mv) (var ml) (call "smt::fn:var_lookup" (var ws) (var env) (field (var s) span)) (i32 1) (i32 1)))))))
               (if (eq (var k) (call "ir::fn:st_field_set"))
-                (then (expr (call "fn:mark_mod" (var mv) (var ml) (call "smt::fn:resolve_slot" (var ws) (var env) (field (var s) a) (i32 1) (i64 8)) (i32 1) (i32 0)))))
+                (then (expr (call "fn:mark_mod" (var mv) (var ml) (call "smt::fn:resolve_slot" (var ws) (var env) (field (var s) a) (i32 1) (i64 8)) (i32 1) (i32 1)))))
               (if (or (eq (var k) (call "ir::fn:st_vec_clear")) (eq (var k) (call "ir::fn:st_vec_truncate")))
                 (then (expr (call "fn:mark_mod" (var mv) (var ml) (call "smt::fn:resolve_slot" (var ws) (var env) (field (var s) a) (i32 1) (i64 8)) (i32 1) (i32 1)))))
               (if (eq (var k) (call "ir::fn:st_if"))

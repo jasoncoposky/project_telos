@@ -711,6 +711,7 @@
       (if (and (neq (field (var ar) is_const) (i32 0)) (and (gt (var sw) (i32 0)) (gt (var dw) (i32 0))))
         (then (let cv i64 (field (var ar) const_val))
               (if (eq (var dk) (call "ir::fn:ty_u8")) (then (set cv (& (var cv) (i64 255)))))
+              (if (eq (var dk) (call "ir::fn:ty_i32")) (then (set cv (cast i64 (cast i32 (var cv))))))
               (if (eq (var dk) (call "ir::fn:ty_u32")) (then (set cv (& (var cv) (i64 4294967295)))))
               (ret (struct_init "ExprRes" (call "fn:bv_lit" (var env) (var dw) (cast u64 (var cv))) (var emp) (var dtid) (i32 1) (var cv)))))
       (let av (struct "buf::StrSpan") (field (var ar) val_sp))
