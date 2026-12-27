@@ -3045,6 +3045,18 @@ void test_insight_7_analyzers_enriched_lowering() {
         fn_seven.body.push_back(Stmt::Return{Expr::make_i64(7)});
         mod.functions.push_back(std::move(fn_seven));
 
+        FuncDecl fn_choose;
+        fn_choose.id = "fn:choose";
+        fn_choose.name = "choose";
+        fn_choose.params = {ParamDecl{"cond", TelosType{TypeKind::Bool}}};
+        fn_choose.ret_type = TelosType{TypeKind::I64};
+        Stmt::If ch_if;
+        ch_if.cond = Expr::make_var("cond");
+        ch_if.then_body.push_back(Stmt::Return{Expr::make_i64(1)});
+        ch_if.else_body.push_back(Stmt::Return{Expr::make_i64(2)});
+        fn_choose.body.push_back(std::move(ch_if));
+        mod.functions.push_back(std::move(fn_choose));
+
         FuncDecl fn_inc;
         fn_inc.id = "fn:inc";
         fn_inc.name = "inc";
@@ -3058,7 +3070,10 @@ void test_insight_7_analyzers_enriched_lowering() {
         fn_main.id = "fn:main";
         fn_main.name = "main";
         fn_main.export_c = true;
-        fn_main.params = {ParamDecl{"u", TelosType{TypeKind::I64}}};
+        fn_main.params = {
+            ParamDecl{"u", TelosType{TypeKind::I64}},
+            ParamDecl{"flag", TelosType{TypeKind::Bool}},
+        };
         fn_main.ret_type = TelosType{TypeKind::I64};
         fn_main.body.push_back(Stmt::Let{"a", TelosType{TypeKind::I64}, Expr::make_i64(10)});
         fn_main.body.push_back(Stmt::Let{
@@ -3073,6 +3088,9 @@ void test_insight_7_analyzers_enriched_lowering() {
         fn_main.body.push_back(Stmt::Let{
             "d", TelosType{TypeKind::I64},
             Expr::make_call("fn:get_seven", {})});
+        fn_main.body.push_back(Stmt::Let{
+            "m", TelosType{TypeKind::I64},
+            Expr::make_call("fn:choose", {Expr::make_var("flag")})});
         // Reassign a to non-affine expression u * u -> must kill stale constant 10!
         fn_main.body.push_back(Stmt::Assign{
             "a", Expr::make_binary(BinaryOp::Mul, Expr::make_var("u"), Expr::make_var("u"))});
@@ -3093,6 +3111,7 @@ void test_insight_7_analyzers_enriched_lowering() {
               consts.at("c").constant_value == 42);
         CHECK(consts.contains("d") && consts.at("d").kind == insight::LCPValue::Kind::Constant &&
               consts.at("d").constant_value == 7);
+        CHECK(!consts.contains("m") || consts.at("m").kind != insight::LCPValue::Kind::Constant);
         CHECK(!consts.contains("a") || consts.at("a").kind == insight::LCPValue::Kind::Bottom);
     }
 
@@ -3182,8 +3201,18 @@ void test_insight_7_analyzers_enriched_lowering() {
         fn_main.body.push_back(Stmt::ExprStmt{
             Expr::make_vec_push(Expr::make_borrow_mut("vec"), Expr::make_i64(5))});
         fn_main.body.push_back(Stmt::Let{
+            "buf_len_v", TelosType{TypeKind::I64}, Expr::make_i64(4)});
+        fn_main.body.push_back(Stmt::Let{
             "buf", TelosType::make_buf(TelosType{TypeKind::I64}),
-            Expr::make_buf_alloc(TelosType{TypeKind::I64}, Expr::make_i64(4))});
+            Expr::make_buf_alloc(TelosType{TypeKind::I64}, Expr::make_var("buf_len_v"))});
+        fn_main.body.push_back(Stmt::Let{
+            "box_val_v", TelosType{TypeKind::I64}, Expr::make_i64(77)});
+        fn_main.body.push_back(Stmt::Let{
+            "b_from_var", TelosType::make_box(TelosType{TypeKind::I64}),
+            Expr::make_box_new(TelosType{TypeKind::I64}, Expr::make_var("box_val_v"))});
+        fn_main.body.push_back(Stmt::Let{
+            "pair_from_var", TelosType::make_struct("Pair"),
+            Expr::make_struct_init("Pair", {Expr::make_var("buf_len_v"), Expr::make_var("box_val_v")})});
         fn_main.body.push_back(Stmt::Let{
             "out", TelosType{TypeKind::I64}, Expr::make_i64(0)});
         Stmt::If br;
@@ -3204,17 +3233,38 @@ void test_insight_7_analyzers_enriched_lowering() {
         CHECK(alias_edges > 0);
 
         insight::NodeId r1_id = 0, r2_id = 0, b1_id = 0;
+        insight::NodeId buf_id = 0, buf_len_id = 0, b_from_var_id = 0, box_val_id = 0, pair_var_id = 0;
         for (const auto& [nid, node] : g.nodes()) {
             if (node.category == insight::NodeCategory::Data &&
                 node.subkind == static_cast<uint32_t>(insight::DataKind::Variable)) {
                 if (node.name == "r1") r1_id = nid;
                 if (node.name == "r2") r2_id = nid;
                 if (node.name == "b1") b1_id = nid;
+                if (node.name == "buf") buf_id = nid;
+                if (node.name == "buf_len_v") buf_len_id = nid;
+                if (node.name == "b_from_var") b_from_var_id = nid;
+                if (node.name == "box_val_v") box_val_id = nid;
+                if (node.name == "pair_from_var") pair_var_id = nid;
             }
         }
         CHECK(r1_id != 0 && r2_id != 0 && b1_id != 0);
+        CHECK(buf_id != 0 && buf_len_id != 0 && b_from_var_id != 0 && box_val_id != 0 && pair_var_id != 0);
         CHECK(cs_alias.alias(r1_id, r2_id) == insight::AliasResult::NoAlias);
         CHECK(cs_alias.alias(b1_id, r1_id) != insight::AliasResult::NoAlias);
+        // Allocations must NOT point to / alias their length or payload variables!
+        CHECK(cs_alias.alias(buf_id, buf_len_id) == insight::AliasResult::NoAlias);
+        CHECK(cs_alias.alias(b_from_var_id, box_val_id) == insight::AliasResult::NoAlias);
+        CHECK(cs_alias.alias(pair_var_id, buf_len_id) == insight::AliasResult::NoAlias);
+        auto pts_contains = [&](insight::NodeId var_id, insight::NodeId forbidden_target) {
+            for (const auto& loc : cs_alias.get_points_to_set(var_id)) {
+                if (loc.base_object == forbidden_target) return true;
+            }
+            return false;
+        };
+        CHECK(!pts_contains(buf_id, buf_len_id));
+        CHECK(!pts_contains(b_from_var_id, box_val_id));
+        CHECK(!pts_contains(pair_var_id, buf_len_id));
+        CHECK(!pts_contains(pair_var_id, box_val_id));
 
         // 2. MemorySSA
         insight::MemorySSA mem_ssa(g, cs_alias);

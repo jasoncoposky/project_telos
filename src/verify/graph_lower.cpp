@@ -2040,7 +2040,7 @@ private:
                     if (direct_lhs_var.has_value() && *direct_lhs_var != 0) {
                         record_alias_points_to(*direct_lhs_var, alloc_node);
                         return LoweredExpr{
-                            sub.tail_bb, sub.value_node, std::move(sub.deps), false, false, false, false, alloc_node};
+                            sub.tail_bb, alloc_node, std::move(sub.deps), false, false, false, false, alloc_node};
                     }
                     const insight::NodeId tmp_id = create_temp_var(fn_sym, stmt_path);
                     define_temp_var(sub.tail_bb, tmp_id);
@@ -2065,7 +2065,7 @@ private:
                     if (direct_lhs_var.has_value() && *direct_lhs_var != 0) {
                         record_alias_points_to(*direct_lhs_var, alloc_node);
                         return LoweredExpr{
-                            sub.tail_bb, sub.value_node, std::move(sub.deps), false, false, false, false, alloc_node};
+                            sub.tail_bb, alloc_node, std::move(sub.deps), false, false, false, false, alloc_node};
                     }
                     const insight::NodeId tmp_id = create_temp_var(fn_sym, stmt_path);
                     define_temp_var(sub.tail_bb, tmp_id);
@@ -2669,18 +2669,8 @@ private:
                     deps.erase(std::unique(deps.begin(), deps.end()), deps.end());
                     if (direct_lhs_var.has_value() && *direct_lhs_var != 0) {
                         record_alias_points_to(*direct_lhs_var, alloc_node);
-                        if (deps.empty()) {
-                            return LoweredExpr{cur_bb, 0, {}, false, false, false, false, alloc_node};
-                        }
-                        if (deps.size() == 1) {
-                            return LoweredExpr{cur_bb, deps[0], deps, false, false, false, false, alloc_node};
-                        }
-                        const insight::NodeId tmp_id = create_temp_var(fn_sym, stmt_path);
-                        define_temp_var(cur_bb, tmp_id);
-                        for (insight::NodeId d : deps) {
-                            ws_out_.graph.add_edge(d, tmp_id, insight::EdgeKind::DFG);
-                        }
-                        return LoweredExpr{cur_bb, tmp_id, {tmp_id}, false, false, false, false, alloc_node};
+                        return LoweredExpr{
+                            cur_bb, alloc_node, std::move(deps), false, false, false, false, alloc_node};
                     }
                     const insight::NodeId tmp_id = create_temp_var(fn_sym, stmt_path);
                     define_temp_var(cur_bb, tmp_id);
@@ -3736,9 +3726,6 @@ private:
                                 }
                             }
                             if (ret_lcp.kind == AffineIntExpr::Kind::Const) {
-                                const std::string cstr = std::to_string(ret_lcp.constant);
-                                ws_out_.graph.set_node_property(ret_bb, "return_const", cstr);
-                                ws_out_.graph.set_node_property(ret_exit, "return_const", cstr);
                                 auto rc_it = fn_exit_return_const_.find(fn_exit);
                                 if (rc_it == fn_exit_return_const_.end()) {
                                     fn_exit_return_const_.emplace(fn_exit, ret_lcp.constant);
@@ -3778,14 +3765,14 @@ private:
                             if (ret_var_id != 0) {
                                 ws_out_.graph.set_node_property(
                                     ret_exit, "return_var", std::to_string(ret_var_id));
-                                ws_out_.graph.set_node_property(
-                                    fn_exit, "return_var", std::to_string(ret_var_id));
                                 ws_out_.graph.add_edge(
                                     ret_exit, ret_var_id, insight::EdgeKind::RET_FLOW);
                                 ws_out_.graph.add_edge(
                                     fn_exit, ret_var_id, insight::EdgeKind::RET_FLOW);
                                 fn_exit_return_vars_[fn_exit].push_back(ret_var_id);
                             }
+                            fn_exit_ret_exits_[fn_exit].push_back(ret_exit);
+                            fn_exit_return_count_[fn_exit]++;
                         }
                         // Unlock all enclosing active locks in LIFO order BEFORE jumping to ScopeExit!
                         for (auto it = active_locks_.rbegin(); it != active_locks_.rend(); ++it) {
@@ -4446,8 +4433,37 @@ private:
     void pass3_wire_call_returns() {
         for (const auto& [fn_exit, opt_const] : fn_exit_return_const_) {
             if (opt_const.has_value()) {
-                ws_out_.graph.set_node_property(
-                    fn_exit, "return_const", std::to_string(*opt_const));
+                const std::string cstr = std::to_string(*opt_const);
+                ws_out_.graph.set_node_property(fn_exit, "return_const", cstr);
+                if (const auto rit = fn_exit_ret_exits_.find(fn_exit);
+                    rit != fn_exit_ret_exits_.end()) {
+                    for (insight::NodeId ret_exit : rit->second) {
+                        ws_out_.graph.set_node_property(ret_exit, "return_const", cstr);
+                    }
+                }
+            }
+        }
+        // Only set `return_var` on `fn_exit` when all return statements in the function
+        // agree on a single unambiguous return variable (avoids overwriting `return_var`
+        // with one branch's variable in multi-return functions).
+        for (const auto& [fn_exit, ret_vars] : fn_exit_return_vars_) {
+            if (ret_vars.empty()) {
+                continue;
+            }
+            const auto cnt_it = fn_exit_return_count_.find(fn_exit);
+            if (cnt_it != fn_exit_return_count_.end() && cnt_it->second != ret_vars.size()) {
+                continue;
+            }
+            const insight::NodeId first = ret_vars.front();
+            bool all_same = (first != 0);
+            for (insight::NodeId rv : ret_vars) {
+                if (rv != first) {
+                    all_same = false;
+                    break;
+                }
+            }
+            if (all_same) {
+                ws_out_.graph.set_node_property(fn_exit, "return_var", std::to_string(first));
             }
         }
         // Only propagate `param_const_<k>` onto `call_bb` when every call from the same
@@ -4531,7 +4547,9 @@ private:
     std::unordered_map<insight::NodeId, insight::NodeId> guard_to_global_node_;
     std::unordered_map<insight::NodeId, std::vector<insight::NodeId>> fn_param_nodes_by_sym_;
     std::unordered_map<insight::NodeId, std::vector<insight::NodeId>> fn_exit_return_vars_;
+    std::unordered_map<insight::NodeId, std::vector<insight::NodeId>> fn_exit_ret_exits_;
     std::unordered_map<insight::NodeId, std::optional<int64_t>> fn_exit_return_const_;
+    std::unordered_map<insight::NodeId, size_t> fn_exit_return_count_;
     std::vector<PendingCallReturn> pending_call_returns_;
     std::vector<PendingCallParamConsts> pending_call_param_consts_;
     std::unordered_map<insight::NodeId, uint64_t> bb_elem_idx_;
