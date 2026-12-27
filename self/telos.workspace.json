@@ -22,6 +22,10 @@
     {
       "name": "telos_sh_parser",
       "path": "modules/telos_sh_parser.telos"
+    },
+    {
+      "name": "telos_sh_typecheck",
+      "path": "modules/telos_sh_typecheck.telos"
     }
   ]
 }
