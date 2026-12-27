@@ -1436,7 +1436,7 @@
 
       (ret (i64 0))))
 
-  ;; Native self-parse test (links telos_host_shim.o): loads & parses all 5 Wave 1 modules in self/
+  ;; Native self-parse test (links telos_host_shim.o): loads & parses all 13 self-hosting modules in self/
   (fn "fn:test_sh_parser_self_load" (name "test_sh_parser_self_load") (export_c true) (vis public)
     (params)
     (ret i64)
@@ -1447,8 +1447,8 @@
         (strz_as_slice (str_z "/home/darkfell/dev/project_telos/self"))))
       (if (neq (var rc) (i32 0)) (then (ret (i64 1))))
       (if (neq (call "ir::fn:ws_diag_count" (borrow ws)) (i64 0)) (then (ret (i64 2))))
-      (if (neq (vec_len (field (var ws) modules)) (i64 5)) (then (ret (i64 3))))
-      (if (neq (vec_len (field (var ws) topo_order)) (i64 5)) (then (ret (i64 4))))
+      (if (lt (vec_len (field (var ws) modules)) (i64 13)) (then (ret (i64 3))))
+      (if (lt (vec_len (field (var ws) topo_order)) (i64 13)) (then (ret (i64 4))))
       (if (lt (vec_len (field (var ws) fns)) (i64 100)) (then (ret (i64 5))))
       (if (lt (vec_len (field (var ws) structs)) (i64 10)) (then (ret (i64 6))))
       (ret (i64 0))))

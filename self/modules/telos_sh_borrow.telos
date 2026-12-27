@@ -604,8 +604,8 @@
           (expr (call "fn:check_call_conflicts" (var ws) (var ctx) (borrow uses) (var line) (var col)))
           (ret)))
 
-      ;; 4. EX_DEREF (cannot move an owned value out of a borrow)
-      (if (eq (var k) (call "ir::fn:ex_deref"))
+      ;; 4. EX_DEREF & EX_FIELD (cannot move an owned value out of a borrow or struct)
+      (if (or (eq (var k) (call "ir::fn:ex_deref")) (eq (var k) (call "ir::fn:ex_field")))
         (then
           (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (field (var e) a) (i32 0) (var loop_depth) (var nd)))
           (if (and (neq (var move_ctx) (i32 0)) (neq (call "fn:type_needs_drop_m" (var ws) (field (var e) type_id) (i64 64)) (i32 0)))

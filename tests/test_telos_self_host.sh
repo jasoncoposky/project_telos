@@ -165,7 +165,7 @@ if [ "$RC_STAGE0" -ne 42 ] || [ "$RC_STAGE2" -ne 42 ]; then
     exit 1
 fi
 
-# 5 Fail-Closed Negative Programs
+# 8 Fail-Closed Negative Programs
 NEG_DIR="$OUT_DIR/neg"
 rm -rf "$NEG_DIR"
 mkdir -p "$NEG_DIR"
@@ -214,6 +214,36 @@ cat > "$NEG_DIR/neg5_ovf.telos" <<'EOF'
     (body (ret (add (var a) (var b))))))
 EOF
 
+# 6. FieldAutoDerefPure (reading field through ref without read_mem effect)
+cat > "$NEG_DIR/neg6_field_eff.telos" <<'EOF'
+(module "neg6_field_eff"
+  (ir_version 10)
+  (struct "S" (vis public) (field x i64))
+  (fn "fn:bad" (name "bad") (vis public) (params (r (ref (struct "S")))) (ret i64) (effects)
+    (body (ret (field (var r) x)))))
+EOF
+
+# 7. MoveOwnedField (moving owned vec<u8> field out of a borrowed struct)
+cat > "$NEG_DIR/neg7_move_field.telos" <<'EOF'
+(module "neg7_move_field"
+  (ir_version 10)
+  (struct "S" (vis public) (field v (vec u8)))
+  (fn "fn:eat" (name "eat") (vis public) (params (v (vec u8))) (ret void) (effects) (body (ret)))
+  (fn "fn:bad" (name "bad") (vis public) (params (r (ref (struct "S")))) (ret void) (effects read_mem)
+    (body (expr (call "fn:eat" (field (var r) v))) (ret))))
+EOF
+
+# 8. BadRecDecreases (recursive call with decreases measure that can go negative)
+cat > "$NEG_DIR/neg8_rec_dec.telos" <<'EOF'
+(module "neg8_rec_dec"
+  (ir_version 10)
+  (fn "fn:bad" (name "bad") (vis public) (params (n i64)) (ret i64) (effects)
+    (decreases (var n))
+    (body
+      (if (lt (var n) (i64 0)) (then (ret (i64 0))))
+      (ret (call "fn:bad" (sub (var n) (i64 1)))))))
+EOF
+
 expect_reject() {
     local label="$1"
     shift
@@ -232,7 +262,10 @@ expect_reject "1. TypeMismatch"     "$OUT_DIR/telos_stage2" verify --input "$NEG
 expect_reject "2. UseAfterMove"     "$OUT_DIR/telos_stage2" verify --input "$NEG_DIR/neg2_uam.telos"
 expect_reject "3. DivByZero"        "$OUT_DIR/telos_stage2" verify --input "$NEG_DIR/neg3_div0.telos"
 expect_reject "4. SliceOutOfBounds" "$OUT_DIR/telos_stage2" verify --input "$NEG_DIR/neg4_oob.telos"
-expect_reject "5. SignedOverflow"   "$OUT_DIR/telos_stage2" verify --input "$NEG_DIR/neg5_ovf.telos" --strict-overflow
+expect_reject "5. SignedOverflow"     "$OUT_DIR/telos_stage2" verify --input "$NEG_DIR/neg5_ovf.telos" --strict-overflow
+expect_reject "6. FieldAutoDerefPure" "$OUT_DIR/telos_stage2" verify --input "$NEG_DIR/neg6_field_eff.telos"
+expect_reject "7. MoveOwnedField"     "$OUT_DIR/telos_stage2" verify --input "$NEG_DIR/neg7_move_field.telos"
+expect_reject "8. BadRecDecreases"    "$OUT_DIR/telos_stage2" verify --input "$NEG_DIR/neg8_rec_dec.telos"
 
 # Fail-closed build gate: rejected program must NOT emit IR artifact
 rm -f "$NEG_DIR/should_not_exist.ll"

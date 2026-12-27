@@ -705,6 +705,8 @@
           (if (lt (var ta) (i32 0)) (then (ret (i32 -1))))
           (let u0 i32 (call "fn:unwrap_ref" (var ws) (var ta) (bool false)))
           (let u i32 (call "fn:unwrap_ref" (var ws) (var u0) (bool false)))
+          (if (neq (var u) (var ta))
+            (then (expr (call "fn:check_eff" (var ws) (var ctx) (call "ir::fn:eff_read_mem") (var line) (var col)))))
           (if (neq (call "fn:type_kind" (var ws) (var u)) (call "ir::fn:ty_struct"))
             (then (ret (call "fn:err_tm" (var ws) (var ctx) (var line) (var col)))))
           (let u64 i64 (cast i64 (var u)))
