@@ -60,7 +60,13 @@ struct GraphGateVcHints {
     // from mut_ref / var_addr_mut arguments via ContextSensitiveAliasAnalysis + SVFG.
     std::unordered_map<std::string, std::unordered_set<std::string>> vc_non_aliased_locals;
 
-    // Keyed by caller fn_id (or module_name + "::" + fn_id) -> map of callee fn_id -> const FuncDecl*
+    // Keyed by fn_id (or module_name + "::" + fn_id) -> (ptr_var_name -> set of address-taken
+    // local variable names proven disjoint from ptr_var_name via CSAlias points-to + SVFG).
+    std::unordered_map<std::string,
+                       std::unordered_map<std::string, std::unordered_set<std::string>>>
+        vc_ptr_disjoint_vars;
+
+    // Keyed by caller fn_id (or module_name + "::" + fn_id) -> map of callee key -> const FuncDecl*
     // in the same non-trivial SCC (|SCC| >= 2) where all members declare decreases_expr.
     std::unordered_map<std::string, std::unordered_map<std::string, const FuncDecl*>>
         mutual_recursion_peers;

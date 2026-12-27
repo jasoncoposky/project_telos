@@ -481,6 +481,9 @@ struct FnVarProfile {
     std::unordered_set<std::string> call_result_vars;
     std::unordered_set<std::string> call_mut_arg_vars;
     std::unordered_set<std::string> raw_ptr_vars;
+    std::unordered_set<std::string> addr_taken_vars;
+    std::unordered_set<std::string> tracked_raw_ptr_vars;
+    std::unordered_set<std::string> pure_const_locals;
     std::unordered_set<std::string> local_and_param_vars;
     std::unordered_map<std::string, TypeKind> var_type_kinds;
 };
@@ -498,8 +501,66 @@ bool expr_contains_call(const Expr& e, uint32_t depth = 0) {
     return found;
 }
 
+bool is_pure_const_int_expr(const Expr& e,
+                            const std::unordered_set<std::string>& pure_vars,
+                            uint32_t depth = 0) {
+    if (depth > kMaxWalkDepth) return false;
+    return std::visit(
+        [&](const auto& node) -> bool {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, Expr::LitI32> || std::is_same_v<T, Expr::LitI64>) {
+                return true;
+            } else if constexpr (std::is_same_v<T, Expr::Var>) {
+                return pure_vars.contains(node.name);
+            } else if constexpr (std::is_same_v<T, Expr::Unary>) {
+                return node.op == UnaryOp::Neg && node.operand &&
+                       is_pure_const_int_expr(*node.operand, pure_vars, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::Binary>) {
+                if (!node.lhs || !node.rhs) return false;
+                if (node.op != BinaryOp::Add && node.op != BinaryOp::Sub &&
+                    node.op != BinaryOp::Mul) {
+                    return false;
+                }
+                return is_pure_const_int_expr(*node.lhs, pure_vars, depth + 1) &&
+                       is_pure_const_int_expr(*node.rhs, pure_vars, depth + 1);
+            } else {
+                return false;
+            }
+        },
+        e.node);
+}
+
+bool is_tracked_ptr_source_expr(const Expr& e,
+                                const std::unordered_set<std::string>& tracked_ptrs,
+                                uint32_t depth = 0) {
+    if (depth > kMaxWalkDepth) return false;
+    return std::visit(
+        [&](const auto& node) -> bool {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, Expr::VarAddrMut> ||
+                          std::is_same_v<T, Expr::SliceAsRawPtr>) {
+                return true;
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrOffset>) {
+                return node.ptr && is_tracked_ptr_source_expr(*node.ptr, tracked_ptrs, depth + 1);
+            } else if constexpr (std::is_same_v<T, Expr::Var>) {
+                return tracked_ptrs.contains(node.name);
+            } else {
+                return false;
+            }
+        },
+        e.node);
+}
+
 void collect_fn_var_profile(const FuncDecl& fn, FnVarProfile& out) {
+    std::unordered_set<std::string> param_names;
+    std::unordered_set<std::string> match_or_guard_names;
+    std::unordered_set<std::string> uninit_let_names;
+    std::unordered_set<std::string> let_names;
+    std::unordered_map<std::string, std::vector<const Expr*>> var_write_exprs;
+    std::unordered_set<std::string> raw_buf_local_names;
+
     for (const auto& p : fn.params) {
+        param_names.insert(p.name);
         out.local_and_param_vars.insert(p.name);
         out.var_type_kinds[p.name] = p.type.kind;
         if (p.type.kind == TypeKind::Handle && p.type.name == "RawBuf") {
@@ -517,12 +578,14 @@ void collect_fn_var_profile(const FuncDecl& fn, FnVarProfile& out) {
                 } else if constexpr (std::is_same_v<T, Expr::VarAddrMut>) {
                     out.mut_borrowed_or_addr_taken.insert(node.var_name);
                     out.raw_ptr_vars.insert(node.var_name);
+                    out.addr_taken_vars.insert(node.var_name);
                     out.call_mut_arg_vars.insert(node.var_name);
                 } else if constexpr (std::is_same_v<T, Expr::SliceAsRawPtr>) {
                     if (node.slice) {
                         const std::string rv = root_var_of_expr(*node.slice);
                         if (!rv.empty()) {
                             out.raw_ptr_vars.insert(rv);
+                            out.addr_taken_vars.insert(rv);
                         }
                     }
                 } else if constexpr (std::is_same_v<T, Expr::Call> ||
@@ -577,13 +640,21 @@ void collect_fn_var_profile(const FuncDecl& fn, FnVarProfile& out) {
                     if constexpr (std::is_same_v<T, Stmt::Let>) {
                         out.local_and_param_vars.insert(node.name);
                         out.var_type_kinds[node.name] = node.type.kind;
-                        if (node.init.has_value() && expr_contains_call(*node.init)) {
-                            out.call_result_vars.insert(node.name);
+                        let_names.insert(node.name);
+                        if (node.init.has_value()) {
+                            var_write_exprs[node.name].push_back(&(*node.init));
+                            if (expr_contains_call(*node.init)) {
+                                out.call_result_vars.insert(node.name);
+                            }
+                        } else {
+                            uninit_let_names.insert(node.name);
                         }
                         if (node.type.kind == TypeKind::Handle && node.type.name == "RawBuf") {
                             out.raw_ptr_vars.insert(node.name);
+                            raw_buf_local_names.insert(node.name);
                         }
                     } else if constexpr (std::is_same_v<T, Stmt::Assign>) {
+                        var_write_exprs[node.name].push_back(&node.value);
                         if (expr_contains_call(node.value)) {
                             out.call_result_vars.insert(node.name);
                         }
@@ -598,6 +669,7 @@ void collect_fn_var_profile(const FuncDecl& fn, FnVarProfile& out) {
                         for (const auto& arm : node.arms) {
                             if (arm.bind_name.has_value()) {
                                 out.local_and_param_vars.insert(*arm.bind_name);
+                                match_or_guard_names.insert(*arm.bind_name);
                             }
                             self_s(self_s, arm.body, depth + 1);
                         }
@@ -605,6 +677,7 @@ void collect_fn_var_profile(const FuncDecl& fn, FnVarProfile& out) {
                                          std::is_same_v<T, Stmt::WithReadLock> ||
                                          std::is_same_v<T, Stmt::WithWriteLock>) {
                         out.mut_borrowed_or_addr_taken.insert(node.guard_name);
+                        match_or_guard_names.insert(node.guard_name);
                         self_s(self_s, node.body, depth + 1);
                     }
                 },
@@ -613,6 +686,80 @@ void collect_fn_var_profile(const FuncDecl& fn, FnVarProfile& out) {
     };
 
     walk_stmts(walk_stmts, fn.body, 0);
+
+    // Greatest fixed point for pure_const_locals: only locals whose EVERY write is a pure
+    // signed-integer constant/affine expression over other pure_const_locals (eliminates Top
+    // lattice leaks from uninitialized/parameter-derived locals in LCP dead-branch pruning).
+    for (const auto& v : let_names) {
+        if (param_names.contains(v) || match_or_guard_names.contains(v) ||
+            uninit_let_names.contains(v) || out.mut_borrowed_or_addr_taken.contains(v) ||
+            out.call_result_vars.contains(v)) {
+            continue;
+        }
+        if (const auto wit = var_write_exprs.find(v);
+            wit != var_write_exprs.end() && !wit->second.empty()) {
+            out.pure_const_locals.insert(v);
+        }
+    }
+    bool pure_changed = true;
+    while (pure_changed) {
+        pure_changed = false;
+        for (auto it = out.pure_const_locals.begin(); it != out.pure_const_locals.end();) {
+            bool all_pure = true;
+            if (const auto wit = var_write_exprs.find(*it); wit != var_write_exprs.end()) {
+                for (const Expr* rhs : wit->second) {
+                    if (!is_pure_const_int_expr(*rhs, out.pure_const_locals)) {
+                        all_pure = false;
+                        break;
+                    }
+                }
+            } else {
+                all_pure = false;
+            }
+            if (!all_pure) {
+                it = out.pure_const_locals.erase(it);
+                pure_changed = true;
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    // Greatest fixed point for tracked_raw_ptr_vars: RawBuf locals whose EVERY write comes from
+    // VarAddrMut, SliceAsRawPtr, RawPtrOffset, or another tracked_raw_ptr_var (never opaque FFI/params).
+    for (const auto& pv : raw_buf_local_names) {
+        if (param_names.contains(pv) || match_or_guard_names.contains(pv) ||
+            uninit_let_names.contains(pv) || out.mut_borrowed_or_addr_taken.contains(pv)) {
+            continue;
+        }
+        if (const auto wit = var_write_exprs.find(pv);
+            wit != var_write_exprs.end() && !wit->second.empty()) {
+            out.tracked_raw_ptr_vars.insert(pv);
+        }
+    }
+    bool ptr_changed = true;
+    while (ptr_changed) {
+        ptr_changed = false;
+        for (auto it = out.tracked_raw_ptr_vars.begin(); it != out.tracked_raw_ptr_vars.end();) {
+            bool all_tracked = true;
+            if (const auto wit = var_write_exprs.find(*it); wit != var_write_exprs.end()) {
+                for (const Expr* rhs : wit->second) {
+                    if (!is_tracked_ptr_source_expr(*rhs, out.tracked_raw_ptr_vars)) {
+                        all_tracked = false;
+                        break;
+                    }
+                }
+            } else {
+                all_tracked = false;
+            }
+            if (!all_tracked) {
+                it = out.tracked_raw_ptr_vars.erase(it);
+                ptr_changed = true;
+            } else {
+                ++it;
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -692,11 +839,18 @@ bool is_public_metadata_expr(const Expr& expr) {
            std::holds_alternative<Expr::SizeofType>(expr.node);
 }
 
+struct CallReturnSecretSummary {
+    // True if function i returns a secret originating from its OWN explicit secret/CT params.
+    std::vector<bool> returns_own_secret;
+    // param_flows_to_ret[i][p] == true if parameter p of function i can flow to its return value.
+    std::vector<std::vector<bool>> param_flows_to_ret;
+};
+
 bool is_expr_secret(const Expr& expr,
                     size_t caller_mod_idx,
                     const GateContext& ctx,
                     const std::unordered_set<std::string>& secret_vars,
-                    const std::vector<bool>& fn_returns_secret,
+                    const CallReturnSecretSummary& ret_summary,
                     uint32_t depth = 0) {
     if (depth > kMaxWalkDepth) {
         return false;
@@ -734,15 +888,24 @@ bool is_expr_secret(const Expr& expr,
             } else if constexpr (std::is_same_v<T, Expr::Call>) {
                 const ResolvedCallee rc = ctx.resolve_callee(caller_mod_idx, node.callee_id);
                 if (rc.kind == ResolvedCallee::Kind::LocalFn) {
-                    if (fn_returns_secret[rc.fn_rec_idx]) {
+                    // Callsite-sensitive return taint: secret iff callee returns its own secret
+                    // OR any secret actual arg flows to callee's return value!
+                    if (ret_summary.returns_own_secret[rc.fn_rec_idx]) {
                         return true;
+                    }
+                    const auto& p2r = ret_summary.param_flows_to_ret[rc.fn_rec_idx];
+                    for (size_t a = 0; a < node.args.size() && a < p2r.size(); ++a) {
+                        if (p2r[a] && is_expr_secret(node.args[a], caller_mod_idx, ctx, secret_vars,
+                                                     ret_summary, depth + 1)) {
+                            return true;
+                        }
                     }
                     return false;
                 }
                 // For extern / imported callees, if any argument is secret, conservatively treat
                 // the return value as secret-dependent.
                 for (const auto& a : node.args) {
-                    if (is_expr_secret(a, caller_mod_idx, ctx, secret_vars, fn_returns_secret,
+                    if (is_expr_secret(a, caller_mod_idx, ctx, secret_vars, ret_summary,
                                        depth + 1)) {
                         return true;
                     }
@@ -752,7 +915,7 @@ bool is_expr_secret(const Expr& expr,
                 bool any_secret = false;
                 visit_expr_children(expr, [&](const Expr& child) {
                     if (!any_secret &&
-                        is_expr_secret(child, caller_mod_idx, ctx, secret_vars, fn_returns_secret,
+                        is_expr_secret(child, caller_mod_idx, ctx, secret_vars, ret_summary,
                                        depth + 1)) {
                         any_secret = true;
                     }
@@ -766,7 +929,9 @@ bool is_expr_secret(const Expr& expr,
 void run_constant_time_stage(
     const GateContext& ctx,
     const insight::InsightGraph& graph,
+    const insight::ContextSensitiveAliasAnalysis* cs_alias,
     const insight::SparseValueFlowGraph* svfg,
+    const std::vector<FnVarProfile>& fn_profiles,
     const std::unordered_map<std::string, std::unordered_map<std::string, std::vector<insight::NodeId>>>&
         fn_var_nodes,
     const GraphGateOptions& opts,
@@ -778,24 +943,32 @@ void run_constant_time_stage(
         return;
     }
 
-    // Seed secret parameters per function
+    // Seed explicit/own secret parameters per function
+    std::vector<std::vector<bool>> fn_own_param_secret(n_fns);
     std::vector<std::vector<bool>> fn_param_secret(n_fns);
-    std::vector<bool> fn_returns_secret(n_fns, false);
+    CallReturnSecretSummary ret_summary;
+    ret_summary.returns_own_secret.assign(n_fns, false);
+    ret_summary.param_flows_to_ret.resize(n_fns);
+
     std::vector<std::unordered_set<std::string>> fn_secret_vars(n_fns);
     std::vector<std::unordered_set<std::string>> fn_public_meta_only_vars(n_fns);
 
     for (size_t i = 0; i < n_fns; ++i) {
         const FuncDecl& fn = *ctx.fns[i].fn;
+        fn_own_param_secret[i].assign(fn.params.size(), false);
         fn_param_secret[i].assign(fn.params.size(), false);
+        ret_summary.param_flows_to_ret[i].assign(fn.params.size(), false);
         bool any_explicit_secret = false;
         for (size_t p = 0; p < fn.params.size(); ++p) {
             if (fn.params[p].secret) {
                 any_explicit_secret = true;
+                fn_own_param_secret[i][p] = true;
                 fn_param_secret[i][p] = true;
             }
         }
         if (fn.constant_time && !any_explicit_secret) {
             for (size_t p = 0; p < fn.params.size(); ++p) {
+                fn_own_param_secret[i][p] = true;
                 fn_param_secret[i][p] = true;
             }
         }
@@ -842,12 +1015,174 @@ void run_constant_time_stage(
         }
     }
 
-    // Track which functions pass secret arguments to which local callees (for constant_time_fns_verified)
+    // Compute callsite-sensitive return summaries: returns_own_secret[i] and param_flows_to_ret[i][p]
+    // Origin IDs: -1 = own secret source, >= 0 = parameter index p.
+    {
+        std::vector<std::unordered_map<std::string, std::unordered_set<int>>> fn_var_deps(n_fns);
+        for (size_t i = 0; i < n_fns; ++i) {
+            const FuncDecl& fn = *ctx.fns[i].fn;
+            for (size_t p = 0; p < fn.params.size(); ++p) {
+                fn_var_deps[i][fn.params[p].name].insert(static_cast<int>(p));
+                if (fn_own_param_secret[i][p]) {
+                    fn_var_deps[i][fn.params[p].name].insert(-1);
+                }
+            }
+        }
+        auto collect_expr_deps = [&](auto& self_e, const Expr& e, size_t mod_idx,
+                                     const std::unordered_map<std::string, std::unordered_set<int>>& vdeps,
+                                     std::unordered_set<int>& out_deps, uint32_t d) -> void {
+            if (d > kMaxWalkDepth || is_public_metadata_expr(e)) return;
+            std::visit(
+                [&](const auto& node) {
+                    using T = std::decay_t<decltype(node)>;
+                    if constexpr (std::is_same_v<T, Expr::Var>) {
+                        if (const auto it = vdeps.find(node.name); it != vdeps.end()) {
+                            out_deps.insert(it->second.begin(), it->second.end());
+                        }
+                    } else if constexpr (std::is_same_v<T, Expr::Borrow> ||
+                                         std::is_same_v<T, Expr::BorrowMut> ||
+                                         std::is_same_v<T, Expr::BufAsSlice> ||
+                                         std::is_same_v<T, Expr::BufAsMutSlice> ||
+                                         std::is_same_v<T, Expr::VarAddrMut>) {
+                        if (const auto it = vdeps.find(node.var_name); it != vdeps.end()) {
+                            out_deps.insert(it->second.begin(), it->second.end());
+                        }
+                    } else if constexpr (std::is_same_v<T, Expr::Join>) {
+                        if (const auto it = vdeps.find(node.handle_var); it != vdeps.end()) {
+                            out_deps.insert(it->second.begin(), it->second.end());
+                        }
+                    } else if constexpr (std::is_same_v<T, Expr::Call>) {
+                        const ResolvedCallee rc = ctx.resolve_callee(mod_idx, node.callee_id);
+                        if (rc.kind == ResolvedCallee::Kind::LocalFn) {
+                            if (ret_summary.returns_own_secret[rc.fn_rec_idx]) {
+                                out_deps.insert(-1);
+                            }
+                            const auto& p2r = ret_summary.param_flows_to_ret[rc.fn_rec_idx];
+                            for (size_t a = 0; a < node.args.size() && a < p2r.size(); ++a) {
+                                if (p2r[a]) {
+                                    self_e(self_e, node.args[a], mod_idx, vdeps, out_deps, d + 1);
+                                }
+                            }
+                        } else {
+                            for (const auto& a : node.args) {
+                                self_e(self_e, a, mod_idx, vdeps, out_deps, d + 1);
+                            }
+                        }
+                    } else {
+                        visit_expr_children(e, [&](const Expr& child) {
+                            self_e(self_e, child, mod_idx, vdeps, out_deps, d + 1);
+                        });
+                    }
+                },
+                e.node);
+        };
+
+        bool dep_changed = true;
+        for (size_t iter = 0; dep_changed && iter < 32; ++iter) {
+            dep_changed = false;
+            for (size_t i = 0; i < n_fns; ++i) {
+                const FnRecord& rec = ctx.fns[i];
+                auto& vdeps = fn_var_deps[i];
+                auto add_var_deps = [&](const std::string& vname, const std::unordered_set<int>& ds) {
+                    if (vname.empty() || ds.empty()) return;
+                    auto& dst = vdeps[vname];
+                    for (int x : ds) {
+                        if (dst.insert(x).second) dep_changed = true;
+                    }
+                };
+                auto walk_dep_stmts = [&](auto& self_s, const std::vector<Stmt>& stmts,
+                                          uint32_t d) -> void {
+                    if (d > kMaxWalkDepth) return;
+                    for (const auto& s : stmts) {
+                        std::visit(
+                            [&](const auto& node) {
+                                using T = std::decay_t<decltype(node)>;
+                                if constexpr (std::is_same_v<T, Stmt::Let>) {
+                                    if (node.init.has_value()) {
+                                        std::unordered_set<int> ds;
+                                        collect_expr_deps(collect_expr_deps, *node.init, rec.mod_idx,
+                                                          vdeps, ds, 0);
+                                        add_var_deps(node.name, ds);
+                                    }
+                                } else if constexpr (std::is_same_v<T, Stmt::Assign>) {
+                                    std::unordered_set<int> ds;
+                                    collect_expr_deps(collect_expr_deps, node.value, rec.mod_idx,
+                                                      vdeps, ds, 0);
+                                    add_var_deps(node.name, ds);
+                                } else if constexpr (std::is_same_v<T, Stmt::FieldSet> ||
+                                                     std::is_same_v<T, Stmt::DerefAssign> ||
+                                                     std::is_same_v<T, Stmt::SliceSet> ||
+                                                     std::is_same_v<T, Stmt::SliceStoreLe> ||
+                                                     std::is_same_v<T, Stmt::SliceStoreBe> ||
+                                                     std::is_same_v<T, Stmt::SliceStoreU16>) {
+                                    std::unordered_set<int> ds;
+                                    collect_expr_deps(collect_expr_deps, node.value, rec.mod_idx,
+                                                      vdeps, ds, 0);
+                                    add_var_deps(node.var_name, ds);
+                                } else if constexpr (std::is_same_v<T, Stmt::Return>) {
+                                    if (node.value.has_value()) {
+                                        std::unordered_set<int> ds;
+                                        collect_expr_deps(collect_expr_deps, *node.value, rec.mod_idx,
+                                                          vdeps, ds, 0);
+                                        for (int x : ds) {
+                                            if (x < 0) {
+                                                if (!ret_summary.returns_own_secret[i]) {
+                                                    ret_summary.returns_own_secret[i] = true;
+                                                    dep_changed = true;
+                                                }
+                                            } else if (static_cast<size_t>(x) <
+                                                       ret_summary.param_flows_to_ret[i].size()) {
+                                                if (!ret_summary.param_flows_to_ret[i][x]) {
+                                                    ret_summary.param_flows_to_ret[i][x] = true;
+                                                    dep_changed = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else if constexpr (std::is_same_v<T, Stmt::If>) {
+                                    self_s(self_s, node.then_body, d + 1);
+                                    self_s(self_s, node.else_body, d + 1);
+                                } else if constexpr (std::is_same_v<T, Stmt::While>) {
+                                    self_s(self_s, node.body, d + 1);
+                                } else if constexpr (std::is_same_v<T, Stmt::Match>) {
+                                    std::unordered_set<int> ds;
+                                    collect_expr_deps(collect_expr_deps, node.scrutinee, rec.mod_idx,
+                                                      vdeps, ds, 0);
+                                    for (const auto& arm : node.arms) {
+                                        if (arm.bind_name.has_value()) {
+                                            add_var_deps(*arm.bind_name, ds);
+                                        }
+                                        self_s(self_s, arm.body, d + 1);
+                                    }
+                                } else if constexpr (std::is_same_v<T, Stmt::WithLock>) {
+                                    std::unordered_set<int> ds;
+                                    collect_expr_deps(collect_expr_deps, node.mutex_expr, rec.mod_idx,
+                                                      vdeps, ds, 0);
+                                    add_var_deps(node.guard_name, ds);
+                                    self_s(self_s, node.body, d + 1);
+                                } else if constexpr (std::is_same_v<T, Stmt::WithReadLock> ||
+                                                     std::is_same_v<T, Stmt::WithWriteLock>) {
+                                    std::unordered_set<int> ds;
+                                    collect_expr_deps(collect_expr_deps, node.rwlock_expr,
+                                                      rec.mod_idx, vdeps, ds, 0);
+                                    add_var_deps(node.guard_name, ds);
+                                    self_s(self_s, node.body, d + 1);
+                                }
+                            },
+                            s.node);
+                    }
+                };
+                walk_dep_stmts(walk_dep_stmts, rec.fn->body, 0);
+            }
+        }
+    }
+
+    // Track which functions pass secret arguments to which local callees (for in_ct_context & verified count)
     std::vector<std::unordered_set<size_t>> secret_callees(n_fns);
 
-    // Build quick node_id -> (fn_rec_idx, var_name) map for VFG alias secret propagation
+    // Build quick node_id -> (fn_rec_idx, var_name) map for VFG & CSAlias secret propagation
     std::unordered_map<insight::NodeId, std::pair<size_t, std::string>> node_to_fn_var;
-    if (svfg != nullptr) {
+    if (svfg != nullptr || cs_alias != nullptr) {
         for (size_t i = 0; i < n_fns; ++i) {
             if (const auto fit = fn_var_nodes.find(ctx.fns[i].key); fit != fn_var_nodes.end()) {
                 for (const auto& [vname, nids] : fit->second) {
@@ -866,6 +1201,7 @@ void run_constant_time_stage(
         for (size_t i = 0; i < n_fns; ++i) {
             const FnRecord& rec = ctx.fns[i];
             const FuncDecl& fn = *rec.fn;
+            const FnVarProfile& prof = fn_profiles[i];
             auto& sec = fn_secret_vars[i];
 
             for (size_t p = 0; p < fn.params.size(); ++p) {
@@ -882,7 +1218,7 @@ void run_constant_time_stage(
                     const ResolvedCallee rc = ctx.resolve_callee(rec.mod_idx, call->callee_id);
                     bool any_arg_secret = false;
                     for (size_t a = 0; a < call->args.size(); ++a) {
-                        if (is_expr_secret(call->args[a], rec.mod_idx, ctx, sec, fn_returns_secret, 0)) {
+                        if (is_expr_secret(call->args[a], rec.mod_idx, ctx, sec, ret_summary, 0)) {
                             any_arg_secret = true;
                             if (rc.kind == ResolvedCallee::Kind::LocalFn) {
                                 secret_callees[i].insert(rc.fn_rec_idx);
@@ -894,12 +1230,14 @@ void run_constant_time_stage(
                             }
                         }
                     }
-                    // If a call receives a secret argument and also takes a mutable borrow arg,
-                    // conservatively taint the mutable borrow target.
+                    // If a call receives a secret argument and also takes a mutable borrow/pointer arg,
+                    // conservatively taint the mutable target.
                     if (any_arg_secret) {
                         for (const auto& arg : call->args) {
                             if (const auto* bm = std::get_if<Expr::BorrowMut>(&arg.node)) {
                                 if (sec.insert(bm->var_name).second) changed = true;
+                            } else if (const auto* va = std::get_if<Expr::VarAddrMut>(&arg.node)) {
+                                if (sec.insert(va->var_name).second) changed = true;
                             } else if (const auto* bms = std::get_if<Expr::BufAsMutSlice>(&arg.node)) {
                                 if (sec.insert(bms->var_name).second) changed = true;
                             } else if (const auto* vms = std::get_if<Expr::VecAsMutSlice>(&arg.node)) {
@@ -907,18 +1245,44 @@ void run_constant_time_stage(
                                     const std::string rv = root_var_of_expr(*vms->vec);
                                     if (!rv.empty() && sec.insert(rv).second) changed = true;
                                 }
+                            } else if (const auto* vbm = std::get_if<Expr::VecBorrowMut>(&arg.node)) {
+                                if (vbm->vec) {
+                                    const std::string rv = root_var_of_expr(*vbm->vec);
+                                    if (!rv.empty() && sec.insert(rv).second) changed = true;
+                                }
+                            } else if (const auto* v = std::get_if<Expr::Var>(&arg.node)) {
+                                if (const auto tit = prof.var_type_kinds.find(v->name);
+                                    tit != prof.var_type_kinds.end() &&
+                                    (tit->second == TypeKind::MutRef ||
+                                     tit->second == TypeKind::MutSlice)) {
+                                    if (sec.insert(v->name).second) changed = true;
+                                }
+                            }
+                        }
+                    }
+                } else if (const auto* sp = std::get_if<Expr::Spawn>(&e.node)) {
+                    const ResolvedCallee rc = ctx.resolve_callee(rec.mod_idx, sp->callee_id);
+                    if (rc.kind == ResolvedCallee::Kind::LocalFn) {
+                        for (size_t a = 0; a < sp->args.size(); ++a) {
+                            if (is_expr_secret(sp->args[a], rec.mod_idx, ctx, sec, ret_summary, 0)) {
+                                secret_callees[i].insert(rc.fn_rec_idx);
+                                if (a < fn_param_secret[rc.fn_rec_idx].size() &&
+                                    !fn_param_secret[rc.fn_rec_idx][a]) {
+                                    fn_param_secret[rc.fn_rec_idx][a] = true;
+                                    changed = true;
+                                }
                             }
                         }
                     }
                 } else if (const auto* vp = std::get_if<Expr::VecPush>(&e.node)) {
                     if (vp->vec && vp->value &&
-                        is_expr_secret(*vp->value, rec.mod_idx, ctx, sec, fn_returns_secret, 0)) {
+                        is_expr_secret(*vp->value, rec.mod_idx, ctx, sec, ret_summary, 0)) {
                         const std::string rv = root_var_of_expr(*vp->vec);
                         if (!rv.empty() && sec.insert(rv).second) changed = true;
                     }
                 } else if (const auto* ve = std::get_if<Expr::VecExtendSlice>(&e.node)) {
                     if (ve->vec && ve->src &&
-                        is_expr_secret(*ve->src, rec.mod_idx, ctx, sec, fn_returns_secret, 0)) {
+                        is_expr_secret(*ve->src, rec.mod_idx, ctx, sec, ret_summary, 0)) {
                         const std::string rv = root_var_of_expr(*ve->vec);
                         if (!rv.empty() && sec.insert(rv).second) changed = true;
                     }
@@ -936,12 +1300,12 @@ void run_constant_time_stage(
                             if constexpr (std::is_same_v<T, Stmt::Let>) {
                                 if (node.init.has_value() &&
                                     is_expr_secret(*node.init, rec.mod_idx, ctx, sec,
-                                                   fn_returns_secret, 0)) {
+                                                   ret_summary, 0)) {
                                     if (sec.insert(node.name).second) changed = true;
                                 }
                             } else if constexpr (std::is_same_v<T, Stmt::Assign>) {
                                 if (is_expr_secret(node.value, rec.mod_idx, ctx, sec,
-                                                   fn_returns_secret, 0)) {
+                                                   ret_summary, 0)) {
                                     if (sec.insert(node.name).second) changed = true;
                                 }
                             } else if constexpr (std::is_same_v<T, Stmt::FieldSet> ||
@@ -951,35 +1315,63 @@ void run_constant_time_stage(
                                                  std::is_same_v<T, Stmt::SliceStoreBe> ||
                                                  std::is_same_v<T, Stmt::SliceStoreU16>) {
                                 if (is_expr_secret(node.value, rec.mod_idx, ctx, sec,
-                                                   fn_returns_secret, 0)) {
+                                                   ret_summary, 0)) {
                                     if (sec.insert(node.var_name).second) changed = true;
+                                }
+                            } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
+                                if (is_expr_secret(node.value, rec.mod_idx, ctx, sec,
+                                                   ret_summary, 0)) {
+                                    const std::string rv = root_var_of_expr(node.target);
+                                    if (!rv.empty() && sec.insert(rv).second) changed = true;
+                                }
+                            } else if constexpr (std::is_same_v<T, Stmt::RawPtrStorePtr> ||
+                                                 std::is_same_v<T, Stmt::RawPtrStoreScalar>) {
+                                if (is_expr_secret(node.value, rec.mod_idx, ctx, sec,
+                                                   ret_summary, 0)) {
+                                    const std::string rv = root_var_of_expr(node.ptr);
+                                    if (!rv.empty()) {
+                                        if (sec.insert(rv).second) changed = true;
+                                        if (cs_alias != nullptr) {
+                                            if (const auto fit = fn_var_nodes.find(rec.key);
+                                                fit != fn_var_nodes.end()) {
+                                                if (const auto pit = fit->second.find(rv);
+                                                    pit != fit->second.end()) {
+                                                    for (insight::NodeId pnid : pit->second) {
+                                                        for (const auto& loc :
+                                                             cs_alias->get_points_to_set(pnid)) {
+                                                            if (const auto mit =
+                                                                    node_to_fn_var.find(loc.base_object);
+                                                                mit != node_to_fn_var.end()) {
+                                                                if (fn_secret_vars[mit->second.first]
+                                                                        .insert(mit->second.second)
+                                                                        .second) {
+                                                                    changed = true;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
                                 if (is_expr_secret(node.src, rec.mod_idx, ctx, sec,
-                                                   fn_returns_secret, 0)) {
+                                                   ret_summary, 0)) {
                                     const std::string rv = root_var_of_expr(node.dst);
                                     if (!rv.empty() && sec.insert(rv).second) changed = true;
                                 }
                             } else if constexpr (std::is_same_v<T, Stmt::SliceFill>) {
                                 if (is_expr_secret(node.value, rec.mod_idx, ctx, sec,
-                                                   fn_returns_secret, 0)) {
+                                                   ret_summary, 0)) {
                                     const std::string rv = root_var_of_expr(node.dst);
                                     if (!rv.empty() && sec.insert(rv).second) changed = true;
                                 }
                             } else if constexpr (std::is_same_v<T, Stmt::VecSet>) {
                                 if (is_expr_secret(node.value, rec.mod_idx, ctx, sec,
-                                                   fn_returns_secret, 0)) {
+                                                   ret_summary, 0)) {
                                     const std::string rv = root_var_of_expr(node.vec);
                                     if (!rv.empty() && sec.insert(rv).second) changed = true;
-                                }
-                            } else if constexpr (std::is_same_v<T, Stmt::Return>) {
-                                if (node.value.has_value() &&
-                                    is_expr_secret(*node.value, rec.mod_idx, ctx, sec,
-                                                   fn_returns_secret, 0)) {
-                                    if (!fn_returns_secret[i]) {
-                                        fn_returns_secret[i] = true;
-                                        changed = true;
-                                    }
                                 }
                             } else if constexpr (std::is_same_v<T, Stmt::If>) {
                                 self_s(self_s, node.then_body, d + 1);
@@ -988,7 +1380,7 @@ void run_constant_time_stage(
                                 self_s(self_s, node.body, d + 1);
                             } else if constexpr (std::is_same_v<T, Stmt::Match>) {
                                 const bool scrut_sec = is_expr_secret(
-                                    node.scrutinee, rec.mod_idx, ctx, sec, fn_returns_secret, 0);
+                                    node.scrutinee, rec.mod_idx, ctx, sec, ret_summary, 0);
                                 for (const auto& arm : node.arms) {
                                     if (scrut_sec && arm.bind_name.has_value()) {
                                         if (sec.insert(*arm.bind_name).second) changed = true;
@@ -997,14 +1389,14 @@ void run_constant_time_stage(
                                 }
                             } else if constexpr (std::is_same_v<T, Stmt::WithLock>) {
                                 if (is_expr_secret(node.mutex_expr, rec.mod_idx, ctx, sec,
-                                                   fn_returns_secret, 0)) {
+                                                   ret_summary, 0)) {
                                     if (sec.insert(node.guard_name).second) changed = true;
                                 }
                                 self_s(self_s, node.body, d + 1);
                             } else if constexpr (std::is_same_v<T, Stmt::WithReadLock> ||
                                                  std::is_same_v<T, Stmt::WithWriteLock>) {
                                 if (is_expr_secret(node.rwlock_expr, rec.mod_idx, ctx, sec,
-                                                   fn_returns_secret, 0)) {
+                                                   ret_summary, 0)) {
                                     if (sec.insert(node.guard_name).second) changed = true;
                                 }
                                 self_s(self_s, node.body, d + 1);
@@ -1018,7 +1410,8 @@ void run_constant_time_stage(
         }
 
         // Supplement with SVFG value-flow propagation (for aliased memory loads/stores),
-        // strictly skipping public-metadata-only variables (SliceLen / VecLen / BufLen).
+        // strictly skipping public-metadata-only variables (SliceLen / VecLen / BufLen)
+        // and skipping interprocedural VFG_RET so callsite-sensitive return taint stays precise.
         if (svfg != nullptr) {
             std::queue<insight::NodeId> work;
             std::unordered_set<insight::NodeId> visited;
@@ -1039,9 +1432,16 @@ void run_constant_time_stage(
             while (!work.empty()) {
                 const insight::NodeId cur = work.front();
                 work.pop();
+                const auto cur_fn_it = node_to_fn_var.find(cur);
                 for (insight::NodeId dst : svfg->get_downstream_uses(cur)) {
                     if (!visited.insert(dst).second) continue;
                     if (const auto mit = node_to_fn_var.find(dst); mit != node_to_fn_var.end()) {
+                        // Only propagate intraprocedurally along SVFG so callsite-sensitive
+                        // return taint does not bleed across distinct callers of a pure helper.
+                        if (cur_fn_it != node_to_fn_var.end() &&
+                            cur_fn_it->second.first != mit->second.first) {
+                            continue;
+                        }
                         const size_t target_fn = mit->second.first;
                         const std::string& target_var = mit->second.second;
                         if (fn_public_meta_only_vars[target_fn].contains(target_var)) {
@@ -1058,6 +1458,29 @@ void run_constant_time_stage(
     }
     (void)graph;
 
+    // Compute in_ct_context[i]: true for every constant_time function AND every helper function
+    // transitively called with a secret argument from a constant_time function!
+    std::vector<bool> in_ct_context(n_fns, false);
+    {
+        std::queue<size_t> q;
+        for (size_t i = 0; i < n_fns; ++i) {
+            if (ctx.fns[i].fn->constant_time) {
+                in_ct_context[i] = true;
+                q.push(i);
+            }
+        }
+        while (!q.empty()) {
+            const size_t u = q.front();
+            q.pop();
+            for (size_t v : secret_callees[u]) {
+                if (!in_ct_context[v]) {
+                    in_ct_context[v] = true;
+                    q.push(v);
+                }
+            }
+        }
+    }
+
     // Now audit every function for Constant-Time & Secret Implicit-Flow violations
     std::vector<size_t> fn_violation_count(n_fns, 0);
 
@@ -1065,17 +1488,18 @@ void run_constant_time_stage(
         const FnRecord& rec = ctx.fns[i];
         const FuncDecl& fn = *rec.fn;
         const auto& sec = fn_secret_vars[i];
-        if (sec.empty() && !fn.constant_time) {
+        if (sec.empty() && !fn.constant_time && !in_ct_context[i]) {
             continue;
         }
 
-        const std::string diag_code =
+        const std::string default_diag_code =
             fn.constant_time ? "ConstantTimeViolation" : "SecretImplicitFlow";
 
-        auto report_ct = [&](const std::string& path,
-                             const std::string& msg,
-                             const std::string& expected,
-                             const std::string& actual) {
+        auto report_ct_coded = [&](const std::string& code,
+                                   const std::string& path,
+                                   const std::string& msg,
+                                   const std::string& expected,
+                                   const std::string& actual) {
             ++fn_violation_count[i];
             ++summary.constant_time_violations;
             if (opts.strict_constant_time) {
@@ -1083,12 +1507,19 @@ void run_constant_time_stage(
                 diagnostics.push_back(make_diag(
                     SynthStage::Validate,
                     ErrorCode::DomainValidationFailed,
-                    diag_code,
+                    code,
                     path,
                     msg,
                     expected,
                     actual));
             }
+        };
+
+        auto report_ct = [&](const std::string& path,
+                             const std::string& msg,
+                             const std::string& expected,
+                             const std::string& actual) {
+            report_ct_coded(default_diag_code, path, msg, expected, actual);
         };
 
         auto audit_expr = [&](auto& self_e, const Expr& e, const std::string& epath,
@@ -1100,9 +1531,9 @@ void run_constant_time_stage(
                     if constexpr (std::is_same_v<T, Expr::Binary>) {
                         if (node.lhs && node.rhs) {
                             const bool lsec = is_expr_secret(
-                                *node.lhs, rec.mod_idx, ctx, sec, fn_returns_secret, 0);
+                                *node.lhs, rec.mod_idx, ctx, sec, ret_summary, 0);
                             const bool rsec = is_expr_secret(
-                                *node.rhs, rec.mod_idx, ctx, sec, fn_returns_secret, 0);
+                                *node.rhs, rec.mod_idx, ctx, sec, ret_summary, 0);
                             if ((node.op == BinaryOp::And || node.op == BinaryOp::Or) &&
                                 (lsec || rsec)) {
                                 report_ct(
@@ -1113,22 +1544,23 @@ void run_constant_time_stage(
                                     "branchless bitwise operation on secret values",
                                     std::string(binary_op_to_string(node.op)));
                             }
-                            if (fn.constant_time &&
+                            if (in_ct_context[i] &&
                                 (node.op == BinaryOp::Div || node.op == BinaryOp::Rem) &&
                                 (lsec || rsec)) {
-                                report_ct(
+                                report_ct_coded(
+                                    "ConstantTimeViolation",
                                     epath,
                                     "Variable-time integer '" +
                                         std::string(binary_op_to_string(node.op)) +
-                                        "' on secret operand inside constant_time function '" +
-                                        fn.name + "'",
+                                        "' on secret operand in constant_time context ('" +
+                                        fn.name + "')",
                                     "constant-time arithmetic (no div/rem on secrets)",
                                     std::string(binary_op_to_string(node.op)));
                             }
                         }
                     } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
                         if (node.index &&
-                            is_expr_secret(*node.index, rec.mod_idx, ctx, sec, fn_returns_secret, 0)) {
+                            is_expr_secret(*node.index, rec.mod_idx, ctx, sec, ret_summary, 0)) {
                             report_ct(
                                 epath,
                                 "Secret-dependent slice index lookup leaks secret via cache timing in '" +
@@ -1138,9 +1570,9 @@ void run_constant_time_stage(
                         }
                     } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
                         if ((node.start &&
-                             is_expr_secret(*node.start, rec.mod_idx, ctx, sec, fn_returns_secret, 0)) ||
+                             is_expr_secret(*node.start, rec.mod_idx, ctx, sec, ret_summary, 0)) ||
                             (node.len &&
-                             is_expr_secret(*node.len, rec.mod_idx, ctx, sec, fn_returns_secret, 0))) {
+                             is_expr_secret(*node.len, rec.mod_idx, ctx, sec, ret_summary, 0))) {
                             report_ct(
                                 epath,
                                 "Secret-dependent subslice offset/length leaks secret via memory addressing in '" +
@@ -1152,7 +1584,7 @@ void run_constant_time_stage(
                                          std::is_same_v<T, Expr::SliceLoadBe> ||
                                          std::is_same_v<T, Expr::SliceLoadU16>) {
                         if (node.offset &&
-                            is_expr_secret(*node.offset, rec.mod_idx, ctx, sec, fn_returns_secret, 0)) {
+                            is_expr_secret(*node.offset, rec.mod_idx, ctx, sec, ret_summary, 0)) {
                             report_ct(
                                 epath,
                                 "Secret-dependent slice load offset leaks secret via cache timing in '" +
@@ -1165,7 +1597,7 @@ void run_constant_time_stage(
                                          std::is_same_v<T, Expr::VecBorrowMut> ||
                                          std::is_same_v<T, Expr::VecRemove>) {
                         if (node.index &&
-                            is_expr_secret(*node.index, rec.mod_idx, ctx, sec, fn_returns_secret, 0)) {
+                            is_expr_secret(*node.index, rec.mod_idx, ctx, sec, ret_summary, 0)) {
                             report_ct(
                                 epath,
                                 "Secret-dependent vector index lookup leaks secret via cache timing in '" +
@@ -1176,7 +1608,7 @@ void run_constant_time_stage(
                     } else if constexpr (std::is_same_v<T, Expr::RawPtrOffset>) {
                         if (node.byte_offset &&
                             is_expr_secret(*node.byte_offset, rec.mod_idx, ctx, sec,
-                                           fn_returns_secret, 0)) {
+                                           ret_summary, 0)) {
                             report_ct(
                                 epath,
                                 "Secret-dependent raw pointer offset leaks secret via cache timing in '" +
@@ -1187,7 +1619,7 @@ void run_constant_time_stage(
                     } else if constexpr (std::is_same_v<T, Expr::RawPtrLoadPtr> ||
                                          std::is_same_v<T, Expr::RawPtrLoadScalar>) {
                         if (node.ptr &&
-                            is_expr_secret(*node.ptr, rec.mod_idx, ctx, sec, fn_returns_secret, 0)) {
+                            is_expr_secret(*node.ptr, rec.mod_idx, ctx, sec, ret_summary, 0)) {
                             report_ct(
                                 epath,
                                 "Secret-dependent raw pointer load leaks secret via cache timing in '" +
@@ -1196,10 +1628,10 @@ void run_constant_time_stage(
                                 "raw_ptr_load");
                         }
                     } else if constexpr (std::is_same_v<T, Expr::Call>) {
-                        if (fn.constant_time) {
+                        if (in_ct_context[i]) {
                             bool any_arg_secret = false;
                             for (const auto& a : node.args) {
-                                if (is_expr_secret(a, rec.mod_idx, ctx, sec, fn_returns_secret, 0)) {
+                                if (is_expr_secret(a, rec.mod_idx, ctx, sec, ret_summary, 0)) {
                                     any_arg_secret = true;
                                     break;
                                 }
@@ -1208,69 +1640,74 @@ void run_constant_time_stage(
                                 const ResolvedCallee rc =
                                     ctx.resolve_callee(rec.mod_idx, node.callee_id);
                                 if (rc.kind == ResolvedCallee::Kind::Extern) {
-                                    report_ct(
+                                    report_ct_coded(
+                                        "ConstantTimeViolation",
                                         epath,
                                         "Opaque extern call '" + node.callee_id +
-                                            "' with secret argument inside constant_time function '" +
-                                            fn.name + "' cannot be proven constant-time",
+                                            "' with secret argument in constant_time context ('" +
+                                            fn.name + "') cannot be proven constant-time",
                                         "pure Telos constant_time callee",
                                         node.callee_id);
                                 } else if (rc.kind == ResolvedCallee::Kind::Imported &&
                                            rc.imp != nullptr && !rc.imp->constant_time) {
-                                    report_ct(
+                                    report_ct_coded(
+                                        "ConstantTimeViolation",
                                         epath,
                                         "Imported non-constant_time call '" + node.callee_id +
-                                            "' with secret argument inside constant_time function '" +
-                                            fn.name + "'",
+                                            "' with secret argument in constant_time context ('" +
+                                            fn.name + "')",
                                         "imported callee marked (constant_time true)",
                                         node.callee_id);
                                 }
                             }
                         }
                     } else if constexpr (std::is_same_v<T, Expr::CallIndirect>) {
-                        if (fn.constant_time) {
+                        if (in_ct_context[i]) {
                             bool any_secret = node.callee &&
                                               is_expr_secret(*node.callee, rec.mod_idx, ctx, sec,
-                                                             fn_returns_secret, 0);
+                                                             ret_summary, 0);
                             for (const auto& a : node.args) {
                                 if (!any_secret &&
-                                    is_expr_secret(a, rec.mod_idx, ctx, sec, fn_returns_secret, 0)) {
+                                    is_expr_secret(a, rec.mod_idx, ctx, sec, ret_summary, 0)) {
                                     any_secret = true;
                                 }
                             }
                             if (any_secret) {
-                                report_ct(
+                                report_ct_coded(
+                                    "ConstantTimeViolation",
                                     epath,
-                                    "Opaque indirect call with secret argument inside constant_time function '" +
-                                        fn.name + "'",
+                                    "Opaque indirect call with secret argument in constant_time context ('" +
+                                        fn.name + "')",
                                     "direct constant_time call",
                                     "call_indirect");
                             }
                         }
                     } else if constexpr (std::is_same_v<T, Expr::SliceCmp> ||
                                          std::is_same_v<T, Expr::SliceEq>) {
-                        if (fn.constant_time &&
+                        if (in_ct_context[i] &&
                             ((node.a && is_expr_secret(*node.a, rec.mod_idx, ctx, sec,
-                                                       fn_returns_secret, 0)) ||
+                                                       ret_summary, 0)) ||
                              (node.b && is_expr_secret(*node.b, rec.mod_idx, ctx, sec,
-                                                       fn_returns_secret, 0)))) {
-                            report_ct(
+                                                       ret_summary, 0)))) {
+                            report_ct_coded(
+                                "ConstantTimeViolation",
                                 epath,
-                                "Short-circuiting slice_cmp/slice_eq on secret slice inside constant_time function '" +
-                                    fn.name + "' leaks timing",
+                                "Short-circuiting slice_cmp/slice_eq on secret slice in constant_time context ('" +
+                                    fn.name + "') leaks timing",
                                 "branchless byte-by-byte XOR-OR comparison loop",
                                 "slice_eq");
                         }
                     } else if constexpr (std::is_same_v<T, Expr::SliceFindByte>) {
-                        if (fn.constant_time &&
+                        if (in_ct_context[i] &&
                             ((node.slice && is_expr_secret(*node.slice, rec.mod_idx, ctx, sec,
-                                                           fn_returns_secret, 0)) ||
+                                                           ret_summary, 0)) ||
                              (node.needle && is_expr_secret(*node.needle, rec.mod_idx, ctx, sec,
-                                                            fn_returns_secret, 0)))) {
-                            report_ct(
+                                                            ret_summary, 0)))) {
+                            report_ct_coded(
+                                "ConstantTimeViolation",
                                 epath,
-                                "Short-circuiting slice_find_byte on secret data inside constant_time function '" +
-                                    fn.name + "' leaks timing",
+                                "Short-circuiting slice_find_byte on secret data in constant_time context ('" +
+                                    fn.name + "') leaks timing",
                                 "constant-time full scan without early exit",
                                 "slice_find_byte");
                         }
@@ -1290,7 +1727,7 @@ void run_constant_time_stage(
                     [&](const auto& node) {
                         using T = std::decay_t<decltype(node)>;
                         if constexpr (std::is_same_v<T, Stmt::If>) {
-                            if (is_expr_secret(node.cond, rec.mod_idx, ctx, sec, fn_returns_secret,
+                            if (is_expr_secret(node.cond, rec.mod_idx, ctx, sec, ret_summary,
                                                0)) {
                                 report_ct(
                                     spath + ".cond",
@@ -1302,7 +1739,7 @@ void run_constant_time_stage(
                             self_s(self_s, node.then_body, spath + ".then_body", d + 1);
                             self_s(self_s, node.else_body, spath + ".else_body", d + 1);
                         } else if constexpr (std::is_same_v<T, Stmt::While>) {
-                            if (is_expr_secret(node.cond, rec.mod_idx, ctx, sec, fn_returns_secret,
+                            if (is_expr_secret(node.cond, rec.mod_idx, ctx, sec, ret_summary,
                                                0)) {
                                 report_ct(
                                     spath + ".cond",
@@ -1314,7 +1751,7 @@ void run_constant_time_stage(
                             self_s(self_s, node.body, spath + ".body", d + 1);
                         } else if constexpr (std::is_same_v<T, Stmt::Match>) {
                             if (is_expr_secret(node.scrutinee, rec.mod_idx, ctx, sec,
-                                               fn_returns_secret, 0)) {
+                                               ret_summary, 0)) {
                                 report_ct(
                                     spath + ".scrutinee",
                                     "Secret-dependent 'match' scrutinee in function '" + fn.name +
@@ -1327,7 +1764,7 @@ void run_constant_time_stage(
                                        spath + ".arms[" + std::to_string(ai) + "].body", d + 1);
                             }
                         } else if constexpr (std::is_same_v<T, Stmt::SliceSet>) {
-                            if (is_expr_secret(node.index, rec.mod_idx, ctx, sec, fn_returns_secret,
+                            if (is_expr_secret(node.index, rec.mod_idx, ctx, sec, ret_summary,
                                                0)) {
                                 report_ct(
                                     spath + ".index",
@@ -1340,7 +1777,7 @@ void run_constant_time_stage(
                                              std::is_same_v<T, Stmt::SliceStoreBe> ||
                                              std::is_same_v<T, Stmt::SliceStoreU16>) {
                             if (is_expr_secret(node.offset, rec.mod_idx, ctx, sec,
-                                               fn_returns_secret, 0)) {
+                                               ret_summary, 0)) {
                                 report_ct(
                                     spath + ".offset",
                                     "Secret-dependent slice_store offset leaks secret via cache timing in '" +
@@ -1350,10 +1787,10 @@ void run_constant_time_stage(
                             }
                         } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
                             if (is_expr_secret(node.dst_ofs, rec.mod_idx, ctx, sec,
-                                               fn_returns_secret, 0) ||
+                                               ret_summary, 0) ||
                                 is_expr_secret(node.src_ofs, rec.mod_idx, ctx, sec,
-                                               fn_returns_secret, 0) ||
-                                is_expr_secret(node.len, rec.mod_idx, ctx, sec, fn_returns_secret,
+                                               ret_summary, 0) ||
+                                is_expr_secret(node.len, rec.mod_idx, ctx, sec, ret_summary,
                                                0)) {
                                 report_ct(
                                     spath,
@@ -1363,7 +1800,7 @@ void run_constant_time_stage(
                                     "slice_copy");
                             }
                         } else if constexpr (std::is_same_v<T, Stmt::VecSet>) {
-                            if (is_expr_secret(node.index, rec.mod_idx, ctx, sec, fn_returns_secret,
+                            if (is_expr_secret(node.index, rec.mod_idx, ctx, sec, ret_summary,
                                                0)) {
                                 report_ct(
                                     spath + ".index",
@@ -1374,7 +1811,7 @@ void run_constant_time_stage(
                             }
                         } else if constexpr (std::is_same_v<T, Stmt::RawPtrStorePtr> ||
                                              std::is_same_v<T, Stmt::RawPtrStoreScalar>) {
-                            if (is_expr_secret(node.ptr, rec.mod_idx, ctx, sec, fn_returns_secret,
+                            if (is_expr_secret(node.ptr, rec.mod_idx, ctx, sec, ret_summary,
                                                0)) {
                                 report_ct(
                                     spath + ".ptr",
@@ -1526,7 +1963,10 @@ GraphGateOutcome run_graph_gates_impl(
                 }
             }
 
-            // Collect per-branch-node constants for O(1) dead-branch pruning in verifier.cpp
+            // Collect per-branch-node constants for O(1) dead-branch pruning in verifier.cpp.
+            // Soundness: ONLY expose pure_const_locals (variables with zero transitive dependence
+            // on parameters, globals, call results, uninit paths, or mut borrows), preventing
+            // Top-lattice leaks (meet(Constant, Top) == Constant) and external-caller over-pruning.
             for (const auto& wb : branches) {
                 const insight::NodeId bnode = wb.branch.branch_node;
                 if (bnode == 0) continue;
@@ -1536,17 +1976,11 @@ GraphGateOutcome run_graph_gates_impl(
                 const std::string br_fkey =
                     ctx.qualify_keys ? (wb.module_name + "::" + wb.branch.function_id)
                                      : wb.branch.function_id;
-                const std::unordered_set<std::string>* mut_vars = nullptr;
-                const std::unordered_set<std::string>* call_res_vars = nullptr;
-                if (const auto fit = ctx.fn_idx_by_key.find(br_fkey);
-                    fit != ctx.fn_idx_by_key.end()) {
-                    mut_vars = &fn_profiles[fit->second].mut_borrowed_or_addr_taken;
-                    call_res_vars = &fn_profiles[fit->second].call_result_vars;
-                }
+                const auto fit = ctx.fn_idx_by_key.find(br_fkey);
+                if (fit == ctx.fn_idx_by_key.end()) continue;
+                const auto& pure_locals = fn_profiles[fit->second].pure_const_locals;
+                if (pure_locals.empty()) continue;
 
-                // Count name multiplicity among constant local Variable nodes (NEVER Parameter
-                // nodes, which may receive arbitrary external inputs even when one internal caller
-                // passes a constant, and excluding call-result variables for intraprocedural parity).
                 std::unordered_map<std::string, size_t> name_counts;
                 for (const auto& [vnid, lval] : node_consts) {
                     if (lval.kind != insight::LCPValue::Kind::Constant) continue;
@@ -1558,7 +1992,7 @@ GraphGateOutcome run_graph_gates_impl(
                     const std::string vname =
                         vn->get_attribute("var_name").empty() ? vn->name
                                                               : vn->get_attribute("var_name");
-                    if (!vname.empty()) {
+                    if (!vname.empty() && pure_locals.contains(vname)) {
                         ++name_counts[vname];
                     }
                 }
@@ -1574,10 +2008,7 @@ GraphGateOutcome run_graph_gates_impl(
                     const std::string vname =
                         vn->get_attribute("var_name").empty() ? vn->name
                                                               : vn->get_attribute("var_name");
-                    if (mut_vars != nullptr && mut_vars->contains(vname)) {
-                        continue;
-                    }
-                    if (call_res_vars != nullptr && call_res_vars->contains(vname)) {
+                    if (!pure_locals.contains(vname)) {
                         continue;
                     }
                     out_map["__n" + std::to_string(vnid)] = lval.constant_value;
@@ -1661,12 +2092,9 @@ GraphGateOutcome run_graph_gates_impl(
             }
         }
 
-        // Stage 2: Populate vc_non_aliased_locals using CSAlias + SVFG
+        // Stage 2: Populate vc_non_aliased_locals & vc_ptr_disjoint_vars using CSAlias + SVFG
         for (size_t i = 0; i < n_fns; ++i) {
             const FnVarProfile& prof = fn_profiles[i];
-            if (prof.call_mut_arg_vars.empty()) {
-                continue;
-            }
             const std::string& fkey = ctx.fns[i].key;
             const auto vmap_it = fn_var_nodes.find(fkey);
             if (vmap_it == fn_var_nodes.end()) {
@@ -1674,39 +2102,95 @@ GraphGateOutcome run_graph_gates_impl(
             }
             const auto& vmap = vmap_it->second;
 
-            std::vector<insight::NodeId> mut_arg_nids;
-            for (const auto& mvar : prof.call_mut_arg_vars) {
-                if (const auto nit = vmap.find(mvar); nit != vmap.end()) {
-                    mut_arg_nids.insert(mut_arg_nids.end(), nit->second.begin(), nit->second.end());
+            if (!prof.call_mut_arg_vars.empty()) {
+                std::vector<insight::NodeId> mut_arg_nids;
+                for (const auto& mvar : prof.call_mut_arg_vars) {
+                    if (const auto nit = vmap.find(mvar); nit != vmap.end()) {
+                        mut_arg_nids.insert(
+                            mut_arg_nids.end(), nit->second.begin(), nit->second.end());
+                    }
                 }
-            }
-            if (mut_arg_nids.empty()) {
-                continue;
-            }
-
-            auto& non_aliased = outcome.summary.vc_hints.vc_non_aliased_locals[fkey];
-            for (const auto& cand : prof.local_and_param_vars) {
-                if (prof.call_mut_arg_vars.contains(cand) || prof.raw_ptr_vars.contains(cand)) {
-                    continue;
-                }
-                const auto cit = vmap.find(cand);
-                if (cit == vmap.end() || cit->second.empty()) {
-                    continue;
-                }
-                bool disjoint = true;
-                for (insight::NodeId cand_nid : cit->second) {
-                    for (insight::NodeId arg_nid : mut_arg_nids) {
-                        if (cand_nid == arg_nid ||
-                            cs_alias_ptr->alias(cand_nid, arg_nid) != insight::AliasResult::NoAlias ||
-                            svfg_ptr->can_flow_to(arg_nid, cand_nid)) {
-                            disjoint = false;
-                            break;
+                if (!mut_arg_nids.empty()) {
+                    auto& non_aliased = outcome.summary.vc_hints.vc_non_aliased_locals[fkey];
+                    for (const auto& cand : prof.local_and_param_vars) {
+                        if (prof.call_mut_arg_vars.contains(cand) ||
+                            prof.raw_ptr_vars.contains(cand)) {
+                            continue;
+                        }
+                        const auto cit = vmap.find(cand);
+                        if (cit == vmap.end() || cit->second.empty()) {
+                            continue;
+                        }
+                        bool disjoint = true;
+                        for (insight::NodeId cand_nid : cit->second) {
+                            for (insight::NodeId arg_nid : mut_arg_nids) {
+                                if (cand_nid == arg_nid ||
+                                    cs_alias_ptr->alias(cand_nid, arg_nid) !=
+                                        insight::AliasResult::NoAlias ||
+                                    svfg_ptr->can_flow_to(arg_nid, cand_nid)) {
+                                    disjoint = false;
+                                    break;
+                                }
+                            }
+                            if (!disjoint) break;
+                        }
+                        if (disjoint) {
+                            non_aliased.insert(cand);
                         }
                     }
-                    if (!disjoint) break;
                 }
-                if (disjoint) {
-                    non_aliased.insert(cand);
+            }
+
+            // Per-pointer CSAlias points-to + SVFG disjointness for address-taken variables:
+            // For each tracked raw pointer `pvar` with a non-empty CSAlias points-to set,
+            // prove which address-taken locals `avar` CANNOT be pointed to by `pvar`.
+            if (!prof.tracked_raw_ptr_vars.empty() && !prof.addr_taken_vars.empty()) {
+                auto& ptr_map = outcome.summary.vc_hints.vc_ptr_disjoint_vars[fkey];
+                for (const auto& pvar : prof.tracked_raw_ptr_vars) {
+                    const auto pit = vmap.find(pvar);
+                    if (pit == vmap.end() || pit->second.empty()) continue;
+
+                    std::unordered_set<insight::NodeId> pts_bases;
+                    bool all_have_pts = true;
+                    for (insight::NodeId pnid : pit->second) {
+                        const auto pts = cs_alias_ptr->get_points_to_set(pnid);
+                        if (pts.empty()) {
+                            all_have_pts = false;
+                            break;
+                        }
+                        for (const auto& loc : pts) {
+                            pts_bases.insert(loc.base_object);
+                        }
+                    }
+                    if (!all_have_pts || pts_bases.empty()) {
+                        continue;
+                    }
+
+                    auto& disjoint_set = ptr_map[pvar];
+                    for (const auto& avar : prof.addr_taken_vars) {
+                        const auto ait = vmap.find(avar);
+                        if (ait == vmap.end() || ait->second.empty()) continue;
+                        bool disjoint = true;
+                        for (insight::NodeId anid : ait->second) {
+                            if (pts_bases.contains(anid)) {
+                                disjoint = false;
+                                break;
+                            }
+                            for (insight::NodeId pnid : pit->second) {
+                                if (pnid == anid ||
+                                    cs_alias_ptr->alias(pnid, anid) !=
+                                        insight::AliasResult::NoAlias ||
+                                    svfg_ptr->can_flow_to(pnid, anid)) {
+                                    disjoint = false;
+                                    break;
+                                }
+                            }
+                            if (!disjoint) break;
+                        }
+                        if (disjoint) {
+                            disjoint_set.insert(avar);
+                        }
+                    }
                 }
             }
         }
@@ -1716,8 +2200,8 @@ GraphGateOutcome run_graph_gates_impl(
     // Stage 3: Constant-Time & Secret Implicit-Flow CDG Gate
     // ========================================================================
     run_constant_time_stage(
-        ctx, graph, svfg_ptr.get(), fn_var_nodes, opts, outcome.summary, outcome.diagnostics,
-        outcome.ok);
+        ctx, graph, cs_alias_ptr.get(), svfg_ptr.get(), fn_profiles, fn_var_nodes, opts,
+        outcome.summary, outcome.diagnostics, outcome.ok);
 
     // ========================================================================
     // Build Unified Function Call Graph (used by Stages 4, 5, and 6)
@@ -1906,13 +2390,12 @@ GraphGateOutcome run_graph_gates_impl(
             }
         } else {
             // All members declare decreases_expr -> feed peer map into TelosVcProver!
+            // Store ONLY canonical ctx.fns[v].key (qualified in workspace mode, bare in module mode)
+            // to prevent cross-module local fn:id collisions.
             for (size_t u : members) {
                 auto& peer_map = outcome.summary.vc_hints.mutual_recursion_peers[ctx.fns[u].key];
                 for (size_t v : members) {
-                    peer_map[ctx.fns[v].fn->id] = ctx.fns[v].fn;
-                    if (ctx.fns[v].key != ctx.fns[v].fn->id) {
-                        peer_map[ctx.fns[v].key] = ctx.fns[v].fn;
-                    }
+                    peer_map[ctx.fns[v].key] = ctx.fns[v].fn;
                 }
             }
         }
@@ -1943,7 +2426,16 @@ GraphGateOutcome run_graph_gates_impl(
     constexpr uint8_t kLockModeExclusive = 2u;
 
     std::vector<std::unordered_map<std::string, uint8_t>> transitive_global_locks(n_fns);
-    std::vector<std::unordered_map<size_t, uint8_t>> transitive_param_locks(n_fns);
+    // fn_idx -> param_idx -> field_suffix ("" or ".m" or ".a.m") -> mode mask
+    std::vector<std::unordered_map<size_t, std::unordered_map<std::string, uint8_t>>>
+        transitive_param_locks(n_fns);
+    struct ParamForwardEdge {
+        size_t callee_idx = 0;
+        size_t callee_param = 0;
+        size_t caller_param = 0;
+        std::string arg_suffix;
+    };
+    std::vector<std::vector<ParamForwardEdge>> param_forward_edges(n_fns);
 
     for (size_t i = 0; i < n_fns; ++i) {
         const FnRecord& rec = ctx.fns[i];
@@ -1953,9 +2445,40 @@ GraphGateOutcome run_graph_gates_impl(
             param_index_by_name.emplace(fn.params[p].name, p);
         }
 
+        auto split_root_suffix = [](const std::string& key) -> std::pair<std::string, std::string> {
+            const size_t dot = key.find('.');
+            if (dot == std::string::npos) {
+                return {key, std::string{}};
+            }
+            return {key.substr(0, dot), key.substr(dot)};
+        };
+
+        auto collect_param_fwds_expr = [&](auto& self_e, const Expr& e, uint32_t d) -> void {
+            if (d > kMaxWalkDepth) return;
+            if (const auto* call = std::get_if<Expr::Call>(&e.node)) {
+                const ResolvedCallee rc = ctx.resolve_callee(rec.mod_idx, call->callee_id);
+                if (rc.kind == ResolvedCallee::Kind::LocalFn) {
+                    for (size_t a = 0; a < call->args.size(); ++a) {
+                        const std::string arg_raw = canonical_lock_target_key(call->args[a]);
+                        if (arg_raw.empty()) continue;
+                        const auto [root, suffix] = split_root_suffix(arg_raw);
+                        if (const auto pit = param_index_by_name.find(root);
+                            pit != param_index_by_name.end()) {
+                            param_forward_edges[i].push_back(
+                                ParamForwardEdge{rc.fn_rec_idx, a, pit->second, suffix});
+                        }
+                    }
+                }
+            }
+            visit_expr_children(e, [&](const Expr& child) { self_e(self_e, child, d + 1); });
+        };
+
         auto collect_locks = [&](auto& self_s, const std::vector<Stmt>& stmts, uint32_t d) -> void {
             if (d > kMaxWalkDepth) return;
             for (const auto& s : stmts) {
+                visit_stmt_exprs(s, [&](const Expr& e) {
+                    collect_param_fwds_expr(collect_param_fwds_expr, e, 0);
+                });
                 std::visit(
                     [&](const auto& node) {
                         using T = std::decay_t<decltype(node)>;
@@ -1977,10 +2500,12 @@ GraphGateOutcome run_graph_gates_impl(
                             if (!gkey.empty()) {
                                 transitive_global_locks[i][gkey] |= mode;
                             }
-                            const std::string rvar = root_var_of_expr(lexpr);
-                            if (const auto pit = param_index_by_name.find(rvar);
-                                pit != param_index_by_name.end()) {
-                                transitive_param_locks[i][pit->second] |= mode;
+                            if (!raw.empty()) {
+                                const auto [root, suffix] = split_root_suffix(raw);
+                                if (const auto pit = param_index_by_name.find(root);
+                                    pit != param_index_by_name.end()) {
+                                    transitive_param_locks[i][pit->second][suffix] |= mode;
+                                }
                             }
                             self_s(self_s, node.body, d + 1);
                         } else if constexpr (std::is_same_v<T, Stmt::If>) {
@@ -1998,10 +2523,10 @@ GraphGateOutcome run_graph_gates_impl(
         collect_locks(collect_locks, fn.body, 0);
     }
 
-    // Propagate global locks transitively across call graph
+    // Propagate global locks AND multi-hop parameter locks transitively across call graph
     {
         bool changed = true;
-        while (changed) {
+        for (size_t iter = 0; changed && iter < 32; ++iter) {
             changed = false;
             for (size_t u = 0; u < n_fns; ++u) {
                 for (size_t v : call_adj[u]) {
@@ -2010,6 +2535,21 @@ GraphGateOutcome run_graph_gates_impl(
                         const uint8_t after = static_cast<uint8_t>(before | mode);
                         if (after != before) {
                             transitive_global_locks[u][gkey] = after;
+                            changed = true;
+                        }
+                    }
+                }
+                for (const auto& fwd : param_forward_edges[u]) {
+                    const auto cit = transitive_param_locks[fwd.callee_idx].find(fwd.callee_param);
+                    if (cit == transitive_param_locks[fwd.callee_idx].end()) continue;
+                    for (const auto& [csuf, mode] : cit->second) {
+                        const std::string combined = fwd.arg_suffix + csuf;
+                        if (combined.size() > 256) continue;
+                        const uint8_t before =
+                            transitive_param_locks[u][fwd.caller_param][combined];
+                        const uint8_t after = static_cast<uint8_t>(before | mode);
+                        if (after != before) {
+                            transitive_param_locks[u][fwd.caller_param][combined] = after;
                             changed = true;
                         }
                     }
@@ -2167,7 +2707,7 @@ GraphGateOutcome run_graph_gates_impl(
                                         }
                                     }
                                 }
-                                // Check transitive same-lock self-deadlock via passed lock parameter
+                                // Check transitive same-lock self-deadlock via passed lock parameter (multi-hop + .field)
                                 const auto& callee_plocks = transitive_param_locks[rc.fn_rec_idx];
                                 for (size_t a = 0; a < node.args.size(); ++a) {
                                     const auto pit = callee_plocks.find(a);
@@ -2175,21 +2715,30 @@ GraphGateOutcome run_graph_gates_impl(
                                     const std::string arg_raw =
                                         canonical_lock_target_key(node.args[a]);
                                     if (arg_raw.empty()) continue;
-                                    for (const auto& h : held) {
-                                        if (h.raw_key == arg_raw) {
-                                            const bool conflict =
-                                                ((h.mode & kLockModeExclusive) != 0) ||
-                                                ((pit->second & kLockModeExclusive) != 0);
-                                            if (conflict) {
-                                                record_lock_hazard(
-                                                    spath,
-                                                    "self_deadlock",
-                                                    "Re-acquiring non-reentrant lock '" +
-                                                        h.raw_key + "' via callee '" +
-                                                        callee_label + "' parameter " +
-                                                        std::to_string(a) + " while already held in '" +
-                                                        fn.name + "'",
-                                                    opts.strict_lock_hazards);
+                                    for (const auto& [csuf, pmode] : pit->second) {
+                                        const std::string full_raw = arg_raw + csuf;
+                                        const std::string full_gkey =
+                                            ctx.canonical_global_lock_key(rec.mod_idx, full_raw);
+                                        for (const auto& h : held) {
+                                            const bool same =
+                                                (h.raw_key == full_raw) ||
+                                                (!full_gkey.empty() && h.global_key == full_gkey);
+                                            if (same) {
+                                                const bool conflict =
+                                                    ((h.mode & kLockModeExclusive) != 0) ||
+                                                    ((pmode & kLockModeExclusive) != 0);
+                                                if (conflict) {
+                                                    record_lock_hazard(
+                                                        spath,
+                                                        "self_deadlock",
+                                                        "Re-acquiring non-reentrant lock '" +
+                                                            h.raw_key + "' via callee '" +
+                                                            callee_label + "' parameter " +
+                                                            std::to_string(a) +
+                                                            " while already held in '" + fn.name +
+                                                            "'",
+                                                        opts.strict_lock_hazards);
+                                                }
                                             }
                                         }
                                     }

@@ -804,6 +804,316 @@ const std::unordered_map<std::string, const FuncDecl*>* lookup_mutual_peers(
     return nullptr;
 }
 
+const std::unordered_map<std::string, std::unordered_set<std::string>>* lookup_ptr_disjoint_vars(
+    const GraphGateVcHints* vc_hints,
+    const std::string& mod_name,
+    const std::string& fn_id) {
+    if (vc_hints == nullptr) {
+        return nullptr;
+    }
+    if (!mod_name.empty()) {
+        if (const auto it = vc_hints->vc_ptr_disjoint_vars.find(mod_name + "::" + fn_id);
+            it != vc_hints->vc_ptr_disjoint_vars.end()) {
+            return &it->second;
+        }
+    }
+    if (const auto it = vc_hints->vc_ptr_disjoint_vars.find(fn_id);
+        it != vc_hints->vc_ptr_disjoint_vars.end()) {
+        return &it->second;
+    }
+    return nullptr;
+}
+
+std::optional<std::string> extract_root_ptr_var(const Expr& e, uint32_t depth = 0) {
+    if (depth > 32) {
+        return std::nullopt;
+    }
+    if (const auto* v = std::get_if<Expr::Var>(&e.node)) {
+        return v->name;
+    }
+    if (const auto* ofs = std::get_if<Expr::RawPtrOffset>(&e.node)) {
+        if (ofs->ptr) {
+            return extract_root_ptr_var(*ofs->ptr, depth + 1);
+        }
+    }
+    return std::nullopt;
+}
+
+std::string extract_slice_root_var(const Expr& e, uint32_t depth = 0) {
+    if (depth > 32) {
+        return {};
+    }
+    return std::visit(
+        [&](const auto& node) -> std::string {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, Expr::Var>) {
+                return node.name;
+            } else if constexpr (std::is_same_v<T, Expr::BufAsSlice> ||
+                                 std::is_same_v<T, Expr::BufAsMutSlice> ||
+                                 std::is_same_v<T, Expr::Borrow> ||
+                                 std::is_same_v<T, Expr::BorrowMut>) {
+                return node.var_name;
+            } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
+                return node.slice ? extract_slice_root_var(*node.slice, depth + 1) : std::string{};
+            } else if constexpr (std::is_same_v<T, Expr::VecAsSlice> ||
+                                 std::is_same_v<T, Expr::VecAsMutSlice>) {
+                return node.vec ? extract_slice_root_var(*node.vec, depth + 1) : std::string{};
+            } else if constexpr (std::is_same_v<T, Expr::FieldGet>) {
+                return node.base ? extract_slice_root_var(*node.base, depth + 1) : std::string{};
+            } else if constexpr (std::is_same_v<T, Expr::Deref>) {
+                return node.operand ? extract_slice_root_var(*node.operand, depth + 1)
+                                    : std::string{};
+            } else {
+                return {};
+            }
+        },
+        e.node);
+}
+
+void collect_address_taken_in_expr(const Expr& expr,
+                                   std::unordered_set<std::string>& addr_taken,
+                                   std::unordered_set<std::string>& slice_ptr_taken,
+                                   uint32_t depth = 0) {
+    if (depth > 256) {
+        return;
+    }
+    auto rec = [&](const Expr& child) {
+        collect_address_taken_in_expr(child, addr_taken, slice_ptr_taken, depth + 1);
+    };
+    std::visit(
+        [&](const auto& node) {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, Expr::VarAddrMut>) {
+                addr_taken.insert(node.var_name);
+            } else if constexpr (std::is_same_v<T, Expr::SliceAsRawPtr>) {
+                if (node.slice) {
+                    const std::string rv = extract_slice_root_var(*node.slice);
+                    if (!rv.empty()) {
+                        slice_ptr_taken.insert(rv);
+                    }
+                    rec(*node.slice);
+                }
+            } else if constexpr (std::is_same_v<T, Expr::Unary> || std::is_same_v<T, Expr::Deref> ||
+                                 std::is_same_v<T, Expr::Cast> || std::is_same_v<T, Expr::BitCast> ||
+                                 std::is_same_v<T, Expr::FnPtrIsNull> ||
+                                 std::is_same_v<T, Expr::HandleIsNull> ||
+                                 std::is_same_v<T, Expr::StrzAsSlice>) {
+                if (node.operand) rec(*node.operand);
+            } else if constexpr (std::is_same_v<T, Expr::Binary>) {
+                if (node.lhs) rec(*node.lhs);
+                if (node.rhs) rec(*node.rhs);
+            } else if constexpr (std::is_same_v<T, Expr::Call> || std::is_same_v<T, Expr::Spawn>) {
+                for (const auto& a : node.args) rec(a);
+            } else if constexpr (std::is_same_v<T, Expr::CallIndirect>) {
+                if (node.callee) rec(*node.callee);
+                for (const auto& a : node.args) rec(a);
+            } else if constexpr (std::is_same_v<T, Expr::StructInit>) {
+                for (const auto& fv : node.field_values) rec(fv);
+            } else if constexpr (std::is_same_v<T, Expr::FieldGet>) {
+                if (node.base) rec(*node.base);
+            } else if constexpr (std::is_same_v<T, Expr::EnumInit>) {
+                if (node.payload) rec(*node.payload);
+            } else if constexpr (std::is_same_v<T, Expr::OkExpr> ||
+                                 std::is_same_v<T, Expr::ErrExpr> ||
+                                 std::is_same_v<T, Expr::BoxNew> ||
+                                 std::is_same_v<T, Expr::ArcNew>) {
+                if (node.value) rec(*node.value);
+            } else if constexpr (std::is_same_v<T, Expr::ArcNewWithDrop>) {
+                if (node.value) rec(*node.value);
+                if (node.drop_fn) rec(*node.drop_fn);
+            } else if constexpr (std::is_same_v<T, Expr::SliceLen>) {
+                if (node.slice) rec(*node.slice);
+            } else if constexpr (std::is_same_v<T, Expr::SliceIndex>) {
+                if (node.slice) rec(*node.slice);
+                if (node.index) rec(*node.index);
+            } else if constexpr (std::is_same_v<T, Expr::SubSlice>) {
+                if (node.slice) rec(*node.slice);
+                if (node.start) rec(*node.start);
+                if (node.len) rec(*node.len);
+            } else if constexpr (std::is_same_v<T, Expr::SliceLoadLe> ||
+                                 std::is_same_v<T, Expr::SliceLoadBe> ||
+                                 std::is_same_v<T, Expr::SliceLoadU16>) {
+                if (node.slice) rec(*node.slice);
+                if (node.offset) rec(*node.offset);
+            } else if constexpr (std::is_same_v<T, Expr::BufAlloc> ||
+                                 std::is_same_v<T, Expr::ArenaAlloc>) {
+                if (node.len) rec(*node.len);
+            } else if constexpr (std::is_same_v<T, Expr::ArenaCreate>) {
+                if (node.cap) rec(*node.cap);
+            } else if constexpr (std::is_same_v<T, Expr::ArenaUsed> ||
+                                 std::is_same_v<T, Expr::ArenaCap>) {
+                if (node.arena) rec(*node.arena);
+            } else if constexpr (std::is_same_v<T, Expr::BufLen>) {
+                if (node.buf) rec(*node.buf);
+            } else if constexpr (std::is_same_v<T, Expr::MutexNew> ||
+                                 std::is_same_v<T, Expr::AtomicNew> ||
+                                 std::is_same_v<T, Expr::RwLockNew>) {
+                if (node.init) rec(*node.init);
+            } else if constexpr (std::is_same_v<T, Expr::AtomicLoad>) {
+                if (node.target) rec(*node.target);
+            } else if constexpr (std::is_same_v<T, Expr::AtomicFetchAdd> ||
+                                 std::is_same_v<T, Expr::AtomicFetchSub>) {
+                if (node.target) rec(*node.target);
+                if (node.delta) rec(*node.delta);
+            } else if constexpr (std::is_same_v<T, Expr::AtomicSwap>) {
+                if (node.target) rec(*node.target);
+                if (node.value) rec(*node.value);
+            } else if constexpr (std::is_same_v<T, Expr::AtomicCas>) {
+                if (node.target) rec(*node.target);
+                if (node.expected) rec(*node.expected);
+                if (node.desired) rec(*node.desired);
+            } else if constexpr (std::is_same_v<T, Expr::CondVarWaitTimeout>) {
+                if (node.condvar) rec(*node.condvar);
+                if (node.mutex) rec(*node.mutex);
+                if (node.timeout_ns) rec(*node.timeout_ns);
+            } else if constexpr (std::is_same_v<T, Expr::ArcClone> ||
+                                 std::is_same_v<T, Expr::ArcDeref> ||
+                                 std::is_same_v<T, Expr::ArcStrongCount> ||
+                                 std::is_same_v<T, Expr::ArcIntoRaw>) {
+                if (node.arc) rec(*node.arc);
+            } else if constexpr (std::is_same_v<T, Expr::ArcFromRaw> ||
+                                 std::is_same_v<T, Expr::ArcBorrowRaw> ||
+                                 std::is_same_v<T, Expr::ArcCloneRaw>) {
+                if (node.raw) rec(*node.raw);
+            } else if constexpr (std::is_same_v<T, Expr::VecLen> ||
+                                 std::is_same_v<T, Expr::VecCap> ||
+                                 std::is_same_v<T, Expr::VecPop> ||
+                                 std::is_same_v<T, Expr::VecAsSlice> ||
+                                 std::is_same_v<T, Expr::VecAsMutSlice>) {
+                if (node.vec) rec(*node.vec);
+            } else if constexpr (std::is_same_v<T, Expr::VecPush>) {
+                if (node.vec) rec(*node.vec);
+                if (node.value) rec(*node.value);
+            } else if constexpr (std::is_same_v<T, Expr::VecGet> ||
+                                 std::is_same_v<T, Expr::VecBorrow> ||
+                                 std::is_same_v<T, Expr::VecBorrowMut> ||
+                                 std::is_same_v<T, Expr::VecRemove>) {
+                if (node.vec) rec(*node.vec);
+                if (node.index) rec(*node.index);
+            } else if constexpr (std::is_same_v<T, Expr::VecReserve>) {
+                if (node.vec) rec(*node.vec);
+                if (node.additional) rec(*node.additional);
+            } else if constexpr (std::is_same_v<T, Expr::VecExtendSlice>) {
+                if (node.vec) rec(*node.vec);
+                if (node.src) rec(*node.src);
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrAsSlice> ||
+                                 std::is_same_v<T, Expr::RawPtrAsMutSlice>) {
+                if (node.ptr) rec(*node.ptr);
+                if (node.len) rec(*node.len);
+            } else if constexpr (std::is_same_v<T, Expr::AlignedAllocBytes>) {
+                if (node.align) rec(*node.align);
+                if (node.size) rec(*node.size);
+            } else if constexpr (std::is_same_v<T, Expr::SliceCmp> ||
+                                 std::is_same_v<T, Expr::SliceEq>) {
+                if (node.a) rec(*node.a);
+                if (node.b) rec(*node.b);
+            } else if constexpr (std::is_same_v<T, Expr::SliceFindByte>) {
+                if (node.slice) rec(*node.slice);
+                if (node.needle) rec(*node.needle);
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrOffset>) {
+                if (node.ptr) rec(*node.ptr);
+                if (node.byte_offset) rec(*node.byte_offset);
+            } else if constexpr (std::is_same_v<T, Expr::RawPtrLoadPtr> ||
+                                 std::is_same_v<T, Expr::RawPtrLoadScalar>) {
+                if (node.ptr) rec(*node.ptr);
+            }
+        },
+        expr.node);
+}
+
+void collect_address_taken_in_block(const std::vector<Stmt>& stmts,
+                                    std::unordered_set<std::string>& addr_taken,
+                                    std::unordered_set<std::string>& slice_ptr_taken,
+                                    uint32_t depth = 0) {
+    if (depth > 256) {
+        return;
+    }
+    auto rec_e = [&](const Expr& e) {
+        collect_address_taken_in_expr(e, addr_taken, slice_ptr_taken, depth + 1);
+    };
+    auto rec_b = [&](const std::vector<Stmt>& b) {
+        collect_address_taken_in_block(b, addr_taken, slice_ptr_taken, depth + 1);
+    };
+    for (const auto& stmt : stmts) {
+        std::visit(
+            [&](const auto& node) {
+                using T = std::decay_t<decltype(node)>;
+                if constexpr (std::is_same_v<T, Stmt::Let>) {
+                    if (node.init.has_value()) rec_e(*node.init);
+                } else if constexpr (std::is_same_v<T, Stmt::Assign> ||
+                                     std::is_same_v<T, Stmt::FieldSet> ||
+                                     std::is_same_v<T, Stmt::DerefAssign> ||
+                                     std::is_same_v<T, Stmt::OsErrnoSet>) {
+                    rec_e(node.value);
+                } else if constexpr (std::is_same_v<T, Stmt::If>) {
+                    rec_e(node.cond);
+                    rec_b(node.then_body);
+                    rec_b(node.else_body);
+                } else if constexpr (std::is_same_v<T, Stmt::While>) {
+                    rec_e(node.cond);
+                    rec_b(node.body);
+                } else if constexpr (std::is_same_v<T, Stmt::Return>) {
+                    if (node.value.has_value()) rec_e(*node.value);
+                } else if constexpr (std::is_same_v<T, Stmt::ExprStmt>) {
+                    rec_e(node.expr);
+                } else if constexpr (std::is_same_v<T, Stmt::Match>) {
+                    rec_e(node.scrutinee);
+                    for (const auto& arm : node.arms) rec_b(arm.body);
+                } else if constexpr (std::is_same_v<T, Stmt::SliceSet>) {
+                    rec_e(node.index);
+                    rec_e(node.value);
+                } else if constexpr (std::is_same_v<T, Stmt::SliceCopy>) {
+                    rec_e(node.dst);
+                    rec_e(node.dst_ofs);
+                    rec_e(node.src);
+                    rec_e(node.src_ofs);
+                    rec_e(node.len);
+                } else if constexpr (std::is_same_v<T, Stmt::SliceStoreLe> ||
+                                     std::is_same_v<T, Stmt::SliceStoreBe> ||
+                                     std::is_same_v<T, Stmt::SliceStoreU16>) {
+                    rec_e(node.offset);
+                    rec_e(node.value);
+                } else if constexpr (std::is_same_v<T, Stmt::AtomicStore>) {
+                    rec_e(node.target);
+                    rec_e(node.value);
+                } else if constexpr (std::is_same_v<T, Stmt::WithLock>) {
+                    rec_e(node.mutex_expr);
+                    rec_b(node.body);
+                } else if constexpr (std::is_same_v<T, Stmt::WithReadLock> ||
+                                     std::is_same_v<T, Stmt::WithWriteLock>) {
+                    rec_e(node.rwlock_expr);
+                    rec_b(node.body);
+                } else if constexpr (std::is_same_v<T, Stmt::CondVarWait>) {
+                    rec_e(node.condvar);
+                    rec_e(node.mutex);
+                } else if constexpr (std::is_same_v<T, Stmt::CondVarNotify>) {
+                    rec_e(node.condvar);
+                } else if constexpr (std::is_same_v<T, Stmt::VecSet>) {
+                    rec_e(node.vec);
+                    rec_e(node.index);
+                    rec_e(node.value);
+                } else if constexpr (std::is_same_v<T, Stmt::VecClear>) {
+                    rec_e(node.vec);
+                } else if constexpr (std::is_same_v<T, Stmt::AlignedFreeBytes>) {
+                    rec_e(node.ptr);
+                } else if constexpr (std::is_same_v<T, Stmt::SliceFill>) {
+                    rec_e(node.dst);
+                    rec_e(node.value);
+                } else if constexpr (std::is_same_v<T, Stmt::VecTruncate>) {
+                    rec_e(node.vec);
+                    rec_e(node.new_len);
+                } else if constexpr (std::is_same_v<T, Stmt::ThreadSleepNs>) {
+                    rec_e(node.ns);
+                } else if constexpr (std::is_same_v<T, Stmt::RawPtrStorePtr> ||
+                                     std::is_same_v<T, Stmt::RawPtrStoreScalar>) {
+                    rec_e(node.ptr);
+                    rec_e(node.value);
+                }
+            },
+            stmt.node);
+    }
+}
+
 class FunctionVcProver {
 public:
     FunctionVcProver(const TelosModule& mod,
@@ -828,6 +1138,7 @@ public:
           imports_(imports),
           vc_hints_(vc_hints),
           non_aliased_locals_(lookup_non_aliased_locals(vc_hints, mod.module_name, fn.id)),
+          ptr_disjoint_vars_(lookup_ptr_disjoint_vars(vc_hints, mod.module_name, fn.id)),
           mutual_peers_(lookup_mutual_peers(vc_hints, mod.module_name, fn.id)),
           ctx_(),
           solver_(ctx_),
@@ -837,6 +1148,7 @@ public:
                               !fn.ensures_exprs.empty() ||
                               fn.decreases_expr.has_value() ||
                               fn_contains_while(fn))) {
+        collect_address_taken_in_block(fn_.body, address_taken_vars_, slice_ptr_taken_vars_);
         if (auto sit = bounded_scc_by_id_.find(fn_.id); sit != bounded_scc_by_id_.end()) {
             my_bounded_scc_ = sit->second;
         }
@@ -2759,6 +3071,9 @@ private:
                     const CalleeContract* callee_ptr = lookup_callee(node.callee_id);
                     if (callee_ptr == nullptr) {
                         havoc_call_mut_args();
+                        if (havoc_mut_borrows) {
+                            havoc_address_taken_non_disjoint(env, pc, extra_pc);
+                        }
                         return SymVal{TelosType{TypeKind::Void}, std::nullopt};
                     }
                     const CalleeContract& callee = *callee_ptr;
@@ -2788,6 +3103,9 @@ private:
                                 callee.id));
                         }
                         havoc_call_mut_args();
+                        if (havoc_mut_borrows) {
+                            havoc_address_taken_non_disjoint(env, pc, extra_pc);
+                        }
                         return make_fresh_sym("ret_" + sanitize_ident(callee.id), callee.ret_type);
                     }
 
@@ -2848,24 +3166,37 @@ private:
                         if (check_safety) {
                             const FuncDecl* hint_peer_fn = nullptr;
                             bool is_scc_peer = false;
-                            if (my_bounded_scc_ >= 0) {
-                                if (auto csit = bounded_scc_by_id_.find(callee.id);
+                            const bool is_local_callee =
+                                callee.owner_module.empty() || callee.owner_module == mod_.module_name;
+                            std::string raw_callee_id = callee.id;
+                            if (!callee.import_alias.empty()) {
+                                const std::string pfx = callee.import_alias + "::";
+                                if (raw_callee_id.rfind(pfx, 0) == 0) {
+                                    raw_callee_id = raw_callee_id.substr(pfx.size());
+                                }
+                            }
+                            if (my_bounded_scc_ >= 0 && is_local_callee) {
+                                if (auto csit = bounded_scc_by_id_.find(raw_callee_id);
                                     csit != bounded_scc_by_id_.end() &&
                                     csit->second == my_bounded_scc_) {
                                     is_scc_peer = true;
                                 }
                             }
                             if (mutual_peers_ != nullptr) {
-                                if (auto pit = mutual_peers_->find(callee.id);
-                                    pit != mutual_peers_->end()) {
-                                    is_scc_peer = true;
-                                    hint_peer_fn = pit->second;
-                                } else if (!callee.owner_module.empty()) {
-                                    if (auto qit = mutual_peers_->find(
-                                            callee.owner_module + "::" + callee.id);
+                                const std::string owner_mod =
+                                    callee.owner_module.empty() ? mod_.module_name : callee.owner_module;
+                                if (!owner_mod.empty()) {
+                                    if (auto qit = mutual_peers_->find(owner_mod + "::" + raw_callee_id);
                                         qit != mutual_peers_->end()) {
                                         is_scc_peer = true;
                                         hint_peer_fn = qit->second;
+                                    }
+                                }
+                                if (!is_scc_peer && is_local_callee) {
+                                    if (auto pit = mutual_peers_->find(raw_callee_id);
+                                        pit != mutual_peers_->end()) {
+                                        is_scc_peer = true;
+                                        hint_peer_fn = pit->second;
                                     }
                                 }
                             }
@@ -4092,6 +4423,9 @@ private:
                             pc, nonnull, tracked, "NullFnPtrCall", path + ".callee",
                             "Indirect call target may be null (guard with fn_ptr_is_null or requires)",
                             "!fn_ptr_is_null(callee)", "call_indirect");
+                    }
+                    if (havoc_mut_borrows) {
+                        havoc_address_taken_non_disjoint(env, pc, extra_pc);
                     }
                     if (cv.type.kind == TypeKind::FnPtr && cv.type.elem && cv.type.elem->kind != TypeKind::Void) {
                         z3::expr assump = ctx_.bool_val(true);
@@ -5384,7 +5718,13 @@ private:
                                      std::is_same_v<T, Stmt::RawPtrStoreScalar>) {
                     (void)eval_expr(node.ptr, env, pc, extra_pc, stmt_path + ".ptr", true);
                     (void)eval_expr(node.value, env, pc, extra_pc, stmt_path + ".value", true);
-                    havoc_address_taken_non_disjoint(env, pc, extra_pc);
+                    const auto ptr_var = extract_root_ptr_var(node.ptr);
+                    havoc_address_taken_non_disjoint(
+                        env,
+                        pc,
+                        extra_pc,
+                        ptr_var.has_value() ? std::optional<std::string_view>(*ptr_var)
+                                            : std::nullopt);
                     return false;
                 } else {
                     (void)node;
@@ -5945,15 +6285,32 @@ private:
         return false;
     }
 
-    void havoc_address_taken_non_disjoint(SymEnv& env, z3::expr& pc, z3::expr& extra_pc) {
-        if (vc_hints_ == nullptr || address_taken_vars_.empty()) {
+    void havoc_address_taken_non_disjoint(
+        SymEnv& env,
+        z3::expr& pc,
+        z3::expr& extra_pc,
+        std::optional<std::string_view> store_ptr_var = std::nullopt) {
+        if (address_taken_vars_.empty() && slice_ptr_taken_vars_.empty()) {
             return;
         }
-        // Only havoc address-taken variables that CSAlias + SVFG did NOT prove disjoint;
-        // locals in vc_non_aliased_locals retain their exact Z3 equality facts!
+        const std::unordered_set<std::string>* ptr_disjoint = nullptr;
+        if (vc_hints_ != nullptr && store_ptr_var.has_value() && ptr_disjoint_vars_ != nullptr) {
+            if (const auto pit = ptr_disjoint_vars_->find(std::string(*store_ptr_var));
+                pit != ptr_disjoint_vars_->end()) {
+                ptr_disjoint = &pit->second;
+            }
+        }
+        // Fail-closed when vc_hints_ == nullptr: havoc ALL address-taken variables.
+        // When vc_hints_ != nullptr, skip variables proven disjoint by CSAlias + SVFG
+        // (either globally in non_aliased_locals_ or specifically disjoint from store_ptr_var).
         for (const auto& vname : address_taken_vars_) {
-            if (non_aliased_locals_ != nullptr && non_aliased_locals_->contains(vname)) {
-                continue;
+            if (vc_hints_ != nullptr) {
+                if (non_aliased_locals_ != nullptr && non_aliased_locals_->contains(vname)) {
+                    continue;
+                }
+                if (ptr_disjoint != nullptr && ptr_disjoint->contains(vname)) {
+                    continue;
+                }
             }
             if (SymVal* slot = env.lookup_mut(vname)) {
                 z3::expr assump = ctx_.bool_val(true);
@@ -5961,6 +6318,29 @@ private:
                 if (!assump.is_true()) {
                     pc = pc && assump;
                     extra_pc = extra_pc && assump;
+                }
+            }
+        }
+        // For slice/buf variables whose raw data pointer was taken via SliceAsRawPtr,
+        // a raw pointer write can mutate element contents (slice_data) but not the header length.
+        for (const auto& vname : slice_ptr_taken_vars_) {
+            if (address_taken_vars_.contains(vname)) {
+                continue;
+            }
+            if (vc_hints_ != nullptr) {
+                if (non_aliased_locals_ != nullptr && non_aliased_locals_->contains(vname)) {
+                    continue;
+                }
+                if (ptr_disjoint != nullptr && ptr_disjoint->contains(vname)) {
+                    continue;
+                }
+            }
+            if (SymVal* slot = env.lookup_mut(vname)) {
+                if (slot->slice_data.has_value()) {
+                    const std::string arr_name =
+                        "alias_slice_havoc_" + sanitize_ident(vname) + "_" +
+                        std::to_string(fn_idx_) + "_" + std::to_string(++fresh_counter_);
+                    slot->slice_data = ctx_.constant(arr_name.c_str(), slot->slice_data->get_sort());
                 }
             }
         }
@@ -5980,8 +6360,11 @@ private:
     const ImportedSymbolTable* imports_ = nullptr;
     const GraphGateVcHints* vc_hints_ = nullptr;
     const std::unordered_set<std::string>* non_aliased_locals_ = nullptr;
+    const std::unordered_map<std::string, std::unordered_set<std::string>>* ptr_disjoint_vars_ =
+        nullptr;
     const std::unordered_map<std::string, const FuncDecl*>* mutual_peers_ = nullptr;
     std::unordered_set<std::string> address_taken_vars_;
+    std::unordered_set<std::string> slice_ptr_taken_vars_;
 
     std::unordered_map<std::string, const StructDecl*> local_and_alias_structs_;
     std::unordered_map<std::string, const EnumDecl*> local_and_alias_enums_;
@@ -6430,6 +6813,28 @@ std::string compute_fn_proof_key(const TelosModule& mod,
             }
         } else {
             append_len_prefixed(payload, "no_non_aliased");
+        }
+        if (const auto* pd = lookup_ptr_disjoint_vars(vc_hints, mod.module_name, fn.id)) {
+            std::vector<std::pair<std::string, std::vector<std::string>>> sorted_pd;
+            sorted_pd.reserve(pd->size());
+            for (const auto& [pvar, dset] : *pd) {
+                std::vector<std::string> dv(dset.begin(), dset.end());
+                std::sort(dv.begin(), dv.end());
+                sorted_pd.emplace_back(pvar, std::move(dv));
+            }
+            std::sort(sorted_pd.begin(), sorted_pd.end(),
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+            append_len_prefixed(payload, "ptr_disjoint");
+            append_len_prefixed(payload, std::to_string(sorted_pd.size()));
+            for (const auto& [pvar, dv] : sorted_pd) {
+                append_len_prefixed(payload, pvar);
+                append_len_prefixed(payload, std::to_string(dv.size()));
+                for (const auto& v : dv) {
+                    append_len_prefixed(payload, v);
+                }
+            }
+        } else {
+            append_len_prefixed(payload, "no_ptr_disjoint");
         }
         if (const auto* peers = lookup_mutual_peers(vc_hints, mod.module_name, fn.id)) {
             std::vector<std::pair<std::string, std::string>> sorted_peers;

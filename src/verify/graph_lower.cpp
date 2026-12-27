@@ -2331,13 +2331,38 @@ private:
                         emit_load_expr(cur_bb, slice_node, stmt_path);
                     }
                     return LoweredExpr{cur_bb, 0, {}, false, false, false};
-                } else if constexpr (std::is_same_v<T, Expr::VarAddrMut> || std::is_same_v<T, Expr::SizeofType>) {
+                } else if constexpr (std::is_same_v<T, Expr::VarAddrMut>) {
+                    if (const auto var_id = lookup_var(scopes, node.var_name); var_id.has_value()) {
+                        add_bb_use(pred_bb, *var_id);
+                        if (direct_lhs_var.has_value() && *direct_lhs_var != 0) {
+                            record_alias_points_to(*direct_lhs_var, *var_id);
+                            return LoweredExpr{
+                                pred_bb, *var_id, {*var_id}, false, false, false, false, *var_id};
+                        }
+                        const insight::NodeId tmp_id = create_temp_var(fn_sym, stmt_path);
+                        define_temp_var(pred_bb, tmp_id);
+                        record_alias_points_to(tmp_id, *var_id);
+                        return LoweredExpr{
+                            pred_bb, tmp_id, {tmp_id}, false, false, false, false, *var_id};
+                    }
+                    return LoweredExpr{pred_bb, 0, {}, false, false, false};
+                } else if constexpr (std::is_same_v<T, Expr::SizeofType>) {
                     return LoweredExpr{pred_bb, 0, {}, false, false, false};
                 } else if constexpr (std::is_same_v<T, Expr::RawPtrOffset>) {
                     insight::NodeId cur_bb = pred_bb;
-                    if (node.ptr) cur_bb = lower_expr_anf(*node.ptr, cur_bb, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
+                    insight::NodeId ptr_node = 0;
+                    insight::NodeId alloc_node = 0;
+                    if (node.ptr) {
+                        LoweredExpr p = lower_expr_anf(*node.ptr, cur_bb, fn_sym, stmt_path, scopes, depth + 1);
+                        cur_bb = p.tail_bb;
+                        ptr_node = p.value_node;
+                        alloc_node = p.alloc_node;
+                    }
                     if (node.byte_offset) cur_bb = lower_expr_anf(*node.byte_offset, cur_bb, fn_sym, stmt_path, scopes, depth + 1).tail_bb;
-                    return LoweredExpr{cur_bb, 0, {}, false, false, false};
+                    if (direct_lhs_var.has_value() && *direct_lhs_var != 0 && ptr_node != 0) {
+                        record_alias_points_to(*direct_lhs_var, ptr_node);
+                    }
+                    return LoweredExpr{cur_bb, ptr_node, ptr_node != 0 ? std::vector<insight::NodeId>{ptr_node} : std::vector<insight::NodeId>{}, false, false, false, false, alloc_node};
                 } else if constexpr (std::is_same_v<T, Expr::RawPtrLoadPtr> || std::is_same_v<T, Expr::RawPtrLoadScalar>) {
                     insight::NodeId cur_bb = pred_bb;
                     insight::NodeId ptr_node = 0;

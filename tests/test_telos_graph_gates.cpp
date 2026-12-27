@@ -913,6 +913,332 @@ void test_engineering_budgets() {
     }
 }
 
+// ============================================================================
+// Test 9: B1.4 Soundness Hardening Regressions (5 targeted tests)
+// ============================================================================
+void test_b14_soundness_regressions() {
+    using namespace telos;
+
+    // 9a. LCP MUST NOT false-prune branches on parameter-derived locals (Top vs Bottom leak)
+    {
+        TelosModule mod1 = parse_sexpr_or_fail(R"(
+(module "lcp_param_join" (ir_version 13)
+  (fn "fn:param_join" (name "param_join") (export_c true) (vis public)
+    (params (p i64) (cond bool))
+    (ret i64)
+    (effects pure)
+    (body
+      (let x i64 (var p))
+      (if (var cond)
+        (then (set x (i64 10)))
+        (else))
+      (if (eq (var x) (i64 10))
+        (then (ret (i64 1)))
+        (else (ret (i64 2)))))))
+)");
+        TelosVerifyOptions opts;
+        opts.strict_dead_branches = true;
+        TelosVerifyOutcome out1 = TelosVerifier::verify(mod1, opts);
+        if (!out1.ok) dump_diags(out1, "lcp_param_join");
+        CHECK(out1.ok);
+        CHECK(out1.report.dead_branches == 0);
+        CHECK(out1.report.lcp_branches_pruned == 0);
+
+        // export_c f(p) called internally with f(5) must NOT treat p as Constant(5)!
+        TelosModule mod2 = parse_sexpr_or_fail(R"(
+(module "lcp_export_param" (ir_version 13)
+  (fn "fn:f" (name "f") (export_c true) (vis public)
+    (params (p i64))
+    (ret i64)
+    (effects pure)
+    (requires (and (gte (var p) (i64 -1000)) (lte (var p) (i64 1000))))
+    (body
+      (let x i64 (add (var p) (i64 1)))
+      (if (gt (var x) (i64 0))
+        (then (ret (i64 1)))
+        (else (ret (i64 0))))))
+  (fn "fn:caller" (name "caller") (export_c true) (vis public)
+    (params)
+    (ret i64)
+    (effects pure)
+    (body (ret (call "fn:f" (i64 5))))))
+)");
+        TelosVerifyOutcome out2 = TelosVerifier::verify(mod2, opts);
+        if (!out2.ok) dump_diags(out2, "lcp_export_param");
+        CHECK(out2.ok);
+        CHECK(out2.report.dead_branches == 0);
+        CHECK(out2.report.lcp_branches_pruned == 0);
+    }
+
+    // 9b. Fail-closed raw-ptr havoc without vc_hints + dual-pointer CSAlias/SVFG disjointness
+    {
+        TelosModule mod_bad = parse_sexpr_or_fail(R"(
+(module "vc_raw_nohints" (ir_version 13)
+  (fn "fn:stale_x" (name "stale_x") (export_c true) (vis public)
+    (params)
+    (ret u64)
+    (effects read_mem write_mem ffi)
+    (ensures (eq (var result) (u64 10)))
+    (body
+      (let x u64 (u64 10))
+      (let px (handle "RawBuf") (var_addr_mut x))
+      (set x (u64 10))
+      (raw_ptr_store_u64 (var px) (u64 77))
+      (ret (var x)))))
+)");
+        // Direct TelosVcProver with vc_hints == nullptr MUST fail-closed!
+        VcProofSummary direct_bad = TelosVcProver::verify_module(
+            mod_bad, VcProofOptions{}, nullptr, nullptr, nullptr, nullptr, nullptr);
+        CHECK(direct_bad.checks_failed > 0);
+        bool bad_has_post = false;
+        for (const auto& d : direct_bad.diagnostics) {
+            if (d.code == "PostconditionNotMet") bad_has_post = true;
+        }
+        CHECK(bad_has_post);
+
+        // Dual-pointer module: px -> x, py -> y; store through px MUST preserve y via CSAlias+SVFG,
+        // while direct TelosVcProver(..., nullptr) fail-closed havocs BOTH x and y!
+        TelosModule mod_dual_y = parse_sexpr_or_fail(R"(
+(module "vc_dual_ptr_y" (ir_version 13)
+  (fn "fn:dual_y" (name "dual_y") (export_c true) (vis public)
+    (params)
+    (ret u64)
+    (effects read_mem write_mem ffi)
+    (ensures (eq (var result) (u64 20)))
+    (body
+      (let x u64 (u64 10))
+      (let y u64 (u64 20))
+      (let px (handle "RawBuf") (var_addr_mut x))
+      (let py (handle "RawBuf") (var_addr_mut y))
+      (set x (u64 10))
+      (set y (u64 20))
+      (raw_ptr_store_u64 (var px) (u64 77))
+      (let _tmp u64 (raw_ptr_load_u64 (var py)))
+      (ret (var y)))))
+)");
+        VcProofSummary direct_dual = TelosVcProver::verify_module(
+            mod_dual_y, VcProofOptions{}, nullptr, nullptr, nullptr, nullptr, nullptr);
+        CHECK(direct_dual.checks_failed > 0);
+
+        TelosVerifyOutcome full_dual_y = TelosVerifier::verify(mod_dual_y);
+        if (!full_dual_y.ok) dump_diags(full_dual_y, "vc_dual_ptr_y");
+        CHECK(full_dual_y.ok);
+        CHECK(full_dual_y.report.vc_checks_passed >= 1);
+
+        // Companion returning x MUST still fail under TelosVerifier::verify because px aliases x!
+        TelosModule mod_dual_x = parse_sexpr_or_fail(R"(
+(module "vc_dual_ptr_x" (ir_version 13)
+  (fn "fn:dual_x" (name "dual_x") (export_c true) (vis public)
+    (params)
+    (ret u64)
+    (effects read_mem write_mem ffi)
+    (ensures (eq (var result) (u64 10)))
+    (body
+      (let x u64 (u64 10))
+      (let y u64 (u64 20))
+      (let px (handle "RawBuf") (var_addr_mut x))
+      (let py (handle "RawBuf") (var_addr_mut y))
+      (set x (u64 10))
+      (set y (u64 20))
+      (raw_ptr_store_u64 (var px) (u64 77))
+      (let _tmp u64 (raw_ptr_load_u64 (var py)))
+      (ret (var x)))))
+)");
+        TelosVerifyOutcome full_dual_x = TelosVerifier::verify(mod_dual_x);
+        CHECK(!full_dual_x.ok);
+        CHECK(has_diag(full_dual_x, "PostconditionNotMet"));
+    }
+
+    // 9c. CT private helper bypass (div / slice_eq / extern) + callsite-sensitive return taint
+    {
+        // Helper performs variable-time div on secret passed from constant_time caller
+        TelosModule mod_div = parse_sexpr_or_fail(R"(
+(module "ct_helper_div" (ir_version 13)
+  (fn "fn:h_div" (name "h_div") (vis private)
+    (params (k i64))
+    (ret i64)
+    (effects pure)
+    (requires (neq (var k) (i64 0)))
+    (body (ret (div (i64 100) (var k)))))
+  (fn "fn:ct_entry" (name "ct_entry") (export_c true) (vis public)
+    (constant_time true)
+    (params (secret_k i64 (secret true)))
+    (ret i64)
+    (effects pure)
+    (requires (neq (var secret_k) (i64 0)))
+    (body (ret (call "fn:h_div" (var secret_k))))))
+)");
+        TelosVerifyOutcome out_div = TelosVerifier::verify(mod_div);
+        CHECK(!out_div.ok);
+        CHECK(has_diag(out_div, "ConstantTimeViolation"));
+
+        // Helper performs short-circuiting slice_eq on secret passed from constant_time caller
+        TelosModule mod_seq = parse_sexpr_or_fail(R"(
+(module "ct_helper_slice_eq" (ir_version 13)
+  (fn "fn:h_eq" (name "h_eq") (vis private)
+    (params (a (slice u8)) (b (slice u8)))
+    (ret bool)
+    (effects read_mem)
+    (body (ret (slice_eq (var a) (var b)))))
+  (fn "fn:ct_entry" (name "ct_entry") (export_c true) (vis public)
+    (constant_time true)
+    (params (a (slice u8)) (b (slice u8)))
+    (ret bool)
+    (effects read_mem)
+    (body (ret (call "fn:h_eq" (var a) (var b))))))
+)");
+        TelosVerifyOutcome out_seq = TelosVerifier::verify(mod_seq);
+        CHECK(!out_seq.ok);
+        CHECK(has_diag(out_seq, "ConstantTimeViolation"));
+
+        // Helper calls opaque extern with secret passed from constant_time caller
+        TelosModule mod_ext = parse_sexpr_or_fail(R"(
+(module "ct_helper_extern" (ir_version 13)
+  (extern "ext:sink" (c_name "ext_sink")
+    (params (x i64))
+    (ret i64)
+    (effects ffi))
+  (fn "fn:h_ext" (name "h_ext") (vis private)
+    (params (k i64))
+    (ret i64)
+    (effects ffi)
+    (body (ret (call "ext:sink" (var k)))))
+  (fn "fn:ct_entry" (name "ct_entry") (export_c true) (vis public)
+    (constant_time true)
+    (params (secret_k i64))
+    (ret i64)
+    (effects ffi)
+    (body (ret (call "fn:h_ext" (var secret_k))))))
+)");
+        TelosVerifyOutcome out_ext = TelosVerifier::verify(mod_ext);
+        CHECK(!out_ext.ok);
+        CHECK(has_diag(out_ext, "ConstantTimeViolation"));
+
+        // Callsite-sensitive return taint: pure id(x) called with secret AND public args
+        // MUST NOT false-flag the public caller branching on id(pub_val)!
+        TelosModule mod_id = parse_sexpr_or_fail(R"(
+(module "ct_callsite_sensitive" (ir_version 13)
+  (fn "fn:id" (name "id") (vis private)
+    (params (x i64))
+    (ret i64)
+    (effects pure)
+    (body (ret (var x))))
+  (fn "fn:use_secret" (name "use_secret") (export_c true) (vis public)
+    (constant_time true)
+    (params (k i64 (secret true)))
+    (ret i64)
+    (effects pure)
+    (body (ret (call "fn:id" (var k)))))
+  (fn "fn:use_pub" (name "use_pub") (export_c true) (vis public)
+    (params (p i64))
+    (ret i64)
+    (effects pure)
+    (body
+      (let v i64 (call "fn:id" (var p)))
+      (if (eq (var v) (i64 0))
+        (then (ret (i64 1)))
+        (else (ret (i64 2)))))))
+)");
+        TelosVerifyOutcome out_id = TelosVerifier::verify(mod_id);
+        if (!out_id.ok) dump_diags(out_id, "ct_callsite_sensitive");
+        CHECK(out_id.ok);
+        CHECK(out_id.report.constant_time_violations == 0);
+        CHECK(out_id.report.constant_time_fns_verified == 1);
+    }
+
+    // 9d. 2-hop transitive parameter lock self-deadlock (outer locks m -> mid(m) -> leaf(p) locks q)
+    {
+        TelosModule mod = parse_sexpr_or_fail(R"(
+(module "lock_2hop_param" (ir_version 13)
+  (global "g:m" "m" (vis private) (mutex i64) (i64 0))
+  (fn "fn:leaf" (name "leaf") (vis private)
+    (params (q (ref (mutex i64))))
+    (ret i64)
+    (effects lock)
+    (body
+      (let v i64 (i64 0))
+      (with_lock (var q) g2
+        (set v (deref (var g2))))
+      (ret (var v))))
+  (fn "fn:mid" (name "mid") (vis private)
+    (params (p (ref (mutex i64))))
+    (ret i64)
+    (effects lock)
+    (body (ret (call "fn:leaf" (var p)))))
+  (fn "fn:outer" (name "outer") (vis private)
+    (params (mx (ref (mutex i64))))
+    (ret i64)
+    (effects lock)
+    (body
+      (let r i64 (i64 0))
+      (with_lock (var mx) g
+        (set r (call "fn:mid" (var mx))))
+      (ret (var r))))
+  (fn "fn:entry" (name "entry") (export_c true) (vis public)
+    (params)
+    (ret i64)
+    (effects lock)
+    (body (ret (call "fn:outer" (borrow m))))))
+)");
+        TelosVerifyOutcome out = TelosVerifier::verify(mod);
+        if (out.ok || !has_diag(out, "LockHoldHazard")) {
+            dump_diags(out, "lock_2hop_param");
+        }
+        CHECK(!out.ok);
+        CHECK(has_diag(out, "LockHoldHazard"));
+        CHECK(out.report.lock_hazards >= 1);
+    }
+
+    // 9e. Workspace cross-module SCC key isolation (mod_a SCC fn:alpha <-> fn:helper
+    //     also calls imported mod_b::fn:helper with identical local id "fn:helper")
+    {
+        TelosModule mod_b = parse_sexpr_or_fail(R"(
+(module "mod_b" (ir_version 13)
+  (fn "fn:helper" (name "helper") (vis public)
+    (params (x i64))
+    (ret i64)
+    (effects pure)
+    (requires (and (gte (var x) (i64 0)) (lte (var x) (i64 1000))))
+    (ensures (eq (var result) (add (var x) (i64 1))))
+    (body (ret (add (var x) (i64 1))))))
+)");
+        TelosModule mod_a = parse_sexpr_or_fail(R"(
+(module "mod_a" (ir_version 13)
+  (import "mod_b" (as "b"))
+  (fn "fn:alpha" (name "alpha") (export_c true) (vis public)
+    (params (n i64))
+    (ret i64)
+    (effects pure)
+    (requires (and (gte (var n) (i64 0)) (lte (var n) (i64 100))))
+    (decreases (var n))
+    (body
+      (if (eq (var n) (i64 0))
+        (then (ret (call "b::fn:helper" (i64 0))))
+        (else (ret (call "fn:helper" (sub (var n) (i64 1))))))))
+  (fn "fn:helper" (name "helper") (vis private)
+    (params (n i64))
+    (ret i64)
+    (effects pure)
+    (requires (and (gte (var n) (i64 0)) (lte (var n) (i64 100))))
+    (decreases (var n))
+    (body
+      (if (eq (var n) (i64 0))
+        (then (ret (i64 0)))
+        (else (ret (call "fn:alpha" (sub (var n) (i64 1)))))))))
+)");
+        WorkspaceVerifyOutcome ws = TelosVerifier::verify_workspace({mod_b, mod_a});
+        if (!ws.ok) {
+            std::cerr << "=== ws_scc_key_isolation diagnostics ===\n";
+            for (const auto& d : ws.diagnostics) {
+                std::cerr << "  [" << d.code << "] " << d.json_path << ": " << d.message << "\n";
+            }
+        }
+        CHECK(ws.ok);
+        CHECK(ws.report.mutual_recursion_sccs == 1);
+        CHECK(ws.report.vc_checks_failed == 0);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -923,6 +1249,7 @@ int main() {
     test_mutual_recursion_scc();
     test_lock_hold_hazards();
     test_engineering_budgets();
+    test_b14_soundness_regressions();
 
     std::cout << "test_telos_graph_gates: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;
