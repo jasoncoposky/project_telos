@@ -1288,6 +1288,8 @@ TelosVerifyOutcome TelosVerifier::verify_with_imports(const TelosModule& mod,
         vc_opts.check_all_functions_overflow = opts.verify_all_functions_overflow;
         vc_opts.strict_tautological_ensures = opts.strict_tautological_ensures;
         vc_opts.timeout_ms = opts.smt_timeout_ms;
+        vc_opts.auto_synth_invariants = opts.auto_synth_invariants;
+        vc_opts.synth_timeout_ms = opts.synth_timeout_ms;
 
         VcProofSummary vc_res = TelosVcProver::verify_module(
             concrete_mod, vc_opts, imports, proof_cache, cache_hits_out, cache_misses_out);
@@ -1298,6 +1300,7 @@ TelosVerifyOutcome TelosVerifier::verify_with_imports(const TelosModule& mod,
         outcome.report.overflow_proved = vc_res.overflow_proved;
         outcome.report.overflow_proved_fn_ids = std::move(vc_res.overflow_proved_fn_ids);
         outcome.report.loops_proved_fn_ids = std::move(vc_res.loops_proved_fn_ids);
+        outcome.report.synthesized_invariants = std::move(vc_res.synthesized_invariants);
 
         bool vc_saw_cex = false;
         bool vc_saw_unknown = false;
@@ -1547,6 +1550,8 @@ WorkspaceVerifyOutcome TelosVerifier::verify_workspace(const std::vector<TelosMo
         vc_opts.check_all_functions_overflow = opts.verify_all_functions_overflow;
         vc_opts.strict_tautological_ensures = opts.strict_tautological_ensures;
         vc_opts.timeout_ms = opts.smt_timeout_ms;
+        vc_opts.auto_synth_invariants = opts.auto_synth_invariants;
+        vc_opts.synth_timeout_ms = opts.synth_timeout_ms;
 
         bool all_mods_overflow_proved = opts.strict_overflow_checks;
         for (size_t i = 0; i < ordered_mods.size(); ++i) {
@@ -1569,6 +1574,7 @@ WorkspaceVerifyOutcome TelosVerifier::verify_workspace(const std::vector<TelosMo
             mrep.overflow_proved = vc_res.overflow_proved;
             mrep.overflow_proved_fn_ids = vc_res.overflow_proved_fn_ids;
             mrep.loops_proved_fn_ids = vc_res.loops_proved_fn_ids;
+            mrep.synthesized_invariants = vc_res.synthesized_invariants;
 
             outcome.report.vc_checks_passed += vc_res.checks_passed;
             outcome.report.vc_checks_failed += vc_res.checks_failed;
@@ -1579,6 +1585,12 @@ WorkspaceVerifyOutcome TelosVerifier::verify_workspace(const std::vector<TelosMo
             }
             for (const auto& fid : vc_res.loops_proved_fn_ids) {
                 outcome.report.loops_proved_fn_ids.push_back(mod.module_name + "::" + fid);
+            }
+            for (const auto& si : vc_res.synthesized_invariants) {
+                SynthesizedLoopInvariants ws_si = si;
+                ws_si.function_id = mod.module_name + "::" + si.function_id;
+                ws_si.loop_json_path = mod.module_name + ":" + si.loop_json_path;
+                outcome.report.synthesized_invariants.push_back(std::move(ws_si));
             }
             if (!vc_res.overflow_proved) {
                 all_mods_overflow_proved = false;

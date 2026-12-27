@@ -33,6 +33,9 @@ struct TelosVerifyOptions {
     // NOTE: TelosVerifier::verify (in zero-LLVM telos_verify) does not enforce this flag directly;
     // enforcement runs at the CLI/MCP/LLVM layer via TelosLlvmBackend::audit_mutations_jit.
     bool require_zero_spec_ambiguity = false;
+    // Automatic hybrid Houdini + Z3 Spacer CHC loop-invariant synthesis.
+    bool auto_synth_invariants = true;
+    unsigned synth_timeout_ms = 2000;
 };
 
 struct TelosVerificationReport {
@@ -57,6 +60,7 @@ struct TelosVerificationReport {
     bool overflow_proved = false;
     std::vector<std::string> overflow_proved_fn_ids;
     std::vector<std::string> loops_proved_fn_ids;
+    std::vector<SynthesizedLoopInvariants> synthesized_invariants;
 };
 
 // Type-enforced verification barrier: ONLY TelosVerifier can construct a VerifiedTelosModule!

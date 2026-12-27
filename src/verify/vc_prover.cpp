@@ -1,6 +1,7 @@
 #include "telos/vc_prover.hpp"
 
 #include "telos/codec.hpp"
+#include "telos/invariant_synth.hpp"
 #include "z3_common.hpp"
 
 #include <nlohmann/json.hpp>
@@ -65,6 +66,12 @@ bool stmt_contains_while(const Stmt& stmt) {
     }
     if (const auto* wl_s = std::get_if<Stmt::WithLock>(&stmt.node)) {
         return block_contains_while(wl_s->body);
+    }
+    if (const auto* wr_s = std::get_if<Stmt::WithReadLock>(&stmt.node)) {
+        return block_contains_while(wr_s->body);
+    }
+    if (const auto* ww_s = std::get_if<Stmt::WithWriteLock>(&stmt.node)) {
+        return block_contains_while(ww_s->body);
     }
     return false;
 }
@@ -5911,6 +5918,256 @@ void append_len_prefixed(std::string& dst, std::string_view part) {
     dst.push_back(';');
 }
 
+// ============================================================================
+// Automatic Loop-Invariant Synthesis Wiring Helpers
+// ============================================================================
+
+bool block_has_while_missing_decreases(const std::vector<Stmt>& stmts);
+
+bool stmt_has_while_missing_decreases(const Stmt& stmt) {
+    if (const auto* w = std::get_if<Stmt::While>(&stmt.node)) {
+        return !w->decreases.has_value() || block_has_while_missing_decreases(w->body);
+    }
+    if (const auto* ifs = std::get_if<Stmt::If>(&stmt.node)) {
+        return block_has_while_missing_decreases(ifs->then_body) ||
+               block_has_while_missing_decreases(ifs->else_body);
+    }
+    if (const auto* ms = std::get_if<Stmt::Match>(&stmt.node)) {
+        for (const auto& arm : ms->arms) {
+            if (block_has_while_missing_decreases(arm.body)) return true;
+        }
+    }
+    if (const auto* wl = std::get_if<Stmt::WithLock>(&stmt.node)) {
+        return block_has_while_missing_decreases(wl->body);
+    }
+    if (const auto* wr = std::get_if<Stmt::WithReadLock>(&stmt.node)) {
+        return block_has_while_missing_decreases(wr->body);
+    }
+    if (const auto* ww = std::get_if<Stmt::WithWriteLock>(&stmt.node)) {
+        return block_has_while_missing_decreases(ww->body);
+    }
+    return false;
+}
+
+bool block_has_while_missing_decreases(const std::vector<Stmt>& stmts) {
+    for (const auto& s : stmts) {
+        if (stmt_has_while_missing_decreases(s)) return true;
+    }
+    return false;
+}
+
+void collect_loop_contexts_in_block(
+    const TelosModule& mod,
+    const FuncDecl& fn,
+    const std::vector<Stmt>& stmts,
+    const std::string& base_path,
+    std::unordered_map<std::string, TelosType> var_types,
+    std::vector<Stmt> pre_stmts,
+    std::vector<Expr> pre_facts,
+    const std::vector<Stmt>& outer_post_stmts,
+    const VcProofOptions& opts,
+    const ImportedSymbolTable* imports,
+    std::vector<LoopSynthContext>& out) {
+    for (size_t i = 0; i < stmts.size(); ++i) {
+        const std::string sp = base_path + "[" + std::to_string(i) + "]";
+        std::vector<Stmt> trailing;
+        for (size_t j = i + 1; j < stmts.size(); ++j) {
+            trailing.push_back(stmts[j].clone());
+        }
+        for (const auto& ps : outer_post_stmts) {
+            trailing.push_back(ps.clone());
+        }
+
+        if (const auto* w = std::get_if<Stmt::While>(&stmts[i].node)) {
+            LoopSynthContext lctx;
+            lctx.fn = &fn;
+            lctx.loop = w;
+            lctx.loop_json_path = sp;
+            lctx.var_types = var_types;
+            lctx.pre_stmts.reserve(pre_stmts.size());
+            for (const auto& ps : pre_stmts) lctx.pre_stmts.push_back(ps.clone());
+            lctx.pre_facts.reserve(pre_facts.size());
+            for (const auto& pf : pre_facts) lctx.pre_facts.push_back(pf.clone());
+            lctx.post_stmts = std::move(trailing);
+            lctx.mod = &mod;
+            lctx.imports = imports;
+            lctx.synth_timeout_ms = opts.synth_timeout_ms;
+            out.push_back(std::move(lctx));
+
+            // Also recurse into nested while loops inside w->body
+            std::vector<Expr> inner_facts;
+            inner_facts.reserve(pre_facts.size() + 1);
+            for (const auto& pf : pre_facts) inner_facts.push_back(pf.clone());
+            inner_facts.push_back(w->cond.clone());
+            collect_loop_contexts_in_block(
+                mod, fn, w->body, sp + ".body", var_types, {}, std::move(inner_facts),
+                {}, opts, imports, out);
+        } else if (const auto* ifs = std::get_if<Stmt::If>(&stmts[i].node)) {
+            std::vector<Expr> then_facts;
+            then_facts.reserve(pre_facts.size() + 1);
+            for (const auto& pf : pre_facts) then_facts.push_back(pf.clone());
+            then_facts.push_back(ifs->cond.clone());
+
+            std::vector<Expr> else_facts;
+            else_facts.reserve(pre_facts.size() + 1);
+            for (const auto& pf : pre_facts) else_facts.push_back(pf.clone());
+            else_facts.push_back(Expr::make_unary(UnaryOp::Not, ifs->cond.clone()));
+
+            std::vector<Stmt> pre_copy_then;
+            pre_copy_then.reserve(pre_stmts.size());
+            for (const auto& ps : pre_stmts) pre_copy_then.push_back(ps.clone());
+            collect_loop_contexts_in_block(
+                mod, fn, ifs->then_body, sp + ".then_body", var_types,
+                std::move(pre_copy_then), std::move(then_facts), trailing, opts, imports, out);
+
+            std::vector<Stmt> pre_copy_else;
+            pre_copy_else.reserve(pre_stmts.size());
+            for (const auto& ps : pre_stmts) pre_copy_else.push_back(ps.clone());
+            collect_loop_contexts_in_block(
+                mod, fn, ifs->else_body, sp + ".else_body", var_types,
+                std::move(pre_copy_else), std::move(else_facts), trailing, opts, imports, out);
+        } else if (const auto* ms = std::get_if<Stmt::Match>(&stmts[i].node)) {
+            for (size_t a = 0; a < ms->arms.size(); ++a) {
+                std::vector<Stmt> pre_copy;
+                pre_copy.reserve(pre_stmts.size());
+                for (const auto& ps : pre_stmts) pre_copy.push_back(ps.clone());
+                collect_loop_contexts_in_block(
+                    mod, fn, ms->arms[a].body, sp + ".arms[" + std::to_string(a) + "].body",
+                    var_types, std::move(pre_copy), pre_facts, trailing, opts, imports, out);
+            }
+        } else if (const auto* wl = std::get_if<Stmt::WithLock>(&stmts[i].node)) {
+            std::vector<Stmt> pre_copy;
+            pre_copy.reserve(pre_stmts.size());
+            for (const auto& ps : pre_stmts) pre_copy.push_back(ps.clone());
+            collect_loop_contexts_in_block(
+                mod, fn, wl->body, sp + ".body", var_types,
+                std::move(pre_copy), pre_facts, trailing, opts, imports, out);
+        } else if (const auto* wr = std::get_if<Stmt::WithReadLock>(&stmts[i].node)) {
+            std::vector<Stmt> pre_copy;
+            pre_copy.reserve(pre_stmts.size());
+            for (const auto& ps : pre_stmts) pre_copy.push_back(ps.clone());
+            collect_loop_contexts_in_block(
+                mod, fn, wr->body, sp + ".body", var_types,
+                std::move(pre_copy), pre_facts, trailing, opts, imports, out);
+        } else if (const auto* ww = std::get_if<Stmt::WithWriteLock>(&stmts[i].node)) {
+            std::vector<Stmt> pre_copy;
+            pre_copy.reserve(pre_stmts.size());
+            for (const auto& ps : pre_stmts) pre_copy.push_back(ps.clone());
+            collect_loop_contexts_in_block(
+                mod, fn, ww->body, sp + ".body", var_types,
+                std::move(pre_copy), pre_facts, trailing, opts, imports, out);
+        }
+
+        if (const auto* ls = std::get_if<Stmt::Let>(&stmts[i].node)) {
+            var_types.insert_or_assign(ls->name, ls->type);
+        }
+        pre_stmts.push_back(stmts[i].clone());
+    }
+}
+
+std::vector<LoopSynthContext> collect_loop_synth_contexts(
+    const TelosModule& mod,
+    const FuncDecl& fn,
+    size_t fn_idx,
+    const VcProofOptions& opts,
+    const ImportedSymbolTable* imports) {
+    std::unordered_map<std::string, TelosType> var_types;
+    for (const auto& g : mod.globals) {
+        var_types.insert_or_assign(g.name, g.type);
+    }
+    for (const auto& p : fn.params) {
+        var_types.insert_or_assign(p.name, p.type);
+    }
+    std::vector<LoopSynthContext> out;
+    const std::string body_path = "$.functions[" + std::to_string(fn_idx) + "].body";
+    collect_loop_contexts_in_block(
+        mod, fn, fn.body, body_path, std::move(var_types), {}, {}, {}, opts, imports, out);
+    return out;
+}
+
+void splice_fn_invariants_in_block(
+    std::vector<Stmt>& stmts,
+    const std::string& base_path,
+    const std::unordered_map<std::string, std::vector<Expr>>& invs_by_path) {
+    for (size_t i = 0; i < stmts.size(); ++i) {
+        const std::string sp = base_path + "[" + std::to_string(i) + "]";
+        std::visit(
+            [&](auto& node) {
+                using T = std::decay_t<decltype(node)>;
+                if constexpr (std::is_same_v<T, Stmt::While>) {
+                    if (auto it = invs_by_path.find(sp); it != invs_by_path.end()) {
+                        std::unordered_set<std::string> seen;
+                        for (const auto& inv : node.invariants) {
+                            seen.insert(encode_expr_sexpr(inv));
+                        }
+                        for (const auto& cand : it->second) {
+                            const std::string sx = encode_expr_sexpr(cand);
+                            if (seen.insert(sx).second) {
+                                node.invariants.push_back(cand.clone());
+                            }
+                        }
+                    }
+                    splice_fn_invariants_in_block(node.body, sp + ".body", invs_by_path);
+                } else if constexpr (std::is_same_v<T, Stmt::If>) {
+                    splice_fn_invariants_in_block(node.then_body, sp + ".then_body", invs_by_path);
+                    splice_fn_invariants_in_block(node.else_body, sp + ".else_body", invs_by_path);
+                } else if constexpr (std::is_same_v<T, Stmt::Match>) {
+                    for (size_t a = 0; a < node.arms.size(); ++a) {
+                        splice_fn_invariants_in_block(
+                            node.arms[a].body,
+                            sp + ".arms[" + std::to_string(a) + "].body",
+                            invs_by_path);
+                    }
+                } else if constexpr (std::is_same_v<T, Stmt::WithLock> ||
+                                     std::is_same_v<T, Stmt::WithReadLock> ||
+                                     std::is_same_v<T, Stmt::WithWriteLock>) {
+                    splice_fn_invariants_in_block(node.body, sp + ".body", invs_by_path);
+                }
+            },
+            stmts[i].node);
+    }
+}
+
+SynthesizedLoopInvariants make_synth_record(const std::string& fn_id,
+                                            const std::string& loop_path,
+                                            const std::string& engine,
+                                            const std::vector<Expr>& invs) {
+    SynthesizedLoopInvariants rec;
+    rec.function_id = fn_id;
+    rec.loop_json_path = loop_path;
+    rec.engine = engine;
+    rec.invariants.reserve(invs.size());
+    rec.invariants_sexpr.reserve(invs.size());
+    for (const auto& e : invs) {
+        rec.invariants_sexpr.push_back(encode_expr_sexpr(e));
+        rec.invariants.push_back(e.clone());
+    }
+    return rec;
+}
+
+void merge_vc_summary(VcProofSummary& dst, VcProofSummary&& src) {
+    dst.checks_passed += src.checks_passed;
+    dst.checks_failed += src.checks_failed;
+    dst.functions_proved += src.functions_proved;
+    dst.loops_proved += src.loops_proved;
+    dst.slice_bounds_proved += src.slice_bounds_proved;
+    for (auto& id : src.overflow_proved_fn_ids) {
+        dst.overflow_proved_fn_ids.push_back(std::move(id));
+    }
+    for (auto& id : src.loops_proved_fn_ids) {
+        dst.loops_proved_fn_ids.push_back(std::move(id));
+    }
+    for (auto& chk : src.proof_checks) {
+        dst.proof_checks.push_back(std::move(chk));
+    }
+    for (auto& d : src.diagnostics) {
+        dst.diagnostics.push_back(std::move(d));
+    }
+    for (auto& si : src.synthesized_invariants) {
+        dst.synthesized_invariants.push_back(std::move(si));
+    }
+}
+
 }  // namespace
 
 std::string compute_fn_proof_key(const TelosModule& mod,
@@ -6002,6 +6259,8 @@ std::string compute_fn_proof_key(const TelosModule& mod,
     opts_str += opts.check_all_functions_overflow ? "all_ovf=1;" : "all_ovf=0;";
     opts_str += opts.strict_tautological_ensures ? "taut=1;" : "taut=0;";
     opts_str += "timeout=" + std::to_string(opts.timeout_ms) + ";";
+    opts_str += opts.auto_synth_invariants ? "auto_synth=1;" : "auto_synth=0;";
+    opts_str += "synth_timeout=" + std::to_string(opts.synth_timeout_ms) + ";";
     append_len_prefixed(payload, opts_str);
 
     // Canonical Lite3 bytes of the target function + local context projection
@@ -6163,10 +6422,181 @@ VcProofSummary TelosVcProver::verify_module(const TelosModule& mod,
         const size_t loops_before = summary.loops_proved;
         const size_t slice_before = summary.slice_bounds_proved;
 
-        FunctionVcProver prover(
-            mod, fn, i, callees, rec.cyclic_symbol_ids, rec.bounded_scc_by_id, opts, summary, imports);
-        prover.verify();
-        if (!prover.overflow_proved()) {
+        bool fn_overflow_proved = false;
+        bool fn_skipped_cyclic = false;
+
+        if (!opts.auto_synth_invariants || !fn_contains_while(fn)) {
+            FunctionVcProver prover(
+                mod, fn, i, callees, rec.cyclic_symbol_ids, rec.bounded_scc_by_id, opts, summary, imports);
+            prover.verify();
+            fn_overflow_proved = prover.overflow_proved();
+            fn_skipped_cyclic = prover.skipped_cyclic_callee();
+        } else {
+            VcProofOptions base_opts = opts;
+            base_opts.auto_synth_invariants = false;
+
+            VcProofSummary base_summary;
+            FunctionVcProver base_prover(
+                mod, fn, i, callees, rec.cyclic_symbol_ids, rec.bounded_scc_by_id,
+                base_opts, base_summary, imports);
+            base_prover.verify();
+
+            if (base_summary.checks_failed == 0 || block_has_while_missing_decreases(fn.body)) {
+                fn_overflow_proved = base_prover.overflow_proved();
+                fn_skipped_cyclic = base_prover.skipped_cyclic_callee();
+                merge_vc_summary(summary, std::move(base_summary));
+            } else {
+                const std::vector<LoopSynthContext> loop_ctxs =
+                    collect_loop_synth_contexts(mod, fn, i, opts, imports);
+                const std::string fn_body_path = "$.functions[" + std::to_string(i) + "].body";
+                bool accepted = false;
+
+                // Tier 1: Fast Houdini Template Mining
+                std::unordered_map<std::string, std::vector<Expr>> houdini_by_path;
+                for (const auto& lctx : loop_ctxs) {
+                    LoopSynthResult hr = InvariantSynthesizer::synthesize_houdini(lctx);
+                    if (hr.ok && !hr.synthesized_invariants.empty()) {
+                        houdini_by_path.emplace(
+                            lctx.loop_json_path, std::move(hr.synthesized_invariants));
+                    }
+                }
+
+                if (!houdini_by_path.empty()) {
+                    FuncDecl houdini_fn = fn;
+                    splice_fn_invariants_in_block(houdini_fn.body, fn_body_path, houdini_by_path);
+
+                    VcProofSummary houdini_summary;
+                    FunctionVcProver houdini_prover(
+                        mod, houdini_fn, i, callees, rec.cyclic_symbol_ids, rec.bounded_scc_by_id,
+                        base_opts, houdini_summary, imports);
+                    houdini_prover.verify();
+
+                    if (houdini_summary.checks_failed == 0) {
+                        for (const auto& lctx : loop_ctxs) {
+                            if (auto it = houdini_by_path.find(lctx.loop_json_path);
+                                it != houdini_by_path.end() && !it->second.empty()) {
+                                houdini_summary.synthesized_invariants.push_back(
+                                    make_synth_record(fn.id, lctx.loop_json_path, "houdini", it->second));
+                            }
+                        }
+                        fn_overflow_proved = houdini_prover.overflow_proved();
+                        fn_skipped_cyclic = houdini_prover.skipped_cyclic_callee();
+                        merge_vc_summary(summary, std::move(houdini_summary));
+                        accepted = true;
+                    }
+                }
+
+                // Tier 2: Z3 Spacer CHC Solver (Hybrid Houdini+Spacer, then Pure Spacer)
+                if (!accepted) {
+                    std::unordered_map<std::string, std::vector<Expr>> spacer_by_path;
+                    for (const auto& lctx : loop_ctxs) {
+                        LoopSynthResult sr = InvariantSynthesizer::synthesize_spacer(lctx);
+                        if (sr.ok && !sr.synthesized_invariants.empty()) {
+                            spacer_by_path.emplace(
+                                lctx.loop_json_path, std::move(sr.synthesized_invariants));
+                        }
+                    }
+
+                    // Candidate A: Hybrid (Houdini + Spacer deduplicated)
+                    if (!spacer_by_path.empty() && !houdini_by_path.empty()) {
+                        std::unordered_map<std::string, std::vector<Expr>> hybrid_by_path;
+                        std::unordered_map<std::string, std::string> engine_by_path;
+                        for (const auto& lctx : loop_ctxs) {
+                            std::vector<Expr> merged;
+                            std::unordered_set<std::string> seen;
+                            bool used_h = false;
+                            bool used_s = false;
+                            if (auto hit = houdini_by_path.find(lctx.loop_json_path);
+                                hit != houdini_by_path.end()) {
+                                for (const auto& e : hit->second) {
+                                    if (seen.insert(encode_expr_sexpr(e)).second) {
+                                        merged.push_back(e.clone());
+                                        used_h = true;
+                                    }
+                                }
+                            }
+                            if (auto sit = spacer_by_path.find(lctx.loop_json_path);
+                                sit != spacer_by_path.end()) {
+                                for (const auto& e : sit->second) {
+                                    if (seen.insert(encode_expr_sexpr(e)).second) {
+                                        merged.push_back(e.clone());
+                                        used_s = true;
+                                    }
+                                }
+                            }
+                            if (!merged.empty()) {
+                                hybrid_by_path.emplace(lctx.loop_json_path, std::move(merged));
+                                engine_by_path.emplace(
+                                    lctx.loop_json_path,
+                                    (used_h && used_s) ? "hybrid" : (used_s ? "spacer" : "houdini"));
+                            }
+                        }
+
+                        FuncDecl hybrid_fn = fn;
+                        splice_fn_invariants_in_block(hybrid_fn.body, fn_body_path, hybrid_by_path);
+
+                        VcProofSummary hybrid_summary;
+                        FunctionVcProver hybrid_prover(
+                            mod, hybrid_fn, i, callees, rec.cyclic_symbol_ids, rec.bounded_scc_by_id,
+                            base_opts, hybrid_summary, imports);
+                        hybrid_prover.verify();
+
+                        if (hybrid_summary.checks_failed == 0) {
+                            for (const auto& lctx : loop_ctxs) {
+                                if (auto it = hybrid_by_path.find(lctx.loop_json_path);
+                                    it != hybrid_by_path.end() && !it->second.empty()) {
+                                    hybrid_summary.synthesized_invariants.push_back(
+                                        make_synth_record(
+                                            fn.id,
+                                            lctx.loop_json_path,
+                                            engine_by_path.at(lctx.loop_json_path),
+                                            it->second));
+                                }
+                            }
+                            fn_overflow_proved = hybrid_prover.overflow_proved();
+                            fn_skipped_cyclic = hybrid_prover.skipped_cyclic_callee();
+                            merge_vc_summary(summary, std::move(hybrid_summary));
+                            accepted = true;
+                        }
+                    }
+
+                    // Candidate B: Pure Spacer
+                    if (!accepted && !spacer_by_path.empty()) {
+                        FuncDecl spacer_fn = fn;
+                        splice_fn_invariants_in_block(spacer_fn.body, fn_body_path, spacer_by_path);
+
+                        VcProofSummary spacer_summary;
+                        FunctionVcProver spacer_prover(
+                            mod, spacer_fn, i, callees, rec.cyclic_symbol_ids, rec.bounded_scc_by_id,
+                            base_opts, spacer_summary, imports);
+                        spacer_prover.verify();
+
+                        if (spacer_summary.checks_failed == 0) {
+                            for (const auto& lctx : loop_ctxs) {
+                                if (auto it = spacer_by_path.find(lctx.loop_json_path);
+                                    it != spacer_by_path.end() && !it->second.empty()) {
+                                    spacer_summary.synthesized_invariants.push_back(
+                                        make_synth_record(fn.id, lctx.loop_json_path, "spacer", it->second));
+                                }
+                            }
+                            fn_overflow_proved = spacer_prover.overflow_proved();
+                            fn_skipped_cyclic = spacer_prover.skipped_cyclic_callee();
+                            merge_vc_summary(summary, std::move(spacer_summary));
+                            accepted = true;
+                        }
+                    }
+                }
+
+                // Fail-closed gate: reject synthesis if exact bitvector re-verification did not pass
+                if (!accepted) {
+                    fn_overflow_proved = base_prover.overflow_proved();
+                    fn_skipped_cyclic = base_prover.skipped_cyclic_callee();
+                    merge_vc_summary(summary, std::move(base_summary));
+                }
+            }
+        }
+
+        if (!fn_overflow_proved) {
             all_fns_overflow_proved = false;
         }
 
@@ -6174,13 +6604,13 @@ VcProofSummary TelosVcProver::verify_module(const TelosModule& mod,
             !any_struct_inv_failed &&
             summary.checks_failed == failed_before &&
             rec.cyclic_symbol_ids.empty() &&
-            !prover.skipped_cyclic_callee()) {
+            !fn_skipped_cyclic) {
             FnProofCacheEntry entry;
             entry.proved = true;
             entry.vc_checks_passed = summary.checks_passed - passed_before;
             entry.loops_proved = summary.loops_proved - loops_before;
             entry.slice_bounds_proved = summary.slice_bounds_proved - slice_before;
-            entry.overflow_proved = prover.overflow_proved();
+            entry.overflow_proved = fn_overflow_proved;
             entry.loop_proved = true;
             cache->store(proof_key, entry);
         }

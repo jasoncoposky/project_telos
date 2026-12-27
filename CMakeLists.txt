@@ -64,6 +64,7 @@ add_test(NAME test_telos_borrow COMMAND test_telos_borrow)
 
 add_library(telos_verify STATIC
     src/verify/graph_lower.cpp
+    src/verify/invariant_synth.cpp
     src/verify/vc_prover.cpp
     src/verify/test_engine.cpp
     src/verify/verifier.cpp
@@ -91,6 +92,11 @@ add_executable(test_telos_vc tests/test_telos_vc.cpp)
 target_link_libraries(test_telos_vc PRIVATE telos_verify)
 target_compile_options(test_telos_vc PRIVATE -Wall -Wextra)
 add_test(NAME test_telos_vc COMMAND test_telos_vc)
+
+add_executable(test_telos_invariant_synth tests/test_telos_invariant_synth.cpp)
+target_link_libraries(test_telos_invariant_synth PRIVATE telos_verify)
+target_compile_options(test_telos_invariant_synth PRIVATE -Wall -Wextra)
+add_test(NAME test_telos_invariant_synth COMMAND test_telos_invariant_synth)
 
 add_executable(test_telos_security tests/test_telos_security.cpp)
 target_link_libraries(test_telos_security PRIVATE telos_verify)

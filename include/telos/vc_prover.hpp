@@ -13,12 +13,23 @@
 
 namespace telos {
 
+struct SynthesizedLoopInvariants {
+    std::string function_id;
+    std::string loop_json_path;
+    std::string engine;  // "houdini" | "spacer" | "hybrid"
+    std::vector<Expr> invariants;
+    std::vector<std::string> invariants_sexpr;
+};
+
 struct VcProofOptions {
     bool check_overflow = true;
     bool check_all_functions_overflow = false;
     bool strict_tautological_ensures = true;
     // Per-check Z3 solver timeout in milliseconds (0 disables the Z3 timeout limit).
     unsigned timeout_ms = 5000;
+    // Automatic hybrid Houdini + Z3 Spacer CHC loop-invariant synthesis.
+    bool auto_synth_invariants = true;
+    unsigned synth_timeout_ms = 2000;
 };
 
 struct FnProofCacheEntry {
@@ -52,6 +63,7 @@ struct VcProofSummary {
     std::vector<std::string> loops_proved_fn_ids;
     std::vector<dendron::synth::ProofCheckResult> proof_checks;
     std::vector<dendron::synth::RepairDiagnostic> diagnostics;
+    std::vector<SynthesizedLoopInvariants> synthesized_invariants;
 };
 
 // Fail-closed content-addressed SHA-256 proof key for modular per-function Z3 proofs.
