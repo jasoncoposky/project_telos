@@ -5,6 +5,7 @@
   (import "telos_sh_ir" (as "ir"))
   (import "telos_sh_parser" (as "parse"))
   (import "telos_sh_typecheck" (as "tc"))
+  (import "telos_sh_ct" (as "ct"))
   (import "telos_sh_borrow" (as "bc"))
   (import "telos_sh_vc" (as "vc"))
   (import "telos_sh_codegen" (as "cg"))
@@ -34,6 +35,7 @@
     (field opt_level i32)
     (field lto i32)
     (field strict_overflow i32)
+    (field no_ct i32)
     (field timeout_ms i32))
 
   (fn "fn:opts_new" (name "opts_new") (export_c false) (vis private)
@@ -47,7 +49,7 @@
         (vec_new (struct "buf::StrSpan"))
         (vec_new (struct "buf::StrSpan"))
         (vec_new (struct "buf::StrSpan"))
-        (i32 2) (i32 0) (i32 0) (i32 3000)))))
+        (i32 2) (i32 0) (i32 0) (i32 0) (i32 5000)))))
 
   (fn "fn:opts_intern" (name "opts_intern") (export_c false) (vis private)
     (params (opts (mut_ref (struct "CliOpts"))) (s (slice u8)))
@@ -108,7 +110,7 @@
     (params (to_stderr i32)) (ret void) (effects ffi io read_mem)
     (body
       (expr (call "fn:print_stream" (var to_stderr)
-        (strz_as_slice (str_z "Usage:\n  telos-self --version | -V\n  telos-self [ws] verify (--dir <ws> | --input <file>) [--strict-overflow] [--timeout-ms <N>]\n  telos-self [ws] build (--dir <ws> | --input <file>) [-O0|-O1|-O2|-O3] [--lto] [--cpu <name>] [--strict-overflow] [--timeout-ms <N>]\n                        [--emit-ir <p.ll>] [--emit-obj <p.o>] [--emit-lib|--emit-archive <p.a>] [--emit-shared <p.so>] [--emit-header <p.h>] [--emit-exe <p>]\n                        [--depfile <p.d>] [--entry-module <m>] [--entry-fn <f>] [--link-obj <p.o>] [-L <dir> | -L<dir>] [-l <lib> | -l<lib>]\n"))))
+        (strz_as_slice (str_z "Usage:\n  telos-self --version | -V\n  telos-self [ws] verify (--dir <ws> | --input <file>) [--strict-overflow] [--no-constant-time] [--timeout-ms <N>]\n  telos-self [ws] test (--dir <ws> | --input <file>) [-O0|-O1|-O2|-O3] [--no-constant-time] [--timeout-ms <N>] [--link-obj <p.o>] [-L <dir>] [-l <lib>]\n  telos-self [ws] build (--dir <ws> | --input <file>) [-O0|-O1|-O2|-O3] [--lto] [--cpu <name>] [--strict-overflow] [--no-constant-time] [--timeout-ms <N>]\n                        [--emit-ir <p.ll>] [--emit-obj <p.o>] [--emit-lib|--emit-archive <p.a>] [--emit-shared <p.so>] [--emit-header <p.h>] [--emit-exe <p>]\n                        [--depfile <p.d>] [--entry-module <m>] [--entry-fn <f>] [--link-obj <p.o>] [-L <dir> | -L<dir>] [-l <lib> | -l<lib>]\n"))))
       (ret)))
 
   (fn "fn:push_stage_name" (name "push_stage_name") (export_c false) (vis private)
@@ -121,6 +123,7 @@
       (if (eq (var stage) (call "ir::fn:diag_stage_vc")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "vc")))) (ret)))
       (if (eq (var stage) (call "ir::fn:diag_stage_codegen")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "codegen")))) (ret)))
       (if (eq (var stage) (call "ir::fn:diag_stage_io")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "io")))) (ret)))
+      (if (eq (var stage) (call "ir::fn:diag_stage_ct")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "ct")))) (ret)))
       (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "unknown"))))
       (ret)))
 
@@ -147,6 +150,7 @@
       (if (eq (var code) (call "ir::fn:diag_loop_term")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "loop_term")))) (ret)))
       (if (eq (var code) (call "ir::fn:diag_vc_timeout")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "vc_timeout")))) (ret)))
       (if (eq (var code) (call "ir::fn:diag_codegen")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "codegen")))) (ret)))
+      (if (eq (var code) (call "ir::fn:diag_ct_violation")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "ct_violation")))) (ret)))
       (expr (call "buf::fn:buf_push_i64_dec" (var out) (cast i64 (var code))))
       (ret)))
 
@@ -242,6 +246,7 @@
       (if (or (slice_eq (var arg) (strz_as_slice (str_z "--allow-unkeyed")))
               (or (slice_eq (var arg) (strz_as_slice (str_z "--no-strict-dead-branches")))
                   (slice_eq (var arg) (strz_as_slice (str_z "--no-strict-dead-code"))))) (then (ret (i32 106))))
+      (if (slice_eq (var arg) (strz_as_slice (str_z "--no-constant-time"))) (then (ret (i32 107))))
       (ret (i32 0))))
 
   (fn "fn:set_primary_if_empty" (name "set_primary_if_empty") (export_c false) (vis private)
@@ -295,6 +300,7 @@
       (if (eq (var kind) (i32 104)) (then (field_set opts strict_overflow (i32 1)) (ret (i32 0))))
       (if (eq (var kind) (i32 105)) (then (field_set opts lto (i32 1)) (ret (i32 0))))
       (if (eq (var kind) (i32 106)) (then (ret (i32 0))))
+      (if (eq (var kind) (i32 107)) (then (field_set opts no_ct (i32 1)) (ret (i32 0))))
       (let alen i64 (slice_len (var arg)))
       (if (gt (var alen) (i64 2))
         (then
@@ -339,20 +345,26 @@
           (if (slice_eq (vec_as_slice (var a1)) (strz_as_slice (str_z "build")))
             (then (field_set opts cmd (i32 3)))
             (else
-              (if (slice_eq (vec_as_slice (var a1)) (strz_as_slice (str_z "ws")))
-                (then
-                  (if (lte (var argc) (i64 2))
-                    (then (expr (call "fn:print_err" (strz_as_slice (str_z "missing ws subcommand")))) (ret (i32 1))))
-                  (let a2 (vec u8) (vec_new u8))
-                  (if (neq (call "fn:read_arg" (i64 2) (var argc) (borrow_mut a2)) (i32 0)) (then (ret (i32 1))))
-                  (set idx (i64 3))
-                  (if (slice_eq (vec_as_slice (var a2)) (strz_as_slice (str_z "verify")))
-                    (then (field_set opts cmd (i32 2)))
-                    (else
-                      (if (slice_eq (vec_as_slice (var a2)) (strz_as_slice (str_z "build")))
-                        (then (field_set opts cmd (i32 3)))
-                        (else (expr (call "fn:print_err" (strz_as_slice (str_z "unknown ws subcommand")))) (ret (i32 1)))))))
-                (else (expr (call "fn:print_err" (strz_as_slice (str_z "unknown command")))) (ret (i32 1))))))))
+              (if (slice_eq (vec_as_slice (var a1)) (strz_as_slice (str_z "test")))
+                (then (field_set opts cmd (i32 5)))
+                (else
+                  (if (slice_eq (vec_as_slice (var a1)) (strz_as_slice (str_z "ws")))
+                    (then
+                      (if (lte (var argc) (i64 2))
+                        (then (expr (call "fn:print_err" (strz_as_slice (str_z "missing ws subcommand")))) (ret (i32 1))))
+                      (let a2 (vec u8) (vec_new u8))
+                      (if (neq (call "fn:read_arg" (i64 2) (var argc) (borrow_mut a2)) (i32 0)) (then (ret (i32 1))))
+                      (set idx (i64 3))
+                      (if (slice_eq (vec_as_slice (var a2)) (strz_as_slice (str_z "verify")))
+                        (then (field_set opts cmd (i32 2)))
+                        (else
+                          (if (slice_eq (vec_as_slice (var a2)) (strz_as_slice (str_z "build")))
+                            (then (field_set opts cmd (i32 3)))
+                            (else
+                              (if (slice_eq (vec_as_slice (var a2)) (strz_as_slice (str_z "test")))
+                                (then (field_set opts cmd (i32 5)))
+                                (else (expr (call "fn:print_err" (strz_as_slice (str_z "unknown ws subcommand")))) (ret (i32 1)))))))))
+                    (else (expr (call "fn:print_err" (strz_as_slice (str_z "unknown command")))) (ret (i32 1))))))))))
 
       (let arg (vec u8) (vec_new u8))
       (let val (vec u8) (vec_new u8))
@@ -414,8 +426,15 @@
       (if (neq (call "bc::fn:borrowcheck_workspace" (var ws)) (i32 0))
         (then (expr (call "fn:print_diags" (var ws))) (ret (i32 1))))
 
+      (let chk_ct i32 (i32 1))
+      (if (neq (field (deref (var opts)) no_ct) (i32 0)) (then (set chk_ct (i32 0))))
+      (if (neq (var chk_ct) (i32 0))
+        (then
+          (if (neq (call "ct::fn:check_workspace_constant_time" (var ws)) (i32 0))
+            (then (expr (call "fn:print_diags" (var ws))) (ret (i32 2))))))
+
       (let tok (struct "ir::VerifiedToken")
-        (call "vc::fn:verify_workspace_vcs_opts" (var ws) (field (deref (var opts)) timeout_ms) (field (deref (var opts)) strict_overflow)))
+        (call "vc::fn:verify_workspace_vcs_ex" (var ws) (field (deref (var opts)) timeout_ms) (field (deref (var opts)) strict_overflow) (i32 0)))
       (if (eq (field (var tok) ok) (i32 0))
         (then (expr (call "fn:print_diags" (var ws))) (ret (i32 2))))
       (deref_set tok_out (var tok))
@@ -508,6 +527,116 @@
 
       (ret (call "shim::fn:sh_link_exe" (vec_as_slice (var cc_args))))))
 
+  (fn "fn:ws_span_eq_s" (name "ws_span_eq_s") (export_c false) (vis private)
+    (params (ws (ref (struct "ir::WorkspaceIr"))) (sp (struct "buf::StrSpan")) (s (slice u8)))
+    (ret bool) (effects read_mem)
+    (body
+      (let plen i64 (vec_len (field (deref (var ws)) pool)))
+      (let off i64 (cast i64 (field (var sp) off)))
+      (let len i64 (cast i64 (field (var sp) len)))
+      (if (or (lt (var off) (i64 0)) (or (lt (var len) (i64 0)) (gt (add (var off) (var len)) (var plen)))) (then (ret (bool false))))
+      (ret (slice_eq (subslice (vec_as_slice (field (deref (var ws)) pool)) (var off) (var len)) (var s)))))
+
+  (fn "fn:validate_entry_opts" (name "validate_entry_opts") (export_c false) (vis private)
+    (params (opts (ref (struct "CliOpts"))) (ws (ref (struct "ir::WorkspaceIr"))))
+    (ret i32) (effects ffi io read_mem write_mem alloc)
+    (body
+      (let has_em bool (gt (field (field (deref (var opts)) entry_module) len) (i32 0)))
+      (let has_ef bool (gt (field (field (deref (var opts)) entry_fn) len) (i32 0)))
+      (if (and (not (var has_em)) (not (var has_ef))) (then (ret (i32 0))))
+      (let tgt_mod i64 (i64 -1))
+      (let nmods i64 (vec_len (field (deref (var ws)) modules)))
+      (if (var has_em)
+        (then
+          (let em_v (vec u8) (call "fn:opts_copy_span" (var opts) (field (deref (var opts)) entry_module)))
+          (let mi i64 (i64 0))
+          (while (lt (var mi) (var nmods))
+            (invariant (gte (var mi) (i64 0)) (lte (var mi) (var nmods)))
+            (decreases (sub (var nmods) (var mi)))
+            (body
+              (if (call "fn:ws_span_eq_s" (var ws) (field (deref (vec_borrow (field (deref (var ws)) modules) (var mi))) name) (vec_as_slice (var em_v)))
+                (then (set tgt_mod (var mi))))
+              (set mi (add (var mi) (i64 1)))))
+          (if (lt (var tgt_mod) (i64 0))
+            (then (expr (call "fn:print_err" (strz_as_slice (str_z "unknown --entry-module")))) (ret (i32 1))))))
+      (let ef_v (vec u8) (vec_new u8))
+      (if (var has_ef)
+        (then (set ef_v (call "fn:opts_copy_span" (var opts) (field (deref (var opts)) entry_fn))))
+        (else (expr (call "buf::fn:buf_push_slice" (borrow_mut ef_v) (strz_as_slice (str_z "main"))))))
+      (let found_fn bool (bool false))
+      (let mi2 i64 (i64 0))
+      (while (lt (var mi2) (var nmods))
+        (invariant (gte (var mi2) (i64 0)) (lte (var mi2) (var nmods)))
+        (decreases (sub (var nmods) (var mi2)))
+        (body
+          (if (or (lt (var tgt_mod) (i64 0)) (eq (var mi2) (var tgt_mod)))
+            (then
+              (let m (struct "ir::IrModule") (deref (vec_borrow (field (deref (var ws)) modules) (var mi2))))
+              (let foff i64 (cast i64 (field (var m) fns_off)))
+              (let flen i64 (cast i64 (field (var m) fns_len)))
+              (if (and (gte (var foff) (i64 0)) (gt (var flen) (i64 0)))
+                (then
+                  (let fi i64 (i64 0))
+                  (while (lt (var fi) (var flen))
+                    (invariant (gte (var fi) (i64 0)) (lte (var fi) (var flen)))
+                    (decreases (sub (var flen) (var fi)))
+                    (body
+                      (let fidx i64 (add (var foff) (var fi)))
+                      (if (lt (var fidx) (vec_len (field (deref (var ws)) fns)))
+                        (then
+                          (let f (struct "ir::IrFn") (deref (vec_borrow (field (deref (var ws)) fns) (var fidx))))
+                          (if (and (neq (field (var f) export_c) (i32 0))
+                                   (or (call "fn:ws_span_eq_s" (var ws) (field (var f) name) (vec_as_slice (var ef_v)))
+                                       (call "fn:ws_span_eq_s" (var ws) (field (var f) id_span) (vec_as_slice (var ef_v)))))
+                            (then (set found_fn (bool true))))))
+                      (set fi (add (var fi) (i64 1)))))))))
+          (set mi2 (add (var mi2) (i64 1)))))
+      (if (not (var found_fn))
+        (then (expr (call "fn:print_err" (strz_as_slice (str_z "missing or non-exported --entry-fn")))) (ret (i32 1))))
+      (ret (i32 0))))
+
+  (fn "fn:run_test" (name "run_test") (export_c false) (vis private)
+    (params (opts (ref (struct "CliOpts")))) (ret i32) (effects ffi io read_mem write_mem alloc)
+    (body
+      (let ws (struct "ir::WorkspaceIr") (call "ir::fn:ws_new"))
+      (let tok (struct "ir::VerifiedToken") (call "ir::fn:verified_token_fail"))
+      (let rc i32 (call "fn:load_and_verify" (var opts) (borrow_mut ws) (borrow_mut tok)))
+      (if (neq (var rc) (i32 0)) (then (ret (var rc))))
+
+      (let ll_buf (vec u8) (vec_new u8))
+      (if (neq (call "cg::fn:emit_workspace_test_llvm_ir" (borrow ws) (borrow tok) (borrow_mut ll_buf)) (i32 0))
+        (then (expr (call "fn:print_err" (strz_as_slice (str_z "test harness LLVM IR emission failed")))) (ret (i32 1))))
+
+      (let obj_path (vec u8) (vec_new u8))
+      (expr (call "buf::fn:buf_push_slice" (borrow_mut obj_path) (strz_as_slice (str_z "/tmp/telos_ws_test_runner.o"))))
+      (let exe_path (vec u8) (vec_new u8))
+      (expr (call "buf::fn:buf_push_slice" (borrow_mut exe_path) (strz_as_slice (str_z "/tmp/telos_ws_test_runner.exe"))))
+      (let cpu_buf (vec u8) (call "fn:opts_copy_span" (var opts) (field (deref (var opts)) cpu_name)))
+      (if (lte (vec_len (var cpu_buf)) (i64 0))
+        (then (expr (call "buf::fn:buf_push_slice" (borrow_mut cpu_buf) (strz_as_slice (str_z "generic"))))))
+      (let err_buf (vec u8) (vec_new u8))
+      (if (neq (call "shim::fn:sh_llvm_emit_obj_ex" (vec_as_slice (var ll_buf)) (field (deref (var opts)) opt_level)
+                 (vec_as_slice (var cpu_buf)) (vec_as_slice (var obj_path)) (borrow_mut err_buf)) (i32 0))
+        (then
+          (expr (call "shim::fn:sh_unlink" (vec_as_slice (var obj_path))))
+          (expr (call "shim::fn:sh_stderr_slice" (strz_as_slice (str_z "error: test object emit failed: "))))
+          (expr (call "shim::fn:sh_stderr_slice" (vec_as_slice (var err_buf))))
+          (expr (call "shim::fn:sh_stderr_slice" (strz_as_slice (str_z "\n"))))
+          (ret (i32 1))))
+
+      (if (neq (call "fn:run_cc_link" (var opts) (vec_as_slice (var obj_path)) (vec_as_slice (var exe_path)) (i32 0)) (i32 0))
+        (then
+          (expr (call "shim::fn:sh_unlink" (vec_as_slice (var obj_path))))
+          (expr (call "shim::fn:sh_unlink" (vec_as_slice (var exe_path))))
+          (expr (call "fn:print_err" (strz_as_slice (str_z "test executable link failed"))))
+          (ret (i32 1))))
+
+      (let run_rc i32 (call "shim::fn:sh_run_exe" (vec_as_slice (var exe_path))))
+      (expr (call "shim::fn:sh_unlink" (vec_as_slice (var obj_path))))
+      (expr (call "shim::fn:sh_unlink" (vec_as_slice (var exe_path))))
+      (if (lt (var run_rc) (i32 0)) (then (ret (i32 1))))
+      (ret (var run_rc))))
+
   (fn "fn:run_build" (name "run_build") (export_c false) (vis private)
     (params (opts (ref (struct "CliOpts")))) (ret i32) (effects ffi io read_mem write_mem alloc)
     (body
@@ -524,6 +653,8 @@
       (let tok (struct "ir::VerifiedToken") (call "ir::fn:verified_token_fail"))
       (let rc i32 (call "fn:load_and_verify" (var opts) (borrow_mut ws) (borrow_mut tok)))
       (if (neq (var rc) (i32 0)) (then (ret (var rc))))
+      (if (var has_exe)
+        (then (if (neq (call "fn:validate_entry_opts" (var opts) (borrow ws)) (i32 0)) (then (ret (i32 1))))))
 
       (let ll_buf (vec u8) (vec_new u8))
       (if (neq (call "cg::fn:emit_workspace_llvm_ir" (borrow ws) (borrow tok) (borrow_mut ll_buf)) (i32 0))
@@ -658,5 +789,6 @@
         (then (expr (call "fn:print_usage" (i32 0))) (ret (i32 0))))
       (if (eq (var c) (i32 2)) (then (ret (call "fn:run_verify" (borrow opts)))))
       (if (eq (var c) (i32 3)) (then (ret (call "fn:run_build" (borrow opts)))))
+      (if (eq (var c) (i32 5)) (then (ret (call "fn:run_test" (borrow opts)))))
       (ret (i32 1))))
 )

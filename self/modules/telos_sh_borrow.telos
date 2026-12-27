@@ -1030,7 +1030,7 @@
         (then
           (vec_set (field (var ws) fns) (var fn_idx)
             (struct_init "ir::IrFn"
-              (field (var f) id_span) (field (var f) name) (field (var f) export_c) (field (var f) is_public)
+              (field (var f) id_span) (field (var f) name) (field (var f) export_c) (field (var f) is_public) (field (var f) is_constant_time)
               (field (var f) params_off) (field (var f) params_len) (field (var f) ret_tid) (field (var f) effects)
               (field (var f) req_off) (field (var f) req_len) (field (var f) ens_off) (field (var f) ens_len)
               (field (var f) dec_expr) (field (var f) body_off) (field (var f) body_len) (field (var f) overflow_proved)

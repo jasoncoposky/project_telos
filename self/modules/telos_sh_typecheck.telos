@@ -783,7 +783,8 @@
         (then (ret (call "fn:check_binop_types" (var ws) (var ctx) (field (var e) op) (var ta) (var tb) (var line) (var col)))))
       (if (eq (var k) (call "ir::fn:ex_slice_index"))
         (then
-          (expr (call "fn:check_eff" (var ws) (var ctx) (call "ir::fn:eff_read_mem") (var line) (var col)))
+          (if (neq (call "fn:type_kind" (var ws) (var ta)) (call "ir::fn:ty_stack_buf"))
+            (then (expr (call "fn:check_eff" (var ws) (var ctx) (call "ir::fn:eff_read_mem") (var line) (var col)))))
           (if (and (gte (var tb) (i32 0))
                    (and (neq (call "fn:type_kind" (var ws) (var tb)) (call "ir::fn:ty_i64"))
                         (neq (call "fn:type_kind" (var ws) (var tb)) (call "ir::fn:ty_i32"))))
@@ -1150,8 +1151,9 @@
 
       (if (eq (var k) (call "ir::fn:st_slice_set"))
         (then
-          (expr (call "fn:check_eff" (var ws) (var ctx) (call "ir::fn:eff_write_mem") (var line) (var col)))
           (let vtid i32 (call "fn:scope_lookup" (var ws) (var scope) (field (var s) span)))
+          (if (neq (call "fn:type_kind" (var ws) (var vtid)) (call "ir::fn:ty_stack_buf"))
+            (then (expr (call "fn:check_eff" (var ws) (var ctx) (call "ir::fn:eff_write_mem") (var line) (var col)))))
           (let itid i32 (call "fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) a) (i64 128)))
           (let val_t i32 (call "fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) b) (i64 128)))
           (if (and (gte (var itid) (i32 0)) (and (neq (call "fn:type_kind" (var ws) (var itid)) (call "ir::fn:ty_i64")) (neq (call "fn:type_kind" (var ws) (var itid)) (call "ir::fn:ty_i32"))))
@@ -1389,6 +1391,65 @@
           (set i (add (var i) (i64 1)))))
       (ret)))
 
+  (fn "fn:check_tests" (name "check_tests") (export_c false) (vis private)
+    (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (ctx (mut_ref (struct "TcCtx"))))
+    (ret void) (effects read_mem write_mem alloc)
+    (body
+      (let n i64 (vec_len (field (deref (var ws)) tests)))
+      (let ti i64 (i64 0))
+      (while (lt (var ti) (var n)) (invariant (gte (var ti) (i64 0)) (lte (var ti) (var n))) (decreases (sub (var n) (var ti)))
+        (body
+          (if (lt (var ti) (vec_len (field (deref (var ws)) tests)))
+            (then
+              (let t (struct "ir::IrTest") (deref (vec_borrow (field (deref (var ws)) tests) (var ti))))
+              (let cur_mod i32 (field (var t) mod_idx)) (let line i32 (field (var t) line))
+              (field_set ctx mod_idx (var cur_mod)) (field_set ctx fn_eff (i32 31))
+              (let tgt i32 (var cur_mod)) (let sym_sp (struct "buf::StrSpan") (field (var t) target_span))
+              (if (eq (call "fn:split_qual_name" (var ws) (var ctx) (var cur_mod) (field (var t) target_span) (var line) (i32 1) (borrow_mut tgt) (borrow_mut sym_sp)) (i32 0))
+                (then
+                  (let fidx i32 (call "fn:find_fn_in_mod" (var ws) (var tgt) (var sym_sp)))
+                  (if (lt (var fidx) (i32 0))
+                    (then (expr (call "fn:tc_err" (var ws) (var ctx) (call "ir::fn:diag_undef_sym") (var line) (i32 1))))
+                    (else
+                      (let f64 i64 (cast i64 (var fidx)))
+                      (if (lt (var f64) (vec_len (field (deref (var ws)) fns)))
+                        (then
+                          (let f (struct "ir::IrFn") (deref (vec_borrow (field (deref (var ws)) fns) (var f64))))
+                          (if (and (neq (var tgt) (var cur_mod)) (eq (field (var f) is_public) (i32 0)))
+                            (then (expr (call "fn:tc_err" (var ws) (var ctx) (call "ir::fn:diag_visibility") (var line) (i32 1)))))
+                          (let aoff i64 (cast i64 (field (var t) args_off))) (let alen i64 (cast i64 (field (var t) args_len)))
+                          (let poff i64 (cast i64 (field (var f) params_off))) (let plen i64 (cast i64 (field (var f) params_len)))
+                          (if (neq (var alen) (var plen)) (then (expr (call "fn:err_tm" (var ws) (var ctx) (var line) (i32 1)))))
+                          (let scope (vec (struct "ScopeVar")) (vec_new (struct "ScopeVar")))
+                          (let ai i64 (i64 0))
+                          (if (and (gte (var aoff) (i64 0)) (gt (var alen) (i64 0)))
+                            (then
+                              (while (lt (var ai) (var alen)) (invariant (gte (var ai) (i64 0)) (lte (var ai) (var alen))) (decreases (sub (var alen) (var ai)))
+                                (body
+                                  (let iidx i64 (add (var aoff) (var ai)))
+                                  (if (lt (var iidx) (vec_len (field (deref (var ws)) idx_list)))
+                                    (then
+                                      (let ae i32 (deref (vec_borrow (field (deref (var ws)) idx_list) (var iidx))))
+                                      (let atid i32 (call "fn:check_expr" (var ws) (var ctx) (borrow_mut scope) (var ae) (i64 128)))
+                                      (if (and (lt (var ai) (var plen)) (gte (var poff) (i64 0)))
+                                        (then
+                                          (let pidx i64 (add (var poff) (var ai)))
+                                          (if (lt (var pidx) (vec_len (field (deref (var ws)) params)))
+                                            (then (expr (call "fn:expect_eq" (var ws) (var ctx) (var atid)
+                                                    (field (deref (vec_borrow (field (deref (var ws)) params) (var pidx))) type_id) (var line) (i32 1)))))))))
+                                  (set ai (add (var ai) (i64 1)))))))
+                          (if (neq (field (var t) has_expect) (i32 0))
+                            (then
+                              (let etid i32 (call "fn:check_expr" (var ws) (var ctx) (borrow_mut scope) (field (var t) expect_expr) (i64 128)))
+                              (expr (call "fn:expect_eq" (var ws) (var ctx) (var etid) (field (var f) ret_tid) (var line) (i32 1)))))
+                          (if (lt (var ti) (vec_len (field (deref (var ws)) tests)))
+                            (then (vec_set (field (var ws) tests) (var ti)
+                                    (struct_init "ir::IrTest" (field (var t) mod_idx) (field (var t) id_span) (field (var t) target_span)
+                                      (field (var t) args_off) (field (var t) args_len) (field (var t) expect_expr) (field (var t) has_expect)
+                                      (var fidx) (var tgt) (field (var t) line)))))))))))))
+          (set ti (add (var ti) (i64 1)))))
+      (ret)))
+
   ;; ============================================================================
   ;; Public Entry Point: typecheck_workspace
   ;; ============================================================================
@@ -1452,6 +1513,8 @@
         (body
           (expr (call "fn:pass2_check_module" (var ws) (borrow_mut ctx) (deref (vec_borrow (var order) (var p2)))))
           (set p2 (add (var p2) (i64 1)))))
+
+      (expr (call "fn:check_tests" (var ws) (borrow_mut ctx)))
 
       (if (or (gt (vec_len (field (deref (var ws)) diags)) (var diag_before))
               (gt (field (var ctx) err_count) (i32 0))) (then (ret (i32 -1))))

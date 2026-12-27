@@ -132,6 +132,7 @@
   (fn "fn:diag_stage_vc" (name "diag_stage_vc") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 5))))
   (fn "fn:diag_stage_codegen" (name "diag_stage_codegen") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 6))))
   (fn "fn:diag_stage_io" (name "diag_stage_io") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 7))))
+  (fn "fn:diag_stage_ct" (name "diag_stage_ct") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 8))))
 
   (fn "fn:diag_parse_err" (name "diag_parse_err") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 1))))
   (fn "fn:diag_import_cycle" (name "diag_import_cycle") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 2))))
@@ -153,6 +154,7 @@
   (fn "fn:diag_loop_term" (name "diag_loop_term") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 18))))
   (fn "fn:diag_vc_timeout" (name "diag_vc_timeout") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 19))))
   (fn "fn:diag_codegen" (name "diag_codegen") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 20))))
+  (fn "fn:diag_ct_violation" (name "diag_ct_violation") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 21))))
 
   ;; ============================================================================
   ;; Flat Arena IR Structs
@@ -203,7 +205,8 @@
 
   (struct "IrParam" (vis public)
     (field name (struct "buf::StrSpan"))
-    (field type_id i32))
+    (field type_id i32)
+    (field is_secret i32))
 
   (struct "IrField" (vis public)
     (field name (struct "buf::StrSpan"))
@@ -230,6 +233,7 @@
     (field name (struct "buf::StrSpan"))
     (field export_c i32)
     (field is_public i32)
+    (field is_constant_time i32)
     (field params_off i32)
     (field params_len i32)
     (field ret_tid i32)
@@ -244,6 +248,18 @@
     (field overflow_proved i32)
     (field drops_off i32)
     (field drops_len i32)
+    (field line i32))
+
+  (struct "IrTest" (vis public)
+    (field mod_idx i32)
+    (field id_span (struct "buf::StrSpan"))
+    (field target_span (struct "buf::StrSpan"))
+    (field args_off i32)
+    (field args_len i32)
+    (field expect_expr i32)
+    (field has_expect i32)
+    (field resolved_fn_idx i32)
+    (field resolved_mod_idx i32)
     (field line i32))
 
   (struct "IrImport" (vis public)
@@ -301,7 +317,8 @@
     (field modules (vec (struct "IrModule")))
     (field topo_order (vec i32))
     (field drops (vec (struct "DropSite")))
-    (field diags (vec (struct "Diag"))))
+    (field diags (vec (struct "Diag")))
+    (field tests (vec (struct "IrTest"))))
 
   ;; ============================================================================
   ;; Checked Arena Constructors & Mutators
@@ -328,7 +345,8 @@
         (vec_new (struct "IrModule"))
         (vec_new i32)
         (vec_new (struct "DropSite"))
-        (vec_new (struct "Diag"))))))
+        (vec_new (struct "Diag"))
+        (vec_new (struct "IrTest"))))))
 
   ;; Append IrType to workspace types arena; returns new index or -1 on error
   (fn "fn:ws_add_type" (name "ws_add_type") (export_c false) (vis public)

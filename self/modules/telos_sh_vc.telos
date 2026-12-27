@@ -5,6 +5,7 @@
   (import "telos_sh_vc_smt" (as "smt"))
   (import "telos_sh_parser" (as "parse"))
   (import "telos_sh_typecheck" (as "tc"))
+  (import "telos_sh_ct" (as "ct"))
   (import "telos_sh_borrow" (as "bc"))
 
   ;; ============================================================================
@@ -633,6 +634,7 @@
                   (let ncsp (struct "buf::StrSpan") (call "smt::fn:w1" (var env) (strz_as_slice (str_z "not")) (var csp)))
                   (let sv_l i64 (vec_len (field (deref (var env)) vars))) (let sf_l i64 (vec_len (field (deref (var env)) fsyms)))
                   (let pc_m i64 (vec_len (field (deref (var env)) pc_spans)))
+                  (let dm_i i64 (vec_len (field (deref (var env)) decls_buf))) (let em_i i64 (vec_len (field (deref (var env)) expr_buf)))
                   (let pre_v (vec (struct "smt::SsaVar")) (call "smt::fn:snap_vars" (var env) (var sv_l)))
                   (let pre_f (vec (struct "smt::FieldSym")) (call "smt::fn:snap_fsyms" (var env)))
                   (expr (call "smt::fn:pc_push" (var env) (var csp)))
@@ -642,6 +644,10 @@
                   (let tf (vec (struct "smt::FieldSym")) (call "smt::fn:snap_fsyms" (var env)))
                   (let t_ex (vec (struct "buf::StrSpan")) (call "smt::fn:copy_pc_tail" (var env) (var t_pc0)))
                   (expr (call "smt::fn:pc_trunc" (var env) (var pc_m)))
+                  (if (neq (var r_t) (i32 0))
+                    (then
+                      (if (lte (var dm_i) (vec_len (field (deref (var env)) decls_buf))) (then (vec_truncate (field (var env) decls_buf) (var dm_i))))
+                      (if (lte (var em_i) (vec_len (field (deref (var env)) expr_buf))) (then (vec_truncate (field (var env) expr_buf) (var em_i))))))
                   (expr (call "smt::fn:restore_vars" (var env) (borrow pre_v))) (expr (call "smt::fn:restore_fsyms" (var env) (borrow pre_f)))
                   (expr (call "smt::fn:pc_push" (var env) (var ncsp)))
                   (let e_pc0 i64 (vec_len (field (deref (var env)) pc_spans)))
@@ -763,18 +769,20 @@
       (if (and (eq (field (deref (var env)) fn_overflow_failed) (i32 0)) (or (neq (var chk_o) (i32 0)) (eq (field (deref (var env)) fn_has_signed_arith) (i32 0)))) (then (set ok_o (i32 1))))
       (if (lt (var fidx) (vec_len (field (deref (var ws)) fns)))
         (then (vec_set (field (var ws) fns) (var fidx)
-                (struct_init "ir::IrFn" (field (var f) id_span) (field (var f) name) (field (var f) export_c) (field (var f) is_public)
+                (struct_init "ir::IrFn" (field (var f) id_span) (field (var f) name) (field (var f) export_c) (field (var f) is_public) (field (var f) is_constant_time)
                   (field (var f) params_off) (field (var f) params_len) (field (var f) ret_tid) (field (var f) effects)
                   (field (var f) req_off) (field (var f) req_len) (field (var f) ens_off) (field (var f) ens_len)
                   (field (var f) dec_expr) (field (var f) body_off) (field (var f) body_len) (var ok_o)
                   (field (var f) drops_off) (field (var f) drops_len) (field (var f) line)))))
       (ret (var ok_o))))
 
-  (fn "fn:verify_workspace_vcs_opts" (name "verify_workspace_vcs_opts") (export_c false) (vis public)
-    (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (timeout_ms i32) (strict_overflow i32))
+  (fn "fn:verify_workspace_vcs_ex" (name "verify_workspace_vcs_ex") (export_c false) (vis public)
+    (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (timeout_ms i32) (strict_overflow i32) (check_ct i32))
     (ret (struct "ir::VerifiedToken")) (effects ffi read_mem write_mem alloc)
     (body
       (let d0 i64 (vec_len (field (deref (var ws)) diags)))
+      (if (neq (var check_ct) (i32 0))
+        (then (if (neq (call "ct::fn:check_workspace_constant_time" (var ws)) (i32 0)) (then (ret (call "ir::fn:verified_token_fail"))))))
       (let rsp (struct "buf::StrSpan") (call "ir::fn:ws_intern_pool" (var ws) (strz_as_slice (str_z "result"))))
       (let env (struct "smt::VcEnv") (call "smt::fn:vc_env_new" (var timeout_ms) (var strict_overflow) (var rsp)))
       (let order (vec i32) (vec_new i32)) (let tlen i64 (vec_len (field (deref (var ws)) topo_order)))
@@ -801,6 +809,11 @@
       (if (or (neq (field (var env) failed) (i32 0)) (gt (vec_len (field (deref (var ws)) diags)) (var d0)))
         (then (ret (call "ir::fn:verified_token_fail"))))
       (ret (call "ir::fn:verified_token_ok" (field (var env) vc_passed) (field (var env) loops_proved) (field (var env) bounds_proved) (var all_o)))))
+
+  (fn "fn:verify_workspace_vcs_opts" (name "verify_workspace_vcs_opts") (export_c false) (vis public)
+    (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (timeout_ms i32) (strict_overflow i32))
+    (ret (struct "ir::VerifiedToken")) (effects ffi read_mem write_mem alloc)
+    (body (ret (call "fn:verify_workspace_vcs_ex" (var ws) (var timeout_ms) (var strict_overflow) (i32 1)))))
 
   (fn "fn:verify_workspace_vcs" (name "verify_workspace_vcs") (export_c false) (vis public)
     (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (timeout_ms i32))
