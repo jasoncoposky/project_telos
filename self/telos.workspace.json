@@ -38,6 +38,18 @@
     {
       "name": "telos_sh_vc",
       "path": "modules/telos_sh_vc.telos"
+    },
+    {
+      "name": "telos_sh_codegen_ty",
+      "path": "modules/telos_sh_codegen_ty.telos"
+    },
+    {
+      "name": "telos_sh_codegen_expr",
+      "path": "modules/telos_sh_codegen_expr.telos"
+    },
+    {
+      "name": "telos_sh_codegen",
+      "path": "modules/telos_sh_codegen.telos"
     }
   ]
 }
