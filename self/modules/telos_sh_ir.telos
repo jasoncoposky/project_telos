@@ -66,6 +66,10 @@
   (fn "fn:ex_err" (name "ex_err") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 39))))
   (fn "fn:ex_unwrap_ok" (name "ex_unwrap_ok") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 40))))
   (fn "fn:ex_unwrap_err" (name "ex_unwrap_err") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 41))))
+  (fn "fn:ex_vec_get" (name "ex_vec_get") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 42))))
+  (fn "fn:ex_vec_cap" (name "ex_vec_cap") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 43))))
+  (fn "fn:ex_is_ok" (name "ex_is_ok") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 44))))
+  (fn "fn:ex_handle_is_null" (name "ex_handle_is_null") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 45))))
 
   ;; ============================================================================
   ;; BinOp / UnOp Constants (op_* -> i32)
@@ -90,6 +94,7 @@
   (fn "fn:op_shr" (name "op_shr") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 18))))
   (fn "fn:op_not" (name "op_not") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 19))))
   (fn "fn:op_neg" (name "op_neg") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 20))))
+  (fn "fn:op_bit_not" (name "op_bit_not") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 21))))
 
   ;; ============================================================================
   ;; Stmt Kind Constants (st_* -> i32)
@@ -104,6 +109,8 @@
   (fn "fn:st_vec_set" (name "st_vec_set") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 8))))
   (fn "fn:st_vec_clear" (name "st_vec_clear") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 9))))
   (fn "fn:st_vec_truncate" (name "st_vec_truncate") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 10))))
+  (fn "fn:st_deref_set" (name "st_deref_set") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 11))))
+  (fn "fn:st_field_set" (name "st_field_set") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 12))))
 
   ;; ============================================================================
   ;; Effect Bitmask Constants (eff_* -> i32)
@@ -231,6 +238,7 @@
     (field req_len i32)
     (field ens_off i32)
     (field ens_len i32)
+    (field dec_expr i32)
     (field body_off i32)
     (field body_len i32)
     (field overflow_proved i32)
@@ -386,8 +394,8 @@
         (else))
       (ret (cast i32 (var n)))))
 
-  ;; Internal helper: intern a byte slice directly into ws.pool
-  (fn "fn:ws_intern_pool" (name "ws_intern_pool") (export_c false) (vis private)
+  ;; Intern a byte slice directly into ws.pool
+  (fn "fn:ws_intern_pool" (name "ws_intern_pool") (export_c false) (vis public)
     (params (ws (mut_ref (struct "WorkspaceIr"))) (s (slice u8)))
     (ret (struct "buf::StrSpan"))
     (effects read_mem write_mem alloc)
@@ -408,6 +416,31 @@
             (else)))
         (else))
       (ret (struct_init "buf::StrSpan" (cast i32 (var off64)) (cast i32 (var slen64))))))
+
+  ;; Compare two StrSpans within ws.pool for byte-for-byte equality
+  (fn "fn:ws_span_eq" (name "ws_span_eq") (export_c false) (vis public)
+    (params (ws (ref (struct "WorkspaceIr"))) (a (struct "buf::StrSpan")) (b (struct "buf::StrSpan")))
+    (ret bool)
+    (effects read_mem)
+    (body
+      (let plen i64 (vec_len (field (deref (var ws)) pool)))
+      (let a_off i64 (cast i64 (field (var a) off)))
+      (let a_len i64 (cast i64 (field (var a) len)))
+      (let b_off i64 (cast i64 (field (var b) off)))
+      (let b_len i64 (cast i64 (field (var b) len)))
+      (if (or (lt (var a_off) (i64 0))
+              (or (lt (var a_len) (i64 0))
+                  (gt (add (var a_off) (var a_len)) (var plen))))
+        (then (ret (bool false)))
+        (else))
+      (if (or (lt (var b_off) (i64 0))
+              (or (lt (var b_len) (i64 0))
+                  (gt (add (var b_off) (var b_len)) (var plen))))
+        (then (ret (bool false)))
+        (else))
+      (ret (slice_eq
+        (subslice (vec_as_slice (field (deref (var ws)) pool)) (var a_off) (var a_len))
+        (subslice (vec_as_slice (field (deref (var ws)) pool)) (var b_off) (var b_len))))))
 
   ;; Append a diagnostic (interning msg and detail into ws.pool); returns diag index or -1 on error
   (fn "fn:ws_add_diag" (name "ws_add_diag") (export_c false) (vis public)
@@ -467,10 +500,14 @@
       (if (neq (call "fn:ty_result") (i32 15)) (then (ret (i64 2))) (else))
       (if (neq (call "fn:ex_i32") (i32 1)) (then (ret (i64 3))) (else))
       (if (neq (call "fn:ex_unwrap_err") (i32 41)) (then (ret (i64 4))) (else))
+      (if (neq (call "fn:ex_handle_is_null") (i32 45)) (then (ret (i64 30))) (else))
       (if (neq (call "fn:op_add") (i32 1)) (then (ret (i64 5))) (else))
       (if (neq (call "fn:op_neg") (i32 20)) (then (ret (i64 6))) (else))
+      (if (neq (call "fn:op_bit_not") (i32 21)) (then (ret (i64 31))) (else))
       (if (neq (call "fn:st_let") (i32 1)) (then (ret (i64 7))) (else))
       (if (neq (call "fn:st_vec_truncate") (i32 10)) (then (ret (i64 8))) (else))
+      (if (neq (call "fn:st_deref_set") (i32 11)) (then (ret (i64 32))) (else))
+      (if (neq (call "fn:st_field_set") (i32 12)) (then (ret (i64 33))) (else))
       (if (neq (call "fn:eff_ffi") (i32 16)) (then (ret (i64 9))) (else))
       (if (neq (call "fn:diag_stage_io") (i32 7)) (then (ret (i64 10))) (else))
       (if (neq (call "fn:diag_codegen") (i32 20)) (then (ret (i64 11))) (else))

@@ -14,6 +14,14 @@
     {
       "name": "telos_sh_ir",
       "path": "modules/telos_sh_ir.telos"
+    },
+    {
+      "name": "telos_sh_lexer",
+      "path": "modules/telos_sh_lexer.telos"
+    },
+    {
+      "name": "telos_sh_parser",
+      "path": "modules/telos_sh_parser.telos"
     }
   ]
 }
