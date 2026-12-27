@@ -6,6 +6,16 @@
 #include "telos/vc_prover.hpp"
 #include "telos/verifier.hpp"
 
+#include "insight/analysis/context_sensitive_alias.hpp"
+#include "insight/analysis/control_dependence.hpp"
+#include "insight/analysis/icfg.hpp"
+#include "insight/analysis/ide_solver.hpp"
+#include "insight/analysis/lcp_analysis.hpp"
+#include "insight/analysis/memory_ssa.hpp"
+#include "insight/analysis/modref_cluster.hpp"
+#include "insight/analysis/provenance.hpp"
+#include "insight/analysis/svfg.hpp"
+
 #include "buffer_view.hpp"
 #include "dendron/synth.hpp"
 
@@ -3015,6 +3025,243 @@ void test_atomic_cas_global_taint_propagation() {
     }
 }
 
+// ============================================================================
+// Test 14: Enriched InsightGraph Lowering for All 7 project_insight Analyzers
+// ============================================================================
+void test_insight_7_analyzers_enriched_lowering() {
+    using namespace telos;
+
+    // 14a. LCPProblem + IDESolver: const, affine, reassignment, non-affine kill,
+    //      interprocedural constant argument + affine return + constant return.
+    {
+        TelosModule mod;
+        mod.ir_version = 9;
+        mod.module_name = "lcp_test";
+
+        FuncDecl fn_seven;
+        fn_seven.id = "fn:get_seven";
+        fn_seven.name = "get_seven";
+        fn_seven.ret_type = TelosType{TypeKind::I64};
+        fn_seven.body.push_back(Stmt::Return{Expr::make_i64(7)});
+        mod.functions.push_back(std::move(fn_seven));
+
+        FuncDecl fn_inc;
+        fn_inc.id = "fn:inc";
+        fn_inc.name = "inc";
+        fn_inc.params = {ParamDecl{"x", TelosType{TypeKind::I64}}};
+        fn_inc.ret_type = TelosType{TypeKind::I64};
+        fn_inc.body.push_back(
+            Stmt::Return{Expr::make_binary(BinaryOp::Add, Expr::make_var("x"), Expr::make_i64(1))});
+        mod.functions.push_back(std::move(fn_inc));
+
+        FuncDecl fn_main;
+        fn_main.id = "fn:main";
+        fn_main.name = "main";
+        fn_main.export_c = true;
+        fn_main.params = {ParamDecl{"u", TelosType{TypeKind::I64}}};
+        fn_main.ret_type = TelosType{TypeKind::I64};
+        fn_main.body.push_back(Stmt::Let{"a", TelosType{TypeKind::I64}, Expr::make_i64(10)});
+        fn_main.body.push_back(Stmt::Let{
+            "b", TelosType{TypeKind::I64},
+            Expr::make_binary(
+                BinaryOp::Add,
+                Expr::make_binary(BinaryOp::Mul, Expr::make_var("a"), Expr::make_i64(2)),
+                Expr::make_i64(5))});
+        fn_main.body.push_back(Stmt::Let{
+            "c", TelosType{TypeKind::I64},
+            Expr::make_call("fn:inc", {Expr::make_i64(41)})});
+        fn_main.body.push_back(Stmt::Let{
+            "d", TelosType{TypeKind::I64},
+            Expr::make_call("fn:get_seven", {})});
+        // Reassign a to non-affine expression u * u -> must kill stale constant 10!
+        fn_main.body.push_back(Stmt::Assign{
+            "a", Expr::make_binary(BinaryOp::Mul, Expr::make_var("u"), Expr::make_var("u"))});
+        fn_main.body.push_back(Stmt::Return{Expr::make_var("b")});
+        mod.functions.push_back(std::move(fn_main));
+
+        auto lowered = lower_to_insight_graph(mod);
+        insight::InterproceduralCFG icfg(lowered.graph);
+        insight::LCPProblem lcp(lowered.graph, icfg);
+        insight::IDESolver<insight::LCPFact, insight::LCPValue> solver(lcp, icfg);
+        solver.solve();
+
+        const insight::NodeId main_entry = lowered.fn_entry_nodes.at("fn:main");
+        const auto consts = lcp.collect_function_constants(solver, main_entry);
+        CHECK(consts.contains("b") && consts.at("b").kind == insight::LCPValue::Kind::Constant &&
+              consts.at("b").constant_value == 25);
+        CHECK(consts.contains("c") && consts.at("c").kind == insight::LCPValue::Kind::Constant &&
+              consts.at("c").constant_value == 42);
+        CHECK(consts.contains("d") && consts.at("d").kind == insight::LCPValue::Kind::Constant &&
+              consts.at("d").constant_value == 7);
+        CHECK(!consts.contains("a") || consts.at("a").kind == insight::LCPValue::Kind::Bottom);
+    }
+
+    // 14b. CSAlias (1-call sensitivity) + MemorySSA + SVFG + CDG + Provenance + ModRefClusterer
+    {
+        TelosModule mod;
+        mod.ir_version = 9;
+        mod.module_name = "deep_7_analyzers";
+
+        StructDecl pt;
+        pt.name = "Pair";
+        pt.fields = {
+            FieldDecl{"x", TelosType{TypeKind::I64}},
+            FieldDecl{"y", TelosType{TypeKind::I64}},
+        };
+        mod.structs.push_back(std::move(pt));
+
+        mod.globals.push_back(GlobalDecl{
+            "glob:counter", "g_counter", TelosType::make_atomic(TelosType{TypeKind::I64}),
+            Expr::make_i64(0), Visibility::Private});
+        mod.globals.push_back(GlobalDecl{
+            "glob:mtx_val", "g_mtx_val", TelosType::make_mutex(TelosType{TypeKind::I64}),
+            Expr::make_i64(0), Visibility::Private});
+
+        FuncDecl fn_id;
+        fn_id.id = "fn:id_ref";
+        fn_id.name = "id_ref";
+        fn_id.params = {ParamDecl{"p", TelosType::make_ref(TelosType{TypeKind::I64})}};
+        fn_id.ret_type = TelosType::make_ref(TelosType{TypeKind::I64});
+        fn_id.body.push_back(Stmt::Return{Expr::make_var("p")});
+        mod.functions.push_back(std::move(fn_id));
+
+        FuncDecl fn_make_box;
+        fn_make_box.id = "fn:make_box";
+        fn_make_box.name = "make_box";
+        fn_make_box.effects = EffectBits::Alloc;
+        fn_make_box.ret_type = TelosType::make_box(TelosType{TypeKind::I64});
+        fn_make_box.body.push_back(Stmt::Return{
+            Expr::make_box_new(TelosType{TypeKind::I64}, Expr::make_i64(99))});
+        mod.functions.push_back(std::move(fn_make_box));
+
+        FuncDecl fn_inc_global;
+        fn_inc_global.id = "fn:inc_global";
+        fn_inc_global.name = "inc_global";
+        fn_inc_global.effects = EffectBits::Lock | EffectBits::WriteMem | EffectBits::ReadMem;
+        fn_inc_global.ret_type = TelosType{TypeKind::I64};
+        fn_inc_global.body.push_back(Stmt::AtomicStore{
+            Expr::make_borrow("g_counter"), Expr::make_i64(1), MemoryOrder::SeqCst});
+        Stmt::WithLock wl;
+        wl.mutex_expr = Expr::make_borrow("g_mtx_val");
+        wl.guard_name = "g";
+        wl.body.push_back(Stmt::DerefAssign{"g", Expr::make_i64(7)});
+        fn_inc_global.body.push_back(std::move(wl));
+        fn_inc_global.body.push_back(Stmt::Return{
+            Expr::make_atomic_load(Expr::make_borrow("g_counter"), MemoryOrder::SeqCst)});
+        mod.functions.push_back(std::move(fn_inc_global));
+
+        FuncDecl fn_main;
+        fn_main.id = "fn:main";
+        fn_main.name = "main";
+        fn_main.export_c = true;
+        fn_main.effects = EffectBits::Alloc | EffectBits::ReadMem | EffectBits::WriteMem | EffectBits::Lock;
+        fn_main.params = {ParamDecl{"cond", TelosType{TypeKind::Bool}}};
+        fn_main.ret_type = TelosType{TypeKind::I64};
+        fn_main.body.push_back(Stmt::Let{
+            "b1", TelosType::make_box(TelosType{TypeKind::I64}),
+            Expr::make_box_new(TelosType{TypeKind::I64}, Expr::make_i64(1))});
+        fn_main.body.push_back(Stmt::Let{
+            "b2", TelosType::make_box(TelosType{TypeKind::I64}),
+            Expr::make_box_new(TelosType{TypeKind::I64}, Expr::make_i64(2))});
+        fn_main.body.push_back(Stmt::Let{
+            "r1", TelosType::make_ref(TelosType{TypeKind::I64}),
+            Expr::make_call("fn:id_ref", {Expr::make_borrow("b1")})});
+        fn_main.body.push_back(Stmt::Let{
+            "r2", TelosType::make_ref(TelosType{TypeKind::I64}),
+            Expr::make_call("fn:id_ref", {Expr::make_borrow("b2")})});
+        fn_main.body.push_back(Stmt::Let{
+            "pair", TelosType::make_struct("Pair"),
+            Expr::make_struct_init("Pair", {Expr::make_i64(10), Expr::make_i64(20)})});
+        fn_main.body.push_back(Stmt::FieldSet{"pair", "x", Expr::make_i64(30)});
+        fn_main.body.push_back(Stmt::Let{
+            "px", TelosType{TypeKind::I64},
+            Expr::make_field_get(Expr::make_var("pair"), "x")});
+        fn_main.body.push_back(Stmt::Let{
+            "vec", TelosType::make_vec(TelosType{TypeKind::I64}),
+            Expr::make_vec_new(TelosType{TypeKind::I64})});
+        fn_main.body.push_back(Stmt::ExprStmt{
+            Expr::make_vec_push(Expr::make_borrow_mut("vec"), Expr::make_i64(5))});
+        fn_main.body.push_back(Stmt::Let{
+            "buf", TelosType::make_buf(TelosType{TypeKind::I64}),
+            Expr::make_buf_alloc(TelosType{TypeKind::I64}, Expr::make_i64(4))});
+        fn_main.body.push_back(Stmt::Let{
+            "out", TelosType{TypeKind::I64}, Expr::make_i64(0)});
+        Stmt::If br;
+        br.cond = Expr::make_var("cond");
+        br.then_body.push_back(Stmt::Assign{"out", Expr::make_var("px")});
+        br.else_body.push_back(Stmt::Assign{
+            "out", Expr::make_call("fn:inc_global", {})});
+        fn_main.body.push_back(std::move(br));
+        fn_main.body.push_back(Stmt::Return{Expr::make_var("out")});
+        mod.functions.push_back(std::move(fn_main));
+
+        auto lowered = lower_to_insight_graph(mod);
+        insight::InsightGraph& g = lowered.graph;
+
+        // 1. ContextSensitiveAliasAnalysis (1-Call sensitivity)
+        insight::ContextSensitiveAliasAnalysis cs_alias(g);
+        const size_t alias_edges = cs_alias.materialize_edges(g);
+        CHECK(alias_edges > 0);
+
+        insight::NodeId r1_id = 0, r2_id = 0, b1_id = 0;
+        for (const auto& [nid, node] : g.nodes()) {
+            if (node.category == insight::NodeCategory::Data &&
+                node.subkind == static_cast<uint32_t>(insight::DataKind::Variable)) {
+                if (node.name == "r1") r1_id = nid;
+                if (node.name == "r2") r2_id = nid;
+                if (node.name == "b1") b1_id = nid;
+            }
+        }
+        CHECK(r1_id != 0 && r2_id != 0 && b1_id != 0);
+        CHECK(cs_alias.alias(r1_id, r2_id) == insight::AliasResult::NoAlias);
+        CHECK(cs_alias.alias(b1_id, r1_id) != insight::AliasResult::NoAlias);
+
+        // 2. MemorySSA
+        insight::MemorySSA mem_ssa(g, cs_alias);
+        CHECK(mem_ssa.total_annotations() > 0);
+
+        // 3. SparseValueFlowGraph
+        insight::SparseValueFlowGraph svfg(g, cs_alias, mem_ssa);
+        const size_t svfg_edges = svfg.materialize_vfg_edges(g);
+        CHECK(svfg_edges > 0);
+
+        // 4. ControlDependenceAnalysis
+        insight::ControlDependenceAnalysis cdg(g);
+        (void)cdg.materialize_edges(g);
+        bool found_branch_controls = false;
+        for (const auto& b : lowered.branches) {
+            if (!cdg.get_controlled_nodes(b.branch_node).empty()) {
+                found_branch_controls = true;
+            }
+        }
+        CHECK(found_branch_controls);
+
+        // 5. ProvenanceAnalyzer over all AllocationSite nodes
+        insight::ProvenanceAnalyzer prov;
+        size_t alloc_count = 0;
+        size_t escaping_allocs = 0;
+        for (const auto& [nid, node] : g.nodes()) {
+            if (node.category == insight::NodeCategory::Data &&
+                node.subkind == static_cast<uint32_t>(insight::DataKind::AllocationSite)) {
+                ++alloc_count;
+                CHECK(lowered.node_id_to_json_path.contains(nid));
+                const auto rec = prov.infer_ownership(nid, g);
+                CHECK(!rec.recommended_type.empty());
+                if (rec.escapes_scope) {
+                    ++escaping_allocs;
+                }
+            }
+        }
+        CHECK(alloc_count >= 5);  // make_box + b1 + b2 + pair + vec + buf = 6
+        CHECK(escaping_allocs >= 1);  // make_box returns BoxNew -> escapes_scope!
+
+        // 6. ModRefClusterer over GlobalVars
+        insight::ModRefClusterer clusterer;
+        const auto clusters = clusterer.cluster_classes(g);
+        CHECK(!clusters.empty());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3031,6 +3278,7 @@ int main() {
     test_workspace_cross_module_taint_typestate_concurrency_and_cache();
     test_workspace_stage2_hardening_regressions();
     test_atomic_cas_global_taint_propagation();
+    test_insight_7_analyzers_enriched_lowering();
 
     std::cout << "test_telos_verify: " << g_passed << " passed, " << g_failed << " failed\n";
     return g_failed == 0 ? 0 : 1;
