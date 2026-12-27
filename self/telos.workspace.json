@@ -26,6 +26,10 @@
     {
       "name": "telos_sh_typecheck",
       "path": "modules/telos_sh_typecheck.telos"
+    },
+    {
+      "name": "telos_sh_borrow",
+      "path": "modules/telos_sh_borrow.telos"
     }
   ]
 }
