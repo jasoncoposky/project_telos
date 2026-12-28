@@ -33,6 +33,12 @@ static char* dup_cstr(const void* ptr, int64_t len) {
     return s;
 }
 
+static char* dup_path_cstr(const void* ptr, int64_t len) {
+    if (ptr == NULL || len <= 0) return NULL;
+    if (memchr(ptr, '\0', (size_t)len) != NULL) return NULL;
+    return dup_cstr(ptr, len);
+}
+
 static void copy_err_msg(void* err_ptr, int64_t err_cap, const char* msg) {
     if (err_ptr == NULL || err_cap <= 0) return;
     char* dst = (char*)err_ptr;
@@ -93,12 +99,17 @@ int64_t telos_sh_argv_copy(int32_t idx, void* out_ptr, int64_t out_cap) {
 
 int64_t telos_sh_read_file(const void* path_ptr, int64_t path_len,
                            void* out_ptr, int64_t out_cap) {
-    if (path_ptr == NULL || path_len <= 0 || out_cap < 0) return -1;
-    char* path = dup_cstr(path_ptr, path_len);
+    if (out_cap < 0) return -1;
+    char* path = dup_path_cstr(path_ptr, path_len);
     if (path == NULL) return -1;
     FILE* f = fopen(path, "rb");
     free(path);
     if (f == NULL) return -1;
+    struct stat st;
+    if (fstat(fileno(f), &st) != 0 || S_ISDIR(st.st_mode)) {
+        fclose(f);
+        return -1;
+    }
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
     long sz = ftell(f);
     if (sz < 0 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return -1; }
@@ -113,9 +124,9 @@ int64_t telos_sh_read_file(const void* path_ptr, int64_t path_len,
 
 int32_t telos_sh_write_file(const void* path_ptr, int64_t path_len,
                             const void* data_ptr, int64_t data_len) {
-    if (path_ptr == NULL || path_len <= 0 || data_len < 0) return -1;
+    if (data_len < 0) return -1;
     if (data_len > 0 && data_ptr == NULL) return -1;
-    char* path = dup_cstr(path_ptr, path_len);
+    char* path = dup_path_cstr(path_ptr, path_len);
     if (path == NULL) return -1;
     FILE* f = fopen(path, "wb");
     free(path);
@@ -343,8 +354,7 @@ int32_t telos_sh_run_exe(const void* path_ptr, int64_t path_len) {
 }
 
 int32_t telos_sh_unlink(const void* path_ptr, int64_t path_len) {
-    if (path_ptr == NULL || path_len <= 0) return -1;
-    char* path = dup_cstr(path_ptr, path_len);
+    char* path = dup_path_cstr(path_ptr, path_len);
     if (path == NULL) return -1;
     int r = unlink(path);
     int saved_errno = errno;
@@ -359,22 +369,15 @@ int64_t telos_sh_getpid(void) {
 
 static int32_t mkdir_single(const char* dir) {
     if (mkdir(dir, 0755) == 0) return 0;
-    if (errno == EEXIST) {
-        struct stat st;
-        if (stat(dir, &st) == 0 && S_ISDIR(st.st_mode)) return 0;
-    }
+    struct stat st;
+    if (stat(dir, &st) == 0 && S_ISDIR(st.st_mode)) return 0;
     return -1;
 }
 
 int32_t telos_sh_mkdir_p(const void* path_ptr, int64_t path_len) {
-    if (path_ptr == NULL || path_len <= 0) return -1;
-    char* buf = dup_cstr(path_ptr, path_len);
+    char* buf = dup_path_cstr(path_ptr, path_len);
     if (buf == NULL) return -1;
-    size_t len = strlen(buf);
-    if (len == 0) {
-        free(buf);
-        return -1;
-    }
+    size_t len = (size_t)path_len;
     while (len > 1u && buf[len - 1u] == '/') {
         buf[--len] = '\0';
     }
@@ -402,9 +405,8 @@ int32_t telos_sh_mkdir_p(const void* path_ptr, int64_t path_len) {
 
 int32_t telos_sh_rename(const void* old_ptr, int64_t old_len,
                         const void* new_ptr, int64_t new_len) {
-    if (old_ptr == NULL || old_len <= 0 || new_ptr == NULL || new_len <= 0) return -1;
-    char* old_p = dup_cstr(old_ptr, old_len);
-    char* new_p = dup_cstr(new_ptr, new_len);
+    char* old_p = dup_path_cstr(old_ptr, old_len);
+    char* new_p = dup_path_cstr(new_ptr, new_len);
     if (old_p == NULL || new_p == NULL) {
         free(old_p);
         free(new_p);
@@ -418,9 +420,9 @@ int32_t telos_sh_rename(const void* old_ptr, int64_t old_len,
 
 int32_t telos_sh_append_file(const void* path_ptr, int64_t path_len,
                              const void* data_ptr, int64_t data_len) {
-    if (path_ptr == NULL || path_len <= 0 || data_len < 0) return -1;
+    if (data_len < 0) return -1;
     if (data_len > 0 && data_ptr == NULL) return -1;
-    char* path = dup_cstr(path_ptr, path_len);
+    char* path = dup_path_cstr(path_ptr, path_len);
     if (path == NULL) return -1;
     int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
     free(path);
@@ -449,6 +451,15 @@ int32_t telos_sh_append_file(const void* path_ptr, int64_t path_len,
     }
     int close_rc = close(fd);
     return (sync_rc == 0 && close_rc == 0) ? 0 : -1;
+}
+
+int32_t telos_sh_file_exists(const void* path_ptr, int64_t path_len) {
+    char* path = dup_path_cstr(path_ptr, path_len);
+    if (path == NULL) return 0;
+    struct stat st;
+    int32_t exists = (stat(path, &st) == 0 && S_ISREG(st.st_mode) && access(path, R_OK) == 0) ? 1 : 0;
+    free(path);
+    return exists;
 }
 
 int32_t telos_sh_link_archive(const void* obj_path_ptr, int64_t obj_path_len,

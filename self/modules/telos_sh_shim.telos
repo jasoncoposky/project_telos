@@ -101,6 +101,11 @@
     (ret i32)
     (effects ffi io read_mem))
 
+  (extern "ext:telos_sh_file_exists" (c_name "telos_sh_file_exists")
+    (params (path_ptr (handle "RawBuf")) (path_len i64))
+    (ret i32)
+    (effects ffi io read_mem))
+
   ;; Store process argc/argv from main()
   (fn "fn:sh_set_argv" (name "sh_set_argv") (export_c false) (vis public)
     (params (argc i32) (argv (handle "RawBuf")))
@@ -436,16 +441,13 @@
         (slice_as_raw_ptr (var data))
         (slice_len (var data))))))
 
-  ;; Check whether file exists and is readable
+  ;; Check whether a readable regular file exists at path
   (fn "fn:sh_file_exists" (name "sh_file_exists") (export_c false) (vis public)
     (params (path (slice u8)))
     (ret bool)
-    (effects ffi io read_mem write_mem)
+    (effects ffi io read_mem)
     (body
-      (let sz i64 (call "ext:telos_sh_read_file"
+      (ret (neq (call "ext:telos_sh_file_exists"
         (slice_as_raw_ptr (var path))
-        (slice_len (var path))
-        (handle_null "RawBuf")
-        (i64 0)))
-      (ret (gte (var sz) (i64 0)))))
+        (slice_len (var path))) (i32 0)))))
 )
