@@ -160,7 +160,8 @@
               (or (eq (var k) (call "ir::fn:ex_field"))
                   (or (eq (var k) (call "ir::fn:ex_vec_as_slice"))
                       (or (eq (var k) (call "ir::fn:ex_vec_as_mut_slice"))
-                          (eq (var k) (call "ir::fn:ex_slice_as_raw_ptr"))))))
+                          (or (eq (var k) (call "ir::fn:ex_subslice"))
+                              (eq (var k) (call "ir::fn:ex_slice_as_raw_ptr")))))))
         (then (expr (call "fn:ct_expr_mark_target" (var ws) (var ctx) (var vars) (field (var e) a) (sub (var depth_rem) (i64 1))))))
       (ret)))
 
@@ -468,6 +469,27 @@
                                 (strz_as_slice (str_z "secret-dependent slice_set index"))))))
                       (if (neq (var vs) (i32 0))
                         (then (expr (call "fn:ct_var_mark_sec" (var ws) (var ctx) (var vars) (field (var s) span)))))))
+
+                  (if (eq (var k) (call "ir::fn:st_slice_copy"))
+                    (then
+                      (let loff i64 (cast i64 (field (var s) list_off)))
+                      (if (and (gte (var loff) (i64 0)) (gte (field (var s) list_len) (i32 5)))
+                        (then
+                          (let e_dst i32 (call "ir::fn:ws_idx_at_mut" (var ws) (var loff)))
+                          (let e_doff i32 (call "ir::fn:ws_idx_at_mut" (var ws) (add (var loff) (i64 1))))
+                          (let e_src i32 (call "ir::fn:ws_idx_at_mut" (var ws) (add (var loff) (i64 2))))
+                          (let e_soff i32 (call "ir::fn:ws_idx_at_mut" (var ws) (add (var loff) (i64 3))))
+                          (let e_len i32 (call "ir::fn:ws_idx_at_mut" (var ws) (add (var loff) (i64 4))))
+                          (expr (call "fn:ct_eval_expr" (var ws) (var ctx) (var vars) (var e_dst) (i64 128)))
+                          (let d_os i32 (call "fn:ct_eval_expr" (var ws) (var ctx) (var vars) (var e_doff) (i64 128)))
+                          (let s_sec i32 (call "fn:ct_eval_expr" (var ws) (var ctx) (var vars) (var e_src) (i64 128)))
+                          (let s_os i32 (call "fn:ct_eval_expr" (var ws) (var ctx) (var vars) (var e_soff) (i64 128)))
+                          (let l_sec i32 (call "fn:ct_eval_expr" (var ws) (var ctx) (var vars) (var e_len) (i64 128)))
+                          (if (and (neq (var rec) (i32 0)) (or (neq (var d_os) (i32 0)) (or (neq (var s_os) (i32 0)) (neq (var l_sec) (i32 0)))))
+                            (then (expr (call "fn:ct_add_diag" (var ws) (var ctx) (field (var s) line) (field (var s) col)
+                                    (strz_as_slice (str_z "secret-dependent slice_copy offset/length"))))))
+                          (if (neq (var s_sec) (i32 0))
+                            (then (expr (call "fn:ct_expr_mark_target" (var ws) (var ctx) (var vars) (var e_dst) (i64 16)))))))))
 
                   (if (eq (var k) (call "ir::fn:st_vec_set"))
                     (then

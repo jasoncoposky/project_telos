@@ -119,6 +119,7 @@
   (fn "fn:st_deref_set" (name "st_deref_set") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 11))))
   (fn "fn:st_field_set" (name "st_field_set") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 12))))
   (fn "fn:st_slice_store" (name "st_slice_store") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 13))))
+  (fn "fn:st_slice_copy" (name "st_slice_copy") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 14))))
 
   ;; ============================================================================
   ;; Effect Bitmask Constants (eff_* -> i32)
@@ -419,6 +420,22 @@
         (then (ret (i32 -1)))
         (else))
       (ret (cast i32 (var n)))))
+
+  (fn "fn:ws_idx_at" (name "ws_idx_at") (export_c false) (vis public)
+    (params (ws (ref (struct "WorkspaceIr"))) (pos i64))
+    (ret i32)
+    (effects read_mem)
+    (body
+      (if (or (lt (var pos) (i64 0)) (gte (var pos) (vec_len (field (deref (var ws)) idx_list)))) (then (ret (i32 -1))))
+      (ret (deref (vec_borrow (field (deref (var ws)) idx_list) (var pos))))))
+
+  (fn "fn:ws_idx_at_mut" (name "ws_idx_at_mut") (export_c false) (vis public)
+    (params (ws (mut_ref (struct "WorkspaceIr"))) (pos i64))
+    (ret i32)
+    (effects read_mem)
+    (body
+      (if (or (lt (var pos) (i64 0)) (gte (var pos) (vec_len (field (deref (var ws)) idx_list)))) (then (ret (i32 -1))))
+      (ret (deref (vec_borrow (field (deref (var ws)) idx_list) (var pos))))))
 
   ;; Intern a byte slice directly into ws.pool
   (fn "fn:ws_intern_pool" (name "ws_intern_pool") (export_c false) (vis public)

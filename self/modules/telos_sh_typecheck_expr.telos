@@ -723,7 +723,7 @@
           (ret (call "fn:type_err" (var ws) (var ta)))))
       (ret (i32 -1))))
 
-  (fn "fn:is_local_stack_buf_expr" (name "is_local_stack_buf_expr") (export_c false) (vis private)
+  (fn "fn:is_local_stack_buf_expr" (name "is_local_stack_buf_expr") (export_c false) (vis public)
     (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (scope (mut_ref (vec (struct "ScopeVar")))) (eid i32) (ta i32))
     (ret bool)
     (effects read_mem)

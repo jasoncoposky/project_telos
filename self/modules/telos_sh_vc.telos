@@ -496,7 +496,22 @@
                 (then (expr (call "fn:collect_mods_block" (var ws) (var env) (var sh) (var mv) (var ml) (field (var s) list_off) (field (var s) list_len) (var nd)))
                       (expr (call "fn:collect_mods_block" (var ws) (var env) (var sh) (var mv) (var ml) (field (var s) else_off) (field (var s) else_len) (var nd)))))
               (if (eq (var k) (call "ir::fn:st_while"))
-                (then (expr (call "fn:collect_mods_block" (var ws) (var env) (var sh) (var mv) (var ml) (field (var s) list_off) (field (var s) list_len) (var nd)))))))
+                (then (expr (call "fn:collect_mods_block" (var ws) (var env) (var sh) (var mv) (var ml) (field (var s) list_off) (field (var s) list_len) (var nd)))))
+              (if (eq (var k) (call "ir::fn:st_slice_copy"))
+                (then
+                  (let sc_o i64 (cast i64 (field (var s) list_off)))
+                  (let sc_l i64 (cast i64 (field (var s) list_len)))
+                  (if (and (gte (var sc_o) (i64 0)) (gt (var sc_l) (i64 0)))
+                    (then
+                      (let sj i64 (i64 0))
+                      (while (lt (var sj) (var sc_l))
+                        (invariant (gte (var sj) (i64 0)) (lte (var sj) (var sc_l)))
+                        (decreases (sub (var sc_l) (var sj)))
+                        (body
+                          (let se i32 (call "smt::fn:get_idx" (var ws) (add (var sc_o) (var sj))))
+                          (if (gte (var se) (i32 0))
+                            (then (expr (call "fn:collect_mods_expr" (var ws) (var env) (var sh) (var mv) (var ml) (var se) (i64 64)))))
+                          (set sj (add (var sj) (i64 1)))))))))))
           (set i (add (var i) (i64 1)))))
       (if (lte (var saved_sh) (vec_len (var sh))) (then (vec_truncate (var sh) (var saved_sh)))) (ret)))
 
@@ -582,6 +597,25 @@
           (if (eq (var k) (call "ir::fn:st_slice_set"))
             (then (expr (call "smt::fn:check_idx_oob" (var ws) (var env) (var lsp) (var ir) (var line) (var col))))
             (else (expr (call "smt::fn:check_slice_range_oob" (var ws) (var env) (var lsp) (var ir) (cast i64 (div (field (var s) c) (i32 2))) (var line) (var col)))))
+          (ret (i32 0))))
+
+      (if (eq (var k) (call "ir::fn:st_slice_copy"))
+        (then
+          (let sc_o i64 (cast i64 (field (var s) list_off)))
+          (if (and (gte (var sc_o) (i64 0)) (gte (field (var s) list_len) (i32 5)))
+            (then
+              (let e_dst i32 (call "smt::fn:get_idx" (var ws) (var sc_o)))
+              (let e_doff i32 (call "smt::fn:get_idx" (var ws) (add (var sc_o) (i64 1))))
+              (let e_src i32 (call "smt::fn:get_idx" (var ws) (add (var sc_o) (i64 2))))
+              (let e_soff i32 (call "smt::fn:get_idx" (var ws) (add (var sc_o) (i64 3))))
+              (let e_len i32 (call "smt::fn:get_idx" (var ws) (add (var sc_o) (i64 4))))
+              (let dr (struct "smt::ExprRes") (call "fn:eval_expr" (var ws) (var env) (var e_dst) (i32 1) (i64 128)))
+              (let dor (struct "smt::ExprRes") (call "fn:eval_expr" (var ws) (var env) (var e_doff) (i32 1) (i64 128)))
+              (let sr (struct "smt::ExprRes") (call "fn:eval_expr" (var ws) (var env) (var e_src) (i32 1) (i64 128)))
+              (let sor (struct "smt::ExprRes") (call "fn:eval_expr" (var ws) (var env) (var e_soff) (i32 1) (i64 128)))
+              (let lr (struct "smt::ExprRes") (call "fn:eval_expr" (var ws) (var env) (var e_len) (i32 1) (i64 128)))
+              (expr (call "smt::fn:check_slice_copy_oob" (var ws) (var env)
+                      (field (var dr) len_sp) (var dor) (field (var sr) len_sp) (var sor) (var lr) (var line) (var col)))))
           (ret (i32 0))))
 
       (if (eq (var k) (call "ir::fn:st_vec_set"))

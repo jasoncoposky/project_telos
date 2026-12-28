@@ -672,7 +672,7 @@
     (params (ws (ref (struct "ir::WorkspaceIr"))) (order (ref (vec i32))) (out (mut_ref (vec u8))))
     (ret void) (effects read_mem write_mem alloc)
     (body
-      (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "declare ptr @malloc(i64)\ndeclare ptr @realloc(ptr, i64)\ndeclare void @free(ptr)\ndeclare ptr @memcpy(ptr, ptr, i64)\ndeclare i32 @memcmp(ptr, ptr, i64)\ndeclare ptr @memset(ptr, i32, i64)\ndeclare i64 @strlen(ptr)\ndeclare void @abort()\ndeclare i16 @llvm.bswap.i16(i16)\ndeclare i32 @llvm.bswap.i32(i32)\ndeclare i64 @llvm.bswap.i64(i64)\n\n"))))
+      (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "declare ptr @malloc(i64)\ndeclare ptr @realloc(ptr, i64)\ndeclare void @free(ptr)\ndeclare ptr @memcpy(ptr, ptr, i64)\ndeclare i32 @memcmp(ptr, ptr, i64)\ndeclare ptr @memset(ptr, i32, i64)\ndeclare i64 @strlen(ptr)\ndeclare void @abort()\ndeclare i16 @llvm.bswap.i16(i16)\ndeclare i32 @llvm.bswap.i32(i32)\ndeclare i64 @llvm.bswap.i64(i64)\ndeclare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\n\n"))))
       (let seen (vec (struct "buf::StrSpan")) (vec_new (struct "buf::StrSpan")))
       (let olen i64 (vec_len (deref (var order))))
       (let oi i64 (i64 0))

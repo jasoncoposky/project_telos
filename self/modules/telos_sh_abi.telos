@@ -326,7 +326,10 @@
           (let st (struct "ir::IrStruct") (deref (vec_borrow (field (deref (var ws)) structs) (var s64))))
           (let foff i64 (cast i64 (field (var st) fields_off)))
           (let flen i64 (cast i64 (field (var st) fields_len)))
-          (if (or (lt (var foff) (i64 0)) (lte (var flen) (i64 0))) (then (ret)))
+          (if (or (lt (var foff) (i64 0)) (lte (var flen) (i64 0)))
+            (then
+              (expr (call "fn:abi_mark_eb" (var eb) (i32 2) (i32 0) (var c0) (var c1) (var f0) (var f1)))
+              (ret)))
           (let off i64 (i64 0))
           (let fi i64 (i64 0))
           (while (lt (var fi) (var flen))

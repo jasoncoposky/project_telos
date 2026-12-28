@@ -780,6 +780,24 @@
                 (then (expr (call "fn:bc_err" (var ws) (var ctx) (call "ir::fn:diag_borrow_conflict") (var line) (var col)))))))
           (ret (i32 0))))
 
+      (if (eq (var k) (call "ir::fn:st_slice_copy"))
+        (then
+          (let loff i64 (cast i64 (field (var s) list_off)))
+          (if (and (gte (var loff) (i64 0)) (gte (field (var s) list_len) (i32 5)))
+            (then
+              (let e_dst i32 (call "ir::fn:ws_idx_at_mut" (var ws) (var loff)))
+              (let e_doff i32 (call "ir::fn:ws_idx_at_mut" (var ws) (add (var loff) (i64 1))))
+              (let e_src i32 (call "ir::fn:ws_idx_at_mut" (var ws) (add (var loff) (i64 2))))
+              (let e_soff i32 (call "ir::fn:ws_idx_at_mut" (var ws) (add (var loff) (i64 3))))
+              (let e_len i32 (call "ir::fn:ws_idx_at_mut" (var ws) (add (var loff) (i64 4))))
+              (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (var e_dst) (i32 0) (var loop_depth) (i64 128)))
+              (expr (call "fn:check_mut_access" (var ws) (var ctx) (var vars) (var e_dst) (var line) (var col)))
+              (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (var e_doff) (i32 0) (var loop_depth) (i64 128)))
+              (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (var e_src) (i32 0) (var loop_depth) (i64 128)))
+              (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (var e_soff) (i32 0) (var loop_depth) (i64 128)))
+              (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (var e_len) (i32 0) (var loop_depth) (i64 128)))))
+          (ret (i32 0))))
+
       (if (eq (var k) (call "ir::fn:st_vec_set"))
         (then
           (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (field (var s) c) (i32 1) (var loop_depth) (i64 128)))
