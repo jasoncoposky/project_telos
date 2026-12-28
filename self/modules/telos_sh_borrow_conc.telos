@@ -262,6 +262,54 @@
         (then (expr (call "fn:bc_err" (var ws) (var ctx) (call "ir::fn:diag_linear_leak") (var line) (var col)))))
       (ret)))
 
+  (fn "fn:record_expr_drop_sentinel" (name "record_expr_drop_sentinel") (export_c false) (vis public)
+    (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (sid i32) (eid i32))
+    (ret void) (effects read_mem write_mem alloc)
+    (body
+      (let e64 i64 (cast i64 (var eid)))
+      (if (or (lt (var e64) (i64 0)) (gte (var e64) (vec_len (field (deref (var ws)) exprs)))) (then (ret)))
+      (let tid i32 (field (deref (vec_borrow (field (deref (var ws)) exprs) (var e64))) type_id))
+      (if (neq (& (call "fn:type_own_flags_m" (var ws) (var tid)) (i32 1)) (i32 0))
+        (then (expr (call "fn:add_drop" (var ws) (var sid) (call "buf::fn:span_empty") (var tid) (i32 4)))))
+      (ret)))
+
+  (fn "fn:slot_is_locked" (name "slot_is_locked") (export_c false) (vis public)
+    (params (vars (mut_ref (vec (struct "BorrowVar")))) (slot i32))
+    (ret bool) (effects read_mem)
+    (body
+      (if (lt (var slot) (i32 0)) (then (ret (bool false))))
+      (let n i64 (vec_len (var vars)))
+      (let i i64 (i64 0))
+      (while (lt (var i) (var n))
+        (invariant (gte (var i) (i64 0)) (lte (var i) (var n)))
+        (decreases (sub (var n) (var i)))
+        (body
+          (let bv (struct "BorrowVar") (deref (vec_borrow (deref (var vars)) (var i))))
+          (if (and (eq (field (var bv) borrow_is_mut) (i32 2)) (eq (field (var bv) borrow_target) (var slot)))
+            (then (ret (bool true))))
+          (set i (add (var i) (i64 1)))))
+      (ret (bool false))))
+
+  (fn "fn:canonical_lock_slot" (name "canonical_lock_slot") (export_c false) (vis public)
+    (params (vars (mut_ref (vec (struct "BorrowVar")))) (slot i32))
+    (ret i32) (effects read_mem)
+    (body
+      (let cur i32 (var slot))
+      (let step i64 (i64 0))
+      (while (lt (var step) (i64 4))
+        (invariant (gte (var step) (i64 0)) (lte (var step) (i64 4)))
+        (decreases (sub (i64 4) (var step)))
+        (body
+          (let c64 i64 (cast i64 (var cur)))
+          (if (or (lt (var c64) (i64 0)) (gte (var c64) (vec_len (var vars))))
+            (then (set step (i64 4)))
+            (else
+              (let bt i32 (field (deref (vec_borrow (deref (var vars)) (var c64))) borrow_target))
+              (if (and (gte (var bt) (i32 0)) (neq (var bt) (var cur)))
+                (then (set cur (var bt)) (set step (add (var step) (i64 1))))
+                (else (set step (i64 4))))))))
+      (ret (var cur))))
+
   ;; Emit diag_linear_leak if vec expr eid (vec T or mut_ref (vec T)) has a linear element type
   (fn "fn:check_vec_elem_not_linear" (name "check_vec_elem_not_linear") (export_c false) (vis public)
     (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (ctx (mut_ref (struct "BorrowCtx")))
@@ -450,7 +498,10 @@
             (then
               (let v (struct "BorrowVar") (deref (vec_borrow (deref (var vars)) (var idx))))
               (if (gte (field (var v) borrow_target) (i32 0))
-                (then (expr (call "fn:var_adj_borrow" (var vars) (field (var v) borrow_target) (field (var v) borrow_is_mut) (i32 -1)))))
+                (then
+                  (let adj_mut i32 (i32 0))
+                  (if (eq (field (var v) borrow_is_mut) (i32 1)) (then (set adj_mut (i32 1))))
+                  (expr (call "fn:var_adj_borrow" (var vars) (field (var v) borrow_target) (var adj_mut) (i32 -1)))))
               (if (and (neq (var emit_drops) (i32 0)) (eq (field (var v) moved) (i32 0)))
                 (then
                   (if (neq (& (field (var v) needs_drop) (i32 2)) (i32 0))
@@ -486,10 +537,11 @@
         (then (ret (call "fn:var_lookup" (var ws) (var vars) (field (var e) span)))))
       (if (or (eq (var k) (call "ir::fn:ex_field"))
               (or (eq (var k) (call "ir::fn:ex_deref"))
-                  (or (eq (var k) (call "ir::fn:ex_vec_as_slice"))
-                      (or (eq (var k) (call "ir::fn:ex_vec_as_mut_slice"))
-                          (or (eq (var k) (call "ir::fn:ex_vec_borrow"))
-                              (or (eq (var k) (call "ir::fn:ex_vec_borrow_mut")) (eq (var k) (call "ir::fn:ex_subslice"))))))))
+                  (or (eq (var k) (call "ir::fn:ex_arc_deref"))
+                      (or (eq (var k) (call "ir::fn:ex_vec_as_slice"))
+                          (or (eq (var k) (call "ir::fn:ex_vec_as_mut_slice"))
+                              (or (eq (var k) (call "ir::fn:ex_vec_borrow"))
+                                  (or (eq (var k) (call "ir::fn:ex_vec_borrow_mut")) (eq (var k) (call "ir::fn:ex_subslice")))))))))
         (then (ret (call "fn:root_var_slot" (var ws) (var vars) (field (var e) a) (sub (var depth_rem) (i64 1))))))
       (ret (i32 -1))))
 
@@ -547,7 +599,8 @@
       (if (or (eq (var k) (call "ir::fn:ex_vec_as_slice"))
               (or (eq (var k) (call "ir::fn:ex_vec_borrow"))
                   (or (eq (var k) (call "ir::fn:ex_vec_len"))
-                      (or (eq (var k) (call "ir::fn:ex_vec_cap")) (eq (var k) (call "ir::fn:ex_vec_get"))))))
+                      (or (eq (var k) (call "ir::fn:ex_vec_cap"))
+                          (or (eq (var k) (call "ir::fn:ex_vec_get")) (eq (var k) (call "ir::fn:ex_arc_deref")))))))
         (then
           (deref_set out_slot (call "fn:root_var_slot" (var ws) (var vars) (field (var e) a) (i64 32)))
           (deref_set out_kind (i32 1))
@@ -629,7 +682,8 @@
         (then (deref_set out_tgt (call "fn:var_lookup" (var ws) (var vars) (field (var ie) span))) (deref_set out_mut (i32 0)) (ret)))
       (if (or (eq (var ik) (call "ir::fn:ex_mut_ref")) (eq (var ik) (call "ir::fn:ex_buf_as_mut_slice")))
         (then (deref_set out_tgt (call "fn:var_lookup" (var ws) (var vars) (field (var ie) span))) (deref_set out_mut (i32 1)) (ret)))
-      (if (or (eq (var ik) (call "ir::fn:ex_vec_as_slice")) (eq (var ik) (call "ir::fn:ex_vec_borrow")))
+      (if (or (eq (var ik) (call "ir::fn:ex_vec_as_slice"))
+              (or (eq (var ik) (call "ir::fn:ex_vec_borrow")) (eq (var ik) (call "ir::fn:ex_arc_deref"))))
         (then (deref_set out_tgt (call "fn:root_var_slot" (var ws) (var vars) (field (var ie) a) (i64 32))) (deref_set out_mut (i32 0)) (ret)))
       (if (or (eq (var ik) (call "ir::fn:ex_vec_as_mut_slice")) (eq (var ik) (call "ir::fn:ex_vec_borrow_mut")))
         (then (deref_set out_tgt (call "fn:root_var_slot" (var ws) (var vars) (field (var ie) a) (i64 32))) (deref_set out_mut (i32 1)) (ret)))

@@ -224,10 +224,18 @@
           (if (neq (call "fn:abi_validate_export_type" (var ws) (field (var t) elem_tid) (i32 2) (var nd)) (i32 0)) (then (ret (i32 -1))))
           (if (neq (call "fn:abi_validate_export_type" (var ws) (field (var t) err_tid) (i32 2) (var nd)) (i32 0)) (then (ret (i32 -1))))
           (ret (i32 0))))
+      (if (eq (var k) (call "ir::fn:ty_mutex"))
+        (then
+          (if (neq (var ctx_mode) (i32 1)) (then (ret (i32 -1))))
+          (ret (i32 0))))
+      (if (eq (var k) (call "ir::fn:ty_atomic"))
+        (then
+          (if (and (neq (var ctx_mode) (i32 1)) (neq (var ctx_mode) (i32 3))) (then (ret (i32 -1))))
+          (ret (i32 0))))
       (if (eq (var k) (call "ir::fn:ty_stack_buf"))
         (then
-          ;; Fixed-size arrays are only supported in C-ABI as struct fields (T f[N];)
-          (if (neq (var ctx_mode) (i32 1)) (then (ret (i32 -1))))
+          ;; Fixed-size arrays are only supported in C-ABI as struct fields (T f[N];) or via ref
+          (if (and (neq (var ctx_mode) (i32 1)) (neq (var ctx_mode) (i32 3))) (then (ret (i32 -1))))
           (ret (call "fn:abi_validate_export_type" (var ws) (field (var t) elem_tid) (i32 2) (var nd)))))
       (if (or (eq (var k) (call "ir::fn:ty_slice")) (eq (var k) (call "ir::fn:ty_mut_slice")))
         (then (ret (call "fn:abi_validate_export_type" (var ws) (field (var t) elem_tid) (i32 2) (var nd)))))
@@ -251,7 +259,9 @@
                   (if (lt (var fidx) (vec_len (field (deref (var ws)) fields)))
                     (then
                       (let ftid i32 (field (deref (vec_borrow (field (deref (var ws)) fields) (var fidx))) type_id))
-                      (if (neq (call "fn:abi_validate_export_type" (var ws) (var ftid) (i32 1) (var nd)) (i32 0)) (then (ret (i32 -1))))))
+                      (let fctx i32 (i32 3))
+                      (if (eq (var ctx_mode) (i32 1)) (then (set fctx (i32 1))))
+                      (if (neq (call "fn:abi_validate_export_type" (var ws) (var ftid) (var fctx) (var nd)) (i32 0)) (then (ret (i32 -1))))))
                   (set fi (add (var fi) (i64 1)))))))
           (ret (i32 0))))
       (ret (i32 0))))

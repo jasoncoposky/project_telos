@@ -405,7 +405,10 @@
                       (or (eq (var k) (call "ir::fn:ex_var_addr_mut"))
                           (or (eq (var k) (call "ir::fn:ex_buf_as_slice")) (eq (var k) (call "ir::fn:ex_buf_as_mut_slice")))))))
         (then (ret (call "fn:var_lookup" (var ws) (var env) (field (var e) span)))))
-      (if (or (eq (var k) (call "ir::fn:ex_deref")) (and (neq (var wf) (i32 0)) (eq (var k) (call "ir::fn:ex_field"))))
+      (if (or (eq (var k) (call "ir::fn:ex_deref"))
+              (or (eq (var k) (call "ir::fn:ex_arc_deref"))
+                  (or (eq (var k) (call "ir::fn:ex_arc_borrow_raw"))
+                      (and (neq (var wf) (i32 0)) (eq (var k) (call "ir::fn:ex_field"))))))
         (then (ret (call "fn:resolve_slot" (var ws) (var env) (field (var e) a) (var wf) (sub (var depth_rem) (i64 1))))))
       (ret (i32 -1))))
 

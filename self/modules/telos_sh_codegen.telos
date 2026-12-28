@@ -170,6 +170,8 @@
               (let lp (struct "cgty::CgVal") (call "cgty::fn:cg_val_local" (field (var loc) alloca_id) (field (var loc) tid)))
               (let ptr_v (struct "cgty::CgVal") (call "cgex::fn:emit_load" (var ws) (var st) (var lp) (field (var loc) tid)))
               (let el_t i32 (call "cgty::fn:cg_type_elem" (var ws) (field (var loc) tid)))
+              (if (neq (call "bc::fn:type_needs_drop" (var ws) (var el_t) (i64 32)) (i32 0))
+                (then (expr (call "cgsync::fn:emit_drop_ptr" (var ws) (var st) (var ptr_v) (var el_t) (i64 16)))))
               (expr (call "cgex::fn:emit_store" (var ws) (var st) (var rv) (var ptr_v) (var el_t)))))
           (ret)))
 
@@ -196,6 +198,8 @@
               (if (gte (var fidx) (i32 0))
                 (then
                   (let fp (struct "cgty::CgVal") (call "cgex::fn:emit_gep_struct" (var ws) (var st) (var bp) (var btid) (var fidx) (var ftid)))
+                  (if (neq (call "bc::fn:type_needs_drop" (var ws) (var ftid) (i64 32)) (i32 0))
+                    (then (expr (call "cgsync::fn:emit_drop_ptr" (var ws) (var st) (var fp) (var ftid) (i64 16)))))
                   (expr (call "cgex::fn:emit_store" (var ws) (var st) (var rv) (var fp) (var ftid)))))))
           (ret)))
 
@@ -218,7 +222,19 @@
           (ret)))
 
       (if (eq (var k) (call "ir::fn:st_expr"))
-        (then (expr (call "cgex::fn:emit_expr" (var ws) (var st) (field (var s) a) (i32 0) (i64 128))) (ret)))
+        (then
+          (let rv (struct "cgty::CgVal") (call "cgex::fn:emit_expr" (var ws) (var st) (field (var s) a) (i32 0) (i64 128)))
+          (let a64 i64 (cast i64 (field (var s) a)))
+          (if (and (gte (var a64) (i64 0)) (lt (var a64) (vec_len (field (deref (var ws)) exprs))))
+            (then
+              (let etid i32 (field (deref (vec_borrow (field (deref (var ws)) exprs) (var a64))) type_id))
+              (if (neq (call "bc::fn:type_needs_drop" (var ws) (var etid) (i64 32)) (i32 0))
+                (then
+                  (let daid i32 (call "cgty::fn:b_alloca" (var ws) (var st) (var etid)))
+                  (let dap (struct "cgty::CgVal") (call "cgty::fn:cg_val_local" (var daid) (var etid)))
+                  (expr (call "cgex::fn:emit_store" (var ws) (var st) (var rv) (var dap) (var etid)))
+                  (expr (call "cgsync::fn:emit_drop_ptr" (var ws) (var st) (var dap) (var etid) (i64 16)))))))
+          (ret)))
 
       (if (or (eq (var k) (call "ir::fn:st_slice_set")) (eq (var k) (call "ir::fn:st_slice_store")))
         (then
@@ -704,6 +720,7 @@
       (field_set st fn_drops_len (field (var f) drops_len))
       (field_set st cur_mod (var mod_idx))
       (vec_clear (field (var st) locals))
+      (vec_clear (field (var st) active_locks))
       (vec_clear (field (var st) entry_allocas))
       (vec_clear (field (var st) body_ir))
 
@@ -798,6 +815,7 @@
       (field_set st fn_drops_len (i32 0))
       (field_set st cur_mod (i32 0))
       (vec_clear (field (var st) locals))
+      (vec_clear (field (var st) active_locks))
       (vec_clear (field (var st) entry_allocas))
       (vec_clear (field (var st) body_ir))
 
@@ -974,44 +992,6 @@
       (expr (call "buf::fn:buf_push_slice" (var out_ll) (strz_as_slice (str_z "}\n"))))
       (ret)))
 
-  (fn "fn:emit_fn_ptr_thunks" (name "emit_fn_ptr_thunks") (export_c false) (vis private)
-    (params (ws (ref (struct "ir::WorkspaceIr"))) (st (mut_ref (struct "cgty::CgState"))) (out_ll (mut_ref (vec u8))))
-    (ret void) (effects read_mem write_mem alloc)
-    (body
-      (let seen (vec i32) (vec_new i32))
-      (let ne i64 (vec_len (field (deref (var ws)) exprs)))
-      (let i i64 (i64 0))
-      (while (lt (var i) (var ne))
-        (invariant (gte (var i) (i64 0)) (lte (var i) (var ne)))
-        (decreases (sub (var ne) (var i)))
-        (body
-          (let e (struct "ir::IrExpr") (deref (vec_borrow (field (deref (var ws)) exprs) (var i))))
-          (if (and (eq (field (var e) kind) (call "ir::fn:ex_fn_addr"))
-                   (eq (field (var e) callee_is_extern) (i32 0)))
-            (then
-              (let cidx i32 (field (var e) callee_idx))
-              (let c64 i64 (cast i64 (var cidx)))
-              (if (and (gte (var c64) (i64 0)) (lt (var c64) (vec_len (field (deref (var ws)) fns))))
-                (then
-                  (let found i32 (i32 0))
-                  (let sn i64 (vec_len (var seen)))
-                  (let si i64 (i64 0))
-                  (while (lt (var si) (var sn))
-                    (invariant (gte (var si) (i64 0)) (lte (var si) (var sn)))
-                    (decreases (sub (var sn) (var si)))
-                    (body
-                      (if (eq (deref (vec_borrow (var seen) (var si))) (var cidx)) (then (set found (i32 1))))
-                      (set si (add (var si) (i64 1)))))
-                  (if (eq (var found) (i32 0))
-                    (then
-                      (expr (vec_push (var seen) (var cidx)))
-                      (let cf (struct "ir::IrFn") (deref (vec_borrow (field (deref (var ws)) fns) (var c64))))
-                      (if (neq (call "abi::fn:abi_validate_export_fn" (var ws) (var cf)) (i32 0))
-                        (then (field_set st err (i32 1)))
-                        (else (expr (call "abi::fn:emit_c_abi_thunk_fp" (var ws) (var out_ll) (field (var e) callee_mod) (var cf) (var cidx)))))))))))
-          (set i (add (var i) (i64 1)))))
-      (ret)))
-
   (fn "fn:emit_workspace_llvm_ir_ex" (name "emit_workspace_llvm_ir_ex") (export_c false) (vis private)
     (params (ws (ref (struct "ir::WorkspaceIr"))) (tok (ref (struct "ir::VerifiedToken"))) (out_ll (mut_ref (vec u8))) (test_mode i32))
     (ret i32) (effects read_mem write_mem alloc)
@@ -1052,7 +1032,7 @@
                       (set fi (add (var fi) (i64 1)))))))))
           (set oi (add (var oi) (i64 1)))))
 
-      (expr (call "fn:emit_fn_ptr_thunks" (var ws) (borrow_mut st) (var out_ll)))
+      (expr (call "cgffi::fn:emit_fn_ptr_thunks" (var ws) (borrow_mut st) (var out_ll)))
 
       (if (eq (var test_mode) (i32 0))
         (then

@@ -164,7 +164,8 @@
                               (or (eq (var k) (call "ir::fn:ex_slice_as_raw_ptr"))
                                   (or (eq (var k) (call "ir::fn:ex_raw_ptr_as_slice"))
                                       (or (eq (var k) (call "ir::fn:ex_raw_ptr_as_mut_slice"))
-                                          (eq (var k) (call "ir::fn:ex_vec_borrow_mut"))))))))))
+                                          (or (eq (var k) (call "ir::fn:ex_vec_borrow_mut"))
+                                              (eq (var k) (call "ir::fn:ex_arc_deref")))))))))))
         (then (expr (call "fn:ct_expr_mark_target" (var ws) (var ctx) (var vars) (field (var e) a) (sub (var depth_rem) (i64 1))))))
       (ret)))
 
@@ -487,6 +488,11 @@
           (if (gte (field (var e) a) (i32 0)) (then (set sa (call "fn:ct_eval_expr_raw" (var ws) (var ctx) (var vars) (field (var e) a) (var nd)))))
           (if (gte (field (var e) b) (i32 0)) (then (set sb (call "fn:ct_eval_expr_raw" (var ws) (var ctx) (var vars) (field (var e) b) (var nd)))))
           (if (gte (field (var e) c) (i32 0)) (then (set sc (call "fn:ct_eval_expr_raw" (var ws) (var ctx) (var vars) (field (var e) c) (var nd)))))
+          (if (and (or (eq (var k) (call "ir::fn:ex_atomic_fetch_add"))
+                       (or (eq (var k) (call "ir::fn:ex_atomic_fetch_sub"))
+                           (or (eq (var k) (call "ir::fn:ex_atomic_swap")) (eq (var k) (call "ir::fn:ex_atomic_cas")))))
+                   (or (neq (var sb) (i32 0)) (neq (var sc) (i32 0))))
+            (then (expr (call "fn:ct_expr_mark_target" (var ws) (var ctx) (var vars) (field (var e) a) (i64 16)))))
           (ret (| (var sa) (| (var sb) (var sc))))))
 
       (ret (i32 0))))
@@ -666,6 +672,10 @@
                           (let gs i32 (call "fn:ct_let_slot" (var ctx) (var sid) (var ms)))
                           (expr (vec_push (var vars) (struct_init "CtVar" (field (var s) span) (var sid) (var gs))))))
                       (expr (call "fn:ct_walk_block" (var ws) (var ctx) (var vars) (field (var s) list_off) (field (var s) list_len) (var nd)))
+                      (if (and (gt (field (field (var s) span) len) (i32 0)) (lt (var sv_lk) (vec_len (deref (var vars)))))
+                        (then
+                          (if (neq (field (deref (vec_borrow (deref (var vars)) (var sv_lk))) is_sec) (i32 0))
+                            (then (expr (call "fn:ct_expr_mark_target" (var ws) (var ctx) (var vars) (field (var s) a) (i64 16)))))))
                       (if (lte (var sv_lk) (vec_len (deref (var vars)))) (then (vec_truncate (var vars) (var sv_lk))))))
 
                   (if (eq (var k) (call "ir::fn:st_match_result"))
