@@ -1,10 +1,12 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -353,6 +355,100 @@ int32_t telos_sh_unlink(const void* path_ptr, int64_t path_len) {
 
 int64_t telos_sh_getpid(void) {
     return (int64_t)getpid();
+}
+
+static int32_t mkdir_single(const char* dir) {
+    if (mkdir(dir, 0755) == 0) return 0;
+    if (errno == EEXIST) {
+        struct stat st;
+        if (stat(dir, &st) == 0 && S_ISDIR(st.st_mode)) return 0;
+    }
+    return -1;
+}
+
+int32_t telos_sh_mkdir_p(const void* path_ptr, int64_t path_len) {
+    if (path_ptr == NULL || path_len <= 0) return -1;
+    char* buf = dup_cstr(path_ptr, path_len);
+    if (buf == NULL) return -1;
+    size_t len = strlen(buf);
+    if (len == 0) {
+        free(buf);
+        return -1;
+    }
+    while (len > 1u && buf[len - 1u] == '/') {
+        buf[--len] = '\0';
+    }
+    if (len == 1u && buf[0] == '/') {
+        struct stat st;
+        int32_t rc = (stat("/", &st) == 0 && S_ISDIR(st.st_mode)) ? 0 : -1;
+        free(buf);
+        return rc;
+    }
+    for (size_t i = 1u; i < len; ++i) {
+        if (buf[i] == '/') {
+            if (buf[i - 1u] == '/') continue;
+            buf[i] = '\0';
+            if (mkdir_single(buf) != 0) {
+                free(buf);
+                return -1;
+            }
+            buf[i] = '/';
+        }
+    }
+    int32_t rc = mkdir_single(buf);
+    free(buf);
+    return rc;
+}
+
+int32_t telos_sh_rename(const void* old_ptr, int64_t old_len,
+                        const void* new_ptr, int64_t new_len) {
+    if (old_ptr == NULL || old_len <= 0 || new_ptr == NULL || new_len <= 0) return -1;
+    char* old_p = dup_cstr(old_ptr, old_len);
+    char* new_p = dup_cstr(new_ptr, new_len);
+    if (old_p == NULL || new_p == NULL) {
+        free(old_p);
+        free(new_p);
+        return -1;
+    }
+    int r = rename(old_p, new_p);
+    free(old_p);
+    free(new_p);
+    return r == 0 ? 0 : -1;
+}
+
+int32_t telos_sh_append_file(const void* path_ptr, int64_t path_len,
+                             const void* data_ptr, int64_t data_len) {
+    if (path_ptr == NULL || path_len <= 0 || data_len < 0) return -1;
+    if (data_len > 0 && data_ptr == NULL) return -1;
+    char* path = dup_cstr(path_ptr, path_len);
+    if (path == NULL) return -1;
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    free(path);
+    if (fd < 0) return -1;
+    const uint8_t* p = (const uint8_t*)data_ptr;
+    size_t rem = (size_t)data_len;
+    while (rem > 0u) {
+        ssize_t w = write(fd, p, rem);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            (void)close(fd);
+            return -1;
+        }
+        if (w == 0) {
+            (void)close(fd);
+            return -1;
+        }
+        p += (size_t)w;
+        rem -= (size_t)w;
+    }
+    int sync_rc = 0;
+    while (fsync(fd) < 0) {
+        if (errno == EINTR) continue;
+        if (errno != EINVAL && errno != EROFS) sync_rc = -1;
+        break;
+    }
+    int close_rc = close(fd);
+    return (sync_rc == 0 && close_rc == 0) ? 0 : -1;
 }
 
 int32_t telos_sh_link_archive(const void* obj_path_ptr, int64_t obj_path_len,

@@ -12,6 +12,10 @@
       "path": "modules/telos_sh_buf.telos"
     },
     {
+      "name": "telos_sh_hash",
+      "path": "modules/telos_sh_hash.telos"
+    },
+    {
       "name": "telos_sh_ir",
       "path": "modules/telos_sh_ir.telos"
     },

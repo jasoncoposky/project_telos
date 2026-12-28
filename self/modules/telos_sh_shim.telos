@@ -84,6 +84,23 @@
     (ret i64)
     (effects ffi))
 
+  (extern "ext:telos_sh_mkdir_p" (c_name "telos_sh_mkdir_p")
+    (params (path_ptr (handle "RawBuf")) (path_len i64))
+    (ret i32)
+    (effects ffi io read_mem))
+
+  (extern "ext:telos_sh_rename" (c_name "telos_sh_rename")
+    (params (old_ptr (handle "RawBuf")) (old_len i64)
+            (new_ptr (handle "RawBuf")) (new_len i64))
+    (ret i32)
+    (effects ffi io read_mem))
+
+  (extern "ext:telos_sh_append_file" (c_name "telos_sh_append_file")
+    (params (path_ptr (handle "RawBuf")) (path_len i64)
+            (data_ptr (handle "RawBuf")) (data_len i64))
+    (ret i32)
+    (effects ffi io read_mem))
+
   ;; Store process argc/argv from main()
   (fn "fn:sh_set_argv" (name "sh_set_argv") (export_c false) (vis public)
     (params (argc i32) (argv (handle "RawBuf")))
@@ -384,4 +401,51 @@
     (effects ffi)
     (body
       (ret (call "ext:telos_sh_getpid"))))
+
+  ;; Create directory and any missing parent components (0755); returns 0 on success, -1 on error
+  (fn "fn:sh_mkdir_p" (name "sh_mkdir_p") (export_c false) (vis public)
+    (params (path (slice u8)))
+    (ret i32)
+    (effects ffi io read_mem)
+    (body
+      (ret (call "ext:telos_sh_mkdir_p"
+        (slice_as_raw_ptr (var path))
+        (slice_len (var path))))))
+
+  ;; Atomically rename old_path to new_path; returns 0 on success, -1 on error
+  (fn "fn:sh_rename" (name "sh_rename") (export_c false) (vis public)
+    (params (old_path (slice u8)) (new_path (slice u8)))
+    (ret i32)
+    (effects ffi io read_mem)
+    (body
+      (ret (call "ext:telos_sh_rename"
+        (slice_as_raw_ptr (var old_path))
+        (slice_len (var old_path))
+        (slice_as_raw_ptr (var new_path))
+        (slice_len (var new_path))))))
+
+  ;; Append exact byte slice to file (creating if absent) with fsync; returns 0 on success, -1 on error
+  (fn "fn:sh_append_file_slice" (name "sh_append_file_slice") (export_c false) (vis public)
+    (params (path (slice u8)) (data (slice u8)))
+    (ret i32)
+    (effects ffi io read_mem)
+    (body
+      (ret (call "ext:telos_sh_append_file"
+        (slice_as_raw_ptr (var path))
+        (slice_len (var path))
+        (slice_as_raw_ptr (var data))
+        (slice_len (var data))))))
+
+  ;; Check whether file exists and is readable
+  (fn "fn:sh_file_exists" (name "sh_file_exists") (export_c false) (vis public)
+    (params (path (slice u8)))
+    (ret bool)
+    (effects ffi io read_mem write_mem)
+    (body
+      (let sz i64 (call "ext:telos_sh_read_file"
+        (slice_as_raw_ptr (var path))
+        (slice_len (var path))
+        (handle_null "RawBuf")
+        (i64 0)))
+      (ret (gte (var sz) (i64 0)))))
 )

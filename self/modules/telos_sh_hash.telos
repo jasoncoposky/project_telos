@@ -1,0 +1,608 @@
+(module "telos_sh_hash"
+  (ir_version 10)
+  (import "telos_sh_buf" (as "buf"))
+
+  ;; ============================================================================
+  ;; IEEE 802.3 CRC32 (reflected polynomial 0xEDB88320, init 0xFFFFFFFF, xorout 0xFFFFFFFF)
+  ;; ============================================================================
+
+  ;; 4-bit reflected CRC32 nibble lookup table (balanced 4-deep tree -> zero VCs, instant Z3)
+  (fn "fn:crc32_nibble_k" (name "crc32_nibble_k") (export_c false) (vis private)
+    (params (n u32))
+    (ret u32)
+    (effects)
+    (body
+      (if (lt (var n) (u32 8))
+        (then
+          (if (lt (var n) (u32 4))
+            (then
+              (if (lt (var n) (u32 2))
+                (then
+                  (if (eq (var n) (u32 0)) (then (ret (u32 0))) (else (ret (u32 498536548)))))
+                (else
+                  (if (eq (var n) (u32 2)) (then (ret (u32 997073096))) (else (ret (u32 651767980)))))))
+            (else
+              (if (lt (var n) (u32 6))
+                (then
+                  (if (eq (var n) (u32 4)) (then (ret (u32 1994146192))) (else (ret (u32 1802195444)))))
+                (else
+                  (if (eq (var n) (u32 6)) (then (ret (u32 1303535960))) (else (ret (u32 1342533948)))))))))
+        (else
+          (if (lt (var n) (u32 12))
+            (then
+              (if (lt (var n) (u32 10))
+                (then
+                  (if (eq (var n) (u32 8)) (then (ret (u32 3988292384))) (else (ret (u32 4027552580)))))
+                (else
+                  (if (eq (var n) (u32 10)) (then (ret (u32 3604390888))) (else (ret (u32 3412177804)))))))
+            (else
+              (if (lt (var n) (u32 14))
+                (then
+                  (if (eq (var n) (u32 12)) (then (ret (u32 2607071920))) (else (ret (u32 2262029012)))))
+                (else
+                  (if (eq (var n) (u32 14)) (then (ret (u32 2685067896))) (else (ret (u32 3183342108))))))))))))
+
+  ;; Streaming IEEE 802.3 CRC32 update (pass 0xFFFFFFFF for initial crc)
+  (fn "fn:crc32_ieee_update" (name "crc32_ieee_update") (export_c false) (vis public)
+    (params (crc_in u32) (data (slice u8)))
+    (ret u32)
+    (effects read_mem)
+    (body
+      (let crc u32 (var crc_in))
+      (let n i64 (slice_len (var data)))
+      (let i i64 (i64 0))
+      (while (lt (var i) (var n))
+        (invariant (gte (var i) (i64 0)) (lte (var i) (var n)))
+        (decreases (sub (var n) (var i)))
+        (body
+          (let b u32 (cast u32 (slice_index (var data) (var i))))
+          (let idx0 u32 (& (^ (var crc) (var b)) (u32 15)))
+          (set crc (^ (>> (var crc) (u32 4)) (call "fn:crc32_nibble_k" (var idx0))))
+          (let idx1 u32 (& (^ (var crc) (>> (var b) (u32 4))) (u32 15)))
+          (set crc (^ (>> (var crc) (u32 4)) (call "fn:crc32_nibble_k" (var idx1))))
+          (set i (add (var i) (i64 1)))))
+      (ret (var crc))))
+
+  ;; Finalize IEEE 802.3 CRC32 (final XOR with 0xFFFFFFFF)
+  (fn "fn:crc32_ieee_finalize" (name "crc32_ieee_finalize") (export_c false) (vis public)
+    (params (crc u32))
+    (ret u32)
+    (effects)
+    (body
+      (ret (^ (var crc) (u32 4294967295)))))
+
+  ;; One-shot IEEE 802.3 CRC32 over a byte slice
+  (fn "fn:crc32_ieee" (name "crc32_ieee") (export_c false) (vis public)
+    (params (data (slice u8)))
+    (ret u32)
+    (effects read_mem)
+    (body
+      (ret (call "fn:crc32_ieee_finalize" (call "fn:crc32_ieee_update" (u32 4294967295) (var data))))))
+
+  ;; IEEE 802.3 CRC32 over WAL record: op (4 bytes LE) || key || val
+  (fn "fn:wal_record_crc32" (name "wal_record_crc32") (export_c false) (vis public)
+    (params (op u32) (key (slice u8)) (val (slice u8)))
+    (ret u32)
+    (effects read_mem)
+    (body
+      (let op_buf (stack_buf u8 4) (stack_buf_zero u8 4))
+      (slice_set op_buf (i64 0) (cast u8 (& (var op) (u32 255))))
+      (slice_set op_buf (i64 1) (cast u8 (& (>> (var op) (u32 8)) (u32 255))))
+      (slice_set op_buf (i64 2) (cast u8 (& (>> (var op) (u32 16)) (u32 255))))
+      (slice_set op_buf (i64 3) (cast u8 (& (>> (var op) (u32 24)) (u32 255))))
+      (let crc u32 (call "fn:crc32_ieee_update" (u32 4294967295) (buf_as_slice op_buf)))
+      (set crc (call "fn:crc32_ieee_update" (var crc) (var key)))
+      (set crc (call "fn:crc32_ieee_update" (var crc) (var val)))
+      (ret (call "fn:crc32_ieee_finalize" (var crc)))))
+
+  ;; ============================================================================
+  ;; FIPS 180-4 SHA-256 (Pure Z3-verified streaming implementation)
+  ;; ============================================================================
+
+  (struct "Sha256State" (vis private)
+    (field h0 u32)
+    (field h1 u32)
+    (field h2 u32)
+    (field h3 u32)
+    (field h4 u32)
+    (field h5 u32)
+    (field h6 u32)
+    (field h7 u32)
+    (field total_bytes u64)
+    (field buf_len i64))
+
+  ;; Right-rotate 32-bit unsigned word by n bits (1 <= n <= 31)
+  (fn "fn:rotr32" (name "sha256_rotr32") (export_c false) (vis private)
+    (params (x u32) (n u32))
+    (ret u32)
+    (effects)
+    (requires (gt (var n) (u32 0)) (lt (var n) (u32 32)))
+    (body
+      (ret (| (>> (var x) (var n)) (<< (var x) (sub (u32 32) (var n)))))))
+
+  (fn "fn:sha256_ch" (name "sha256_ch") (export_c false) (vis private)
+    (params (x u32) (y u32) (z u32))
+    (ret u32)
+    (effects)
+    (body
+      (ret (^ (& (var x) (var y)) (& (^ (var x) (u32 4294967295)) (var z))))))
+
+  (fn "fn:sha256_maj" (name "sha256_maj") (export_c false) (vis private)
+    (params (x u32) (y u32) (z u32))
+    (ret u32)
+    (effects)
+    (body
+      (ret (^ (^ (& (var x) (var y)) (& (var x) (var z))) (& (var y) (var z))))))
+
+  (fn "fn:sha256_big_sigma0" (name "sha256_big_sigma0") (export_c false) (vis private)
+    (params (x u32))
+    (ret u32)
+    (effects)
+    (body
+      (ret (^ (^ (call "fn:rotr32" (var x) (u32 2))
+                 (call "fn:rotr32" (var x) (u32 13)))
+              (call "fn:rotr32" (var x) (u32 22))))))
+
+  (fn "fn:sha256_big_sigma1" (name "sha256_big_sigma1") (export_c false) (vis private)
+    (params (x u32))
+    (ret u32)
+    (effects)
+    (body
+      (ret (^ (^ (call "fn:rotr32" (var x) (u32 6))
+                 (call "fn:rotr32" (var x) (u32 11)))
+              (call "fn:rotr32" (var x) (u32 25))))))
+
+  (fn "fn:sha256_small_sigma0" (name "sha256_small_sigma0") (export_c false) (vis private)
+    (params (x u32))
+    (ret u32)
+    (effects)
+    (body
+      (ret (^ (^ (call "fn:rotr32" (var x) (u32 7))
+                 (call "fn:rotr32" (var x) (u32 18)))
+              (>> (var x) (u32 3))))))
+
+  (fn "fn:sha256_small_sigma1" (name "sha256_small_sigma1") (export_c false) (vis private)
+    (params (x u32))
+    (ret u32)
+    (effects)
+    (body
+      (ret (^ (^ (call "fn:rotr32" (var x) (u32 17))
+                 (call "fn:rotr32" (var x) (u32 19)))
+              (>> (var x) (u32 10))))))
+
+  ;; FIPS 180-4 round constants K[0..63] (balanced 6-deep binary tree -> zero VCs)
+  (fn "fn:sha256_k_lo" (name "sha256_k_lo") (export_c false) (vis private)
+    (params (i i64))
+    (ret u32)
+    (effects)
+    (body
+      (if (lt (var i) (i64 16))
+        (then
+          (if (lt (var i) (i64 8))
+            (then
+              (if (lt (var i) (i64 4))
+                (then
+                  (if (lt (var i) (i64 2))
+                    (then (if (eq (var i) (i64 0)) (then (ret (u32 1116352408))) (else (ret (u32 1899447441)))))
+                    (else (if (eq (var i) (i64 2)) (then (ret (u32 3049323471))) (else (ret (u32 3921009573)))))))
+                (else
+                  (if (lt (var i) (i64 6))
+                    (then (if (eq (var i) (i64 4)) (then (ret (u32 961987163))) (else (ret (u32 1508970993)))))
+                    (else (if (eq (var i) (i64 6)) (then (ret (u32 2453635748))) (else (ret (u32 2870763221)))))))))
+            (else
+              (if (lt (var i) (i64 12))
+                (then
+                  (if (lt (var i) (i64 10))
+                    (then (if (eq (var i) (i64 8)) (then (ret (u32 3624381080))) (else (ret (u32 310598401)))))
+                    (else (if (eq (var i) (i64 10)) (then (ret (u32 607225278))) (else (ret (u32 1426881987)))))))
+                (else
+                  (if (lt (var i) (i64 14))
+                    (then (if (eq (var i) (i64 12)) (then (ret (u32 1925078388))) (else (ret (u32 2162078206)))))
+                    (else (if (eq (var i) (i64 14)) (then (ret (u32 2614888103))) (else (ret (u32 3248222580)))))))))))
+        (else
+          (if (lt (var i) (i64 24))
+            (then
+              (if (lt (var i) (i64 20))
+                (then
+                  (if (lt (var i) (i64 18))
+                    (then (if (eq (var i) (i64 16)) (then (ret (u32 3835390401))) (else (ret (u32 4022224774)))))
+                    (else (if (eq (var i) (i64 18)) (then (ret (u32 264347078))) (else (ret (u32 604807628)))))))
+                (else
+                  (if (lt (var i) (i64 22))
+                    (then (if (eq (var i) (i64 20)) (then (ret (u32 770255983))) (else (ret (u32 1249150122)))))
+                    (else (if (eq (var i) (i64 22)) (then (ret (u32 1555081692))) (else (ret (u32 1996064986)))))))))
+            (else
+              (if (lt (var i) (i64 28))
+                (then
+                  (if (lt (var i) (i64 26))
+                    (then (if (eq (var i) (i64 24)) (then (ret (u32 2554220882))) (else (ret (u32 2821834349)))))
+                    (else (if (eq (var i) (i64 26)) (then (ret (u32 2952996808))) (else (ret (u32 3210313671)))))))
+                (else
+                  (if (lt (var i) (i64 30))
+                    (then (if (eq (var i) (i64 28)) (then (ret (u32 3336571891))) (else (ret (u32 3584528711)))))
+                    (else (if (eq (var i) (i64 30)) (then (ret (u32 113926993))) (else (ret (u32 338241895))))))))))))))
+
+  (fn "fn:sha256_k_hi" (name "sha256_k_hi") (export_c false) (vis private)
+    (params (i i64))
+    (ret u32)
+    (effects)
+    (body
+      (if (lt (var i) (i64 48))
+        (then
+          (if (lt (var i) (i64 40))
+            (then
+              (if (lt (var i) (i64 36))
+                (then
+                  (if (lt (var i) (i64 34))
+                    (then (if (eq (var i) (i64 32)) (then (ret (u32 666307205))) (else (ret (u32 773529912)))))
+                    (else (if (eq (var i) (i64 34)) (then (ret (u32 1294757372))) (else (ret (u32 1396182291)))))))
+                (else
+                  (if (lt (var i) (i64 38))
+                    (then (if (eq (var i) (i64 36)) (then (ret (u32 1695183700))) (else (ret (u32 1986661051)))))
+                    (else (if (eq (var i) (i64 38)) (then (ret (u32 2177026350))) (else (ret (u32 2456956037)))))))))
+            (else
+              (if (lt (var i) (i64 44))
+                (then
+                  (if (lt (var i) (i64 42))
+                    (then (if (eq (var i) (i64 40)) (then (ret (u32 2730485921))) (else (ret (u32 2820302411)))))
+                    (else (if (eq (var i) (i64 42)) (then (ret (u32 3259730800))) (else (ret (u32 3345764771)))))))
+                (else
+                  (if (lt (var i) (i64 46))
+                    (then (if (eq (var i) (i64 44)) (then (ret (u32 3516065817))) (else (ret (u32 3600352804)))))
+                    (else (if (eq (var i) (i64 46)) (then (ret (u32 4094571909))) (else (ret (u32 275423344)))))))))))
+        (else
+          (if (lt (var i) (i64 56))
+            (then
+              (if (lt (var i) (i64 52))
+                (then
+                  (if (lt (var i) (i64 50))
+                    (then (if (eq (var i) (i64 48)) (then (ret (u32 430227734))) (else (ret (u32 506948616)))))
+                    (else (if (eq (var i) (i64 50)) (then (ret (u32 659060556))) (else (ret (u32 883997877)))))))
+                (else
+                  (if (lt (var i) (i64 54))
+                    (then (if (eq (var i) (i64 52)) (then (ret (u32 958139571))) (else (ret (u32 1322822218)))))
+                    (else (if (eq (var i) (i64 54)) (then (ret (u32 1537002063))) (else (ret (u32 1747873779)))))))))
+            (else
+              (if (lt (var i) (i64 60))
+                (then
+                  (if (lt (var i) (i64 58))
+                    (then (if (eq (var i) (i64 56)) (then (ret (u32 1955562222))) (else (ret (u32 2024104815)))))
+                    (else (if (eq (var i) (i64 58)) (then (ret (u32 2227730452))) (else (ret (u32 2361852424)))))))
+                (else
+                  (if (lt (var i) (i64 62))
+                    (then (if (eq (var i) (i64 60)) (then (ret (u32 2428436474))) (else (ret (u32 2756734187)))))
+                    (else (if (eq (var i) (i64 62)) (then (ret (u32 3204031479))) (else (ret (u32 3329325298))))))))))))))
+
+  (fn "fn:sha256_k" (name "sha256_k") (export_c false) (vis private)
+    (params (i i64))
+    (ret u32)
+    (effects)
+    (body
+      (if (lt (var i) (i64 32))
+        (then (ret (call "fn:sha256_k_lo" (var i))))
+        (else (ret (call "fn:sha256_k_hi" (var i)))))))
+
+  ;; Initialize FIPS 180-4 SHA-256 IV state
+  (fn "fn:sha256_init" (name "sha256_init") (export_c false) (vis private)
+    (params)
+    (ret (struct "Sha256State"))
+    (effects)
+    (body
+      (ret (struct_init "Sha256State"
+        (u32 1779033703)
+        (u32 3144134277)
+        (u32 1013904242)
+        (u32 2773480762)
+        (u32 1359893119)
+        (u32 2600822924)
+        (u32 528734635)
+        (u32 1541459225)
+        (u64 0)
+        (i64 0)))))
+
+  ;; Expand w[16..63] from w[0..15] and run 64 SHA-256 compression rounds
+  (fn "fn:sha256_compress_words" (name "sha256_compress_words") (export_c false) (vis private)
+    (params (st (mut_ref (struct "Sha256State"))) (w (mut_slice u32)))
+    (ret void)
+    (effects read_mem write_mem)
+    (requires (gte (slice_len (var w)) (i64 64)))
+    (body
+      (let i i64 (i64 16))
+      (while (lt (var i) (i64 64))
+        (invariant (gte (var i) (i64 16)) (lte (var i) (i64 64)))
+        (decreases (sub (i64 64) (var i)))
+        (body
+          (let w15 u32 (slice_index (var w) (sub (var i) (i64 15))))
+          (let w2 u32 (slice_index (var w) (sub (var i) (i64 2))))
+          (let w16 u32 (slice_index (var w) (sub (var i) (i64 16))))
+          (let w7 u32 (slice_index (var w) (sub (var i) (i64 7))))
+          (let s0 u32 (call "fn:sha256_small_sigma0" (var w15)))
+          (let s1 u32 (call "fn:sha256_small_sigma1" (var w2)))
+          (let val u32 (add (add (var w16) (var s0)) (add (var w7) (var s1))))
+          (slice_set w (var i) (var val))
+          (set i (add (var i) (i64 1)))))
+
+      (let a u32 (field (deref (var st)) h0))
+      (let b u32 (field (deref (var st)) h1))
+      (let c u32 (field (deref (var st)) h2))
+      (let d u32 (field (deref (var st)) h3))
+      (let e u32 (field (deref (var st)) h4))
+      (let f u32 (field (deref (var st)) h5))
+      (let g u32 (field (deref (var st)) h6))
+      (let h u32 (field (deref (var st)) h7))
+
+      (let r i64 (i64 0))
+      (while (lt (var r) (i64 64))
+        (invariant (gte (var r) (i64 0)) (lte (var r) (i64 64)))
+        (decreases (sub (i64 64) (var r)))
+        (body
+          (let bs1 u32 (call "fn:sha256_big_sigma1" (var e)))
+          (let ch u32 (call "fn:sha256_ch" (var e) (var f) (var g)))
+          (let ki u32 (call "fn:sha256_k" (var r)))
+          (let wi u32 (slice_index (var w) (var r)))
+          (let t1 u32 (add (add (add (var h) (var bs1)) (var ch)) (add (var ki) (var wi))))
+          (let bs0 u32 (call "fn:sha256_big_sigma0" (var a)))
+          (let maj u32 (call "fn:sha256_maj" (var a) (var b) (var c)))
+          (let t2 u32 (add (var bs0) (var maj)))
+          (set h (var g))
+          (set g (var f))
+          (set f (var e))
+          (set e (add (var d) (var t1)))
+          (set d (var c))
+          (set c (var b))
+          (set b (var a))
+          (set a (add (var t1) (var t2)))
+          (set r (add (var r) (i64 1)))))
+
+      (field_set st h0 (add (field (deref (var st)) h0) (var a)))
+      (field_set st h1 (add (field (deref (var st)) h1) (var b)))
+      (field_set st h2 (add (field (deref (var st)) h2) (var c)))
+      (field_set st h3 (add (field (deref (var st)) h3) (var d)))
+      (field_set st h4 (add (field (deref (var st)) h4) (var e)))
+      (field_set st h5 (add (field (deref (var st)) h5) (var f)))
+      (field_set st h6 (add (field (deref (var st)) h6) (var g)))
+      (field_set st h7 (add (field (deref (var st)) h7) (var h)))
+      (ret)))
+
+  ;; Compress one 64-byte block directly from an immutable slice at offset off
+  (fn "fn:sha256_compress_slice" (name "sha256_compress_slice") (export_c false) (vis private)
+    (params (st (mut_ref (struct "Sha256State"))) (data (slice u8)) (off i64))
+    (ret void)
+    (effects read_mem write_mem)
+    (requires
+      (gte (var off) (i64 0))
+      (lte (var off) (slice_len (var data)))
+      (gte (sub (slice_len (var data)) (var off)) (i64 64)))
+    (body
+      (let w (stack_buf u32 64) (stack_buf_zero u32 64))
+      (let i i64 (i64 0))
+      (while (lt (var i) (i64 16))
+        (invariant (gte (var i) (i64 0)) (lte (var i) (i64 16)))
+        (decreases (sub (i64 16) (var i)))
+        (body
+          (let base i64 (add (var off) (mul (var i) (i64 4))))
+          (let b0 u32 (cast u32 (slice_index (var data) (var base))))
+          (let b1 u32 (cast u32 (slice_index (var data) (add (var base) (i64 1)))))
+          (let b2 u32 (cast u32 (slice_index (var data) (add (var base) (i64 2)))))
+          (let b3 u32 (cast u32 (slice_index (var data) (add (var base) (i64 3)))))
+          (let word u32 (| (| (<< (var b0) (u32 24)) (<< (var b1) (u32 16)))
+                           (| (<< (var b2) (u32 8)) (var b3))))
+          (slice_set w (var i) (var word))
+          (set i (add (var i) (i64 1)))))
+      (expr (call "fn:sha256_compress_words" (var st) (buf_as_mut_slice w)))
+      (ret)))
+
+  ;; Compress one 64-byte block from mutable staging buffer blk[0..64)
+  (fn "fn:sha256_compress_mut" (name "sha256_compress_mut") (export_c false) (vis private)
+    (params (st (mut_ref (struct "Sha256State"))) (blk (mut_slice u8)))
+    (ret void)
+    (effects read_mem write_mem)
+    (requires (gte (slice_len (var blk)) (i64 64)))
+    (body
+      (let w (stack_buf u32 64) (stack_buf_zero u32 64))
+      (let i i64 (i64 0))
+      (while (lt (var i) (i64 16))
+        (invariant (gte (var i) (i64 0)) (lte (var i) (i64 16)))
+        (decreases (sub (i64 16) (var i)))
+        (body
+          (let base i64 (mul (var i) (i64 4)))
+          (let b0 u32 (cast u32 (slice_index (var blk) (var base))))
+          (let b1 u32 (cast u32 (slice_index (var blk) (add (var base) (i64 1)))))
+          (let b2 u32 (cast u32 (slice_index (var blk) (add (var base) (i64 2)))))
+          (let b3 u32 (cast u32 (slice_index (var blk) (add (var base) (i64 3)))))
+          (let word u32 (| (| (<< (var b0) (u32 24)) (<< (var b1) (u32 16)))
+                           (| (<< (var b2) (u32 8)) (var b3))))
+          (slice_set w (var i) (var word))
+          (set i (add (var i) (i64 1)))))
+      (expr (call "fn:sha256_compress_words" (var st) (buf_as_mut_slice w)))
+      (ret)))
+
+  ;; Streaming SHA-256 update over an arbitrary byte slice
+  (fn "fn:sha256_update" (name "sha256_update") (export_c false) (vis private)
+    (params (st (mut_ref (struct "Sha256State"))) (blk (mut_slice u8)) (data (slice u8)))
+    (ret void)
+    (effects read_mem write_mem)
+    (requires (gte (slice_len (var blk)) (i64 64)))
+    (body
+      (let n i64 (slice_len (var data)))
+      (if (lte (var n) (i64 0))
+        (then (ret))
+        (else))
+      (field_set st total_bytes (add (field (deref (var st)) total_bytes) (cast u64 (var n))))
+      (let blen i64 (field (deref (var st)) buf_len))
+      (if (or (lt (var blen) (i64 0)) (gte (var blen) (i64 64)))
+        (then (set blen (i64 0)))
+        (else))
+      (let pos i64 (i64 0))
+      ;; 1. Fill partial staged block if present
+      (if (gt (var blen) (i64 0))
+        (then
+          (let need i64 (sub (i64 64) (var blen)))
+          (let take i64 (var n))
+          (if (gt (var take) (var need))
+            (then (set take (var need)))
+            (else))
+          (slice_copy (var blk) (var blen) (var data) (i64 0) (var take))
+          (set blen (add (var blen) (var take)))
+          (set pos (var take))
+          (if (eq (var blen) (i64 64))
+            (then
+              (expr (call "fn:sha256_compress_mut" (var st) (var blk)))
+              (set blen (i64 0)))
+            (else)))
+        (else))
+      ;; 2. Compress full 64-byte blocks directly from data without copying
+      (while (gte (sub (var n) (var pos)) (i64 64))
+        (invariant (gte (var pos) (i64 0)) (lte (var pos) (var n)))
+        (decreases (sub (var n) (var pos)))
+        (body
+          (expr (call "fn:sha256_compress_slice" (var st) (var data) (var pos)))
+          (set pos (add (var pos) (i64 64)))))
+      ;; 3. Stage remaining 0..63 tail bytes
+      (let rem i64 (sub (var n) (var pos)))
+      (if (and (gt (var rem) (i64 0)) (lt (var rem) (sub (i64 64) (var blen))))
+        (then
+          (slice_copy (var blk) (var blen) (var data) (var pos) (var rem))
+          (set blen (add (var blen) (var rem))))
+        (else))
+      (field_set st buf_len (var blen))
+      (ret)))
+
+  ;; Apply FIPS 180-4 padding + 64-bit BE bit-length and finalize st->h0..h7
+  (fn "fn:sha256_finish_state" (name "sha256_finish_state") (export_c false) (vis private)
+    (params (st (mut_ref (struct "Sha256State"))) (blk (mut_slice u8)))
+    (ret void)
+    (effects read_mem write_mem)
+    (requires (gte (slice_len (var blk)) (i64 64)))
+    (body
+      (let total_bits u64 (<< (field (deref (var st)) total_bytes) (u64 3)))
+      (let blen i64 (field (deref (var st)) buf_len))
+      (if (or (lt (var blen) (i64 0)) (gte (var blen) (i64 64)))
+        (then (set blen (i64 0)))
+        (else))
+      (slice_set blk (var blen) (cast u8 (i32 128)))
+      (set blen (add (var blen) (i64 1)))
+      (if (gt (var blen) (i64 56))
+        (then
+          (while (lt (var blen) (i64 64))
+            (invariant (gte (var blen) (i64 0)) (lte (var blen) (i64 64)))
+            (decreases (sub (i64 64) (var blen)))
+            (body
+              (slice_set blk (var blen) (cast u8 (i32 0)))
+              (set blen (add (var blen) (i64 1)))))
+          (expr (call "fn:sha256_compress_mut" (var st) (var blk)))
+          (set blen (i64 0)))
+        (else))
+      (while (lt (var blen) (i64 56))
+        (invariant (gte (var blen) (i64 0)) (lte (var blen) (i64 56)))
+        (decreases (sub (i64 56) (var blen)))
+        (body
+          (slice_set blk (var blen) (cast u8 (i32 0)))
+          (set blen (add (var blen) (i64 1)))))
+      (slice_set blk (i64 56) (cast u8 (& (>> (var total_bits) (u64 56)) (u64 255))))
+      (slice_set blk (i64 57) (cast u8 (& (>> (var total_bits) (u64 48)) (u64 255))))
+      (slice_set blk (i64 58) (cast u8 (& (>> (var total_bits) (u64 40)) (u64 255))))
+      (slice_set blk (i64 59) (cast u8 (& (>> (var total_bits) (u64 32)) (u64 255))))
+      (slice_set blk (i64 60) (cast u8 (& (>> (var total_bits) (u64 24)) (u64 255))))
+      (slice_set blk (i64 61) (cast u8 (& (>> (var total_bits) (u64 16)) (u64 255))))
+      (slice_set blk (i64 62) (cast u8 (& (>> (var total_bits) (u64 8)) (u64 255))))
+      (slice_set blk (i64 63) (cast u8 (& (var total_bits) (u64 255))))
+      (expr (call "fn:sha256_compress_mut" (var st) (var blk)))
+      (field_set st buf_len (i64 0))
+      (ret)))
+
+  ;; Store u32 in big-endian byte order at out[off..off+4)
+  (fn "fn:put_u32_be" (name "sha256_put_u32_be") (export_c false) (vis private)
+    (params (out (mut_slice u8)) (off i64) (val u32))
+    (ret void)
+    (effects write_mem)
+    (requires
+      (gte (var off) (i64 0))
+      (lte (var off) (slice_len (var out)))
+      (gte (sub (slice_len (var out)) (var off)) (i64 4)))
+    (body
+      (slice_set out (var off) (cast u8 (& (>> (var val) (u32 24)) (u32 255))))
+      (slice_set out (add (var off) (i64 1)) (cast u8 (& (>> (var val) (u32 16)) (u32 255))))
+      (slice_set out (add (var off) (i64 2)) (cast u8 (& (>> (var val) (u32 8)) (u32 255))))
+      (slice_set out (add (var off) (i64 3)) (cast u8 (& (var val) (u32 255))))
+      (ret)))
+
+  ;; Append finalized SHA-256 state as 64 lowercase hex ASCII bytes into out
+  (fn "fn:sha256_state_to_hex" (name "sha256_state_to_hex") (export_c false) (vis private)
+    (params (st (ref (struct "Sha256State"))) (out (mut_ref (vec u8))))
+    (ret void)
+    (effects read_mem write_mem alloc)
+    (body
+      (expr (call "buf::fn:buf_push_u32_hex8" (var out) (field (deref (var st)) h0)))
+      (expr (call "buf::fn:buf_push_u32_hex8" (var out) (field (deref (var st)) h1)))
+      (expr (call "buf::fn:buf_push_u32_hex8" (var out) (field (deref (var st)) h2)))
+      (expr (call "buf::fn:buf_push_u32_hex8" (var out) (field (deref (var st)) h3)))
+      (expr (call "buf::fn:buf_push_u32_hex8" (var out) (field (deref (var st)) h4)))
+      (expr (call "buf::fn:buf_push_u32_hex8" (var out) (field (deref (var st)) h5)))
+      (expr (call "buf::fn:buf_push_u32_hex8" (var out) (field (deref (var st)) h6)))
+      (expr (call "buf::fn:buf_push_u32_hex8" (var out) (field (deref (var st)) h7)))
+      (ret)))
+
+  ;; Compute 32-byte raw SHA-256 digest of data into out_32[0..32)
+  (fn "fn:sha256_bytes" (name "sha256_bytes") (export_c false) (vis public)
+    (params (data (slice u8)) (out_32 (mut_slice u8)))
+    (ret void)
+    (effects read_mem write_mem)
+    (requires (gte (slice_len (var out_32)) (i64 32)))
+    (body
+      (let st (struct "Sha256State") (call "fn:sha256_init"))
+      (let blk (stack_buf u8 64) (stack_buf_zero u8 64))
+      (expr (call "fn:sha256_update" (borrow_mut st) (buf_as_mut_slice blk) (var data)))
+      (expr (call "fn:sha256_finish_state" (borrow_mut st) (buf_as_mut_slice blk)))
+      (expr (call "fn:put_u32_be" (var out_32) (i64 0) (field (var st) h0)))
+      (expr (call "fn:put_u32_be" (var out_32) (i64 4) (field (var st) h1)))
+      (expr (call "fn:put_u32_be" (var out_32) (i64 8) (field (var st) h2)))
+      (expr (call "fn:put_u32_be" (var out_32) (i64 12) (field (var st) h3)))
+      (expr (call "fn:put_u32_be" (var out_32) (i64 16) (field (var st) h4)))
+      (expr (call "fn:put_u32_be" (var out_32) (i64 20) (field (var st) h5)))
+      (expr (call "fn:put_u32_be" (var out_32) (i64 24) (field (var st) h6)))
+      (expr (call "fn:put_u32_be" (var out_32) (i64 28) (field (var st) h7)))
+      (ret)))
+
+  ;; Compute SHA-256(data) and append 64 lowercase hex ASCII bytes into out
+  (fn "fn:sha256_hex" (name "sha256_hex") (export_c false) (vis public)
+    (params (data (slice u8)) (out (mut_ref (vec u8))))
+    (ret void)
+    (effects read_mem write_mem alloc)
+    (body
+      (let st (struct "Sha256State") (call "fn:sha256_init"))
+      (let blk (stack_buf u8 64) (stack_buf_zero u8 64))
+      (expr (call "fn:sha256_update" (borrow_mut st) (buf_as_mut_slice blk) (var data)))
+      (expr (call "fn:sha256_finish_state" (borrow_mut st) (buf_as_mut_slice blk)))
+      (expr (call "fn:sha256_state_to_hex" (borrow st) (var out)))
+      (ret)))
+
+  ;; Compute SHA-256(a || b) without copying and append 64 lowercase hex ASCII bytes into out
+  (fn "fn:sha256_2_hex" (name "sha256_2_hex") (export_c false) (vis public)
+    (params (a (slice u8)) (b (slice u8)) (out (mut_ref (vec u8))))
+    (ret void)
+    (effects read_mem write_mem alloc)
+    (body
+      (let st (struct "Sha256State") (call "fn:sha256_init"))
+      (let blk (stack_buf u8 64) (stack_buf_zero u8 64))
+      (expr (call "fn:sha256_update" (borrow_mut st) (buf_as_mut_slice blk) (var a)))
+      (expr (call "fn:sha256_update" (borrow_mut st) (buf_as_mut_slice blk) (var b)))
+      (expr (call "fn:sha256_finish_state" (borrow_mut st) (buf_as_mut_slice blk)))
+      (expr (call "fn:sha256_state_to_hex" (borrow st) (var out)))
+      (ret)))
+
+  ;; Compute SHA-256(a || b || c) without copying and append 64 lowercase hex ASCII bytes into out
+  (fn "fn:sha256_3_hex" (name "sha256_3_hex") (export_c false) (vis public)
+    (params (a (slice u8)) (b (slice u8)) (c (slice u8)) (out (mut_ref (vec u8))))
+    (ret void)
+    (effects read_mem write_mem alloc)
+    (body
+      (let st (struct "Sha256State") (call "fn:sha256_init"))
+      (let blk (stack_buf u8 64) (stack_buf_zero u8 64))
+      (expr (call "fn:sha256_update" (borrow_mut st) (buf_as_mut_slice blk) (var a)))
+      (expr (call "fn:sha256_update" (borrow_mut st) (buf_as_mut_slice blk) (var b)))
+      (expr (call "fn:sha256_update" (borrow_mut st) (buf_as_mut_slice blk) (var c)))
+      (expr (call "fn:sha256_finish_state" (borrow_mut st) (buf_as_mut_slice blk)))
+      (expr (call "fn:sha256_state_to_hex" (borrow st) (var out)))
+      (ret)))
+)
