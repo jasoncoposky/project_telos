@@ -481,6 +481,14 @@
                 (then (ret (deref (vec_borrow (field (deref (var ctx)) ret_sec) (var cidx))))))))
           (ret (i32 0))))
 
+      (if (gte (var k) (call "ir::fn:ex_atomic_new"))
+        (then
+          (let sa i32 (i32 0)) (let sb i32 (i32 0)) (let sc i32 (i32 0))
+          (if (gte (field (var e) a) (i32 0)) (then (set sa (call "fn:ct_eval_expr_raw" (var ws) (var ctx) (var vars) (field (var e) a) (var nd)))))
+          (if (gte (field (var e) b) (i32 0)) (then (set sb (call "fn:ct_eval_expr_raw" (var ws) (var ctx) (var vars) (field (var e) b) (var nd)))))
+          (if (gte (field (var e) c) (i32 0)) (then (set sc (call "fn:ct_eval_expr_raw" (var ws) (var ctx) (var vars) (field (var e) c) (var nd)))))
+          (ret (| (var sa) (| (var sb) (var sc))))))
+
       (ret (i32 0))))
 
   (fn "fn:ct_eval_expr" (name "ct_eval_expr") (export_c false) (vis private)
@@ -641,6 +649,24 @@
                       (let svw i64 (vec_len (deref (var vars))))
                       (expr (call "fn:ct_walk_block" (var ws) (var ctx) (var vars) (field (var s) list_off) (field (var s) list_len) (var nd)))
                       (if (lte (var svw) (vec_len (deref (var vars)))) (then (vec_truncate (var vars) (var svw))))))
+
+                  (if (eq (var k) (call "ir::fn:st_atomic_store"))
+                    (then
+                      (expr (call "fn:ct_eval_expr" (var ws) (var ctx) (var vars) (field (var s) a) (i64 128)))
+                      (let vs i32 (call "fn:ct_eval_expr" (var ws) (var ctx) (var vars) (field (var s) b) (i64 128)))
+                      (if (neq (var vs) (i32 0))
+                        (then (expr (call "fn:ct_expr_mark_target" (var ws) (var ctx) (var vars) (field (var s) a) (i64 16)))))))
+
+                  (if (eq (var k) (call "ir::fn:st_with_lock"))
+                    (then
+                      (let ms i32 (call "fn:ct_eval_expr" (var ws) (var ctx) (var vars) (field (var s) a) (i64 128)))
+                      (let sv_lk i64 (vec_len (deref (var vars))))
+                      (if (gt (field (field (var s) span) len) (i32 0))
+                        (then
+                          (let gs i32 (call "fn:ct_let_slot" (var ctx) (var sid) (var ms)))
+                          (expr (vec_push (var vars) (struct_init "CtVar" (field (var s) span) (var sid) (var gs))))))
+                      (expr (call "fn:ct_walk_block" (var ws) (var ctx) (var vars) (field (var s) list_off) (field (var s) list_len) (var nd)))
+                      (if (lte (var sv_lk) (vec_len (deref (var vars)))) (then (vec_truncate (var vars) (var sv_lk))))))
 
                   (if (eq (var k) (call "ir::fn:st_match_result"))
                     (then

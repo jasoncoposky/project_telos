@@ -29,6 +29,15 @@
   (fn "fn:ty_fn_ptr" (name "ty_fn_ptr") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 21))))
   (fn "fn:ty_atomic" (name "ty_atomic") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 22))))
   (fn "fn:ty_arena" (name "ty_arena") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 23))))
+  (fn "fn:ty_mutex" (name "ty_mutex") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 24))))
+  (fn "fn:ty_arc" (name "ty_arc") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 25))))
+
+  ;; Memory Order Constants (mo_* -> i32)
+  (fn "fn:mo_relaxed" (name "mo_relaxed") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 1))))
+  (fn "fn:mo_acquire" (name "mo_acquire") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 2))))
+  (fn "fn:mo_release" (name "mo_release") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 3))))
+  (fn "fn:mo_acq_rel" (name "mo_acq_rel") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 4))))
+  (fn "fn:mo_seq_cst" (name "mo_seq_cst") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 5))))
 
   ;; ============================================================================
   ;; Expr Kind Constants (ex_* -> i32)
@@ -91,6 +100,22 @@
   (fn "fn:ex_raw_ptr_as_slice" (name "ex_raw_ptr_as_slice") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 56))))
   (fn "fn:ex_raw_ptr_as_mut_slice" (name "ex_raw_ptr_as_mut_slice") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 57))))
   (fn "fn:ex_arena_alloc" (name "ex_arena_alloc") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 58))))
+  (fn "fn:ex_atomic_new" (name "ex_atomic_new") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 59))))
+  (fn "fn:ex_atomic_load" (name "ex_atomic_load") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 60))))
+  (fn "fn:ex_atomic_fetch_add" (name "ex_atomic_fetch_add") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 61))))
+  (fn "fn:ex_atomic_fetch_sub" (name "ex_atomic_fetch_sub") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 62))))
+  (fn "fn:ex_atomic_swap" (name "ex_atomic_swap") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 63))))
+  (fn "fn:ex_atomic_cas" (name "ex_atomic_cas") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 64))))
+  (fn "fn:ex_mutex_new" (name "ex_mutex_new") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 65))))
+  (fn "fn:ex_arc_new" (name "ex_arc_new") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 66))))
+  (fn "fn:ex_arc_new_with_drop" (name "ex_arc_new_with_drop") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 67))))
+  (fn "fn:ex_arc_clone" (name "ex_arc_clone") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 68))))
+  (fn "fn:ex_arc_deref" (name "ex_arc_deref") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 69))))
+  (fn "fn:ex_arc_strong_count" (name "ex_arc_strong_count") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 70))))
+  (fn "fn:ex_arc_into_raw" (name "ex_arc_into_raw") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 71))))
+  (fn "fn:ex_arc_from_raw" (name "ex_arc_from_raw") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 72))))
+  (fn "fn:ex_arc_borrow_raw" (name "ex_arc_borrow_raw") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 73))))
+  (fn "fn:ex_arc_clone_raw" (name "ex_arc_clone_raw") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 74))))
 
   ;; ============================================================================
   ;; BinOp / UnOp Constants (op_* -> i32)
@@ -135,6 +160,8 @@
   (fn "fn:st_slice_store" (name "st_slice_store") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 13))))
   (fn "fn:st_slice_copy" (name "st_slice_copy") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 14))))
   (fn "fn:st_match_result" (name "st_match_result") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 15))))
+  (fn "fn:st_atomic_store" (name "st_atomic_store") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 16))))
+  (fn "fn:st_with_lock" (name "st_with_lock") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 17))))
 
   ;; ============================================================================
   ;; Effect Bitmask Constants (eff_* -> i32, exact Stage-0 EffectBits parity)

@@ -114,6 +114,10 @@
         (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "AR")))) (ret)))
       (if (eq (var k) (call "ir::fn:ty_atomic"))
         (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "A_")))) (expr (call "fn:mangle_type" (var ws) (var out) (field (var t) elem_tid) (var nd))) (ret)))
+      (if (eq (var k) (call "ir::fn:ty_mutex"))
+        (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "MX_")))) (expr (call "fn:mangle_type" (var ws) (var out) (field (var t) elem_tid) (var nd))) (ret)))
+      (if (eq (var k) (call "ir::fn:ty_arc"))
+        (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "ARC_")))) (expr (call "fn:mangle_type" (var ws) (var out) (field (var t) elem_tid) (var nd))) (ret)))
       (if (eq (var k) (call "ir::fn:ty_slice"))
         (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "L_")))) (expr (call "fn:mangle_type" (var ws) (var out) (field (var t) elem_tid) (var nd))) (ret)))
       (if (eq (var k) (call "ir::fn:ty_mut_slice"))
@@ -186,7 +190,10 @@
     (params (k i32)) (ret bool) (effects)
     (body
       (ret (or (eq (var k) (call "ir::fn:ty_raw_ptr"))
-               (or (eq (var k) (call "ir::fn:ty_ref")) (eq (var k) (call "ir::fn:ty_mut_ref")))))))
+               (or (eq (var k) (call "ir::fn:ty_ref"))
+                   (or (eq (var k) (call "ir::fn:ty_mut_ref"))
+                       (or (eq (var k) (call "ir::fn:ty_mutex"))
+                           (or (eq (var k) (call "ir::fn:ty_arc")) (eq (var k) (call "ir::fn:ty_atomic"))))))))))
 
   (fn "fn:emit_c_type_name" (name "emit_c_type_name") (export_c false) (vis private)
     (params (ws (ref (struct "ir::WorkspaceIr"))) (out (mut_ref (vec u8))) (tid i32) (elab i32) (depth_rem i64))
@@ -274,6 +281,8 @@
           (ret)))
       (if (or (eq (var k) (call "ir::fn:ty_stack_buf")) (eq (var k) (call "ir::fn:ty_atomic")))
         (then (expr (call "fn:emit_c_type_name" (var ws) (var out) (field (var t) elem_tid) (var elab) (var nd))) (ret)))
+      (if (or (eq (var k) (call "ir::fn:ty_mutex")) (eq (var k) (call "ir::fn:ty_arc")))
+        (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "void*")))) (ret)))
       (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "void"))))
       (ret)))
 

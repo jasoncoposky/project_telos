@@ -67,7 +67,8 @@
                               (or (eq (var k) (call "ir::fn:ty_mut_ref"))
                                   (or (eq (var k) (call "ir::fn:ty_handle"))
                                       (or (eq (var k) (call "ir::fn:ty_linear_handle"))
-                                          (eq (var k) (call "ir::fn:ty_fn_ptr"))))))))))
+                                          (or (eq (var k) (call "ir::fn:ty_fn_ptr"))
+                                              (eq (var k) (call "ir::fn:ty_arc")))))))))))
         (then (ret (struct_init "AbiLayout" (i64 8) (i64 8)))))
       (if (or (eq (var k) (call "ir::fn:ty_slice")) (eq (var k) (call "ir::fn:ty_mut_slice")))
         (then (ret (struct_init "AbiLayout" (i64 16) (i64 8)))))
@@ -76,6 +77,15 @@
       (let nd i64 (sub (var depth_rem) (i64 1)))
       (if (eq (var k) (call "ir::fn:ty_atomic"))
         (then (ret (call "fn:abi_type_layout" (var ws) (field (var t) elem_tid) (var nd)))))
+      (if (eq (var k) (call "ir::fn:ty_mutex"))
+        (then
+          (let el (struct "AbiLayout") (call "fn:abi_type_layout" (var ws) (field (var t) elem_tid) (var nd)))
+          (let ma i64 (i64 8))
+          (if (gt (field (var el) align) (var ma)) (then (set ma (field (var el) align))))
+          (let off i64 (call "fn:align_up" (i64 40) (field (var el) align)))
+          (if (and (gte (field (var el) size) (i64 0)) (lte (var off) (sub (i64 4611686018427387903) (field (var el) size))))
+            (then (set off (add (var off) (field (var el) size)))))
+          (ret (struct_init "AbiLayout" (call "fn:align_up" (var off) (var ma)) (var ma)))))
       (if (eq (var k) (call "ir::fn:ty_stack_buf"))
         (then
           (let el (struct "AbiLayout") (call "fn:abi_type_layout" (var ws) (field (var t) elem_tid) (var nd)))
@@ -184,7 +194,8 @@
                        (or (eq (var k) (call "ir::fn:ty_arena"))
                            (or (eq (var k) (call "ir::fn:ty_struct"))
                                (or (eq (var k) (call "ir::fn:ty_stack_buf"))
-                                   (eq (var k) (call "ir::fn:ty_result")))))))))))
+                                   (or (eq (var k) (call "ir::fn:ty_result"))
+                                       (eq (var k) (call "ir::fn:ty_mutex"))))))))))))
 
   (fn "fn:abi_needs_zext" (name "abi_needs_zext") (export_c false) (vis public)
     (params (ws (ref (struct "ir::WorkspaceIr"))) (tid i32)) (ret bool) (effects read_mem)
@@ -810,7 +821,10 @@
                     (else
                       (let tk i32 (call "cgty::fn:cg_type_kind" (var ws) (var ptid)))
                       (if (eq (var tk) (call "ir::fn:ty_ref"))
-                        (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "ptr readonly nonnull %a")))))
+                        (then
+                          (if (call "cgty::fn:type_has_interior_mut" (var ws) (var ptid) (i64 32))
+                            (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "ptr nonnull %a")))))
+                            (else (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "ptr readonly nonnull %a")))))))
                         (else
                           (if (eq (var tk) (call "ir::fn:ty_mut_ref"))
                             (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "ptr noalias nonnull %a")))))

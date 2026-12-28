@@ -165,12 +165,23 @@
           (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (field (var e) a) (var bmc) (var loop_depth) (var nd)))
           (ret)))
 
-      ;; 5. EX_OK / EX_ERR / EX_UNWRAP_OK / EX_UNWRAP_ERR (move inner value)
+      ;; 5. EX_OK / EX_ERR / EX_UNWRAP_OK / EX_UNWRAP_ERR / EX_MUTEX_NEW / EX_ATOMIC_NEW / EX_ARC_NEW / EX_ARC_INTO_RAW (move inner value)
       (if (or (eq (var k) (call "ir::fn:ex_ok"))
               (or (eq (var k) (call "ir::fn:ex_err"))
-                  (or (eq (var k) (call "ir::fn:ex_unwrap_ok")) (eq (var k) (call "ir::fn:ex_unwrap_err")))))
+                  (or (eq (var k) (call "ir::fn:ex_unwrap_ok"))
+                      (or (eq (var k) (call "ir::fn:ex_unwrap_err"))
+                          (or (eq (var k) (call "ir::fn:ex_mutex_new"))
+                              (or (eq (var k) (call "ir::fn:ex_atomic_new"))
+                                  (or (eq (var k) (call "ir::fn:ex_arc_new"))
+                                      (eq (var k) (call "ir::fn:ex_arc_into_raw")))))))))
         (then
           (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (field (var e) a) (i32 1) (var loop_depth) (var nd)))
+          (ret)))
+
+      (if (eq (var k) (call "ir::fn:ex_arc_new_with_drop"))
+        (then
+          (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (field (var e) a) (i32 1) (var loop_depth) (var nd)))
+          (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (field (var e) b) (i32 0) (var loop_depth) (var nd)))
           (ret)))
 
       ;; 6. EX_VEC_PUSH (moves value b into vec a; mut access on a)
@@ -413,6 +424,12 @@
           (expr (call "bc2::fn:check_vec_elem_not_linear" (var ws) (var ctx) (field (var s) a) (var line) (var col)))
           (ret (i32 0))))
 
+      (if (eq (var k) (call "ir::fn:st_atomic_store"))
+        (then
+          (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (field (var s) a) (i32 0) (var loop_depth) (i64 128)))
+          (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (field (var s) b) (i32 1) (var loop_depth) (i64 128)))
+          (ret (i32 0))))
+
       (if (eq (var k) (call "ir::fn:st_expr"))
         (then
           (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (field (var s) a) (i32 1) (var loop_depth) (i64 128)))
@@ -568,8 +585,25 @@
                                         (then (expr (call "bc2::fn:restore_moved" (var vars) (borrow snap_ok))))
                                         (else (expr (call "bc2::fn:merge_moved_or" (var ws) (var ctx) (var vars) (borrow snap_ok) (borrow snap_err) (field (var s) line))))))))))
                             (else
-                              (if (neq (call "fn:check_simple_stmt" (var ws) (var ctx) (var vars) (var sid) (var s) (var scope_depth) (var loop_depth)) (i32 0))
-                                (then (set did_ret (i32 1))))))))))))))
+                              (if (eq (var k) (call "ir::fn:st_with_lock"))
+                                (then
+                                  (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (field (var s) a) (i32 0) (var loop_depth) (i64 128)))
+                                  (let saved_l i64 (vec_len (var vars)))
+                                  (let g_tid i32 (field (var s) type_id))
+                                  (if (gt (field (field (var s) span) len) (i32 0))
+                                    (then
+                                      (expr (vec_push (var vars)
+                                        (struct_init "bc2::BorrowVar" (field (var s) span) (var g_tid) (i32 0)
+                                          (i32 0) (i32 0) (i32 0) (i32 -1) (i32 0) (var next_sd) (var loop_depth))))))
+                                  (let last_lk i32 (var sid))
+                                  (let r_lk i32 (call "fn:check_block" (var ws) (var ctx) (var vars) (field (var s) list_off) (field (var s) list_len) (var next_sd) (var loop_depth) (borrow_mut last_lk) (var nd)))
+                                  (let emit_lk i32 (i32 1))
+                                  (if (neq (var r_lk) (i32 0)) (then (set emit_lk (i32 0))))
+                                  (expr (call "bc2::fn:pop_scope" (var ws) (var ctx) (var vars) (var saved_l) (var emit_lk) (var last_lk) (i32 0) (field (var s) line)))
+                                  (if (neq (var r_lk) (i32 0)) (then (set did_ret (i32 1)))))
+                                (else
+                                  (if (neq (call "fn:check_simple_stmt" (var ws) (var ctx) (var vars) (var sid) (var s) (var scope_depth) (var loop_depth)) (i32 0))
+                                    (then (set did_ret (i32 1))))))))))))))))
           (set bi (add (var bi) (i64 1)))))
       (ret (var did_ret))))
 

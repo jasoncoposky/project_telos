@@ -24,7 +24,7 @@ echo "=== [2/6] Stage-0 (C++) -> Stage-1 (Telos) ==="
     --link-obj "$OUT_DIR/telos_host_shim.o" \
     -L/usr/lib/llvm-18/lib -lLLVM-18 -lz3
 
-echo "=== [3/6] Stage-1 (Telos) -> Stage-2 (Telos) [self-verifying all 22 modules + LLVM 18 emit] ==="
+echo "=== [3/6] Stage-1 (Telos) -> Stage-2 (Telos) [self-verifying all 24 modules + LLVM 18 emit] ==="
 LD_LIBRARY_PATH="/usr/lib/llvm-18/lib:${LD_LIBRARY_PATH:-}" \
     "$OUT_DIR/telos_stage1" ws build --dir "$SELF_DIR" -O2 \
     --emit-ir  "$OUT_DIR/stage2.ll" \

@@ -4,6 +4,7 @@
   (import "telos_sh_ir" (as "ir"))
   (import "telos_sh_parser" (as "parse"))
   (import "telos_sh_typecheck_expr" (as "tce"))
+  (import "telos_sh_typecheck_conc" (as "tcc"))
 
   ;; ============================================================================
   ;; Pass 1: Module-Level Signature & Struct Type Resolution
@@ -139,7 +140,7 @@
           (expr (call "tce::fn:resolve_type_in_mod" (var ws) (var ctx) (var cm) (var tid) (var line) (i64 64)))
           (if (gte (field (var s) a) (i32 0))
             (then
-              (let itid i32 (call "tce::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) a) (i64 128)))
+              (let itid i32 (call "tcc::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) a) (i64 128)))
               (expr (call "tce::fn:expect_eq" (var ws) (var ctx) (var itid) (var tid) (var line) (var col)))))
           (expr (vec_push (var scope) (struct_init "tce::ScopeVar" (field (var s) span) (var tid) (var depth))))
           (ret (i32 0))))
@@ -148,7 +149,7 @@
         (then
           (let vtid i32 (call "tce::fn:scope_lookup" (var ws) (var scope) (field (var s) span)))
           (if (lt (var vtid) (i32 0)) (then (expr (call "tce::fn:tc_err" (var ws) (var ctx) (call "ir::fn:diag_undef_sym") (var line) (var col)))))
-          (let val_t i32 (call "tce::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) a) (i64 128)))
+          (let val_t i32 (call "tcc::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) a) (i64 128)))
           (expr (call "tce::fn:expect_eq" (var ws) (var ctx) (var val_t) (var vtid) (var line) (var col)))
           (ret (i32 0))))
 
@@ -156,7 +157,7 @@
         (then
           (expr (call "tce::fn:check_eff" (var ws) (var ctx) (call "ir::fn:eff_write_mem") (var line) (var col)))
           (let vtid i32 (call "tce::fn:scope_lookup" (var ws) (var scope) (field (var s) span)))
-          (let val_t i32 (call "tce::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) a) (i64 128)))
+          (let val_t i32 (call "tcc::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) a) (i64 128)))
           (if (lt (var vtid) (i32 0))
             (then (expr (call "tce::fn:tc_err" (var ws) (var ctx) (call "ir::fn:diag_undef_sym") (var line) (var col))))
             (else
@@ -169,8 +170,8 @@
 
       (if (eq (var k) (call "ir::fn:st_field_set"))
         (then
-          (let btid i32 (call "tce::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) a) (i64 128)))
-          (let val_t i32 (call "tce::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) b) (i64 128)))
+          (let btid i32 (call "tcc::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) a) (i64 128)))
+          (let val_t i32 (call "tcc::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) b) (i64 128)))
           (if (gte (var btid) (i32 0))
             (then
               (let u i32 (var btid))
@@ -196,22 +197,22 @@
           (if (lt (field (var s) a) (i32 0))
             (then (if (neq (var fk) (call "ir::fn:ty_void")) (then (expr (call "tce::fn:err_tm" (var ws) (var ctx) (var line) (var col))))))
             (else
-              (let rtid i32 (call "tce::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) a) (i64 128)))
+              (let rtid i32 (call "tcc::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) a) (i64 128)))
               (if (eq (var fk) (call "ir::fn:ty_void"))
                 (then (expr (call "tce::fn:err_tm" (var ws) (var ctx) (var line) (var col))))
                 (else (expr (call "tce::fn:expect_eq" (var ws) (var ctx) (var rtid) (var fret) (var line) (var col)))))))
           (ret (i32 1))))
 
       (if (eq (var k) (call "ir::fn:st_expr"))
-        (then (expr (call "tce::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) a) (i64 128))) (ret (i32 0))))
+        (then (expr (call "tcc::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) a) (i64 128))) (ret (i32 0))))
 
       (if (eq (var k) (call "ir::fn:st_slice_set"))
         (then
           (let vtid i32 (call "tce::fn:scope_lookup" (var ws) (var scope) (field (var s) span)))
           (if (neq (call "tce::fn:type_kind" (var ws) (var vtid)) (call "ir::fn:ty_stack_buf"))
             (then (expr (call "tce::fn:check_eff" (var ws) (var ctx) (call "ir::fn:eff_write_mem") (var line) (var col)))))
-          (let itid i32 (call "tce::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) a) (i64 128)))
-          (let val_t i32 (call "tce::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) b) (i64 128)))
+          (let itid i32 (call "tcc::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) a) (i64 128)))
+          (let val_t i32 (call "tcc::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) b) (i64 128)))
           (if (and (gte (var itid) (i32 0)) (and (neq (call "tce::fn:type_kind" (var ws) (var itid)) (call "ir::fn:ty_i64")) (neq (call "tce::fn:type_kind" (var ws) (var itid)) (call "ir::fn:ty_i32"))))
             (then (expr (call "tce::fn:err_tm" (var ws) (var ctx) (var line) (var col)))))
           (if (lt (var vtid) (i32 0))
@@ -231,8 +232,8 @@
           (let vtid i32 (call "tce::fn:scope_lookup" (var ws) (var scope) (field (var s) span)))
           (if (neq (call "tce::fn:type_kind" (var ws) (var vtid)) (call "ir::fn:ty_stack_buf"))
             (then (expr (call "tce::fn:check_eff" (var ws) (var ctx) (call "ir::fn:eff_write_mem") (var line) (var col)))))
-          (let itid i32 (call "tce::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) a) (i64 128)))
-          (let val_t i32 (call "tce::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) b) (i64 128)))
+          (let itid i32 (call "tcc::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) a) (i64 128)))
+          (let val_t i32 (call "tcc::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) b) (i64 128)))
           (if (and (gte (var itid) (i32 0)) (and (neq (call "tce::fn:type_kind" (var ws) (var itid)) (call "ir::fn:ty_i64")) (neq (call "tce::fn:type_kind" (var ws) (var itid)) (call "ir::fn:ty_i32"))))
             (then (expr (call "tce::fn:err_tm" (var ws) (var ctx) (var line) (var col)))))
           (if (lt (var vtid) (i32 0))
@@ -267,11 +268,11 @@
               (let e_src i32 (call "ir::fn:ws_idx_at_mut" (var ws) (add (var loff) (i64 2))))
               (let e_soff i32 (call "ir::fn:ws_idx_at_mut" (var ws) (add (var loff) (i64 3))))
               (let e_len i32 (call "ir::fn:ws_idx_at_mut" (var ws) (add (var loff) (i64 4))))
-              (let t_dst i32 (call "tce::fn:check_expr" (var ws) (var ctx) (var scope) (var e_dst) (i64 128)))
-              (let t_doff i32 (call "tce::fn:check_expr" (var ws) (var ctx) (var scope) (var e_doff) (i64 128)))
-              (let t_src i32 (call "tce::fn:check_expr" (var ws) (var ctx) (var scope) (var e_src) (i64 128)))
-              (let t_soff i32 (call "tce::fn:check_expr" (var ws) (var ctx) (var scope) (var e_soff) (i64 128)))
-              (let t_len i32 (call "tce::fn:check_expr" (var ws) (var ctx) (var scope) (var e_len) (i64 128)))
+              (let t_dst i32 (call "tcc::fn:check_expr" (var ws) (var ctx) (var scope) (var e_dst) (i64 128)))
+              (let t_doff i32 (call "tcc::fn:check_expr" (var ws) (var ctx) (var scope) (var e_doff) (i64 128)))
+              (let t_src i32 (call "tcc::fn:check_expr" (var ws) (var ctx) (var scope) (var e_src) (i64 128)))
+              (let t_soff i32 (call "tcc::fn:check_expr" (var ws) (var ctx) (var scope) (var e_soff) (i64 128)))
+              (let t_len i32 (call "tcc::fn:check_expr" (var ws) (var ctx) (var scope) (var e_len) (i64 128)))
               (if (not (call "tce::fn:is_local_stack_buf_expr" (var ws) (var scope) (var e_dst) (var t_dst)))
                 (then (expr (call "tce::fn:check_eff" (var ws) (var ctx) (call "ir::fn:eff_write_mem") (var line) (var col)))))
               (if (not (call "tce::fn:is_local_stack_buf_expr" (var ws) (var scope) (var e_src) (var t_src)))
@@ -298,9 +299,9 @@
       (if (eq (var k) (call "ir::fn:st_vec_set"))
         (then
           (expr (call "tce::fn:check_eff" (var ws) (var ctx) (call "ir::fn:eff_write_mem") (var line) (var col)))
-          (let vtid i32 (call "tce::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) a) (i64 128)))
-          (let itid i32 (call "tce::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) b) (i64 128)))
-          (let val_t i32 (call "tce::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) c) (i64 128)))
+          (let vtid i32 (call "tcc::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) a) (i64 128)))
+          (let itid i32 (call "tcc::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) b) (i64 128)))
+          (let val_t i32 (call "tcc::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) c) (i64 128)))
           (expr (call "tce::fn:expect_kind" (var ws) (var ctx) (var itid) (call "ir::fn:ty_i64") (var line) (var col)))
           (let et i32 (call "tce::fn:expect_vec_elem" (var ws) (var ctx) (var vtid) (bool true) (var line) (var col)))
           (expr (call "tce::fn:expect_eq" (var ws) (var ctx) (var val_t) (var et) (var line) (var col)))
@@ -309,17 +310,24 @@
       (if (eq (var k) (call "ir::fn:st_vec_clear"))
         (then
           (expr (call "tce::fn:check_eff" (var ws) (var ctx) (call "ir::fn:eff_write_mem") (var line) (var col)))
-          (let vt i32 (call "tce::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) a) (i64 128)))
+          (let vt i32 (call "tcc::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) a) (i64 128)))
           (expr (call "tce::fn:expect_vec_elem" (var ws) (var ctx) (var vt) (bool true) (var line) (var col)))
           (ret (i32 0))))
 
       (if (eq (var k) (call "ir::fn:st_vec_truncate"))
         (then
           (expr (call "tce::fn:check_eff" (var ws) (var ctx) (call "ir::fn:eff_write_mem") (var line) (var col)))
-          (let vt i32 (call "tce::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) a) (i64 128)))
-          (let lt i32 (call "tce::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) b) (i64 128)))
+          (let vt i32 (call "tcc::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) a) (i64 128)))
+          (let lt i32 (call "tcc::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) b) (i64 128)))
           (expr (call "tce::fn:expect_vec_elem" (var ws) (var ctx) (var vt) (bool true) (var line) (var col)))
           (expr (call "tce::fn:expect_kind" (var ws) (var ctx) (var lt) (call "ir::fn:ty_i64") (var line) (var col)))
+          (ret (i32 0))))
+
+      (if (eq (var k) (call "ir::fn:st_atomic_store"))
+        (then
+          (let tgt_t i32 (call "tcc::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) a) (i64 128)))
+          (let val_t i32 (call "tcc::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) b) (i64 128)))
+          (expr (call "tcc::fn:check_atomic_store_stmt" (var ws) (var ctx) (var tgt_t) (var val_t) (field (var s) c) (var line) (var col)))
           (ret (i32 0))))
       (ret (i32 0))))
 
@@ -340,7 +348,7 @@
           (let idx i64 (add (var o64) (var i)))
           (if (lt (var idx) (vec_len (field (deref (var ws)) idx_list)))
             (then
-              (let bt i32 (call "tce::fn:check_expr" (var ws) (var ctx) (var scope) (deref (vec_borrow (field (deref (var ws)) idx_list) (var idx))) (i64 128)))
+              (let bt i32 (call "tcc::fn:check_expr" (var ws) (var ctx) (var scope) (deref (vec_borrow (field (deref (var ws)) idx_list) (var idx))) (i64 128)))
               (expr (call "tce::fn:expect_kind" (var ws) (var ctx) (var bt) (call "ir::fn:ty_bool") (var line) (i32 1)))))
           (set i (add (var i) (i64 1)))))
       (ret)))
@@ -366,7 +374,7 @@
 
       (if (eq (var k) (call "ir::fn:st_if"))
         (then
-          (let ctid i32 (call "tce::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) a) (i64 128)))
+          (let ctid i32 (call "tcc::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) a) (i64 128)))
           (expr (call "tce::fn:expect_kind" (var ws) (var ctx) (var ctid) (call "ir::fn:ty_bool") (var line) (var col)))
           (let saved1 i64 (vec_len (var scope)))
           (let r_then i32 (i32 0))
@@ -407,12 +415,12 @@
 
       (if (eq (var k) (call "ir::fn:st_while"))
         (then
-          (let ctid i32 (call "tce::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) a) (i64 128)))
+          (let ctid i32 (call "tcc::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) a) (i64 128)))
           (expr (call "tce::fn:expect_kind" (var ws) (var ctx) (var ctid) (call "ir::fn:ty_bool") (var line) (var col)))
           (expr (call "fn:check_bool_expr_range" (var ws) (var ctx) (var scope) (field (var s) inv_off) (field (var s) inv_len) (var line)))
           (if (gte (field (var s) dec_expr) (i32 0))
             (then
-              (let dtid i32 (call "tce::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) dec_expr) (i64 128)))
+              (let dtid i32 (call "tcc::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) dec_expr) (i64 128)))
               (let dk i32 (call "tce::fn:type_kind" (var ws) (var dtid)))
               (if (and (gte (var dtid) (i32 0)) (and (neq (var dk) (call "ir::fn:ty_i64")) (neq (var dk) (call "ir::fn:ty_i32"))))
                 (then (expr (call "tce::fn:err_tm" (var ws) (var ctx) (var line) (var col)))))))
@@ -435,7 +443,7 @@
 
       (if (eq (var k) (call "ir::fn:st_match_result"))
         (then
-          (let stid i32 (call "tce::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) a) (i64 128)))
+          (let stid i32 (call "tcc::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) a) (i64 128)))
           (let ok_tid i32 (i32 -1))
           (let err_tid i32 (i32 -1))
           (if (gte (var stid) (i32 0))
@@ -492,6 +500,40 @@
           (if (and (gte (var saved2) (i64 0)) (lte (var saved2) (vec_len (var scope)))) (then (vec_truncate (var scope) (var saved2))))
           (if (and (neq (var r_ok) (i32 0)) (neq (var r_err) (i32 0))) (then (ret (i32 1))) (else (ret (i32 0))))))
 
+      (if (eq (var k) (call "ir::fn:st_with_lock"))
+        (then
+          (let m_tid i32 (call "tcc::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) a) (i64 128)))
+          (let g_tid i32 (call "tcc::fn:check_with_lock_target" (var ws) (var ctx) (var m_tid) (var line) (var col)))
+          (if (and (gte (var g_tid) (i32 0)) (lt (var s64) (vec_len (field (deref (var ws)) stmts))))
+            (then
+              (vec_set (field (var ws) stmts) (var s64)
+                (struct_init "ir::IrStmt" (var k) (field (var s) span) (var g_tid)
+                  (field (var s) a) (field (var s) b) (field (var s) c)
+                  (field (var s) list_off) (field (var s) list_len)
+                  (field (var s) else_off) (field (var s) else_len)
+                  (field (var s) inv_off) (field (var s) inv_len)
+                  (field (var s) dec_expr) (var line) (var col)))))
+          (let saved_l i64 (vec_len (var scope)))
+          (if (and (gte (var g_tid) (i32 0)) (gt (field (field (var s) span) len) (i32 0)))
+            (then (expr (vec_push (var scope) (struct_init "tce::ScopeVar" (field (var s) span) (var g_tid) (var next_depth))))))
+          (let r_lk i32 (i32 0))
+          (let loff i64 (cast i64 (field (var s) list_off)))
+          (let llen i64 (cast i64 (field (var s) list_len)))
+          (if (and (gte (var loff) (i64 0)) (gt (var llen) (i64 0)))
+            (then
+              (let li i64 (i64 0))
+              (while (lt (var li) (var llen))
+                (invariant (gte (var li) (i64 0)) (lte (var li) (var llen)))
+                (decreases (sub (var llen) (var li)))
+                (body
+                  (let idx i64 (add (var loff) (var li)))
+                  (if (lt (var idx) (vec_len (field (deref (var ws)) idx_list)))
+                    (then (if (neq (call "fn:check_stmt" (var ws) (var ctx) (var scope) (deref (vec_borrow (field (deref (var ws)) idx_list) (var idx))) (var next_depth) (var nd)) (i32 0))
+                            (then (set r_lk (i32 1))))))
+                  (set li (add (var li) (i64 1)))))))
+          (if (and (gte (var saved_l) (i64 0)) (lte (var saved_l) (vec_len (var scope)))) (then (vec_truncate (var scope) (var saved_l))))
+          (ret (var r_lk))))
+
       (ret (call "fn:check_simple_stmt" (var ws) (var ctx) (var scope) (var s) (var depth)))))
 
   (fn "fn:check_fn" (name "check_fn") (export_c false) (vis private)
@@ -526,7 +568,7 @@
       (expr (call "fn:check_bool_expr_range" (var ws) (var ctx) (borrow_mut scope) (field (var f) req_off) (field (var f) req_len) (field (var f) line)))
       (if (gte (field (var f) dec_expr) (i32 0))
         (then
-          (let dtid i32 (call "tce::fn:check_expr" (var ws) (var ctx) (borrow_mut scope) (field (var f) dec_expr) (i64 128)))
+          (let dtid i32 (call "tcc::fn:check_expr" (var ws) (var ctx) (borrow_mut scope) (field (var f) dec_expr) (i64 128)))
           (let dk i32 (call "tce::fn:type_kind" (var ws) (var dtid)))
           (if (and (gte (var dtid) (i32 0)) (and (neq (var dk) (call "ir::fn:ty_i64")) (neq (var dk) (call "ir::fn:ty_i32"))))
             (then (expr (call "tce::fn:err_tm" (var ws) (var ctx) (field (var f) line) (i32 1)))))))
@@ -679,7 +721,7 @@
                   (if (neq (call "fn:global_type_forbidden" (var ws) (field (var g) type_id) (i64 32)) (i32 0))
                     (then (expr (call "tce::fn:tc_err" (var ws) (var ctx) (call "ir::fn:diag_type_mismatch") (field (var g) line) (i32 1)))))
                   (let gscope (vec (struct "tce::ScopeVar")) (vec_new (struct "tce::ScopeVar")))
-                  (let itid i32 (call "tce::fn:check_expr" (var ws) (var ctx) (borrow_mut gscope) (field (var g) init_expr) (i64 128)))
+                  (let itid i32 (call "tcc::fn:check_expr" (var ws) (var ctx) (borrow_mut gscope) (field (var g) init_expr) (i64 128)))
                   (if (eq (call "fn:is_const_global_init" (var ws) (field (var g) init_expr) (i64 16)) (i32 0))
                     (then (expr (call "tce::fn:tc_err" (var ws) (var ctx) (call "ir::fn:diag_type_mismatch") (field (var g) line) (i32 1)))))
                   (let exp_t i32 (field (var g) type_id))
@@ -738,7 +780,7 @@
                                   (if (lt (var iidx) (vec_len (field (deref (var ws)) idx_list)))
                                     (then
                                       (let ae i32 (deref (vec_borrow (field (deref (var ws)) idx_list) (var iidx))))
-                                      (let atid i32 (call "tce::fn:check_expr" (var ws) (var ctx) (borrow_mut scope) (var ae) (i64 128)))
+                                      (let atid i32 (call "tcc::fn:check_expr" (var ws) (var ctx) (borrow_mut scope) (var ae) (i64 128)))
                                       (if (and (lt (var ai) (var plen)) (gte (var poff) (i64 0)))
                                         (then
                                           (let pidx i64 (add (var poff) (var ai)))
@@ -748,7 +790,7 @@
                                   (set ai (add (var ai) (i64 1)))))))
                           (if (neq (field (var t) has_expect) (i32 0))
                             (then
-                              (let etid i32 (call "tce::fn:check_expr" (var ws) (var ctx) (borrow_mut scope) (field (var t) expect_expr) (i64 128)))
+                              (let etid i32 (call "tcc::fn:check_expr" (var ws) (var ctx) (borrow_mut scope) (field (var t) expect_expr) (i64 128)))
                               (expr (call "tce::fn:expect_eq" (var ws) (var ctx) (var etid) (field (var f) ret_tid) (var line) (i32 1)))))
                           (if (lt (var ti) (vec_len (field (deref (var ws)) tests)))
                             (then (vec_set (field (var ws) tests) (var ti)

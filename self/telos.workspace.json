@@ -32,6 +32,10 @@
       "path": "modules/telos_sh_typecheck_expr.telos"
     },
     {
+      "name": "telos_sh_typecheck_conc",
+      "path": "modules/telos_sh_typecheck_conc.telos"
+    },
+    {
       "name": "telos_sh_typecheck",
       "path": "modules/telos_sh_typecheck.telos"
     },
@@ -74,6 +78,10 @@
     {
       "name": "telos_sh_codegen_ffi",
       "path": "modules/telos_sh_codegen_ffi.telos"
+    },
+    {
+      "name": "telos_sh_codegen_sync",
+      "path": "modules/telos_sh_codegen_sync.telos"
     },
     {
       "name": "telos_sh_codegen_conc",

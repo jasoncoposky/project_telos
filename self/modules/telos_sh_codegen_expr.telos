@@ -4,6 +4,7 @@
   (import "telos_sh_ir" (as "ir"))
   (import "telos_sh_codegen_ty" (as "cgty"))
   (import "telos_sh_codegen_ffi" (as "cgffi"))
+  (import "telos_sh_codegen_sync" (as "cgsync"))
   (import "telos_sh_codegen_conc" (as "cgconc"))
 
   ;; ============================================================================
@@ -619,17 +620,29 @@
       (let rtid i32 (field (var e) type_id))
       (let nd i64 (sub (var depth_rem) (i64 1)))
 
-      ;; mode 2: vec ptr (auto-deref ref/mut_ref)
+      ;; mode 2: vec/sync ptr (auto-deref ref/mut_ref/arc)
       (if (eq (var mode) (i32 2))
         (then
           (let rk i32 (call "cgty::fn:cg_type_kind" (var ws) (var rtid)))
-          (if (or (eq (var rk) (call "ir::fn:ty_ref")) (eq (var rk) (call "ir::fn:ty_mut_ref")))
+          (if (or (eq (var rk) (call "ir::fn:ty_ref"))
+                  (or (eq (var rk) (call "ir::fn:ty_mut_ref")) (eq (var rk) (call "ir::fn:ty_arc"))))
             (then
               (let pv (struct "cgty::CgVal") (call "fn:emit_expr" (var ws) (var st) (var eid) (i32 0) (var nd)))
-              (let in_t i32 (call "cgty::fn:cg_type_elem" (var ws) (var rtid)))
+              (let cur_t i32 (var rtid))
+              (if (eq (var rk) (call "ir::fn:ty_arc"))
+                (then
+                  (let ael i32 (call "cgty::fn:cg_type_elem" (var ws) (var cur_t)))
+                  (ret (call "cgsync::fn:emit_arc_payload_ptr" (var ws) (var st) (var pv) (var ael) (var ael)))))
+              (let in_t i32 (call "cgty::fn:cg_type_elem" (var ws) (var cur_t)))
               (let ik i32 (call "cgty::fn:cg_type_kind" (var ws) (var in_t)))
-              (if (or (eq (var ik) (call "ir::fn:ty_ref")) (eq (var ik) (call "ir::fn:ty_mut_ref")))
-                (then (set pv (call "fn:emit_load" (var ws) (var st) (var pv) (var in_t)))))
+              (if (or (eq (var ik) (call "ir::fn:ty_ref"))
+                      (or (eq (var ik) (call "ir::fn:ty_mut_ref")) (eq (var ik) (call "ir::fn:ty_arc"))))
+                (then
+                  (set pv (call "fn:emit_load" (var ws) (var st) (var pv) (var in_t)))
+                  (if (eq (var ik) (call "ir::fn:ty_arc"))
+                    (then
+                      (let ael2 i32 (call "cgty::fn:cg_type_elem" (var ws) (var in_t)))
+                      (set pv (call "cgsync::fn:emit_arc_payload_ptr" (var ws) (var st) (var pv) (var ael2) (var ael2)))))))
               (ret (var pv))))
           (ret (call "fn:emit_expr" (var ws) (var st) (var eid) (i32 1) (var nd)))))
 
@@ -675,15 +688,24 @@
               (let btid i32 (field (deref (vec_borrow (field (deref (var ws)) exprs) (var a64))) type_id))
               (let bk i32 (call "cgty::fn:cg_type_kind" (var ws) (var btid)))
               (let bp (struct "cgty::CgVal") (call "cgty::fn:cg_val_null" (var btid)))
-              (if (or (eq (var bk) (call "ir::fn:ty_ref")) (eq (var bk) (call "ir::fn:ty_mut_ref")))
+              (if (or (eq (var bk) (call "ir::fn:ty_ref"))
+                      (or (eq (var bk) (call "ir::fn:ty_mut_ref")) (eq (var bk) (call "ir::fn:ty_arc"))))
                 (then
                   (set bp (call "fn:emit_expr" (var ws) (var st) (field (var e) a) (i32 0) (var nd)))
-                  (set btid (call "cgty::fn:cg_type_elem" (var ws) (var btid)))
-                  (let bk2 i32 (call "cgty::fn:cg_type_kind" (var ws) (var btid)))
-                  (if (or (eq (var bk2) (call "ir::fn:ty_ref")) (eq (var bk2) (call "ir::fn:ty_mut_ref")))
+                  (if (eq (var bk) (call "ir::fn:ty_arc"))
                     (then
-                      (set bp (call "fn:emit_load" (var ws) (var st) (var bp) (var btid)))
-                      (set btid (call "cgty::fn:cg_type_elem" (var ws) (var btid))))))
+                      (set btid (call "cgty::fn:cg_type_elem" (var ws) (var btid)))
+                      (set bp (call "cgsync::fn:emit_arc_payload_ptr" (var ws) (var st) (var bp) (var btid) (var btid))))
+                    (else
+                      (set btid (call "cgty::fn:cg_type_elem" (var ws) (var btid)))
+                      (let bk2 i32 (call "cgty::fn:cg_type_kind" (var ws) (var btid)))
+                      (if (or (eq (var bk2) (call "ir::fn:ty_ref"))
+                              (or (eq (var bk2) (call "ir::fn:ty_mut_ref")) (eq (var bk2) (call "ir::fn:ty_arc"))))
+                        (then
+                          (set bp (call "fn:emit_load" (var ws) (var st) (var bp) (var btid)))
+                          (set btid (call "cgty::fn:cg_type_elem" (var ws) (var btid)))
+                          (if (eq (var bk2) (call "ir::fn:ty_arc"))
+                            (then (set bp (call "cgsync::fn:emit_arc_payload_ptr" (var ws) (var st) (var bp) (var btid) (var btid))))))))))
                 (else (set bp (call "fn:emit_expr" (var ws) (var st) (field (var e) a) (i32 1) (var nd)))))
               (let sidx i32 (i32 -1))
               (let bt64 i64 (cast i64 (var btid)))
@@ -797,7 +819,8 @@
           (if (or (eq (field (var be) kind) (call "ir::fn:ex_var"))
                   (or (eq (field (var be) kind) (call "ir::fn:ex_deref"))
                       (or (eq (field (var be) kind) (call "ir::fn:ex_field"))
-                          (or (eq (var bk) (call "ir::fn:ty_ref")) (eq (var bk) (call "ir::fn:ty_mut_ref"))))))
+                          (or (eq (var bk) (call "ir::fn:ty_ref"))
+                              (or (eq (var bk) (call "ir::fn:ty_mut_ref")) (eq (var bk) (call "ir::fn:ty_arc")))))))
             (then
               (let fp (struct "cgty::CgVal") (call "fn:emit_expr" (var ws) (var st) (var eid) (i32 1) (var nd)))
               (ret (call "fn:emit_load" (var ws) (var st) (var fp) (var rtid)))))
@@ -1061,6 +1084,72 @@
           (expr (call "cgty::fn:b_i" (var st) (var upfi)))
           (expr (call "cgty::fn:b_s" (var st) (strz_as_slice (str_z "\n"))))
           (ret (call "cgty::fn:cg_val_ssa" (var r_ex) (var rtid)))))
+
+      ;; C2.3 Atomics, Mutex & Arc Expressions
+      (if (eq (var k) (call "ir::fn:ex_atomic_new"))
+        (then
+          (let iv (struct "cgty::CgVal") (call "fn:emit_expr" (var ws) (var st) (field (var e) a) (i32 0) (var nd)))
+          (ret (call "cgsync::fn:emit_atomic_new_ir" (var ws) (var st) (var iv) (field (var e) target_tid) (var rtid)))))
+      (if (eq (var k) (call "ir::fn:ex_atomic_load"))
+        (then
+          (let pv (struct "cgty::CgVal") (call "fn:emit_expr" (var ws) (var st) (field (var e) a) (i32 2) (var nd)))
+          (ret (call "cgsync::fn:emit_atomic_load_ir" (var ws) (var st) (var pv) (var rtid) (field (var e) op)))))
+      (if (or (eq (var k) (call "ir::fn:ex_atomic_fetch_add"))
+              (or (eq (var k) (call "ir::fn:ex_atomic_fetch_sub")) (eq (var k) (call "ir::fn:ex_atomic_swap"))))
+        (then
+          (let pv (struct "cgty::CgVal") (call "fn:emit_expr" (var ws) (var st) (field (var e) a) (i32 2) (var nd)))
+          (let vv (struct "cgty::CgVal") (call "fn:emit_expr" (var ws) (var st) (field (var e) b) (i32 0) (var nd)))
+          (ret (call "cgsync::fn:emit_atomic_rmw_ir" (var ws) (var st) (var k) (var pv) (var vv) (var rtid) (field (var e) op)))))
+      (if (eq (var k) (call "ir::fn:ex_atomic_cas"))
+        (then
+          (let pv (struct "cgty::CgVal") (call "fn:emit_expr" (var ws) (var st) (field (var e) a) (i32 2) (var nd)))
+          (let ev (struct "cgty::CgVal") (call "fn:emit_expr" (var ws) (var st) (field (var e) b) (i32 0) (var nd)))
+          (let dv (struct "cgty::CgVal") (call "fn:emit_expr" (var ws) (var st) (field (var e) c) (i32 0) (var nd)))
+          (let el_t i32 (field (var ev) tid))
+          (let a64 i64 (cast i64 (field (var e) a)))
+          (if (and (gte (var a64) (i64 0)) (lt (var a64) (vec_len (field (deref (var ws)) exprs))))
+            (then
+              (let at i32 (call "cgty::fn:cg_unwrap_ref_tid" (var ws) (field (deref (vec_borrow (field (deref (var ws)) exprs) (var a64))) type_id)))
+              (if (eq (call "cgty::fn:cg_type_kind" (var ws) (var at)) (call "ir::fn:ty_atomic"))
+                (then (set el_t (call "cgty::fn:cg_type_elem" (var ws) (var at)))))))
+          (ret (call "cgsync::fn:emit_atomic_cas_ir" (var ws) (var st) (var pv) (var ev) (var dv) (var el_t)
+                 (div (field (var e) op) (i32 8)) (& (field (var e) op) (i32 7)) (var rtid)))))
+      (if (eq (var k) (call "ir::fn:ex_mutex_new"))
+        (then
+          (let iv (struct "cgty::CgVal") (call "fn:emit_expr" (var ws) (var st) (field (var e) a) (i32 0) (var nd)))
+          (ret (call "cgsync::fn:emit_mutex_new_ir" (var ws) (var st) (var iv) (field (var e) target_tid) (var rtid)))))
+      (if (or (eq (var k) (call "ir::fn:ex_arc_new")) (eq (var k) (call "ir::fn:ex_arc_new_with_drop")))
+        (then
+          (let vv (struct "cgty::CgVal") (call "fn:emit_expr" (var ws) (var st) (field (var e) a) (i32 0) (var nd)))
+          (let hv (struct "cgty::CgVal") (call "cgty::fn:cg_val_null" (i32 -1)))
+          (let hh i32 (i32 0))
+          (if (eq (var k) (call "ir::fn:ex_arc_new_with_drop"))
+            (then
+              (set hv (call "fn:emit_expr" (var ws) (var st) (field (var e) b) (i32 0) (var nd)))
+              (set hh (i32 1))))
+          (ret (call "cgsync::fn:emit_arc_new_ir" (var ws) (var st) (var vv) (var hv) (var hh) (field (var e) target_tid) (var rtid)))))
+      (if (or (eq (var k) (call "ir::fn:ex_arc_clone"))
+              (or (eq (var k) (call "ir::fn:ex_arc_deref")) (eq (var k) (call "ir::fn:ex_arc_strong_count"))))
+        (then
+          (let av (struct "cgty::CgVal") (call "fn:emit_expr" (var ws) (var st) (field (var e) a) (i32 0) (var nd)))
+          (let ak i32 (call "cgty::fn:cg_type_kind" (var ws) (field (var av) tid)))
+          (if (or (eq (var ak) (call "ir::fn:ty_ref")) (eq (var ak) (call "ir::fn:ty_mut_ref")))
+            (then (set av (call "fn:emit_load" (var ws) (var st) (var av) (call "cgty::fn:cg_type_elem" (var ws) (field (var av) tid))))))
+          (if (eq (var k) (call "ir::fn:ex_arc_clone")) (then (ret (call "cgsync::fn:emit_arc_clone_ir" (var st) (var av) (var rtid)))))
+          (if (eq (var k) (call "ir::fn:ex_arc_strong_count")) (then (ret (call "cgsync::fn:emit_arc_strong_count_ir" (var st) (var av) (var rtid)))))
+          (ret (call "cgsync::fn:emit_arc_payload_ptr" (var ws) (var st) (var av) (call "cgty::fn:cg_type_elem" (var ws) (var rtid)) (var rtid)))))
+      (if (or (eq (var k) (call "ir::fn:ex_arc_into_raw")) (eq (var k) (call "ir::fn:ex_arc_from_raw")))
+        (then
+          (let av (struct "cgty::CgVal") (call "fn:emit_expr" (var ws) (var st) (field (var e) a) (i32 0) (var nd)))
+          (ret (struct_init "cgty::CgVal" (field (var av) kind) (field (var av) reg_id) (field (var av) i64_val) (var rtid)))))
+      (if (eq (var k) (call "ir::fn:ex_arc_borrow_raw"))
+        (then
+          (let rv (struct "cgty::CgVal") (call "fn:emit_expr" (var ws) (var st) (field (var e) a) (i32 0) (var nd)))
+          (ret (call "cgsync::fn:emit_arc_payload_ptr" (var ws) (var st) (var rv) (field (var e) target_tid) (var rtid)))))
+      (if (eq (var k) (call "ir::fn:ex_arc_clone_raw"))
+        (then
+          (let rv (struct "cgty::CgVal") (call "fn:emit_expr" (var ws) (var st) (field (var e) a) (i32 0) (var nd)))
+          (ret (call "cgsync::fn:emit_arc_clone_ir" (var st) (var rv) (var rtid)))))
 
       (field_set st err (i32 1))
       (ret (call "cgty::fn:cg_val_void" (var rtid)))))

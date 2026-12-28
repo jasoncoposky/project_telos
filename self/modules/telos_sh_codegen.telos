@@ -11,20 +11,51 @@
   (import "telos_sh_abi" (as "abi"))
   (import "telos_sh_header" (as "hdr"))
   (import "telos_sh_codegen_ffi" (as "cgffi"))
+  (import "telos_sh_codegen_sync" (as "cgsync"))
   (import "telos_sh_codegen_conc" (as "cgconc"))
   (import "telos_sh_codegen_expr" (as "cgex"))
 
   ;; ============================================================================
   ;; LIFO Drop Site Emission & Simple Statement Emitter
   ;; ============================================================================
+  (fn "fn:unlock_active_locks_above" (name "unlock_active_locks_above") (export_c false) (vis private)
+    (params (st (mut_ref (struct "cgty::CgState"))) (lock_i (mut_ref i64)) (bound_lidx i64))
+    (ret void) (effects read_mem write_mem alloc)
+    (body
+      (let rem i64 (deref (var lock_i)))
+      (if (lt (var rem) (i64 0)) (then (set rem (i64 0))))
+      (let steps i64 (var rem))
+      (while (gt (var steps) (i64 0))
+        (invariant (gte (var steps) (i64 0)) (gte (var rem) (var steps)))
+        (decreases (var steps))
+        (body
+          (let prev i64 (sub (var rem) (i64 1)))
+          (if (lt (var prev) (vec_len (field (deref (var st)) active_locks)))
+            (then
+              (let lk (struct "cgty::CgActiveLock") (deref (vec_borrow (field (deref (var st)) active_locks) (var prev))))
+              (if (or (lt (var bound_lidx) (i64 0)) (lt (var bound_lidx) (field (var lk) local_mark)))
+                (then
+                  (expr (call "cgsync::fn:emit_mutex_unlock_call" (var st) (field (var lk) mtx_ptr)))
+                  (set rem (var prev))
+                  (set steps (sub (var steps) (i64 1))))
+                (else (set steps (i64 0)))))
+            (else (set rem (var prev)) (set steps (sub (var steps) (i64 1)))))))
+      (deref_set lock_i (var rem))
+      (ret)))
+
   (fn "fn:emit_drops_for_site" (name "emit_drops_for_site") (export_c false) (vis private)
     (params (ws (ref (struct "ir::WorkspaceIr"))) (st (mut_ref (struct "cgty::CgState")))
             (target_sid i32) (want_ret i32) (min_lidx i64))
     (ret void) (effects read_mem write_mem alloc)
     (body
+      (let lock_i i64 (vec_len (field (deref (var st)) active_locks)))
       (let doff i64 (cast i64 (field (deref (var st)) fn_drops_off)))
       (let dlen i64 (cast i64 (field (deref (var st)) fn_drops_len)))
-      (if (or (lt (var min_lidx) (i64 0)) (or (lt (var doff) (i64 0)) (lte (var dlen) (i64 0)))) (then (ret)))
+      (if (or (lt (var min_lidx) (i64 0)) (or (lt (var doff) (i64 0)) (lte (var dlen) (i64 0))))
+        (then
+          (if (eq (var want_ret) (i32 1))
+            (then (expr (call "fn:unlock_active_locks_above" (var st) (borrow_mut lock_i) (i64 -1)))))
+          (ret)))
       (let cursor i64 (vec_len (field (deref (var st)) locals)))
       (let i i64 (i64 0))
       (while (lt (var i) (var dlen))
@@ -55,11 +86,15 @@
                                 (then
                                   (set found (var lidx))
                                   (set cursor (var lidx))
-                                  (expr (call "cgconc::fn:emit_drop_ptr" (var ws) (var st)
+                                  (if (eq (var want_ret) (i32 1))
+                                    (then (expr (call "fn:unlock_active_locks_above" (var st) (borrow_mut lock_i) (var lidx)))))
+                                  (expr (call "cgsync::fn:emit_drop_ptr" (var ws) (var st)
                                     (call "cgty::fn:cg_val_local" (field (var loc) alloca_id) (field (var loc) tid))
                                     (field (var loc) tid) (i64 16)))))))
                           (set cur (sub (var cur) (i64 1)))))))))))
           (set i (add (var i) (i64 1)))))
+      (if (eq (var want_ret) (i32 1))
+        (then (expr (call "fn:unlock_active_locks_above" (var st) (borrow_mut lock_i) (i64 -1)))))
       (ret)))
 
   (fn "fn:count_set_drops" (name "count_set_drops") (export_c false) (vis private)
@@ -120,7 +155,7 @@
                 (then
                   (let sc i32 (call "fn:count_set_drops" (var ws) (var st) (var sid) (field (var s) span)))
                   (if (or (gte (var sc) (i32 2)) (and (eq (var sc) (i32 1)) (or (eq (var is_last) (i32 0)) (lt (var l64) (var saved_l)))))
-                    (then (expr (call "cgconc::fn:emit_drop_ptr" (var ws) (var st) (var lp) (field (var loc) tid) (i64 16)))))))
+                    (then (expr (call "cgsync::fn:emit_drop_ptr" (var ws) (var st) (var lp) (field (var loc) tid) (i64 16)))))))
               (expr (call "cgex::fn:emit_store" (var ws) (var st) (var rv) (var lp) (field (var loc) tid)))))
           (ret)))
 
@@ -394,6 +429,19 @@
           (expr (call "cgty::fn:b_v" (var st) (var lp)))
           (expr (call "cgty::fn:b_s" (var st) (strz_as_slice (str_z "\n"))))
           (ret)))
+      (if (eq (var k) (call "ir::fn:st_atomic_store"))
+        (then
+          (let pv (struct "cgty::CgVal") (call "cgex::fn:emit_expr" (var ws) (var st) (field (var s) a) (i32 2) (i64 128)))
+          (let vv (struct "cgty::CgVal") (call "cgex::fn:emit_expr" (var ws) (var st) (field (var s) b) (i32 0) (i64 128)))
+          (let el_t i32 (field (var vv) tid))
+          (let a64 i64 (cast i64 (field (var s) a)))
+          (if (and (gte (var a64) (i64 0)) (lt (var a64) (vec_len (field (deref (var ws)) exprs))))
+            (then
+              (let at i32 (call "cgty::fn:cg_unwrap_ref_tid" (var ws) (field (deref (vec_borrow (field (deref (var ws)) exprs) (var a64))) type_id)))
+              (if (eq (call "cgty::fn:cg_type_kind" (var ws) (var at)) (call "ir::fn:ty_atomic"))
+                (then (set el_t (call "cgty::fn:cg_type_elem" (var ws) (var at)))))))
+          (expr (call "cgsync::fn:emit_atomic_store_ir" (var ws) (var st) (var pv) (var vv) (var el_t) (field (var s) c)))
+          (ret)))
       (ret)))
 
   (fn "fn:emit_match_arm_bind" (name "emit_match_arm_bind") (export_c false) (vis private)
@@ -421,7 +469,7 @@
       (expr (call "cgex::fn:emit_store" (var ws) (var st) (call "cgty::fn:cg_val_ssa" (var r_v) (var pay_tid)) (var lp) (var pay_tid)))
       (if (var has_bind)
         (then (expr (vec_push (field (var st) locals) (struct_init "cgty::CgLocal" (var bind_sp) (var pay_tid) (var aid)))))
-        (else (expr (call "cgconc::fn:emit_drop_ptr" (var ws) (var st) (var lp) (var pay_tid) (i64 16)))))
+        (else (expr (call "cgsync::fn:emit_drop_ptr" (var ws) (var st) (var lp) (var pay_tid) (i64 16)))))
       (ret)))
 
   ;; ============================================================================
@@ -589,9 +637,49 @@
                                 (then (field_set st bb_terminated (i32 1)))
                                 (else (expr (call "cgty::fn:b_lbl" (var st) (var bb_mg))) (field_set st bb_terminated (i32 0)))))
                             (else
-                              (let is_last i32 (i32 0))
-                              (if (eq (add (var i) (i64 1)) (var l64)) (then (set is_last (i32 1))))
-                              (expr (call "fn:emit_simple_stmt" (var ws) (var st) (var sid) (var s) (var is_last) (var saved_l)))))))))))))
+                              (if (eq (var k) (call "ir::fn:st_with_lock"))
+                                (then
+                                  (let mtx_p (struct "cgty::CgVal") (call "cgex::fn:emit_expr" (var ws) (var st) (field (var s) a) (i32 2) (i64 128)))
+                                  (let mtx_tid i32 (i32 -1))
+                                  (let a64 i64 (cast i64 (field (var s) a)))
+                                  (if (and (gte (var a64) (i64 0)) (lt (var a64) (vec_len (field (deref (var ws)) exprs))))
+                                    (then
+                                      (let u i32 (field (deref (vec_borrow (field (deref (var ws)) exprs) (var a64))) type_id))
+                                      (let stp i64 (i64 0))
+                                      (while (lt (var stp) (i64 4))
+                                        (invariant (gte (var stp) (i64 0)) (lte (var stp) (i64 4)))
+                                        (decreases (sub (i64 4) (var stp)))
+                                        (body
+                                          (let uk i32 (call "cgty::fn:cg_type_kind" (var ws) (var u)))
+                                          (if (or (eq (var uk) (call "ir::fn:ty_ref"))
+                                                  (or (eq (var uk) (call "ir::fn:ty_mut_ref")) (eq (var uk) (call "ir::fn:ty_arc"))))
+                                            (then (set u (call "cgty::fn:cg_type_elem" (var ws) (var u))) (set stp (add (var stp) (i64 1))))
+                                            (else (set stp (i64 4))))))
+                                      (set mtx_tid (var u))))
+                                  (expr (call "cgsync::fn:emit_mutex_lock_call" (var st) (var mtx_p)))
+                                  (let sv_lk i64 (vec_len (field (deref (var st)) locals)))
+                                  (let al_sv i64 (vec_len (field (deref (var st)) active_locks)))
+                                  (expr (vec_push (field (var st) active_locks) (struct_init "cgty::CgActiveLock" (var mtx_p) (var sv_lk))))
+                                  (let g_tid i32 (field (var s) type_id))
+                                  (if (gt (field (field (var s) span) len) (i32 0))
+                                    (then
+                                      (let dp (struct "cgty::CgVal") (call "cgsync::fn:emit_mutex_data_ptr" (var ws) (var st) (var mtx_p) (var mtx_tid) (var g_tid)))
+                                      (let g_aid i32 (call "cgty::fn:b_alloca" (var ws) (var st) (var g_tid)))
+                                      (let g_lp (struct "cgty::CgVal") (call "cgty::fn:cg_val_local" (var g_aid) (var g_tid)))
+                                      (expr (call "cgex::fn:emit_store" (var ws) (var st) (var dp) (var g_lp) (var g_tid)))
+                                      (expr (vec_push (field (var st) locals) (struct_init "cgty::CgLocal" (field (var s) span) (var g_tid) (var g_aid))))))
+                                  (let last_lk i32 (var sid))
+                                  (expr (call "fn:emit_block" (var ws) (var st) (field (var s) list_off) (field (var s) list_len) (var sv_lk) (borrow_mut last_lk) (var nd)))
+                                  (if (eq (field (deref (var st)) bb_terminated) (i32 0))
+                                    (then
+                                      (expr (call "fn:emit_drops_for_site" (var ws) (var st) (var last_lk) (i32 0) (var sv_lk)))
+                                      (expr (call "cgsync::fn:emit_mutex_unlock_call" (var st) (var mtx_p)))))
+                                  (if (lte (var sv_lk) (vec_len (field (deref (var st)) locals))) (then (vec_truncate (field (var st) locals) (var sv_lk))))
+                                  (if (lte (var al_sv) (vec_len (field (deref (var st)) active_locks))) (then (vec_truncate (field (var st) active_locks) (var al_sv)))))
+                                (else
+                                  (let is_last i32 (i32 0))
+                                  (if (eq (add (var i) (i64 1)) (var l64)) (then (set is_last (i32 1))))
+                                  (expr (call "fn:emit_simple_stmt" (var ws) (var st) (var sid) (var s) (var is_last) (var saved_l)))))))))))))))
           (set i (add (var i) (i64 1)))))
       (ret)))
 
@@ -938,7 +1026,7 @@
       (expr (call "cgconc::fn:emit_globals" (var ws) (borrow_mut st) (borrow order) (var out_ll)))
       (expr (call "cgty::fn:emit_decls_and_runtime" (var out_ll)))
       (expr (call "cgffi::fn:emit_extern_decls" (var ws) (borrow order) (var out_ll)))
-      (expr (call "cgconc::fn:emit_struct_drop_helpers" (var ws) (borrow order) (var out_ll)))
+      (expr (call "cgsync::fn:emit_struct_drop_helpers" (var ws) (borrow order) (var out_ll)))
 
       (let olen i64 (vec_len (var order)))
       (let oi i64 (i64 0))
