@@ -124,7 +124,15 @@
     (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (tid i32))
     (ret bool) (effects read_mem)
     (body
-      (let k i32 (call "fn:unwrap_kind" (var ws) (var tid)))
+      (let u i32 (call "fn:unwrap_ref" (var ws) (var tid)))
+      (let k i32 (call "fn:type_kind" (var ws) (var u)))
+      (if (eq (var k) (call "ir::fn:ty_result"))
+        (then
+          (let u64 i64 (cast i64 (var u)))
+          (if (and (gte (var u64) (i64 0)) (lt (var u64) (vec_len (field (deref (var ws)) types))))
+            (then
+              (let ok_k i32 (call "fn:unwrap_kind" (var ws) (field (deref (vec_borrow (field (deref (var ws)) types) (var u64))) elem_tid)))
+              (ret (or (eq (var ok_k) (call "ir::fn:ty_slice")) (eq (var ok_k) (call "ir::fn:ty_mut_slice"))))))))
       (ret (or (eq (var k) (call "ir::fn:ty_slice"))
                (or (eq (var k) (call "ir::fn:ty_mut_slice")) (eq (var k) (call "ir::fn:ty_vec")))))))
 
@@ -454,6 +462,16 @@
           (let gt0 (struct "buf::StrSpan") (call "fn:w2" (var env) (strz_as_slice (str_z "bvsgt")) (var os) (var z)))
           (let dec (struct "buf::StrSpan") (call "fn:w2" (var env) (strz_as_slice (str_z "bvsub")) (var os) (var one)))
           (let rhs (struct "buf::StrSpan") (call "fn:ebuf_wrap" (var env) (strz_as_slice (str_z "ite")) (var gt0) (var dec) (var z) (i32 3)))
+          (expr (call "fn:pc_eq_sym" (var env) (i32 1) (var nl) (var rhs)))))
+      (if (and (eq (var mode) (i32 5)) (and (gte (var old_lv) (i32 0)) (gt (field (var arg_sp) len) (i32 0))))
+        (then
+          (let os (struct "buf::StrSpan") (call "fn:sym_sp" (var env) (i32 1) (var old_lv)))
+          (let one (struct "buf::StrSpan") (call "fn:ebuf_str" (var env) (strz_as_slice (str_z "#x0000000000000001"))))
+          (let ge0 (struct "buf::StrSpan") (call "fn:w2" (var env) (strz_as_slice (str_z "bvsge")) (var arg_sp) (var z)))
+          (let lto (struct "buf::StrSpan") (call "fn:w2" (var env) (strz_as_slice (str_z "bvslt")) (var arg_sp) (var os)))
+          (let inb (struct "buf::StrSpan") (call "fn:w2" (var env) (strz_as_slice (str_z "and")) (var ge0) (var lto)))
+          (let dec (struct "buf::StrSpan") (call "fn:w2" (var env) (strz_as_slice (str_z "bvsub")) (var os) (var one)))
+          (let rhs (struct "buf::StrSpan") (call "fn:ebuf_wrap" (var env) (strz_as_slice (str_z "ite")) (var inb) (var dec) (var os) (i32 3)))
           (expr (call "fn:pc_eq_sym" (var env) (i32 1) (var nl) (var rhs)))))
       (let t64 i64 (cast i64 (var tidx)))
       (if (neq (var is_fs) (i32 0))

@@ -220,12 +220,10 @@
 
       (if (eq (var k) (call "ir::fn:ex_vec_remove"))
         (then
-          (let sr (struct "smt::ExprRes") (call "fn:eval_expr" (var ws) (var env) (field (var e) a) (var chk) (var nd)))
+          (expr (call "fn:eval_expr" (var ws) (var env) (field (var e) a) (var chk) (var nd)))
           (let ir (struct "smt::ExprRes") (call "fn:eval_expr" (var ws) (var env) (field (var e) b) (var chk) (var nd)))
           (if (neq (var chk) (i32 0))
-            (then
-              (expr (call "smt::fn:check_idx_oob" (var ws) (var env) (field (var sr) len_sp) (var ir) (var line) (var col)))
-              (expr (call "smt::fn:update_vec_len" (var ws) (var env) (field (var e) a) (i32 4) (var emp)))))
+            (then (expr (call "smt::fn:update_vec_len" (var ws) (var env) (field (var e) a) (i32 5) (field (var ir) val_sp)))))
           (ret (call "smt::fn:fresh_res" (var ws) (var env) (var tid)))))
 
       (if (eq (var k) (call "ir::fn:ex_vec_reserve"))

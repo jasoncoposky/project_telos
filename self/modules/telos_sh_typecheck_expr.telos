@@ -555,7 +555,8 @@
       (if (neq (var ka) (field (var b) kind)) (then (ret (bool false))))
       (if (or (lte (var ka) (call "ir::fn:ty_raw_ptr"))
               (or (eq (var ka) (call "ir::fn:ty_u16"))
-                  (or (eq (var ka) (call "ir::fn:ty_f32")) (eq (var ka) (call "ir::fn:ty_f64")))))
+                  (or (eq (var ka) (call "ir::fn:ty_f32"))
+                      (or (eq (var ka) (call "ir::fn:ty_f64")) (eq (var ka) (call "ir::fn:ty_arena"))))))
         (then (ret (bool true))))
       (if (or (eq (var ka) (call "ir::fn:ty_handle")) (eq (var ka) (call "ir::fn:ty_linear_handle")))
         (then (ret (call "fn:span_eq" (var ws) (field (var a) name_span) (field (var b) name_span)))))
@@ -866,7 +867,6 @@
           (ret (field (deref (var ctx)) prim_u32))))
       (if (or (eq (var k) (call "ir::fn:ex_slice_eq")) (eq (var k) (call "ir::fn:ex_slice_cmp")))
         (then
-          (expr (call "fn:check_eff" (var ws) (var ctx) (call "ir::fn:eff_read_mem") (var line) (var col)))
           (let ea i32 (call "fn:expect_slice_elem" (var ws) (var ctx) (var ta) (var line) (var col)))
           (let eb i32 (call "fn:expect_slice_elem" (var ws) (var ctx) (var tb) (var line) (var col)))
           (expr (call "fn:expect_kind" (var ws) (var ctx) (var ea) (call "ir::fn:ty_u8") (var line) (var col)))
@@ -876,7 +876,9 @@
       (if (or (eq (var k) (call "ir::fn:ex_raw_ptr_as_slice")) (eq (var k) (call "ir::fn:ex_raw_ptr_as_mut_slice")))
         (then
           (expr (call "fn:check_eff" (var ws) (var ctx) (call "ir::fn:eff_ffi") (var line) (var col)))
-          (expr (call "fn:expect_kind" (var ws) (var ctx) (var ta) (call "ir::fn:ty_handle") (var line) (var col)))
+          (let pk i32 (call "fn:type_kind" (var ws) (var ta)))
+          (if (and (gte (var ta) (i32 0)) (and (neq (var pk) (call "ir::fn:ty_handle")) (neq (var pk) (call "ir::fn:ty_linear_handle"))))
+            (then (expr (call "fn:err_tm" (var ws) (var ctx) (var line) (var col)))))
           (expr (call "fn:expect_kind" (var ws) (var ctx) (var tb) (call "ir::fn:ty_i64") (var line) (var col)))
           (if (eq (var k) (call "ir::fn:ex_raw_ptr_as_mut_slice"))
             (then (ret (call "fn:mk_wrap" (var ws) (call "ir::fn:ty_mut_slice") (field (deref (var ctx)) prim_u8)))))
