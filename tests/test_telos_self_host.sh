@@ -165,7 +165,7 @@ if [ "$RC_STAGE0" -ne 42 ] || [ "$RC_STAGE2" -ne 42 ]; then
     exit 1
 fi
 
-# 8 Fail-Closed Negative Programs
+# 15 Fail-Closed Negative Programs
 NEG_DIR="$OUT_DIR/neg"
 rm -rf "$NEG_DIR"
 mkdir -p "$NEG_DIR"
@@ -370,9 +370,9 @@ expect_reject_diag "9. ConstantTimeViolation" "[ct=ct_violation]"       "$OUT_DI
 expect_reject_diag "10. SliceLoadOutOfBounds" "[vc=slice_oob]"          "$OUT_DIR/telos_stage2" verify --input "$NEG_DIR/neg10_sload_oob.telos"
 expect_reject_diag "11. SliceCopyOutOfBounds" "[vc=slice_oob]"          "$OUT_DIR/telos_stage2" verify --input "$NEG_DIR/neg11_scopy_oob.telos"
 expect_reject_diag "12. SliceCopyRefWrapped"  "[type=type_mismatch]"    "$OUT_DIR/telos_stage2" verify --input "$NEG_DIR/neg12_scopy_ref.telos"
-expect_reject_diag "13. SliceCopyNeedsDrop"   "[borrow=borrow_conflict]" "$OUT_DIR/telos_stage2" verify --input "$NEG_DIR/neg13_scopy_drop.telos"
-expect_reject_diag "14. MatchNonResult"       "[type=type_mismatch]"    "$OUT_DIR/telos_stage2" verify --input "$NEG_DIR/neg14_match_nonres.telos"
-expect_reject_diag "15. MatchMissingArm"      "[parse=parse_err]"       "$OUT_DIR/telos_stage2" verify --input "$NEG_DIR/neg15_match_missing.telos"
+expect_reject_diag "13. SliceCopyNeedsDrop"   "slice_copy requires copyable"   "$OUT_DIR/telos_stage2" verify --input "$NEG_DIR/neg13_scopy_drop.telos"
+expect_reject_diag "14. MatchNonResult"       "[type=type_mismatch]"           "$OUT_DIR/telos_stage2" verify --input "$NEG_DIR/neg14_match_nonres.telos"
+expect_reject_diag "15. MatchMissingArm"      "match requires Ok and Err arms" "$OUT_DIR/telos_stage2" verify --input "$NEG_DIR/neg15_match_missing.telos"
 
 # Fail-closed build gate: rejected program must NOT emit IR artifact
 rm -f "$NEG_DIR/should_not_exist.ll"
@@ -516,7 +516,12 @@ cat > "$C1_WS/modules/c1_suite.telos" <<'EOF'
 EOF
 
 "$OUT_DIR/telos_stage2" verify --dir "$C1_WS"
-"$OUT_DIR/telos_stage2" ws test --dir "$C1_WS"
+WS_TEST_OUT="$("$OUT_DIR/telos_stage2" ws test --dir "$C1_WS")"
+printf '%s\n' "$WS_TEST_OUT"
+if [[ "$WS_TEST_OUT" != *"ws test: 13/13 passed"* ]]; then
+    echo "FAIL: expected 'ws test: 13/13 passed' in ws test output" >&2
+    exit 1
+fi
 
 echo "=== [C1-2/3] LLVM IR memory(none) Soundness Check ==="
 cat > "$OUT_DIR/c1_soundness.telos" <<'EOF'
@@ -540,10 +545,10 @@ EOF
 rm -f "$OUT_DIR/c1_soundness.ll"
 "$OUT_DIR/telos_stage2" build --input "$OUT_DIR/c1_soundness.telos" --emit-ir "$OUT_DIR/c1_soundness.ll"
 
-PURE_DROP_LINE="$(grep -E '^define .*pure_wildcard_drop\(' "$OUT_DIR/c1_soundness.ll" || true)"
-PURE_NODROP_LINE="$(grep -E '^define .*pure_no_drop\(' "$OUT_DIR/c1_soundness.ll" || true)"
-if [ -z "$PURE_DROP_LINE" ] || [ -z "$PURE_NODROP_LINE" ]; then
-    echo "FAIL: could not locate soundness test functions in $OUT_DIR/c1_soundness.ll" >&2
+PURE_DROP_LINE="$(grep -E '^define .*@__telos_m[0-9]+_pure_wildcard_drop\(' "$OUT_DIR/c1_soundness.ll" || true)"
+PURE_NODROP_LINE="$(grep -E '^define .*@__telos_m[0-9]+_pure_no_drop\(' "$OUT_DIR/c1_soundness.ll" || true)"
+if [ -z "$PURE_DROP_LINE" ] || [ -z "$PURE_NODROP_LINE" ] || [[ "$PURE_DROP_LINE" == *$'\n'* ]] || [[ "$PURE_NODROP_LINE" == *$'\n'* ]]; then
+    echo "FAIL: could not uniquely locate soundness test functions in $OUT_DIR/c1_soundness.ll" >&2
     exit 1
 fi
 if [[ "$PURE_DROP_LINE" == *"memory(none)"* ]]; then
@@ -600,21 +605,21 @@ cat > "$C1_DIFF_WS/modules/c1_diff_app.telos" <<'EOF'
 )
 EOF
 
-"$TELOS_STAGE0" ws build --dir "$C1_DIFF_WS" -O2 --emit-exe "$OUT_DIR/c1_diff_stage0"
-"$OUT_DIR/telos_stage2" ws build --dir "$C1_DIFF_WS" -O2 --emit-exe "$OUT_DIR/c1_diff_stage2"
 "$OUT_DIR/telos_stage2" verify --dir "$C1_DIFF_WS"
-
-set +e
-"$OUT_DIR/c1_diff_stage0"
-RC_C1_STAGE0=$?
-"$OUT_DIR/c1_diff_stage2"
-RC_C1_STAGE2=$?
-set -e
-
-echo "C1 differential exit codes: stage0=$RC_C1_STAGE0 stage2=$RC_C1_STAGE2 (expected 73)"
-if [ "$RC_C1_STAGE0" -ne 73 ] || [ "$RC_C1_STAGE2" -ne 73 ]; then
-    echo "FAIL: C1 differential exit code mismatch (stage0=$RC_C1_STAGE0, stage2=$RC_C1_STAGE2, expected 73)" >&2
-    exit 1
-fi
+for OPT_FLAG in -O0 -O2; do
+    "$TELOS_STAGE0" ws build --dir "$C1_DIFF_WS" "$OPT_FLAG" --emit-exe "$OUT_DIR/c1_diff_stage0_${OPT_FLAG#-}"
+    "$OUT_DIR/telos_stage2" ws build --dir "$C1_DIFF_WS" "$OPT_FLAG" --emit-exe "$OUT_DIR/c1_diff_stage2_${OPT_FLAG#-}"
+    set +e
+    "$OUT_DIR/c1_diff_stage0_${OPT_FLAG#-}"
+    RC_C1_STAGE0=$?
+    "$OUT_DIR/c1_diff_stage2_${OPT_FLAG#-}"
+    RC_C1_STAGE2=$?
+    set -e
+    echo "C1 differential ($OPT_FLAG) exit codes: stage0=$RC_C1_STAGE0 stage2=$RC_C1_STAGE2 (expected 73)"
+    if [ "$RC_C1_STAGE0" -ne 73 ] || [ "$RC_C1_STAGE2" -ne 73 ]; then
+        echo "FAIL: C1 differential ($OPT_FLAG) exit code mismatch (stage0=$RC_C1_STAGE0, stage2=$RC_C1_STAGE2, expected 73)" >&2
+        exit 1
+    fi
+done
 
 echo "SELF-HOST FIXED POINT VERIFIED: Stage-2 == Stage-3 (IR + ELF .o bit-for-bit identical)"
