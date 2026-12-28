@@ -471,10 +471,14 @@
     (body
       (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "slice_index"))) (then (ret (call "ir::fn:ex_slice_index"))))
       (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "slice_eq"))) (then (ret (call "ir::fn:ex_slice_eq"))))
+      (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "slice_cmp"))) (then (ret (call "ir::fn:ex_slice_cmp"))))
+      (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "raw_ptr_as_slice"))) (then (ret (call "ir::fn:ex_raw_ptr_as_slice"))))
+      (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "raw_ptr_as_mut_slice"))) (then (ret (call "ir::fn:ex_raw_ptr_as_mut_slice"))))
       (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "vec_push"))) (then (ret (call "ir::fn:ex_vec_push"))))
       (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "vec_get"))) (then (ret (call "ir::fn:ex_vec_get"))))
       (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "vec_borrow"))) (then (ret (call "ir::fn:ex_vec_borrow"))))
       (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "vec_borrow_mut"))) (then (ret (call "ir::fn:ex_vec_borrow_mut"))))
+      (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "vec_remove"))) (then (ret (call "ir::fn:ex_vec_remove"))))
       (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "vec_extend_slice"))) (then (ret (call "ir::fn:ex_vec_extend_slice"))))
       (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "vec_reserve"))) (then (ret (call "ir::fn:ex_vec_reserve"))))
       (ret (i32 0))))
@@ -526,6 +530,7 @@
       (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "f64"))) (then (ret (call "ir::fn:ty_f64"))))
       (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "str_z"))) (then (ret (call "ir::fn:ty_raw_ptr"))))
       (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "raw_ptr"))) (then (ret (call "ir::fn:ty_raw_ptr"))))
+      (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "arena"))) (then (ret (call "ir::fn:ty_arena"))))
       (ret (i32 -1))))
 
   (fn "fn:kw_wrap_type" (name "kw_wrap_type") (export_c false) (vis public)

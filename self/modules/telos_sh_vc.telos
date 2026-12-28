@@ -97,8 +97,15 @@
         (then (if (not (call "fn:is_shadowed" (var ws) (var sh) (field (var e) span)))
                 (then (expr (call "fn:mark_mod" (var mv) (var ml) (call "smt::fn:var_lookup" (var ws) (var env) (field (var e) span)) (i32 1) (i32 1))))) (ret)))
       (if (or (eq (var k) (call "ir::fn:ex_vec_push"))
-              (or (eq (var k) (call "ir::fn:ex_vec_extend_slice")) (eq (var k) (call "ir::fn:ex_vec_pop"))))
+              (or (eq (var k) (call "ir::fn:ex_vec_extend_slice"))
+                  (or (eq (var k) (call "ir::fn:ex_vec_pop")) (eq (var k) (call "ir::fn:ex_vec_remove")))))
         (then (expr (call "fn:mark_mod" (var mv) (var ml) (call "smt::fn:resolve_slot" (var ws) (var env) (field (var e) a) (i32 1) (i64 8)) (i32 1) (i32 1)))))
+      (if (or (eq (var k) (call "ir::fn:ex_vec_reserve")) (eq (var k) (call "ir::fn:ex_vec_borrow_mut")))
+        (then (expr (call "fn:mark_mod" (var mv) (var ml) (call "smt::fn:resolve_slot" (var ws) (var env) (field (var e) a) (i32 1) (i64 8)) (i32 1) (i32 0)))))
+      (if (eq (var k) (call "ir::fn:ex_arena_alloc"))
+        (then
+          (if (not (call "fn:is_shadowed" (var ws) (var sh) (field (var e) span)))
+            (then (expr (call "fn:mark_mod" (var mv) (var ml) (call "smt::fn:var_lookup" (var ws) (var env) (field (var e) span)) (i32 1) (i32 0)))))))
       (if (or (eq (var k) (call "ir::fn:ex_call")) (or (eq (var k) (call "ir::fn:ex_call_indirect")) (eq (var k) (call "ir::fn:ex_struct_init"))))
         (then
           (if (and (eq (var k) (call "ir::fn:ex_call_indirect")) (gte (field (var e) a) (i32 0)))
@@ -356,6 +363,7 @@
                   (let emp (struct "buf::StrSpan") (call "buf::fn:span_empty"))
                   (let csp (struct "buf::StrSpan") (var emp))
                   (let ok_bsp (struct "buf::StrSpan") (var emp))
+                  (let ok_lsp (struct "buf::StrSpan") (var emp))
                   (let er_bsp (struct "buf::StrSpan") (var emp))
                   (let ok_tid i32 (i32 -1)) (let er_tid i32 (i32 -1))
                   (if (eq (var k) (call "ir::fn:st_if"))
@@ -363,7 +371,8 @@
                       (let cr (struct "smt::ExprRes") (call "vce::fn:eval_expr" (var ws) (var env) (field (var s) a) (i32 1) (i64 128)))
                       (set csp (field (var cr) val_sp)))
                     (else
-                      (expr (call "vce::fn:eval_expr" (var ws) (var env) (field (var s) a) (i32 1) (i64 128)))
+                      (let mr (struct "smt::ExprRes") (call "vce::fn:eval_expr" (var ws) (var env) (field (var s) a) (i32 1) (i64 128)))
+                      (set ok_lsp (field (var mr) len_sp))
                       (let a64 i64 (cast i64 (field (var s) a)))
                       (if (and (gte (var a64) (i64 0)) (lt (var a64) (vec_len (field (deref (var ws)) exprs))))
                         (then
@@ -385,7 +394,7 @@
                   (expr (call "smt::fn:pc_push" (var env) (var csp)))
                   (let t_pc0 i64 (vec_len (field (deref (var env)) pc_spans)))
                   (if (gt (field (var ok_bsp) len) (i32 0))
-                    (then (expr (call "smt::fn:push_bound_var" (var ws) (var env) (var ok_bsp) (var ok_tid) (var emp) (var emp)))))
+                    (then (expr (call "smt::fn:push_bound_var" (var ws) (var env) (var ok_bsp) (var ok_tid) (var emp) (var ok_lsp)))))
                   (let r_t i32 (call "fn:check_block" (var ws) (var env) (var f) (field (var s) list_off) (field (var s) list_len) (var nd)))
                   (let tv (vec (struct "smt::SsaVar")) (call "smt::fn:snap_vars" (var env) (var sv_l)))
                   (let tf (vec (struct "smt::FieldSym")) (call "smt::fn:snap_fsyms" (var env)))

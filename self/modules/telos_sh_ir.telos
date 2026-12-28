@@ -28,6 +28,7 @@
   (fn "fn:ty_linear_handle" (name "ty_linear_handle") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 20))))
   (fn "fn:ty_fn_ptr" (name "ty_fn_ptr") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 21))))
   (fn "fn:ty_atomic" (name "ty_atomic") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 22))))
+  (fn "fn:ty_arena" (name "ty_arena") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 23))))
 
   ;; ============================================================================
   ;; Expr Kind Constants (ex_* -> i32)
@@ -85,6 +86,11 @@
   (fn "fn:ex_fn_ptr_null" (name "ex_fn_ptr_null") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 51))))
   (fn "fn:ex_fn_ptr_is_null" (name "ex_fn_ptr_is_null") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 52))))
   (fn "fn:ex_call_indirect" (name "ex_call_indirect") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 53))))
+  (fn "fn:ex_vec_remove" (name "ex_vec_remove") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 54))))
+  (fn "fn:ex_slice_cmp" (name "ex_slice_cmp") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 55))))
+  (fn "fn:ex_raw_ptr_as_slice" (name "ex_raw_ptr_as_slice") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 56))))
+  (fn "fn:ex_raw_ptr_as_mut_slice" (name "ex_raw_ptr_as_mut_slice") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 57))))
+  (fn "fn:ex_arena_alloc" (name "ex_arena_alloc") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 58))))
 
   ;; ============================================================================
   ;; BinOp / UnOp Constants (op_* -> i32)

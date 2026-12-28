@@ -262,6 +262,11 @@
           (if (or (lt (var elem) (i32 0)) (lt (call "fn:expect_rparen" (var ws) (var toks) (var pos) (var mod_idx)) (i32 0))) (then (ret (i32 -1))))
           (ret (call "fn:add_type_node" (var ws) (var wk) (var elem) (i32 -1) (var emp) (i64 0)))))
 
+      (if (call "buf::fn:span_eq_slice" (var lpool) (var head_sp) (strz_as_slice (str_z "arena")))
+        (then
+          (if (lt (call "fn:expect_rparen" (var ws) (var toks) (var pos) (var mod_idx)) (i32 0)) (then (ret (i32 -1))))
+          (ret (call "fn:add_type_node" (var ws) (call "ir::fn:ty_arena") (i32 -1) (i32 -1) (var emp) (i64 0)))))
+
       (let is_struct bool (call "buf::fn:span_eq_slice" (var lpool) (var head_sp) (strz_as_slice (str_z "struct"))))
       (let is_handle bool (call "buf::fn:span_eq_slice" (var lpool) (var head_sp) (strz_as_slice (str_z "handle"))))
       (if (or (var is_struct) (or (var is_handle) (call "buf::fn:span_eq_slice" (var lpool) (var head_sp) (strz_as_slice (str_z "linear_handle")))))
@@ -584,6 +589,36 @@
           (if (var is_ok) (then (set ek (call "ir::fn:ex_ok"))))
           (ret (call "fn:add_expr_full" (var ws) (var ek) (i32 0) (i64 0) (var emp) (var res_tid)
             (var val) (i32 -1) (i32 -1) (i32 0) (i32 0) (var line) (var col)))))
+
+      (if (call "buf::fn:span_eq_slice" (var lpool) (var head_sp) (strz_as_slice (str_z "arena_alloc")))
+        (then
+          (let vsp (struct "buf::StrSpan") (var emp))
+          (if (lt (call "fn:take_interned" (var ws) (var toks) (var lpool) (var pos) (var mod_idx) (call "lex::fn:tok_ident") (borrow_mut vsp)) (i32 0)) (then (ret (i32 -1))))
+          (let etid i32 (call "fn:parse_type" (var ws) (var toks) (var lpool) (var pos) (var mod_idx) (var next_d)))
+          (if (lt (var etid) (i32 0)) (then (ret (i32 -1))))
+          (let len_e i32 (call "fn:parse_expr" (var ws) (var toks) (var lpool) (var pos) (var mod_idx) (var next_d)))
+          (if (lt (var len_e) (i32 0)) (then (ret (i32 -1))))
+          (let al_v i64 (i64 0))
+          (if (eq (call "lex::fn:tok_kind" (var toks) (deref (var pos))) (call "lex::fn:tok_lparen"))
+            (then
+              (let acsp (struct "buf::StrSpan") (var emp))
+              (if (or (lt (call "fn:open_clause" (var ws) (var toks) (var pos) (var mod_idx) (borrow_mut acsp)) (i32 0))
+                      (not (call "buf::fn:span_eq_slice" (var lpool) (var acsp) (strz_as_slice (str_z "align")))))
+                (then (ret (call "fn:add_parse_err" (var ws) (var toks) (var pos) (var mod_idx) (strz_as_slice (str_z "expected align"))))))
+              (let ap i64 (deref (var pos)))
+              (let aok i32 (i32 0))
+              (set al_v (call "lex::fn:lex_parse_i64" (var lpool) (call "lex::fn:tok_span" (var toks) (var ap)) (borrow_mut aok)))
+              (if (or (neq (call "lex::fn:tok_kind" (var toks) (var ap)) (call "lex::fn:tok_int"))
+                      (or (eq (var aok) (i32 0))
+                          (or (lt (var al_v) (i64 1))
+                              (or (gt (var al_v) (i64 4096))
+                                  (neq (& (var al_v) (sub (var al_v) (i64 1))) (i64 0))))))
+                (then (ret (call "fn:add_parse_err" (var ws) (var toks) (var pos) (var mod_idx) (strz_as_slice (str_z "bad arena_alloc align"))))))
+              (expr (call "lex::fn:tok_advance" (var toks) (var pos)))
+              (if (lt (call "fn:expect_rparen" (var ws) (var toks) (var pos) (var mod_idx)) (i32 0)) (then (ret (i32 -1))))))
+          (if (lt (call "fn:expect_rparen" (var ws) (var toks) (var pos) (var mod_idx)) (i32 0)) (then (ret (i32 -1))))
+          (ret (call "fn:add_expr_full" (var ws) (call "ir::fn:ex_arena_alloc") (i32 0) (var al_v) (var vsp) (var etid)
+            (var len_e) (i32 -1) (i32 -1) (i32 0) (i32 0) (var line) (var col)))))
 
       (if (call "buf::fn:span_eq_slice" (var lpool) (var head_sp) (strz_as_slice (str_z "field")))
         (then

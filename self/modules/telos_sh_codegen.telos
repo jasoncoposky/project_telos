@@ -341,10 +341,13 @@
       (if (eq (var k) (call "ir::fn:st_vec_clear"))
         (then
           (let vp (struct "cgty::CgVal") (call "cgex::fn:emit_expr" (var ws) (var st) (field (var s) a) (i32 2) (i64 128)))
-          (let lp (struct "cgty::CgVal") (call "cgex::fn:emit_vec_field_ptr" (var st) (var vp) (i32 1)))
-          (expr (call "cgty::fn:b_s" (var st) (strz_as_slice (str_z "  store i64 0, ptr "))))
-          (expr (call "cgty::fn:b_v" (var st) (var lp)))
-          (expr (call "cgty::fn:b_s" (var st) (strz_as_slice (str_z "\n"))))
+          (let a64 i64 (cast i64 (field (var s) a)))
+          (let el_t i32 (i32 -1))
+          (if (and (gte (var a64) (i64 0)) (lt (var a64) (vec_len (field (deref (var ws)) exprs))))
+            (then
+              (let vt i32 (call "cgty::fn:cg_unwrap_ref_tid" (var ws) (field (deref (vec_borrow (field (deref (var ws)) exprs) (var a64))) type_id)))
+              (set el_t (call "cgty::fn:cg_type_elem" (var ws) (var vt)))))
+          (expr (call "cgconc::fn:emit_vec_clear_ir" (var ws) (var st) (var vp) (var el_t)))
           (ret)))
 
       (if (eq (var k) (call "ir::fn:st_vec_truncate"))

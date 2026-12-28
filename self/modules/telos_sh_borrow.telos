@@ -181,7 +181,7 @@
           (expr (call "bc2::fn:check_mut_access" (var ws) (var ctx) (var vars) (field (var e) a) (var line) (var col)))
           (ret)))
 
-      ;; 7. EX_VEC_EXTEND_SLICE (mut access on a, shared on b; forbid self-alias)
+      ;; 7. EX_VEC_EXTEND_SLICE (mut access on a, shared on b; forbid self-alias & non-copy elem)
       (if (eq (var k) (call "ir::fn:ex_vec_extend_slice"))
         (then
           (let ra i32 (call "bc2::fn:root_var_slot" (var ws) (var vars) (field (var e) a) (i64 32)))
@@ -191,12 +191,59 @@
           (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (field (var e) b) (i32 0) (var loop_depth) (var nd)))
           (if (and (gte (var ra) (i32 0)) (eq (var ra) (var rb)))
             (then (expr (call "bc2::fn:bc_err" (var ws) (var ctx) (call "ir::fn:diag_borrow_conflict") (var line) (var col)))))
+          (let a64 i64 (cast i64 (field (var e) a)))
+          (if (and (gte (var a64) (i64 0)) (lt (var a64) (vec_len (field (deref (var ws)) exprs))))
+            (then
+              (let vtid i32 (field (deref (vec_borrow (field (deref (var ws)) exprs) (var a64))) type_id))
+              (let vt64 i64 (cast i64 (var vtid)))
+              (if (and (gte (var vt64) (i64 0)) (lt (var vt64) (vec_len (field (deref (var ws)) types))))
+                (then
+                  (let vt (struct "ir::IrType") (deref (vec_borrow (field (deref (var ws)) types) (var vt64))))
+                  (let vtk i32 (field (var vt) kind))
+                  (let el_tid i32 (field (var vt) elem_tid))
+                  (if (or (eq (var vtk) (call "ir::fn:ty_ref")) (eq (var vtk) (call "ir::fn:ty_mut_ref")))
+                    (then
+                      (let i64t i64 (cast i64 (var el_tid)))
+                      (if (and (gte (var i64t) (i64 0)) (lt (var i64t) (vec_len (field (deref (var ws)) types))))
+                        (then (set el_tid (field (deref (vec_borrow (field (deref (var ws)) types) (var i64t))) elem_tid))))))
+                  (if (neq (call "bc2::fn:type_own_flags_m" (var ws) (var el_tid)) (i32 0))
+                    (then
+                      (expr (call "ir::fn:ws_add_diag" (var ws) (call "ir::fn:diag_stage_borrow") (call "ir::fn:diag_borrow_conflict")
+                        (field (deref (var ctx)) mod_idx) (var line) (var col)
+                        (strz_as_slice (str_z "vec_extend_slice requires copyable (non-drop) element type")) (strz_as_slice (str_z ""))))
+                      (let ec i32 (field (deref (var ctx)) err_count))
+                      (if (lt (var ec) (i32 2147483647)) (then (field_set ctx err_count (add (var ec) (i32 1)))))))))))
           (ret)))
 
-      ;; 8. Mutating vec ops (as_mut_slice, pop, reserve, borrow_mut)
+      ;; 8. Mutating vec ops (as_mut_slice, pop, reserve, borrow_mut, remove) & arena_alloc
+      (if (eq (var k) (call "ir::fn:ex_arena_alloc"))
+        (then
+          (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (field (var e) a) (i32 0) (var loop_depth) (var nd)))
+          (let asl i32 (call "bc2::fn:var_lookup" (var ws) (var vars) (field (var e) span)))
+          (let as64 i64 (cast i64 (var asl)))
+          (if (and (gte (var as64) (i64 0)) (lt (var as64) (vec_len (var vars))))
+            (then
+              (let av (struct "bc2::BorrowVar") (deref (vec_borrow (deref (var vars)) (var as64))))
+              (if (neq (field (var av) moved) (i32 0))
+                (then (expr (call "bc2::fn:bc_err" (var ws) (var ctx) (call "ir::fn:diag_use_after_move") (var line) (var col))))
+                (else
+                  (if (or (gt (field (var av) immut_borrows) (i32 0)) (gt (field (var av) mut_borrowed) (i32 0)))
+                    (then (expr (call "bc2::fn:bc_err" (var ws) (var ctx) (call "ir::fn:diag_borrow_conflict") (var line) (var col)))))))))
+          (let aet i32 (field (var e) target_tid))
+          (if (or (neq (call "bc2::fn:type_own_flags_m" (var ws) (var aet)) (i32 0))
+                  (neq (call "bc2::fn:type_has_prop_m" (var ws) (var aet) (i32 2) (i64 64)) (i32 0)))
+            (then
+              (expr (call "ir::fn:ws_add_diag" (var ws) (call "ir::fn:diag_stage_borrow") (call "ir::fn:diag_borrow_conflict")
+                (field (deref (var ctx)) mod_idx) (var line) (var col)
+                (strz_as_slice (str_z "arena_alloc requires copyable element type without borrows")) (strz_as_slice (str_z ""))))
+              (let ec i32 (field (deref (var ctx)) err_count))
+              (if (lt (var ec) (i32 2147483647)) (then (field_set ctx err_count (add (var ec) (i32 1)))))))
+          (ret)))
+
       (if (or (eq (var k) (call "ir::fn:ex_vec_as_mut_slice"))
               (or (eq (var k) (call "ir::fn:ex_vec_pop"))
-                  (or (eq (var k) (call "ir::fn:ex_vec_reserve")) (eq (var k) (call "ir::fn:ex_vec_borrow_mut")))))
+                  (or (eq (var k) (call "ir::fn:ex_vec_reserve"))
+                      (or (eq (var k) (call "ir::fn:ex_vec_borrow_mut")) (eq (var k) (call "ir::fn:ex_vec_remove"))))))
         (then
           (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (field (var e) a) (i32 0) (var loop_depth) (var nd)))
           (expr (call "bc2::fn:check_mut_access" (var ws) (var ctx) (var vars) (field (var e) a) (var line) (var col)))

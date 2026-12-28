@@ -161,7 +161,9 @@
                   (or (eq (var k) (call "ir::fn:ex_vec_as_slice"))
                       (or (eq (var k) (call "ir::fn:ex_vec_as_mut_slice"))
                           (or (eq (var k) (call "ir::fn:ex_subslice"))
-                              (eq (var k) (call "ir::fn:ex_slice_as_raw_ptr")))))))
+                              (or (eq (var k) (call "ir::fn:ex_slice_as_raw_ptr"))
+                                  (or (eq (var k) (call "ir::fn:ex_raw_ptr_as_slice"))
+                                      (eq (var k) (call "ir::fn:ex_raw_ptr_as_mut_slice")))))))))
         (then (expr (call "fn:ct_expr_mark_target" (var ws) (var ctx) (var vars) (field (var e) a) (sub (var depth_rem) (i64 1))))))
       (ret)))
 
@@ -247,7 +249,8 @@
               (or (eq (var k) (call "ir::fn:ex_slice_load"))
                   (or (eq (var k) (call "ir::fn:ex_vec_get"))
                       (or (eq (var k) (call "ir::fn:ex_vec_borrow"))
-                          (eq (var k) (call "ir::fn:ex_vec_borrow_mut"))))))
+                          (or (eq (var k) (call "ir::fn:ex_vec_borrow_mut"))
+                              (eq (var k) (call "ir::fn:ex_vec_remove")))))))
         (then
           (let bs i32 (call "fn:ct_eval_expr_raw" (var ws) (var ctx) (var vars) (field (var e) a) (var nd)))
           (let is i32 (call "fn:ct_eval_expr_raw" (var ws) (var ctx) (var vars) (field (var e) b) (var nd)))
@@ -268,14 +271,29 @@
                     (strz_as_slice (str_z "secret-dependent subslice bounds"))))))
           (ret (var bs))))
 
-      (if (eq (var k) (call "ir::fn:ex_slice_eq"))
+      (if (or (eq (var k) (call "ir::fn:ex_slice_eq")) (eq (var k) (call "ir::fn:ex_slice_cmp")))
         (then
           (let as i32 (call "fn:ct_eval_expr_raw" (var ws) (var ctx) (var vars) (field (var e) a) (var nd)))
           (let bs i32 (call "fn:ct_eval_expr_raw" (var ws) (var ctx) (var vars) (field (var e) b) (var nd)))
           (if (and (neq (var rec) (i32 0)) (and (neq (var ict) (i32 0)) (or (neq (var as) (i32 0)) (neq (var bs) (i32 0)))))
             (then (expr (call "fn:ct_add_diag" (var ws) (var ctx) (field (var e) line) (field (var e) col)
-                    (strz_as_slice (str_z "short-circuiting slice_eq on secret"))))))
+                    (strz_as_slice (str_z "short-circuiting slice_eq/slice_cmp on secret"))))))
           (ret (| (var as) (var bs)))))
+
+      (if (or (eq (var k) (call "ir::fn:ex_raw_ptr_as_slice")) (eq (var k) (call "ir::fn:ex_raw_ptr_as_mut_slice")))
+        (then
+          (let ps i32 (call "fn:ct_eval_expr_raw" (var ws) (var ctx) (var vars) (field (var e) a) (var nd)))
+          (let ls i32 (call "fn:ct_eval_expr_raw" (var ws) (var ctx) (var vars) (field (var e) b) (var nd)))
+          (ret (| (var ps) (var ls)))))
+
+      (if (eq (var k) (call "ir::fn:ex_arena_alloc"))
+        (then
+          (let as i32 (call "fn:ct_var_is_sec" (var ws) (var vars) (field (var e) span)))
+          (let ls i32 (call "fn:ct_eval_expr_raw" (var ws) (var ctx) (var vars) (field (var e) a) (var nd)))
+          (if (and (neq (var rec) (i32 0)) (and (neq (var ict) (i32 0)) (neq (var ls) (i32 0))))
+            (then (expr (call "fn:ct_add_diag" (var ws) (var ctx) (field (var e) line) (field (var e) col)
+                    (strz_as_slice (str_z "secret-dependent arena_alloc length"))))))
+          (ret (| (var as) (var ls)))))
 
       (if (or (eq (var k) (call "ir::fn:ex_vec_push"))
               (or (eq (var k) (call "ir::fn:ex_vec_extend_slice"))
