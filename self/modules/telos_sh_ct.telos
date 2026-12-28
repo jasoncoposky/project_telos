@@ -238,7 +238,8 @@
                                                           (or (eq (var k) (call "ir::fn:ex_is_ok"))
                                                               (or (eq (var k) (call "ir::fn:ex_unwrap_ok"))
                                                                   (or (eq (var k) (call "ir::fn:ex_unwrap_err"))
-                                                                      (eq (var k) (call "ir::fn:ex_handle_is_null")))))))))))))))))
+                                                                      (or (eq (var k) (call "ir::fn:ex_handle_is_null"))
+                                                                          (eq (var k) (call "ir::fn:ex_fn_ptr_is_null"))))))))))))))))))
         (then (ret (call "fn:ct_eval_expr_raw" (var ws) (var ctx) (var vars) (field (var e) a) (var nd)))))
 
       ;; Indexed accesses: reject secret index
@@ -340,6 +341,24 @@
                     (then (set any_ci (| (var any_ci) (call "fn:ct_eval_expr_raw" (var ws) (var ctx) (var vars)
                             (deref (vec_borrow (field (deref (var ws)) idx_list) (var idx))) (var nd))))))
                   (set i (add (var i) (i64 1)))))))
+          (if (and (neq (var any_ci) (i32 0)) (and (gte (var ci_off) (i64 0)) (gt (var ci_len) (i64 0))))
+            (then
+              (let j i64 (i64 0))
+              (while (lt (var j) (var ci_len))
+                (invariant (gte (var j) (i64 0)) (lte (var j) (var ci_len)))
+                (decreases (sub (var ci_len) (var j)))
+                (body
+                  (let aidx i64 (add (var ci_off) (var j)))
+                  (if (lt (var aidx) (vec_len (field (deref (var ws)) idx_list)))
+                    (then
+                      (let aeid i32 (deref (vec_borrow (field (deref (var ws)) idx_list) (var aidx))))
+                      (let ae64 i64 (cast i64 (var aeid)))
+                      (if (and (gte (var ae64) (i64 0)) (lt (var ae64) (vec_len (field (deref (var ws)) exprs))))
+                        (then
+                          (let atid i32 (field (deref (vec_borrow (field (deref (var ws)) exprs) (var ae64))) type_id))
+                          (if (call "fn:ct_type_is_mut_arg" (var ws) (var atid))
+                            (then (expr (call "fn:ct_expr_mark_target" (var ws) (var ctx) (var vars) (var aeid) (i64 16)))))))))
+                  (set j (add (var j) (i64 1)))))))
           (if (and (neq (var rec) (i32 0)) (and (neq (var ict) (i32 0)) (neq (var any_ci) (i32 0))))
             (then (expr (call "fn:ct_add_diag" (var ws) (var ctx) (field (var e) line) (field (var e) col)
                     (strz_as_slice (str_z "opaque call_indirect with secret in constant_time context"))))))
@@ -368,6 +387,24 @@
                   (set i (add (var i) (i64 1)))))))
           (if (neq (field (var e) callee_is_extern) (i32 0))
             (then
+              (if (and (neq (var any_s) (i32 0)) (and (gte (var loff) (i64 0)) (gt (var llen) (i64 0))))
+                (then
+                  (let j i64 (i64 0))
+                  (while (lt (var j) (var llen))
+                    (invariant (gte (var j) (i64 0)) (lte (var j) (var llen)))
+                    (decreases (sub (var llen) (var j)))
+                    (body
+                      (let aidx i64 (add (var loff) (var j)))
+                      (if (lt (var aidx) (vec_len (field (deref (var ws)) idx_list)))
+                        (then
+                          (let aeid i32 (deref (vec_borrow (field (deref (var ws)) idx_list) (var aidx))))
+                          (let ae64 i64 (cast i64 (var aeid)))
+                          (if (and (gte (var ae64) (i64 0)) (lt (var ae64) (vec_len (field (deref (var ws)) exprs))))
+                            (then
+                              (let atid i32 (field (deref (vec_borrow (field (deref (var ws)) exprs) (var ae64))) type_id))
+                              (if (call "fn:ct_type_is_mut_arg" (var ws) (var atid))
+                                (then (expr (call "fn:ct_expr_mark_target" (var ws) (var ctx) (var vars) (var aeid) (i64 16)))))))))
+                      (set j (add (var j) (i64 1)))))))
               (if (and (neq (var rec) (i32 0)) (and (neq (var ict) (i32 0)) (neq (var any_s) (i32 0))))
                 (then (expr (call "fn:ct_add_diag" (var ws) (var ctx) (field (var e) line) (field (var e) col)
                         (strz_as_slice (str_z "opaque extern call with secret argument in constant_time context"))))))

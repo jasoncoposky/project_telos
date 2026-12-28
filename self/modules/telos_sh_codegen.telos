@@ -10,6 +10,7 @@
   (import "telos_sh_codegen_ty" (as "cgty"))
   (import "telos_sh_abi" (as "abi"))
   (import "telos_sh_header" (as "hdr"))
+  (import "telos_sh_codegen_ffi" (as "cgffi"))
   (import "telos_sh_codegen_conc" (as "cgconc"))
   (import "telos_sh_codegen_expr" (as "cgex"))
 
@@ -409,7 +410,8 @@
       (expr (call "cgty::fn:b_s" (var st) (strz_as_slice (str_z " "))))
       (expr (call "cgty::fn:b_v" (var st) (var rv)))
       (expr (call "cgty::fn:b_s" (var st) (strz_as_slice (str_z ", "))))
-      (expr (call "cgty::fn:b_i" (var st) (cast i64 (var field_idx))))
+      (let pfi i64 (call "cgty::fn:cg_result_phys_field_idx" (var ws) (var res_tid) (cast i64 (var field_idx))))
+      (expr (call "cgty::fn:b_i" (var st) (var pfi)))
       (expr (call "cgty::fn:b_s" (var st) (strz_as_slice (str_z "\n"))))
       (let aid i32 (call "cgty::fn:b_alloca" (var ws) (var st) (var pay_tid)))
       (let lp (struct "cgty::CgVal") (call "cgty::fn:cg_val_local" (var aid) (var pay_tid)))
@@ -882,7 +884,7 @@
       (ret)))
 
   (fn "fn:emit_fn_ptr_thunks" (name "emit_fn_ptr_thunks") (export_c false) (vis private)
-    (params (ws (ref (struct "ir::WorkspaceIr"))) (out_ll (mut_ref (vec u8))))
+    (params (ws (ref (struct "ir::WorkspaceIr"))) (st (mut_ref (struct "cgty::CgState"))) (out_ll (mut_ref (vec u8))))
     (ret void) (effects read_mem write_mem alloc)
     (body
       (let seen (vec i32) (vec_new i32))
@@ -913,7 +915,9 @@
                     (then
                       (expr (vec_push (var seen) (var cidx)))
                       (let cf (struct "ir::IrFn") (deref (vec_borrow (field (deref (var ws)) fns) (var c64))))
-                      (expr (call "abi::fn:emit_c_abi_thunk_fp" (var ws) (var out_ll) (field (var e) callee_mod) (var cf) (var cidx)))))))))
+                      (if (neq (call "abi::fn:abi_validate_export_fn" (var ws) (var cf)) (i32 0))
+                        (then (field_set st err (i32 1)))
+                        (else (expr (call "abi::fn:emit_c_abi_thunk_fp" (var ws) (var out_ll) (field (var e) callee_mod) (var cf) (var cidx)))))))))))
           (set i (add (var i) (i64 1)))))
       (ret)))
 
@@ -928,8 +932,9 @@
 
       (expr (call "cgty::fn:emit_header_and_structs" (var ws) (borrow order) (var out_ll)))
       (expr (call "cgty::fn:prescan_and_emit_strings" (var ws) (borrow_mut st) (var out_ll)))
-      (expr (call "cgconc::fn:emit_globals" (var ws) (borrow order) (var out_ll)))
-      (expr (call "cgty::fn:emit_decls_and_runtime" (var ws) (borrow order) (var out_ll)))
+      (expr (call "cgconc::fn:emit_globals" (var ws) (borrow_mut st) (borrow order) (var out_ll)))
+      (expr (call "cgty::fn:emit_decls_and_runtime" (var out_ll)))
+      (expr (call "cgffi::fn:emit_extern_decls" (var ws) (borrow order) (var out_ll)))
       (expr (call "cgconc::fn:emit_struct_drop_helpers" (var ws) (borrow order) (var out_ll)))
 
       (let olen i64 (vec_len (var order)))
@@ -956,7 +961,7 @@
                       (set fi (add (var fi) (i64 1)))))))))
           (set oi (add (var oi) (i64 1)))))
 
-      (expr (call "fn:emit_fn_ptr_thunks" (var ws) (var out_ll)))
+      (expr (call "fn:emit_fn_ptr_thunks" (var ws) (borrow_mut st) (var out_ll)))
 
       (if (eq (var test_mode) (i32 0))
         (then

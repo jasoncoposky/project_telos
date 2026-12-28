@@ -40,6 +40,10 @@
       "path": "modules/telos_sh_ct.telos"
     },
     {
+      "name": "telos_sh_borrow_conc",
+      "path": "modules/telos_sh_borrow_conc.telos"
+    },
+    {
       "name": "telos_sh_borrow",
       "path": "modules/telos_sh_borrow.telos"
     },
@@ -66,6 +70,10 @@
     {
       "name": "telos_sh_header",
       "path": "modules/telos_sh_header.telos"
+    },
+    {
+      "name": "telos_sh_codegen_ffi",
+      "path": "modules/telos_sh_codegen_ffi.telos"
     },
     {
       "name": "telos_sh_codegen_conc",

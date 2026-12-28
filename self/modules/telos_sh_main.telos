@@ -151,6 +151,7 @@
       (if (eq (var code) (call "ir::fn:diag_vc_timeout")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "vc_timeout")))) (ret)))
       (if (eq (var code) (call "ir::fn:diag_codegen")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "codegen")))) (ret)))
       (if (eq (var code) (call "ir::fn:diag_ct_violation")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "ct_violation")))) (ret)))
+      (if (eq (var code) (call "ir::fn:diag_linear_leak")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "linear_leak")))) (ret)))
       (expr (call "buf::fn:buf_push_i64_dec" (var out) (cast i64 (var code))))
       (ret)))
 
