@@ -18,12 +18,17 @@
     (field fn_idx i32)
     (field changed i32)
     (field local_changed i32)
+    (field fn_saw_secret i32)
+    (field fn_saw_own_sec i32)
     (field violations i32)
     (field param_sec (vec i32))
     (field in_ct_ctx (vec i32))
     (field ret_sec (vec i32))
+    (field ret_own_sec (vec i32))
+    (field fn_has_exp_sec (vec i32))
     (field has_sec_var (vec i32))
     (field fn_mod (vec i32))
+    (field local_param_sec (vec i32))
     (field let_sids (vec i32))
     (field let_sec (vec i32)))
 
@@ -120,7 +125,15 @@
                       (vec_set (var vars) (var idx) (struct_init "CtVar" (field (var v) name) (field (var v) decl_sid) (i32 1)))
                       (field_set ctx local_changed (i32 1))))
                   (if (gte (field (var v) decl_sid) (i32 0))
-                    (then (expr (call "fn:ct_let_slot" (var ctx) (field (var v) decl_sid) (i32 1)))))
+                    (then (expr (call "fn:ct_let_slot" (var ctx) (field (var v) decl_sid) (i32 1))))
+                    (else
+                      (let lp_idx i64 (sub (i64 -1) (cast i64 (field (var v) decl_sid))))
+                      (if (and (gte (var lp_idx) (i64 0)) (lt (var lp_idx) (vec_len (field (deref (var ctx)) local_param_sec))))
+                        (then
+                          (if (eq (deref (vec_borrow (field (deref (var ctx)) local_param_sec) (var lp_idx))) (i32 0))
+                            (then
+                              (vec_set (field (var ctx) local_param_sec) (var lp_idx) (i32 1))
+                              (field_set ctx local_changed (i32 1))))))))
                   (ret)))))
           (set rem (sub (var rem) (i64 1)))))
       (ret)))
@@ -162,7 +175,7 @@
   ;; ============================================================================
   ;; Expression Secret Flow Evaluator
   ;; ============================================================================
-  (fn "fn:ct_eval_expr" (name "ct_eval_expr") (export_c false) (vis private)
+  (fn "fn:ct_eval_expr_raw" (name "ct_eval_expr_raw") (export_c false) (vis private)
     (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (ctx (mut_ref (struct "CtCtx")))
             (vars (mut_ref (vec (struct "CtVar")))) (eid i32) (depth_rem i64))
     (ret i32) (effects read_mem write_mem alloc)
@@ -203,7 +216,7 @@
               (or (eq (var k) (call "ir::fn:ex_vec_len"))
                   (eq (var k) (call "ir::fn:ex_vec_cap"))))
         (then
-          (expr (call "fn:ct_eval_expr" (var ws) (var ctx) (var vars) (field (var e) a) (var nd)))
+          (expr (call "fn:ct_eval_expr_raw" (var ws) (var ctx) (var vars) (field (var e) a) (var nd)))
           (ret (i32 0))))
 
       ;; Unary propagating expressions
@@ -222,7 +235,7 @@
                                                           (or (eq (var k) (call "ir::fn:ex_unwrap_ok"))
                                                               (or (eq (var k) (call "ir::fn:ex_unwrap_err"))
                                                                   (eq (var k) (call "ir::fn:ex_handle_is_null"))))))))))))))))
-        (then (ret (call "fn:ct_eval_expr" (var ws) (var ctx) (var vars) (field (var e) a) (var nd)))))
+        (then (ret (call "fn:ct_eval_expr_raw" (var ws) (var ctx) (var vars) (field (var e) a) (var nd)))))
 
       ;; Indexed accesses: reject secret index
       (if (or (eq (var k) (call "ir::fn:ex_slice_index"))
@@ -230,8 +243,8 @@
                   (or (eq (var k) (call "ir::fn:ex_vec_borrow"))
                       (eq (var k) (call "ir::fn:ex_vec_borrow_mut")))))
         (then
-          (let bs i32 (call "fn:ct_eval_expr" (var ws) (var ctx) (var vars) (field (var e) a) (var nd)))
-          (let is i32 (call "fn:ct_eval_expr" (var ws) (var ctx) (var vars) (field (var e) b) (var nd)))
+          (let bs i32 (call "fn:ct_eval_expr_raw" (var ws) (var ctx) (var vars) (field (var e) a) (var nd)))
+          (let is i32 (call "fn:ct_eval_expr_raw" (var ws) (var ctx) (var vars) (field (var e) b) (var nd)))
           (if (and (neq (var rec) (i32 0)) (neq (var is) (i32 0)))
             (then (expr (call "fn:ct_add_diag" (var ws) (var ctx) (field (var e) line) (field (var e) col)
                     (strz_as_slice (str_z "secret-dependent index"))))))
@@ -239,9 +252,9 @@
 
       (if (eq (var k) (call "ir::fn:ex_subslice"))
         (then
-          (let bs i32 (call "fn:ct_eval_expr" (var ws) (var ctx) (var vars) (field (var e) a) (var nd)))
-          (let os i32 (call "fn:ct_eval_expr" (var ws) (var ctx) (var vars) (field (var e) b) (var nd)))
-          (let ls i32 (call "fn:ct_eval_expr" (var ws) (var ctx) (var vars) (field (var e) c) (var nd)))
+          (let bs i32 (call "fn:ct_eval_expr_raw" (var ws) (var ctx) (var vars) (field (var e) a) (var nd)))
+          (let os i32 (call "fn:ct_eval_expr_raw" (var ws) (var ctx) (var vars) (field (var e) b) (var nd)))
+          (let ls i32 (call "fn:ct_eval_expr_raw" (var ws) (var ctx) (var vars) (field (var e) c) (var nd)))
           (if (and (neq (var rec) (i32 0)) (or (neq (var os) (i32 0)) (neq (var ls) (i32 0))))
             (then (expr (call "fn:ct_add_diag" (var ws) (var ctx) (field (var e) line) (field (var e) col)
                     (strz_as_slice (str_z "secret-dependent subslice bounds"))))))
@@ -249,8 +262,8 @@
 
       (if (eq (var k) (call "ir::fn:ex_slice_eq"))
         (then
-          (let as i32 (call "fn:ct_eval_expr" (var ws) (var ctx) (var vars) (field (var e) a) (var nd)))
-          (let bs i32 (call "fn:ct_eval_expr" (var ws) (var ctx) (var vars) (field (var e) b) (var nd)))
+          (let as i32 (call "fn:ct_eval_expr_raw" (var ws) (var ctx) (var vars) (field (var e) a) (var nd)))
+          (let bs i32 (call "fn:ct_eval_expr_raw" (var ws) (var ctx) (var vars) (field (var e) b) (var nd)))
           (if (and (neq (var rec) (i32 0)) (and (neq (var ict) (i32 0)) (or (neq (var as) (i32 0)) (neq (var bs) (i32 0)))))
             (then (expr (call "fn:ct_add_diag" (var ws) (var ctx) (field (var e) line) (field (var e) col)
                     (strz_as_slice (str_z "short-circuiting slice_eq on secret"))))))
@@ -260,16 +273,16 @@
               (or (eq (var k) (call "ir::fn:ex_vec_extend_slice"))
                   (eq (var k) (call "ir::fn:ex_vec_reserve"))))
         (then
-          (expr (call "fn:ct_eval_expr" (var ws) (var ctx) (var vars) (field (var e) a) (var nd)))
-          (let xs i32 (call "fn:ct_eval_expr" (var ws) (var ctx) (var vars) (field (var e) b) (var nd)))
+          (expr (call "fn:ct_eval_expr_raw" (var ws) (var ctx) (var vars) (field (var e) a) (var nd)))
+          (let xs i32 (call "fn:ct_eval_expr_raw" (var ws) (var ctx) (var vars) (field (var e) b) (var nd)))
           (if (and (neq (var k) (call "ir::fn:ex_vec_reserve")) (neq (var xs) (i32 0)))
             (then (expr (call "fn:ct_expr_mark_target" (var ws) (var ctx) (var vars) (field (var e) a) (i64 16)))))
           (ret (i32 0))))
 
       (if (eq (var k) (call "ir::fn:ex_binop"))
         (then
-          (let ls i32 (call "fn:ct_eval_expr" (var ws) (var ctx) (var vars) (field (var e) a) (var nd)))
-          (let rs i32 (call "fn:ct_eval_expr" (var ws) (var ctx) (var vars) (field (var e) b) (var nd)))
+          (let ls i32 (call "fn:ct_eval_expr_raw" (var ws) (var ctx) (var vars) (field (var e) a) (var nd)))
+          (let rs i32 (call "fn:ct_eval_expr_raw" (var ws) (var ctx) (var vars) (field (var e) b) (var nd)))
           (let op i32 (field (var e) op))
           (if (and (neq (var rec) (i32 0)) (and (or (eq (var op) (call "ir::fn:op_and")) (eq (var op) (call "ir::fn:op_or")))
                    (or (neq (var ls) (i32 0)) (neq (var rs) (i32 0)))))
@@ -297,7 +310,7 @@
                   (let idx i64 (add (var loff) (var i)))
                   (if (lt (var idx) (vec_len (field (deref (var ws)) idx_list)))
                     (then
-                      (let as i32 (call "fn:ct_eval_expr" (var ws) (var ctx) (var vars)
+                      (let as i32 (call "fn:ct_eval_expr_raw" (var ws) (var ctx) (var vars)
                         (deref (vec_borrow (field (deref (var ws)) idx_list) (var idx))) (var nd)))
                       (set acc (| (var acc) (var as)))))
                   (set i (add (var i) (i64 1)))))))
@@ -319,7 +332,7 @@
                   (let idx i64 (add (var loff) (var i)))
                   (let as i32 (i32 0))
                   (if (lt (var idx) (vec_len (field (deref (var ws)) idx_list)))
-                    (then (set as (call "fn:ct_eval_expr" (var ws) (var ctx) (var vars)
+                    (then (set as (call "fn:ct_eval_expr_raw" (var ws) (var ctx) (var vars)
                             (deref (vec_borrow (field (deref (var ws)) idx_list) (var idx))) (var nd)))))
                   (expr (vec_push (var arg_s) (var as)))
                   (set any_s (| (var any_s) (var as)))
@@ -368,11 +381,26 @@
                     (then
                       (vec_set (field (var ctx) in_ct_ctx) (var cidx) (i32 1))
                       (field_set ctx changed (i32 1))))))
-              (if (lt (var cidx) (vec_len (field (deref (var ctx)) ret_sec)))
+              (if (and (lt (var cidx) (vec_len (field (deref (var ctx)) ret_own_sec)))
+                       (neq (deref (vec_borrow (field (deref (var ctx)) ret_own_sec) (var cidx))) (i32 0)))
+                (then
+                  (field_set ctx fn_saw_own_sec (i32 1))
+                  (ret (i32 1))))
+              (if (and (neq (var any_s) (i32 0)) (lt (var cidx) (vec_len (field (deref (var ctx)) ret_sec))))
                 (then (ret (deref (vec_borrow (field (deref (var ctx)) ret_sec) (var cidx))))))))
           (ret (i32 0))))
 
       (ret (i32 0))))
+
+  (fn "fn:ct_eval_expr" (name "ct_eval_expr") (export_c false) (vis private)
+    (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (ctx (mut_ref (struct "CtCtx")))
+            (vars (mut_ref (vec (struct "CtVar")))) (eid i32) (depth_rem i64))
+    (ret i32) (effects read_mem write_mem alloc)
+    (requires (gte (var depth_rem) (i64 0)))
+    (body
+      (let r i32 (call "fn:ct_eval_expr_raw" (var ws) (var ctx) (var vars) (var eid) (var depth_rem)))
+      (if (neq (var r) (i32 0)) (then (field_set ctx fn_saw_secret (i32 1))))
+      (ret (var r))))
 
   ;; ============================================================================
   ;; Statement & Block Secret Flow Walker
@@ -465,7 +493,17 @@
                               (if (eq (deref (vec_borrow (field (deref (var ctx)) ret_sec) (var fi64))) (i32 0))
                                 (then
                                   (vec_set (field (var ctx) ret_sec) (var fi64) (i32 1))
-                                  (field_set ctx changed (i32 1))))))))))
+                                  (field_set ctx changed (i32 1))))
+                              (let is_own bool (neq (field (deref (var ctx)) fn_saw_own_sec) (i32 0)))
+                              (if (and (lt (var fi64) (vec_len (field (deref (var ctx)) fn_has_exp_sec)))
+                                       (neq (deref (vec_borrow (field (deref (var ctx)) fn_has_exp_sec) (var fi64))) (i32 0)))
+                                (then (set is_own (bool true))))
+                              (if (and (var is_own) (lt (var fi64) (vec_len (field (deref (var ctx)) ret_own_sec))))
+                                (then
+                                  (if (eq (deref (vec_borrow (field (deref (var ctx)) ret_own_sec) (var fi64))) (i32 0))
+                                    (then
+                                      (vec_set (field (var ctx) ret_own_sec) (var fi64) (i32 1))
+                                      (field_set ctx changed (i32 1))))))))))))
 
                   (if (eq (var k) (call "ir::fn:st_if"))
                     (then
@@ -539,11 +577,27 @@
       (field_set ctx mod_idx (var mid))
       (if (lte (var fi) (i64 2147483647)) (then (field_set ctx fn_idx (cast i32 (var fi)))) (else (field_set ctx fn_idx (i32 -1))))
       (field_set ctx in_ct (var ict))
+      (field_set ctx fn_saw_secret (i32 0))
+      (field_set ctx fn_saw_own_sec (i32 0))
       (vec_clear (field (var ctx) let_sids))
       (vec_clear (field (var ctx) let_sec))
+      (vec_clear (field (var ctx) local_param_sec))
 
       (let poff i64 (cast i64 (field (var f) params_off)))
       (let plen i64 (cast i64 (field (var f) params_len)))
+      (if (and (gte (var poff) (i64 0)) (gt (var plen) (i64 0)))
+        (then
+          (let pinit i64 (i64 0))
+          (while (lt (var pinit) (var plen))
+            (invariant (gte (var pinit) (i64 0)) (lte (var pinit) (var plen)))
+            (decreases (sub (var plen) (var pinit)))
+            (body
+              (let pidx0 i64 (add (var poff) (var pinit)))
+              (let ps0 i32 (i32 0))
+              (if (lt (var pidx0) (vec_len (field (deref (var ctx)) param_sec)))
+                (then (set ps0 (deref (vec_borrow (field (deref (var ctx)) param_sec) (var pidx0))))))
+              (expr (vec_push (field (var ctx) local_param_sec) (var ps0)))
+              (set pinit (add (var pinit) (i64 1)))))))
       (let iter i64 (i64 0))
       (let cont bool (bool true))
       (while (and (lt (var iter) (i64 16)) (var cont))
@@ -562,14 +616,16 @@
                 (body
                   (let pidx i64 (add (var poff) (var pi)))
                   (if (and (lt (var pidx) (vec_len (field (deref (var ws)) params)))
-                           (lt (var pidx) (vec_len (field (deref (var ctx)) param_sec))))
+                           (lt (var pi) (vec_len (field (deref (var ctx)) local_param_sec))))
                     (then
                       (let pr (struct "ir::IrParam") (deref (vec_borrow (field (deref (var ws)) params) (var pidx))))
-                      (let ps i32 (deref (vec_borrow (field (deref (var ctx)) param_sec) (var pidx))))
-                      (expr (vec_push (var vars) (struct_init "CtVar" (field (var pr) name) (i32 -1) (var ps))))))
+                      (let ps i32 (deref (vec_borrow (field (deref (var ctx)) local_param_sec) (var pi))))
+                      (let enc_sid i32 (i32 -1))
+                      (if (lt (var pi) (i64 2147483646)) (then (set enc_sid (sub (i32 -1) (cast i32 (var pi))))))
+                      (expr (vec_push (var vars) (struct_init "CtVar" (field (var pr) name) (var enc_sid) (var ps))))))
                   (set pi (add (var pi) (i64 1)))))))
           (expr (call "fn:ct_walk_block" (var ws) (var ctx) (borrow_mut vars) (field (var f) body_off) (field (var f) body_len) (i64 128)))
-          (let saw_sec bool (bool false))
+          (let saw_sec bool (neq (field (deref (var ctx)) fn_saw_secret) (i32 0)))
           (let nvs i64 (vec_len (var vars)))
           (let vi i64 (i64 0))
           (while (lt (var vi) (var nvs))
@@ -610,11 +666,13 @@
                 (body
                   (let pidx2 i64 (add (var poff) (var pi2)))
                   (if (and (lt (var pidx2) (vec_len (field (deref (var ws)) params)))
-                           (lt (var pidx2) (vec_len (field (deref (var ctx)) param_sec))))
+                           (lt (var pi2) (vec_len (field (deref (var ctx)) local_param_sec))))
                     (then
                       (let pr2 (struct "ir::IrParam") (deref (vec_borrow (field (deref (var ws)) params) (var pidx2))))
-                      (let ps2 i32 (deref (vec_borrow (field (deref (var ctx)) param_sec) (var pidx2))))
-                      (expr (vec_push (var vars2) (struct_init "CtVar" (field (var pr2) name) (i32 -1) (var ps2))))))
+                      (let ps2 i32 (deref (vec_borrow (field (deref (var ctx)) local_param_sec) (var pi2))))
+                      (let enc_sid2 i32 (i32 -1))
+                      (if (lt (var pi2) (i64 2147483646)) (then (set enc_sid2 (sub (i32 -1) (cast i32 (var pi2))))))
+                      (expr (vec_push (var vars2) (struct_init "CtVar" (field (var pr2) name) (var enc_sid2) (var ps2))))))
                   (set pi2 (add (var pi2) (i64 1)))))))
           (expr (call "fn:ct_walk_block" (var ws) (var ctx) (borrow_mut vars2) (field (var f) body_off) (field (var f) body_len) (i64 128)))))
       (ret)))
@@ -631,8 +689,9 @@
       (if (lte (var nfns) (i64 0)) (then (ret (i32 0))))
 
       (let ctx (struct "CtCtx")
-        (struct_init "CtCtx" (i32 0) (i32 0) (i32 0) (i32 -1) (i32 0) (i32 0) (i32 0)
-          (vec_new i32) (vec_new i32) (vec_new i32) (vec_new i32) (vec_new i32) (vec_new i32) (vec_new i32)))
+        (struct_init "CtCtx" (i32 0) (i32 0) (i32 0) (i32 -1) (i32 0) (i32 0) (i32 0) (i32 0) (i32 0)
+          (vec_new i32) (vec_new i32) (vec_new i32) (vec_new i32) (vec_new i32)
+          (vec_new i32) (vec_new i32) (vec_new i32) (vec_new i32) (vec_new i32)))
       (let ws_has_secret bool (bool false))
 
       ;; Initialize param_sec from explicit (secret true) annotations
@@ -656,41 +715,45 @@
         (decreases (sub (var nfns) (var fi)))
         (body
           (let ct_flag i32 (i32 0))
+          (let exp_flag i32 (i32 0))
           (if (lt (var fi) (vec_len (field (deref (var ws)) fns)))
             (then
               (let f (struct "ir::IrFn") (deref (vec_borrow (field (deref (var ws)) fns) (var fi))))
+              (let poff i64 (cast i64 (field (var f) params_off)))
+              (let plen i64 (cast i64 (field (var f) params_len)))
+              (let any_exp bool (bool false))
+              (if (and (gte (var poff) (i64 0)) (gt (var plen) (i64 0)))
+                (then
+                  (let j i64 (i64 0))
+                  (while (lt (var j) (var plen))
+                    (invariant (gte (var j) (i64 0)) (lte (var j) (var plen)))
+                    (decreases (sub (var plen) (var j)))
+                    (body
+                      (let pidx i64 (add (var poff) (var j)))
+                      (if (lt (var pidx) (vec_len (field (var ctx) param_sec)))
+                        (then (if (neq (deref (vec_borrow (field (var ctx) param_sec) (var pidx))) (i32 0))
+                                (then (set any_exp (bool true))))))
+                      (set j (add (var j) (i64 1)))))))
+              (if (var any_exp) (then (set exp_flag (i32 1))))
               (if (neq (field (var f) is_constant_time) (i32 0))
                 (then
                   (set ct_flag (i32 1))
                   (set ws_has_secret (bool true))
-                  (let poff i64 (cast i64 (field (var f) params_off)))
-                  (let plen i64 (cast i64 (field (var f) params_len)))
-                  (let any_exp bool (bool false))
-                  (if (and (gte (var poff) (i64 0)) (gt (var plen) (i64 0)))
+                  (if (and (not (var any_exp)) (and (gte (var poff) (i64 0)) (gt (var plen) (i64 0))))
                     (then
-                      (let j i64 (i64 0))
-                      (while (lt (var j) (var plen))
-                        (invariant (gte (var j) (i64 0)) (lte (var j) (var plen)))
-                        (decreases (sub (var plen) (var j)))
+                      (let j2 i64 (i64 0))
+                      (while (lt (var j2) (var plen))
+                        (invariant (gte (var j2) (i64 0)) (lte (var j2) (var plen)))
+                        (decreases (sub (var plen) (var j2)))
                         (body
-                          (let pidx i64 (add (var poff) (var j)))
-                          (if (lt (var pidx) (vec_len (field (var ctx) param_sec)))
-                            (then (if (neq (deref (vec_borrow (field (var ctx) param_sec) (var pidx))) (i32 0))
-                                    (then (set any_exp (bool true))))))
-                          (set j (add (var j) (i64 1)))))
-                      (if (not (var any_exp))
-                        (then
-                          (let j2 i64 (i64 0))
-                          (while (lt (var j2) (var plen))
-                            (invariant (gte (var j2) (i64 0)) (lte (var j2) (var plen)))
-                            (decreases (sub (var plen) (var j2)))
-                            (body
-                              (let pidx2 i64 (add (var poff) (var j2)))
-                              (if (lt (var pidx2) (vec_len (field (var ctx) param_sec)))
-                                (then (vec_set (field (var ctx) param_sec) (var pidx2) (i32 1))))
-                              (set j2 (add (var j2) (i64 1)))))))))))))
+                          (let pidx2 i64 (add (var poff) (var j2)))
+                          (if (lt (var pidx2) (vec_len (field (var ctx) param_sec)))
+                            (then (vec_set (field (var ctx) param_sec) (var pidx2) (i32 1))))
+                          (set j2 (add (var j2) (i64 1)))))))))))
           (expr (vec_push (field (var ctx) in_ct_ctx) (var ct_flag)))
           (expr (vec_push (field (var ctx) ret_sec) (i32 0)))
+          (expr (vec_push (field (var ctx) ret_own_sec) (i32 0)))
+          (expr (vec_push (field (var ctx) fn_has_exp_sec) (var exp_flag)))
           (expr (vec_push (field (var ctx) has_sec_var) (i32 0)))
           (expr (vec_push (field (var ctx) fn_mod) (i32 0)))
           (set fi (add (var fi) (i64 1)))))

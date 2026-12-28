@@ -79,6 +79,11 @@
     (ret i32)
     (effects ffi io read_mem))
 
+  (extern "ext:telos_sh_getpid" (c_name "telos_sh_getpid")
+    (params)
+    (ret i64)
+    (effects ffi))
+
   ;; Store process argc/argv from main()
   (fn "fn:sh_set_argv" (name "sh_set_argv") (export_c false) (vis public)
     (params (argc i32) (argv (handle "RawBuf")))
@@ -371,4 +376,12 @@
       (ret (call "ext:telos_sh_unlink"
         (slice_as_raw_ptr (var path))
         (slice_len (var path))))))
+
+  ;; Return current process ID (for collision-free temporary file paths)
+  (fn "fn:sh_getpid" (name "sh_getpid") (export_c false) (vis public)
+    (params)
+    (ret i64)
+    (effects ffi)
+    (body
+      (ret (call "ext:telos_sh_getpid"))))
 )

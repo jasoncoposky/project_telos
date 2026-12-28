@@ -351,6 +351,10 @@ int32_t telos_sh_unlink(const void* path_ptr, int64_t path_len) {
     return -1;
 }
 
+int64_t telos_sh_getpid(void) {
+    return (int64_t)getpid();
+}
+
 int32_t telos_sh_link_archive(const void* obj_path_ptr, int64_t obj_path_len,
                               const void* out_a_ptr, int64_t out_a_len) {
     if (obj_path_ptr == NULL || obj_path_len <= 0 || out_a_ptr == NULL || out_a_len <= 0) return -1;

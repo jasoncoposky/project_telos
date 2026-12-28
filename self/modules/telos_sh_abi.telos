@@ -173,6 +173,80 @@
       (let k i32 (call "cgty::fn:cg_type_kind" (var ws) (var tid)))
       (ret (or (eq (var k) (call "ir::fn:ty_bool")) (eq (var k) (call "ir::fn:ty_u8"))))))
 
+  ;; Validate C-ABI exportable types (fail-closed on nested Result, stack_buf in Result/slice/top-level)
+  ;; ctx_mode: 0=top-level param/ret, 1=inside struct field/ref, 2=inside result/slice
+  (fn "fn:abi_validate_export_type" (name "abi_validate_export_type") (export_c false) (vis public)
+    (params (ws (ref (struct "ir::WorkspaceIr"))) (tid i32) (ctx_mode i32) (depth_rem i64))
+    (ret i32) (effects read_mem)
+    (requires (gte (var depth_rem) (i64 0)))
+    (decreases (var depth_rem))
+    (body
+      (let t64 i64 (cast i64 (var tid)))
+      (if (or (lte (var depth_rem) (i64 0)) (or (lt (var t64) (i64 0)) (gte (var t64) (vec_len (field (deref (var ws)) types)))))
+        (then (ret (i32 0))))
+      (let t (struct "ir::IrType") (deref (vec_borrow (field (deref (var ws)) types) (var t64))))
+      (let k i32 (field (var t) kind))
+      (let nd i64 (sub (var depth_rem) (i64 1)))
+      (if (eq (var k) (call "ir::fn:ty_result"))
+        (then
+          (if (neq (var ctx_mode) (i32 0)) (then (ret (i32 -1))))
+          (if (neq (call "fn:abi_validate_export_type" (var ws) (field (var t) elem_tid) (i32 2) (var nd)) (i32 0)) (then (ret (i32 -1))))
+          (if (neq (call "fn:abi_validate_export_type" (var ws) (field (var t) err_tid) (i32 2) (var nd)) (i32 0)) (then (ret (i32 -1))))
+          (ret (i32 0))))
+      (if (eq (var k) (call "ir::fn:ty_stack_buf"))
+        (then
+          ;; Fixed-size arrays are only supported in C-ABI as struct fields (T f[N];)
+          (if (neq (var ctx_mode) (i32 1)) (then (ret (i32 -1))))
+          (ret (call "fn:abi_validate_export_type" (var ws) (field (var t) elem_tid) (i32 2) (var nd)))))
+      (if (or (eq (var k) (call "ir::fn:ty_slice")) (eq (var k) (call "ir::fn:ty_mut_slice")))
+        (then (ret (call "fn:abi_validate_export_type" (var ws) (field (var t) elem_tid) (i32 2) (var nd)))))
+      (if (or (eq (var k) (call "ir::fn:ty_ref")) (eq (var k) (call "ir::fn:ty_mut_ref")))
+        (then (ret (call "fn:abi_validate_export_type" (var ws) (field (var t) elem_tid) (i32 1) (var nd)))))
+      (if (eq (var k) (call "ir::fn:ty_struct"))
+        (then
+          (let s64 i64 (cast i64 (field (var t) struct_idx)))
+          (if (or (lt (var s64) (i64 0)) (gte (var s64) (vec_len (field (deref (var ws)) structs)))) (then (ret (i32 0))))
+          (let st (struct "ir::IrStruct") (deref (vec_borrow (field (deref (var ws)) structs) (var s64))))
+          (let foff i64 (cast i64 (field (var st) fields_off)))
+          (let flen i64 (cast i64 (field (var st) fields_len)))
+          (if (and (gte (var foff) (i64 0)) (gt (var flen) (i64 0)))
+            (then
+              (let fi i64 (i64 0))
+              (while (lt (var fi) (var flen))
+                (invariant (gte (var fi) (i64 0)) (lte (var fi) (var flen)))
+                (decreases (sub (var flen) (var fi)))
+                (body
+                  (let fidx i64 (add (var foff) (var fi)))
+                  (if (lt (var fidx) (vec_len (field (deref (var ws)) fields)))
+                    (then
+                      (let ftid i32 (field (deref (vec_borrow (field (deref (var ws)) fields) (var fidx))) type_id))
+                      (if (neq (call "fn:abi_validate_export_type" (var ws) (var ftid) (i32 1) (var nd)) (i32 0)) (then (ret (i32 -1))))))
+                  (set fi (add (var fi) (i64 1)))))))
+          (ret (i32 0))))
+      (ret (i32 0))))
+
+  (fn "fn:abi_validate_export_fn" (name "abi_validate_export_fn") (export_c false) (vis public)
+    (params (ws (ref (struct "ir::WorkspaceIr"))) (f (struct "ir::IrFn")))
+    (ret i32) (effects read_mem)
+    (body
+      (if (neq (call "fn:abi_validate_export_type" (var ws) (field (var f) ret_tid) (i32 0) (i64 32)) (i32 0)) (then (ret (i32 -1))))
+      (let poff i64 (cast i64 (field (var f) params_off)))
+      (let plen i64 (cast i64 (field (var f) params_len)))
+      (if (and (gte (var poff) (i64 0)) (gt (var plen) (i64 0)))
+        (then
+          (let pi i64 (i64 0))
+          (while (lt (var pi) (var plen))
+            (invariant (gte (var pi) (i64 0)) (lte (var pi) (var plen)))
+            (decreases (sub (var plen) (var pi)))
+            (body
+              (let pidx i64 (add (var poff) (var pi)))
+              (if (lt (var pidx) (vec_len (field (deref (var ws)) params)))
+                (then
+                  (let ptid i32 (field (deref (vec_borrow (field (deref (var ws)) params) (var pidx))) type_id))
+                  (if (neq (call "fn:abi_validate_export_type" (var ws) (var ptid) (i32 0) (i64 32)) (i32 0)) (then (ret (i32 -1))))))
+              (set pi (add (var pi) (i64 1)))))))
+      (ret (i32 0))))
+
   ;; ============================================================================
   ;; SysV x86_64 Classifier (tracks remaining 6 GPR slots accurately)
   ;; ============================================================================

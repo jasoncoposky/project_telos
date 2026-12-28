@@ -3,6 +3,7 @@
   (import "telos_sh_buf" (as "buf"))
   (import "telos_sh_ir" (as "ir"))
   (import "telos_sh_codegen_ty" (as "cgty"))
+  (import "telos_sh_abi" (as "abi"))
 
   ;; ============================================================================
   ;; Header Emission State (interned dedup keys & cycle guard)
@@ -109,6 +110,13 @@
           (expr (call "fn:mangle_type" (var ws) (var out) (field (var t) elem_tid) (var nd)))
           (expr (call "buf::fn:buf_push_u8" (var out) (cast u8 (i32 95))))
           (expr (call "fn:mangle_type" (var ws) (var out) (field (var t) err_tid) (var nd)))
+          (ret)))
+      (if (eq (var k) (call "ir::fn:ty_stack_buf"))
+        (then
+          (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "sb"))))
+          (expr (call "buf::fn:buf_push_i64_dec" (var out) (field (var t) fixed_len)))
+          (expr (call "buf::fn:buf_push_u8" (var out) (cast u8 (i32 95))))
+          (expr (call "fn:mangle_type" (var ws) (var out) (field (var t) elem_tid) (var nd)))
           (ret)))
       (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "void"))))
       (ret)))
@@ -448,6 +456,8 @@
                           (if (and (neq (field (var f) export_c) (i32 0))
                                    (not (call "cgty::fn:ws_span_eq_slice" (var ws) (field (var f) name) (strz_as_slice (str_z "main")))))
                             (then
+                              (if (neq (call "abi::fn:abi_validate_export_fn" (var ws) (var f)) (i32 0))
+                                (then (vec_clear (var out_h)) (ret (i32 -1))))
                               (expr (call "fn:emit_type_deps" (var ws) (borrow_mut hs) (borrow_mut defs) (field (var f) ret_tid) (i64 32)))
                               (let poff i64 (cast i64 (field (var f) params_off)))
                               (let plen i64 (cast i64 (field (var f) params_len)))

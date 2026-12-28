@@ -568,6 +568,19 @@
 
               (if (and (neq (field (var t) has_expect) (i32 0)) (not (var is_void)))
                 (then
+                  (let rtk i32 (call "cgty::fn:cg_type_kind" (var ws) (var rtid)))
+                  (let is_scalar bool
+                    (or (eq (var rtk) (call "ir::fn:ty_bool"))
+                        (or (eq (var rtk) (call "ir::fn:ty_u8"))
+                            (or (eq (var rtk) (call "ir::fn:ty_i32"))
+                                (or (eq (var rtk) (call "ir::fn:ty_u32"))
+                                    (or (eq (var rtk) (call "ir::fn:ty_i64"))
+                                        (or (eq (var rtk) (call "ir::fn:ty_u64"))
+                                            (or (eq (var rtk) (call "ir::fn:ty_raw_ptr"))
+                                                (or (eq (var rtk) (call "ir::fn:ty_ref"))
+                                                    (eq (var rtk) (call "ir::fn:ty_mut_ref")))))))))))
+                  (if (not (var is_scalar))
+                    (then (field_set st err (i32 1)) (ret)))
                   (let ev (struct "cgty::CgVal") (call "cgex::fn:emit_expr" (var ws) (var st) (field (var t) expect_expr) (i32 0) (i64 128)))
                   (let r_cmp i32 (call "cgty::fn:cg_next_tmp" (var st)))
                   (expr (call "cgty::fn:b_s" (var st) (strz_as_slice (str_z "  "))))
@@ -725,7 +738,10 @@
                               (let f2 (struct "ir::IrFn") (deref (vec_borrow (field (deref (var ws)) fns) (var fidx2))))
                               (if (and (neq (field (var f2) export_c) (i32 0))
                                        (not (call "cgty::fn:ws_span_eq_slice" (var ws) (field (var f2) name) (strz_as_slice (str_z "main")))))
-                                (then (expr (call "abi::fn:emit_c_abi_thunk" (var ws) (var out_ll) (var mid2) (var f2)))))))
+                                (then
+                                  (if (neq (call "abi::fn:abi_validate_export_fn" (var ws) (var f2)) (i32 0))
+                                    (then (field_set st err (i32 1)))
+                                    (else (expr (call "abi::fn:emit_c_abi_thunk" (var ws) (var out_ll) (var mid2) (var f2)))))))))
                           (set fi2 (add (var fi2) (i64 1)))))))))
               (set oi2 (add (var oi2) (i64 1))))))
         (else
