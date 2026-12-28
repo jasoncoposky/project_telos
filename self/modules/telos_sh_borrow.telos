@@ -50,7 +50,10 @@
                 (else
                   (if (eq (var code) (call "ir::fn:diag_move_out_borrow"))
                     (then (expr (call "ir::fn:ws_add_diag" (var ws) (call "ir::fn:diag_stage_borrow") (var code) (var mid) (var line) (var col) (strz_as_slice (str_z "move out of borrow")) (strz_as_slice (str_z "")))))
-                    (else (expr (call "ir::fn:ws_add_diag" (var ws) (call "ir::fn:diag_stage_borrow") (var code) (var mid) (var line) (var col) (strz_as_slice (str_z "escaping borrow")) (strz_as_slice (str_z ""))))))))))))
+                    (else
+                      (if (eq (var code) (call "ir::fn:diag_linear_leak"))
+                        (then (expr (call "ir::fn:ws_add_diag" (var ws) (call "ir::fn:diag_stage_borrow") (var code) (var mid) (var line) (var col) (strz_as_slice (str_z "unconsumed linear value")) (strz_as_slice (str_z "")))))
+                        (else (expr (call "ir::fn:ws_add_diag" (var ws) (call "ir::fn:diag_stage_borrow") (var code) (var mid) (var line) (var col) (strz_as_slice (str_z "escaping borrow")) (strz_as_slice (str_z ""))))))))))))))
       (let ec i32 (field (deref (var ctx)) err_count))
       (if (lt (var ec) (i32 2147483647)) (then (field_set ctx err_count (add (var ec) (i32 1)))))
       (ret)))
@@ -124,8 +127,9 @@
           (ret (i32 0))))
       (ret (i32 0))))
 
-  (fn "fn:type_needs_drop_m" (name "type_needs_drop_m") (export_c false) (vis private)
-    (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (tid i32) (depth_rem i64))
+  ;; prop: 0=needs_drop, 1=is_linear, 2=contains_borrow
+  (fn "fn:type_has_prop_m" (name "type_has_prop_m") (export_c false) (vis private)
+    (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (tid i32) (prop i32) (depth_rem i64))
     (ret i32)
     (effects read_mem)
     (requires (gte (var depth_rem) (i64 0)))
@@ -136,18 +140,26 @@
       (if (or (lt (var t64) (i64 0)) (gte (var t64) (vec_len (field (deref (var ws)) types)))) (then (ret (i32 0))))
       (let t (struct "ir::IrType") (deref (vec_borrow (field (deref (var ws)) types) (var t64))))
       (let k i32 (field (var t) kind))
-      (if (eq (var k) (call "ir::fn:ty_vec")) (then (ret (i32 1))))
+      (if (and (eq (var prop) (i32 0)) (eq (var k) (call "ir::fn:ty_vec"))) (then (ret (i32 1))))
+      (if (and (eq (var prop) (i32 1)) (eq (var k) (call "ir::fn:ty_linear_handle"))) (then (ret (i32 1))))
+      (if (and (eq (var prop) (i32 2))
+               (or (eq (var k) (call "ir::fn:ty_ref"))
+                   (or (eq (var k) (call "ir::fn:ty_mut_ref"))
+                       (or (eq (var k) (call "ir::fn:ty_slice")) (eq (var k) (call "ir::fn:ty_mut_slice"))))))
+        (then (ret (i32 1))))
       (let nd i64 (sub (var depth_rem) (i64 1)))
+      (if (and (neq (var prop) (i32 0)) (or (eq (var k) (call "ir::fn:ty_vec")) (eq (var k) (call "ir::fn:ty_stack_buf"))))
+        (then (ret (call "fn:type_has_prop_m" (var ws) (field (var t) elem_tid) (var prop) (var nd)))))
       (if (eq (var k) (call "ir::fn:ty_result"))
         (then
-          (if (neq (call "fn:type_needs_drop_m" (var ws) (field (var t) elem_tid) (var nd)) (i32 0)) (then (ret (i32 1))))
-          (if (neq (call "fn:type_needs_drop_m" (var ws) (field (var t) err_tid) (var nd)) (i32 0)) (then (ret (i32 1))))
-          (ret (i32 0))))
+          (if (neq (call "fn:type_has_prop_m" (var ws) (field (var t) elem_tid) (var prop) (var nd)) (i32 0)) (then (ret (i32 1))))
+          (ret (call "fn:type_has_prop_m" (var ws) (field (var t) err_tid) (var prop) (var nd)))))
       (if (eq (var k) (call "ir::fn:ty_struct"))
         (then
           (let s64 i64 (cast i64 (field (var t) struct_idx)))
           (if (or (lt (var s64) (i64 0)) (gte (var s64) (vec_len (field (deref (var ws)) structs)))) (then (ret (i32 0))))
           (let st (struct "ir::IrStruct") (deref (vec_borrow (field (deref (var ws)) structs) (var s64))))
+          (if (and (eq (var prop) (i32 1)) (neq (field (var st) is_linear) (i32 0))) (then (ret (i32 1))))
           (let foff i64 (cast i64 (field (var st) fields_off)))
           (let flen i64 (cast i64 (field (var st) fields_len)))
           (if (or (lt (var foff) (i64 0)) (lte (var flen) (i64 0))) (then (ret (i32 0))))
@@ -160,55 +172,18 @@
               (if (lt (var fidx) (vec_len (field (deref (var ws)) fields)))
                 (then
                   (let ftid i32 (field (deref (vec_borrow (field (deref (var ws)) fields) (var fidx))) type_id))
-                  (if (neq (call "fn:type_needs_drop_m" (var ws) (var ftid) (var nd)) (i32 0)) (then (ret (i32 1))))))
+                  (if (neq (call "fn:type_has_prop_m" (var ws) (var ftid) (var prop) (var nd)) (i32 0)) (then (ret (i32 1))))))
               (set i (add (var i) (i64 1)))))
           (ret (i32 0))))
       (ret (i32 0))))
 
-  (fn "fn:type_contains_borrow" (name "type_contains_borrow") (export_c false) (vis private)
-    (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (tid i32) (depth_rem i64))
-    (ret i32)
-    (effects read_mem)
-    (requires (gte (var depth_rem) (i64 0)))
-    (decreases (var depth_rem))
+  ;; Returns bitmask: bit 0 = needs runtime drop, bit 1 = linear must-consume
+  (fn "fn:type_own_flags_m" (name "type_own_flags_m") (export_c false) (vis private)
+    (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (tid i32)) (ret i32) (effects read_mem)
     (body
-      (if (lte (var depth_rem) (i64 0)) (then (ret (i32 0))))
-      (let t64 i64 (cast i64 (var tid)))
-      (if (or (lt (var t64) (i64 0)) (gte (var t64) (vec_len (field (deref (var ws)) types)))) (then (ret (i32 0))))
-      (let t (struct "ir::IrType") (deref (vec_borrow (field (deref (var ws)) types) (var t64))))
-      (let k i32 (field (var t) kind))
-      (if (or (eq (var k) (call "ir::fn:ty_ref"))
-              (or (eq (var k) (call "ir::fn:ty_mut_ref"))
-                  (or (eq (var k) (call "ir::fn:ty_slice")) (eq (var k) (call "ir::fn:ty_mut_slice")))))
-        (then (ret (i32 1))))
-      (let nd i64 (sub (var depth_rem) (i64 1)))
-      (if (or (eq (var k) (call "ir::fn:ty_vec")) (eq (var k) (call "ir::fn:ty_stack_buf")))
-        (then (ret (call "fn:type_contains_borrow" (var ws) (field (var t) elem_tid) (var nd)))))
-      (if (eq (var k) (call "ir::fn:ty_result"))
-        (then
-          (if (neq (call "fn:type_contains_borrow" (var ws) (field (var t) elem_tid) (var nd)) (i32 0)) (then (ret (i32 1))))
-          (ret (call "fn:type_contains_borrow" (var ws) (field (var t) err_tid) (var nd)))))
-      (if (eq (var k) (call "ir::fn:ty_struct"))
-        (then
-          (let s64 i64 (cast i64 (field (var t) struct_idx)))
-          (if (or (lt (var s64) (i64 0)) (gte (var s64) (vec_len (field (deref (var ws)) structs)))) (then (ret (i32 0))))
-          (let st (struct "ir::IrStruct") (deref (vec_borrow (field (deref (var ws)) structs) (var s64))))
-          (let foff i64 (cast i64 (field (var st) fields_off)))
-          (let flen i64 (cast i64 (field (var st) fields_len)))
-          (if (or (lt (var foff) (i64 0)) (lte (var flen) (i64 0))) (then (ret (i32 0))))
-          (let i i64 (i64 0))
-          (while (lt (var i) (var flen))
-            (invariant (gte (var i) (i64 0)) (lte (var i) (var flen)))
-            (decreases (sub (var flen) (var i)))
-            (body
-              (let fidx i64 (add (var foff) (var i)))
-              (if (lt (var fidx) (vec_len (field (deref (var ws)) fields)))
-                (then
-                  (let ftid i32 (field (deref (vec_borrow (field (deref (var ws)) fields) (var fidx))) type_id))
-                  (if (neq (call "fn:type_contains_borrow" (var ws) (var ftid) (var nd)) (i32 0)) (then (ret (i32 1))))))
-              (set i (add (var i) (i64 1)))))
-          (ret (i32 0))))
-      (ret (i32 0))))
+      (let d i32 (call "fn:type_has_prop_m" (var ws) (var tid) (i32 0) (i64 64)))
+      (let l i32 (call "fn:type_has_prop_m" (var ws) (var tid) (i32 1) (i64 64)))
+      (ret (| (var d) (<< (var l) (i32 1))))))
 
   ;; ============================================================================
   ;; Lexical Borrow Variable Table & Scope / Snapshot Helpers
@@ -315,9 +290,10 @@
       (ret)))
 
   (fn "fn:merge_moved_or" (name "merge_moved_or") (export_c false) (vis private)
-    (params (vars (mut_ref (vec (struct "BorrowVar")))) (s1 (ref (vec i32))) (s2 (ref (vec i32))))
+    (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (ctx (mut_ref (struct "BorrowCtx")))
+            (vars (mut_ref (vec (struct "BorrowVar")))) (s1 (ref (vec i32))) (s2 (ref (vec i32))) (line i32))
     (ret void)
-    (effects read_mem write_mem)
+    (effects read_mem write_mem alloc)
     (body
       (let lim i64 (vec_len (deref (var s1))))
       (let n2 i64 (vec_len (deref (var s2))))
@@ -330,10 +306,14 @@
         (decreases (sub (var lim) (var i)))
         (body
           (if (and (lt (var i) (vec_len (deref (var s1))))
-                   (and (lt (var i) (vec_len (deref (var s2)))) (lte (var i) (i64 2147483647))))
+                   (and (lt (var i) (vec_len (deref (var s2))))
+                        (and (lt (var i) (vec_len (var vars))) (lte (var i) (i64 2147483647)))))
             (then
               (let m1 i32 (deref (vec_borrow (deref (var s1)) (var i))))
               (let m2 i32 (deref (vec_borrow (deref (var s2)) (var i))))
+              (let vnd i32 (field (deref (vec_borrow (deref (var vars)) (var i))) needs_drop))
+              (if (and (neq (& (var vnd) (i32 2)) (i32 0)) (neq (var m1) (var m2)))
+                (then (expr (call "fn:bc_err" (var ws) (var ctx) (call "ir::fn:diag_linear_leak") (var line) (i32 1)))))
               (let mv i32 (i32 0))
               (if (or (neq (var m1) (i32 0)) (neq (var m2) (i32 0))) (then (set mv (i32 1))))
               (expr (call "fn:var_set_moved" (var vars) (cast i32 (var i)) (var mv)))))
@@ -350,10 +330,11 @@
         (struct_init "ir::DropSite" (var stmt_idx) (var name) (var tid) (var on_ret))))
       (ret)))
 
-  ;; Release borrows and optionally emit LIFO drops for vars[saved_len .. cur_len), then truncate
+  ;; Release borrows, enforce linear consumption, and emit LIFO drops for vars[saved_len .. cur_len)
   (fn "fn:pop_scope" (name "pop_scope") (export_c false) (vis private)
-    (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (vars (mut_ref (vec (struct "BorrowVar"))))
-            (saved_len i64) (emit_drops i32) (close_sid i32) (drop_tag i32))
+    (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (ctx (mut_ref (struct "BorrowCtx")))
+            (vars (mut_ref (vec (struct "BorrowVar"))))
+            (saved_len i64) (emit_drops i32) (close_sid i32) (drop_tag i32) (line i32))
     (ret void)
     (effects read_mem write_mem alloc)
     (body
@@ -370,9 +351,13 @@
               (let v (struct "BorrowVar") (deref (vec_borrow (deref (var vars)) (var idx))))
               (if (gte (field (var v) borrow_target) (i32 0))
                 (then (expr (call "fn:var_adj_borrow" (var vars) (field (var v) borrow_target) (field (var v) borrow_is_mut) (i32 -1)))))
-              (if (and (neq (var emit_drops) (i32 0))
-                       (and (neq (field (var v) needs_drop) (i32 0)) (eq (field (var v) moved) (i32 0))))
-                (then (expr (call "fn:add_drop" (var ws) (var close_sid) (field (var v) name) (field (var v) tid) (var drop_tag)))))))
+              (if (and (neq (var emit_drops) (i32 0)) (eq (field (var v) moved) (i32 0)))
+                (then
+                  (if (neq (& (field (var v) needs_drop) (i32 2)) (i32 0))
+                    (then (expr (call "fn:bc_err" (var ws) (var ctx) (call "ir::fn:diag_linear_leak") (var line) (i32 1))))
+                    (else
+                      (if (neq (& (field (var v) needs_drop) (i32 1)) (i32 0))
+                        (then (expr (call "fn:add_drop" (var ws) (var close_sid) (field (var v) name) (field (var v) tid) (var drop_tag)))))))))))
           (set rem (sub (var rem) (i64 1)))))
       (if (lte (var saved_len) (vec_len (var vars))) (then (vec_truncate (var vars) (var saved_len))))
       (ret)))
@@ -577,9 +562,12 @@
                 (then (expr (call "fn:bc_err" (var ws) (var ctx) (call "ir::fn:diag_borrow_conflict") (var line) (var col)))))))
           (ret)))
 
-      ;; 3. EX_CALL & EX_STRUCT_INIT (with same-call temporary borrow conflict check)
-      (if (or (eq (var k) (call "ir::fn:ex_call")) (eq (var k) (call "ir::fn:ex_struct_init")))
+      ;; 3. EX_CALL, EX_CALL_INDIRECT & EX_STRUCT_INIT (with same-call temporary borrow conflict check)
+      (if (or (eq (var k) (call "ir::fn:ex_call"))
+              (or (eq (var k) (call "ir::fn:ex_struct_init")) (eq (var k) (call "ir::fn:ex_call_indirect"))))
         (then
+          (if (eq (var k) (call "ir::fn:ex_call_indirect"))
+            (then (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (field (var e) a) (i32 0) (var loop_depth) (var nd)))))
           (let uses (vec (struct "TempUse")) (vec_new (struct "TempUse")))
           (let loff i64 (cast i64 (field (var e) list_off)))
           (let llen i64 (cast i64 (field (var e) list_len)))
@@ -604,12 +592,45 @@
           (expr (call "fn:check_call_conflicts" (var ws) (var ctx) (borrow uses) (var line) (var col)))
           (ret)))
 
-      ;; 4. EX_DEREF & EX_FIELD (cannot move an owned value out of a borrow or struct)
+      ;; 4. EX_DEREF & EX_FIELD (forbid moving out of borrow; allow consuming linear field from owned struct)
       (if (or (eq (var k) (call "ir::fn:ex_deref")) (eq (var k) (call "ir::fn:ex_field")))
         (then
           (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (field (var e) a) (i32 0) (var loop_depth) (var nd)))
-          (if (and (neq (var move_ctx) (i32 0)) (neq (call "fn:type_needs_drop_m" (var ws) (field (var e) type_id) (i64 64)) (i32 0)))
-            (then (expr (call "fn:bc_err" (var ws) (var ctx) (call "ir::fn:diag_move_out_borrow") (var line) (var col)))))
+          (let ffl i32 (call "fn:type_own_flags_m" (var ws) (field (var e) type_id)))
+          (if (and (neq (var move_ctx) (i32 0)) (neq (var ffl) (i32 0)))
+            (then
+              (let consumed_lin bool (bool false))
+              (if (and (eq (var k) (call "ir::fn:ex_field")) (neq (& (var ffl) (i32 2)) (i32 0)))
+                (then
+                  (let ba64 i64 (cast i64 (field (var e) a)))
+                  (if (and (gte (var ba64) (i64 0)) (lt (var ba64) (vec_len (field (deref (var ws)) exprs))))
+                    (then
+                      (let be (struct "ir::IrExpr") (deref (vec_borrow (field (deref (var ws)) exprs) (var ba64))))
+                      (if (and (eq (field (var be) kind) (call "ir::fn:ex_var"))
+                               (eq (call "fn:type_kind_m" (var ws) (field (var be) type_id)) (call "ir::fn:ty_struct")))
+                        (then
+                          (let bsl i32 (call "fn:var_lookup" (var ws) (var vars) (field (var be) span)))
+                          (let bs64 i64 (cast i64 (var bsl)))
+                          (if (and (gte (var bs64) (i64 0)) (lt (var bs64) (vec_len (var vars))))
+                            (then
+                              (let bv (struct "BorrowVar") (deref (vec_borrow (deref (var vars)) (var bs64))))
+                              (if (or (gt (field (var bv) immut_borrows) (i32 0)) (gt (field (var bv) mut_borrowed) (i32 0)))
+                                (then (expr (call "fn:bc_err" (var ws) (var ctx) (call "ir::fn:diag_move_out_borrow") (var line) (var col))))
+                                (else
+                                  (if (gt (var loop_depth) (field (var bv) loop_depth))
+                                    (then (expr (call "fn:bc_err" (var ws) (var ctx) (call "ir::fn:diag_use_after_move_loop") (var line) (var col)))))))
+                              (expr (call "fn:var_set_moved" (var vars) (var bsl) (i32 1)))
+                              (set consumed_lin (bool true))))))))))
+              (if (not (var consumed_lin))
+                (then (expr (call "fn:bc_err" (var ws) (var ctx) (call "ir::fn:diag_move_out_borrow") (var line) (var col)))))))
+          (ret)))
+
+      ;; 4b. EX_BITCAST (bitcast to u64 inspects address without consuming; other bitcast forwards move_ctx)
+      (if (eq (var k) (call "ir::fn:ex_bitcast"))
+        (then
+          (let bmc i32 (var move_ctx))
+          (if (eq (call "fn:type_kind_m" (var ws) (field (var e) target_tid)) (call "ir::fn:ty_u64")) (then (set bmc (i32 0))))
+          (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (field (var e) a) (var bmc) (var loop_depth) (var nd)))
           (ret)))
 
       ;; 5. EX_OK / EX_ERR / EX_UNWRAP_OK / EX_UNWRAP_ERR (move inner value)
@@ -723,7 +744,7 @@
           (expr (call "fn:detect_let_borrow" (var ws) (var vars) (field (var s) type_id) (field (var s) a) (borrow_mut btgt) (borrow_mut bmut)))
           (if (gte (var btgt) (i32 0))
             (then (expr (call "fn:var_adj_borrow" (var vars) (var btgt) (var bmut) (i32 1)))))
-          (let nd i32 (call "fn:type_needs_drop_m" (var ws) (field (var s) type_id) (i64 64)))
+          (let nd i32 (call "fn:type_own_flags_m" (var ws) (field (var s) type_id)))
           (expr (vec_push (var vars)
             (struct_init "BorrowVar" (field (var s) span) (field (var s) type_id) (var nd)
               (i32 0) (i32 0) (i32 0) (var btgt) (var bmut) (var scope_depth) (var loop_depth))))
@@ -739,8 +760,13 @@
               (let v (struct "BorrowVar") (deref (vec_borrow (deref (var vars)) (var s64))))
               (if (or (gt (field (var v) immut_borrows) (i32 0)) (gt (field (var v) mut_borrowed) (i32 0)))
                 (then (expr (call "fn:bc_err" (var ws) (var ctx) (call "ir::fn:diag_borrow_conflict") (var line) (var col)))))
-              (if (and (neq (field (var v) needs_drop) (i32 0)) (eq (field (var v) moved) (i32 0)))
-                (then (expr (call "fn:add_drop" (var ws) (var sid) (field (var v) name) (field (var v) tid) (i32 0)))))
+              (if (eq (field (var v) moved) (i32 0))
+                (then
+                  (if (neq (& (field (var v) needs_drop) (i32 2)) (i32 0))
+                    (then (expr (call "fn:bc_err" (var ws) (var ctx) (call "ir::fn:diag_linear_leak") (var line) (var col))))
+                    (else
+                      (if (neq (& (field (var v) needs_drop) (i32 1)) (i32 0))
+                        (then (expr (call "fn:add_drop" (var ws) (var sid) (field (var v) name) (field (var v) tid) (i32 0)))))))))
               (expr (call "fn:var_set_moved" (var vars) (var sl) (i32 0)))))
           (ret (i32 0))))
 
@@ -811,7 +837,7 @@
                           (let i64t i64 (cast i64 (var el_tid)))
                           (if (and (gte (var i64t) (i64 0)) (lt (var i64t) (vec_len (field (deref (var ws)) types))))
                             (then (set el_tid (field (deref (vec_borrow (field (deref (var ws)) types) (var i64t))) elem_tid))))))
-                      (if (neq (call "fn:type_needs_drop_m" (var ws) (var el_tid) (i64 64)) (i32 0))
+                      (if (neq (call "fn:type_own_flags_m" (var ws) (var el_tid)) (i32 0))
                         (then
                           (expr (call "ir::fn:ws_add_diag" (var ws) (call "ir::fn:diag_stage_borrow") (call "ir::fn:diag_borrow_conflict")
                             (field (deref (var ctx)) mod_idx) (var line) (var col)
@@ -844,9 +870,15 @@
       (if (eq (var k) (call "ir::fn:st_expr"))
         (then
           (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (field (var s) a) (i32 1) (var loop_depth) (i64 128)))
+          (let xa64 i64 (cast i64 (field (var s) a)))
+          (if (and (gte (var xa64) (i64 0)) (lt (var xa64) (vec_len (field (deref (var ws)) exprs))))
+            (then
+              (let xtid i32 (field (deref (vec_borrow (field (deref (var ws)) exprs) (var xa64))) type_id))
+              (if (neq (call "fn:type_has_prop_m" (var ws) (var xtid) (i32 1) (i64 64)) (i32 0))
+                (then (expr (call "fn:bc_err" (var ws) (var ctx) (call "ir::fn:diag_linear_leak") (var line) (var col)))))))
           (ret (i32 0))))
 
-      ;; ST_RET: evaluate return expr (exiting all loops), then schedule LIFO drops for all live owned locals
+      ;; ST_RET: evaluate return expr (exiting all loops), check linear consumption & schedule LIFO drops
       (if (eq (var k) (call "ir::fn:st_ret"))
         (then
           (if (gte (field (var s) a) (i32 0))
@@ -861,243 +893,144 @@
               (if (lt (var idx) (vec_len (var vars)))
                 (then
                   (let v (struct "BorrowVar") (deref (vec_borrow (deref (var vars)) (var idx))))
-                  (if (and (neq (field (var v) needs_drop) (i32 0)) (eq (field (var v) moved) (i32 0)))
-                    (then (expr (call "fn:add_drop" (var ws) (var sid) (field (var v) name) (field (var v) tid) (i32 1)))))))
+                  (if (eq (field (var v) moved) (i32 0))
+                    (then
+                      (if (neq (& (field (var v) needs_drop) (i32 2)) (i32 0))
+                        (then (expr (call "fn:bc_err" (var ws) (var ctx) (call "ir::fn:diag_linear_leak") (var line) (var col))))
+                        (else
+                          (if (neq (& (field (var v) needs_drop) (i32 1)) (i32 0))
+                            (then (expr (call "fn:add_drop" (var ws) (var sid) (field (var v) name) (field (var v) tid) (i32 1)))))))))))
               (set rem (sub (var rem) (i64 1)))))
           (ret (i32 1))))
 
       (ret (i32 0))))
 
-  (fn "fn:check_stmt" (name "check_stmt") (export_c false) (vis private)
+  (fn "fn:check_block" (name "check_block") (export_c false) (vis private)
     (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (ctx (mut_ref (struct "BorrowCtx")))
             (vars (mut_ref (vec (struct "BorrowVar"))))
-            (sid i32) (scope_depth i32) (loop_depth i32) (depth_rem i64))
+            (off i32) (len i32) (scope_depth i32) (loop_depth i32)
+            (out_last (mut_ref i32)) (depth_rem i64))
     (ret i32)
     (effects read_mem write_mem alloc)
     (requires (gte (var depth_rem) (i64 0)))
     (decreases (var depth_rem))
     (body
-      (if (lte (var depth_rem) (i64 0)) (then (ret (i32 0))))
-      (let s64 i64 (cast i64 (var sid)))
-      (if (or (lt (var s64) (i64 0)) (gte (var s64) (vec_len (field (deref (var ws)) stmts)))) (then (ret (i32 0))))
-      (let s (struct "ir::IrStmt") (deref (vec_borrow (field (deref (var ws)) stmts) (var s64))))
-      (let k i32 (field (var s) kind))
+      (let o64 i64 (cast i64 (var off))) (let l64 i64 (cast i64 (var len)))
+      (if (or (lte (var depth_rem) (i64 0)) (or (lt (var o64) (i64 0)) (lte (var l64) (i64 0)))) (then (ret (i32 0))))
       (let nd i64 (sub (var depth_rem) (i64 1)))
       (let next_sd i32 (var scope_depth))
       (if (lt (var next_sd) (i32 2147483647)) (then (set next_sd (add (var next_sd) (i32 1)))))
-
-      (if (eq (var k) (call "ir::fn:st_if"))
-        (then
-          (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (field (var s) a) (i32 1) (var loop_depth) (i64 128)))
-          (let saved i64 (vec_len (var vars)))
-          (let snap_pre (vec i32) (call "fn:snapshot_moved" (var vars) (var saved)))
-
-          ;; Then branch
-          (let r_then i32 (i32 0))
-          (let last_then i32 (var sid))
-          (let toff i64 (cast i64 (field (var s) list_off)))
-          (let tlen i64 (cast i64 (field (var s) list_len)))
-          (if (and (gte (var toff) (i64 0)) (gt (var tlen) (i64 0)))
+      (let did_ret i32 (i32 0)) (let bi i64 (i64 0))
+      (while (lt (var bi) (var l64))
+        (invariant (gte (var bi) (i64 0)) (lte (var bi) (var l64)))
+        (decreases (sub (var l64) (var bi)))
+        (body
+          (let idx i64 (add (var o64) (var bi)))
+          (if (lt (var idx) (vec_len (field (deref (var ws)) idx_list)))
             (then
-              (let i i64 (i64 0))
-              (while (lt (var i) (var tlen))
-                (invariant (gte (var i) (i64 0)) (lte (var i) (var tlen)))
-                (decreases (sub (var tlen) (var i)))
-                (body
-                  (let idx i64 (add (var toff) (var i)))
-                  (if (lt (var idx) (vec_len (field (deref (var ws)) idx_list)))
-                    (then
-                      (let csid i32 (deref (vec_borrow (field (deref (var ws)) idx_list) (var idx))))
-                      (set last_then (var csid))
-                      (if (eq (var r_then) (i32 0))
-                        (then
-                          (if (neq (call "fn:check_stmt" (var ws) (var ctx) (var vars) (var csid) (var next_sd) (var loop_depth) (var nd)) (i32 0))
-                            (then (set r_then (i32 1))))))))
-                  (set i (add (var i) (i64 1)))))))
-          (let emit_t i32 (i32 1))
-          (if (neq (var r_then) (i32 0)) (then (set emit_t (i32 0))))
-          (expr (call "fn:pop_scope" (var ws) (var vars) (var saved) (var emit_t) (var last_then) (i32 0)))
-          (let snap_then (vec i32) (call "fn:snapshot_moved" (var vars) (var saved)))
-
-          ;; Restore pre-branch moved state and run Else branch
-          (expr (call "fn:restore_moved" (var vars) (borrow snap_pre)))
-          (let r_else i32 (i32 0))
-          (let last_else i32 (var sid))
-          (let eoff i64 (cast i64 (field (var s) else_off)))
-          (let elen i64 (cast i64 (field (var s) else_len)))
-          (if (and (gte (var eoff) (i64 0)) (gt (var elen) (i64 0)))
-            (then
-              (let j i64 (i64 0))
-              (while (lt (var j) (var elen))
-                (invariant (gte (var j) (i64 0)) (lte (var j) (var elen)))
-                (decreases (sub (var elen) (var j)))
-                (body
-                  (let idx i64 (add (var eoff) (var j)))
-                  (if (lt (var idx) (vec_len (field (deref (var ws)) idx_list)))
-                    (then
-                      (let csid i32 (deref (vec_borrow (field (deref (var ws)) idx_list) (var idx))))
-                      (set last_else (var csid))
-                      (if (eq (var r_else) (i32 0))
-                        (then
-                          (if (neq (call "fn:check_stmt" (var ws) (var ctx) (var vars) (var csid) (var next_sd) (var loop_depth) (var nd)) (i32 0))
-                            (then (set r_else (i32 1))))))))
-                  (set j (add (var j) (i64 1)))))))
-          (let emit_e i32 (i32 1))
-          (if (neq (var r_else) (i32 0)) (then (set emit_e (i32 0))))
-          (expr (call "fn:pop_scope" (var ws) (var vars) (var saved) (var emit_e) (var last_else) (i32 0)))
-          (let snap_else (vec i32) (call "fn:snapshot_moved" (var vars) (var saved)))
-
-          ;; Merge moved flags based on branch termination
-          (if (and (neq (var r_then) (i32 0)) (neq (var r_else) (i32 0))) (then (ret (i32 1))))
-          (if (neq (var r_then) (i32 0)) (then (ret (i32 0))))
-          (if (neq (var r_else) (i32 0))
-            (then (expr (call "fn:restore_moved" (var vars) (borrow snap_then))) (ret (i32 0))))
-          (expr (call "fn:merge_moved_or" (var vars) (borrow snap_then) (borrow snap_else)))
-          (ret (i32 0))))
-
-      (if (eq (var k) (call "ir::fn:st_while"))
-        (then
-          (let next_ld i32 (var loop_depth))
-          (if (lt (var next_ld) (i32 2147483647)) (then (set next_ld (add (var next_ld) (i32 1)))))
-          (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (field (var s) a) (i32 1) (var next_ld) (i64 128)))
-          (let saved i64 (vec_len (var vars)))
-          (let snap_pre (vec i32) (call "fn:snapshot_moved" (var vars) (var saved)))
-          (let r_body i32 (i32 0))
-          (let last_body i32 (var sid))
-          (let boff i64 (cast i64 (field (var s) list_off)))
-          (let blen i64 (cast i64 (field (var s) list_len)))
-          (if (and (gte (var boff) (i64 0)) (gt (var blen) (i64 0)))
-            (then
-              (let bi i64 (i64 0))
-              (while (lt (var bi) (var blen))
-                (invariant (gte (var bi) (i64 0)) (lte (var bi) (var blen)))
-                (decreases (sub (var blen) (var bi)))
-                (body
-                  (let idx i64 (add (var boff) (var bi)))
-                  (if (lt (var idx) (vec_len (field (deref (var ws)) idx_list)))
-                    (then
-                      (let csid i32 (deref (vec_borrow (field (deref (var ws)) idx_list) (var idx))))
-                      (set last_body (var csid))
-                      (if (eq (var r_body) (i32 0))
-                        (then
-                          (if (neq (call "fn:check_stmt" (var ws) (var ctx) (var vars) (var csid) (var next_sd) (var next_ld) (var nd)) (i32 0))
-                            (then (set r_body (i32 1))))))))
-                  (set bi (add (var bi) (i64 1)))))))
-          (let emit_b i32 (i32 1))
-          (if (neq (var r_body) (i32 0)) (then (set emit_b (i32 0))))
-          (expr (call "fn:pop_scope" (var ws) (var vars) (var saved) (var emit_b) (var last_body) (i32 0)))
-          (if (neq (var r_body) (i32 0))
-            (then (expr (call "fn:restore_moved" (var vars) (borrow snap_pre))))
-            (else
-              (let snap_post (vec i32) (call "fn:snapshot_moved" (var vars) (var saved)))
-              (expr (call "fn:merge_moved_or" (var vars) (borrow snap_pre) (borrow snap_post)))))
-          (ret (i32 0))))
-
-      (if (eq (var k) (call "ir::fn:st_match_result"))
-        (then
-          (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (field (var s) a) (i32 1) (var loop_depth) (i64 128)))
-          (let ok_tid i32 (i32 -1))
-          (let err_tid i32 (i32 -1))
-          (let a64 i64 (cast i64 (field (var s) a)))
-          (if (and (gte (var a64) (i64 0)) (lt (var a64) (vec_len (field (deref (var ws)) exprs))))
-            (then
-              (let stid i32 (field (deref (vec_borrow (field (deref (var ws)) exprs) (var a64))) type_id))
-              (let st64 i64 (cast i64 (var stid)))
-              (if (and (gte (var st64) (i64 0)) (lt (var st64) (vec_len (field (deref (var ws)) types))))
+              (let sid i32 (deref (vec_borrow (field (deref (var ws)) idx_list) (var idx))))
+              (deref_set out_last (var sid))
+              (let s64 i64 (cast i64 (var sid)))
+              (if (and (eq (var did_ret) (i32 0)) (and (gte (var s64) (i64 0)) (lt (var s64) (vec_len (field (deref (var ws)) stmts)))))
                 (then
-                  (let rt (struct "ir::IrType") (deref (vec_borrow (field (deref (var ws)) types) (var st64))))
-                  (set ok_tid (field (var rt) elem_tid))
-                  (set err_tid (field (var rt) err_tid))))))
-          (let saved i64 (vec_len (var vars)))
-          (let snap_pre (vec i32) (call "fn:snapshot_moved" (var vars) (var saved)))
-
-          ;; Ok arm
-          (let ok_nd i32 (call "fn:type_needs_drop_m" (var ws) (var ok_tid) (i64 64)))
-          (if (gt (field (field (var s) span) len) (i32 0))
-            (then
-              (expr (vec_push (var vars)
-                (struct_init "BorrowVar" (field (var s) span) (var ok_tid) (var ok_nd)
-                  (i32 0) (i32 0) (i32 0) (i32 -1) (i32 0) (var next_sd) (var loop_depth)))))
-            (else
-              (if (neq (var ok_nd) (i32 0))
-                (then (expr (call "fn:add_drop" (var ws) (var sid) (call "buf::fn:span_empty") (var ok_tid) (i32 4)))))))
-          (let r_ok i32 (i32 0))
-          (let last_ok i32 (var sid))
-          (let ooff i64 (cast i64 (field (var s) list_off)))
-          (let olen i64 (cast i64 (field (var s) list_len)))
-          (if (and (gte (var ooff) (i64 0)) (gt (var olen) (i64 0)))
-            (then
-              (let oi i64 (i64 0))
-              (while (lt (var oi) (var olen))
-                (invariant (gte (var oi) (i64 0)) (lte (var oi) (var olen)))
-                (decreases (sub (var olen) (var oi)))
-                (body
-                  (let idx i64 (add (var ooff) (var oi)))
-                  (if (lt (var idx) (vec_len (field (deref (var ws)) idx_list)))
+                  (let s (struct "ir::IrStmt") (deref (vec_borrow (field (deref (var ws)) stmts) (var s64))))
+                  (let k i32 (field (var s) kind))
+                  (if (eq (var k) (call "ir::fn:st_if"))
                     (then
-                      (let csid i32 (deref (vec_borrow (field (deref (var ws)) idx_list) (var idx))))
-                      (set last_ok (var csid))
-                      (if (eq (var r_ok) (i32 0))
+                      (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (field (var s) a) (i32 1) (var loop_depth) (i64 128)))
+                      (let saved i64 (vec_len (var vars)))
+                      (let snap_pre (vec i32) (call "fn:snapshot_moved" (var vars) (var saved)))
+                      (let last_t i32 (var sid))
+                      (let r_then i32 (call "fn:check_block" (var ws) (var ctx) (var vars) (field (var s) list_off) (field (var s) list_len) (var next_sd) (var loop_depth) (borrow_mut last_t) (var nd)))
+                      (let emit_t i32 (i32 1)) (if (neq (var r_then) (i32 0)) (then (set emit_t (i32 0))))
+                      (expr (call "fn:pop_scope" (var ws) (var ctx) (var vars) (var saved) (var emit_t) (var last_t) (i32 0) (field (var s) line)))
+                      (let snap_then (vec i32) (call "fn:snapshot_moved" (var vars) (var saved)))
+                      (expr (call "fn:restore_moved" (var vars) (borrow snap_pre)))
+                      (let last_e i32 (var sid))
+                      (let r_else i32 (call "fn:check_block" (var ws) (var ctx) (var vars) (field (var s) else_off) (field (var s) else_len) (var next_sd) (var loop_depth) (borrow_mut last_e) (var nd)))
+                      (let emit_e i32 (i32 1)) (if (neq (var r_else) (i32 0)) (then (set emit_e (i32 0))))
+                      (expr (call "fn:pop_scope" (var ws) (var ctx) (var vars) (var saved) (var emit_e) (var last_e) (i32 0) (field (var s) line)))
+                      (let snap_else (vec i32) (call "fn:snapshot_moved" (var vars) (var saved)))
+                      (if (and (neq (var r_then) (i32 0)) (neq (var r_else) (i32 0))) (then (set did_ret (i32 1)))
+                        (else
+                          (if (eq (var r_then) (i32 0))
+                            (then
+                              (if (neq (var r_else) (i32 0))
+                                (then (expr (call "fn:restore_moved" (var vars) (borrow snap_then))))
+                                (else (expr (call "fn:merge_moved_or" (var ws) (var ctx) (var vars) (borrow snap_then) (borrow snap_else) (field (var s) line))))))))))
+                    (else
+                      (if (eq (var k) (call "ir::fn:st_while"))
                         (then
-                          (if (neq (call "fn:check_stmt" (var ws) (var ctx) (var vars) (var csid) (var next_sd) (var loop_depth) (var nd)) (i32 0))
-                            (then (set r_ok (i32 1))))))))
-                  (set oi (add (var oi) (i64 1)))))))
-          (let emit_ok i32 (i32 1))
-          (if (neq (var r_ok) (i32 0)) (then (set emit_ok (i32 0))))
-          (let ok_dtag i32 (i32 2))
-          (if (gt (var olen) (i64 0)) (then (set ok_dtag (i32 0))))
-          (expr (call "fn:pop_scope" (var ws) (var vars) (var saved) (var emit_ok) (var last_ok) (var ok_dtag)))
-          (let snap_ok (vec i32) (call "fn:snapshot_moved" (var vars) (var saved)))
-
-          ;; Restore pre-branch moved state and run Err arm
-          (expr (call "fn:restore_moved" (var vars) (borrow snap_pre)))
-          (let err_nd i32 (call "fn:type_needs_drop_m" (var ws) (var err_tid) (i64 64)))
-          (if (gt (field (var s) inv_len) (i32 0))
-            (then
-              (let err_sp (struct "buf::StrSpan") (struct_init "buf::StrSpan" (field (var s) inv_off) (field (var s) inv_len)))
-              (expr (vec_push (var vars)
-                (struct_init "BorrowVar" (var err_sp) (var err_tid) (var err_nd)
-                  (i32 0) (i32 0) (i32 0) (i32 -1) (i32 0) (var next_sd) (var loop_depth)))))
-            (else
-              (if (neq (var err_nd) (i32 0))
-                (then (expr (call "fn:add_drop" (var ws) (var sid) (call "buf::fn:span_empty") (var err_tid) (i32 4)))))))
-          (let r_err i32 (i32 0))
-          (let last_err i32 (var sid))
-          (let eoff i64 (cast i64 (field (var s) else_off)))
-          (let elen i64 (cast i64 (field (var s) else_len)))
-          (if (and (gte (var eoff) (i64 0)) (gt (var elen) (i64 0)))
-            (then
-              (let ei i64 (i64 0))
-              (while (lt (var ei) (var elen))
-                (invariant (gte (var ei) (i64 0)) (lte (var ei) (var elen)))
-                (decreases (sub (var elen) (var ei)))
-                (body
-                  (let idx i64 (add (var eoff) (var ei)))
-                  (if (lt (var idx) (vec_len (field (deref (var ws)) idx_list)))
-                    (then
-                      (let csid i32 (deref (vec_borrow (field (deref (var ws)) idx_list) (var idx))))
-                      (set last_err (var csid))
-                      (if (eq (var r_err) (i32 0))
-                        (then
-                          (if (neq (call "fn:check_stmt" (var ws) (var ctx) (var vars) (var csid) (var next_sd) (var loop_depth) (var nd)) (i32 0))
-                            (then (set r_err (i32 1))))))))
-                  (set ei (add (var ei) (i64 1)))))))
-          (let emit_err i32 (i32 1))
-          (if (neq (var r_err) (i32 0)) (then (set emit_err (i32 0))))
-          (let err_dtag i32 (i32 3))
-          (if (gt (var elen) (i64 0)) (then (set err_dtag (i32 0))))
-          (expr (call "fn:pop_scope" (var ws) (var vars) (var saved) (var emit_err) (var last_err) (var err_dtag)))
-          (let snap_err (vec i32) (call "fn:snapshot_moved" (var vars) (var saved)))
-
-          ;; Merge moved flags
-          (if (and (neq (var r_ok) (i32 0)) (neq (var r_err) (i32 0))) (then (ret (i32 1))))
-          (if (neq (var r_ok) (i32 0)) (then (ret (i32 0))))
-          (if (neq (var r_err) (i32 0))
-            (then (expr (call "fn:restore_moved" (var vars) (borrow snap_ok))) (ret (i32 0))))
-          (expr (call "fn:merge_moved_or" (var vars) (borrow snap_ok) (borrow snap_err)))
-          (ret (i32 0))))
-
-      (ret (call "fn:check_simple_stmt" (var ws) (var ctx) (var vars) (var sid) (var s) (var scope_depth) (var loop_depth)))))
+                          (let next_ld i32 (var loop_depth))
+                          (if (lt (var next_ld) (i32 2147483647)) (then (set next_ld (add (var next_ld) (i32 1)))))
+                          (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (field (var s) a) (i32 1) (var next_ld) (i64 128)))
+                          (let saved i64 (vec_len (var vars)))
+                          (let snap_pre (vec i32) (call "fn:snapshot_moved" (var vars) (var saved)))
+                          (let last_b i32 (var sid))
+                          (let r_body i32 (call "fn:check_block" (var ws) (var ctx) (var vars) (field (var s) list_off) (field (var s) list_len) (var next_sd) (var next_ld) (borrow_mut last_b) (var nd)))
+                          (let emit_b i32 (i32 1)) (if (neq (var r_body) (i32 0)) (then (set emit_b (i32 0))))
+                          (expr (call "fn:pop_scope" (var ws) (var ctx) (var vars) (var saved) (var emit_b) (var last_b) (i32 0) (field (var s) line)))
+                          (if (neq (var r_body) (i32 0))
+                            (then (expr (call "fn:restore_moved" (var vars) (borrow snap_pre))))
+                            (else
+                              (let snap_post (vec i32) (call "fn:snapshot_moved" (var vars) (var saved)))
+                              (expr (call "fn:merge_moved_or" (var ws) (var ctx) (var vars) (borrow snap_pre) (borrow snap_post) (field (var s) line))))))
+                        (else
+                          (if (eq (var k) (call "ir::fn:st_match_result"))
+                            (then
+                              (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (field (var s) a) (i32 1) (var loop_depth) (i64 128)))
+                              (let ok_tid i32 (i32 -1)) (let err_tid i32 (i32 -1))
+                              (let a64 i64 (cast i64 (field (var s) a)))
+                              (if (and (gte (var a64) (i64 0)) (lt (var a64) (vec_len (field (deref (var ws)) exprs))))
+                                (then
+                                  (let st64 i64 (cast i64 (field (deref (vec_borrow (field (deref (var ws)) exprs) (var a64))) type_id)))
+                                  (if (and (gte (var st64) (i64 0)) (lt (var st64) (vec_len (field (deref (var ws)) types))))
+                                    (then
+                                      (let rt (struct "ir::IrType") (deref (vec_borrow (field (deref (var ws)) types) (var st64))))
+                                      (set ok_tid (field (var rt) elem_tid)) (set err_tid (field (var rt) err_tid))))))
+                              (let saved i64 (vec_len (var vars)))
+                              (let snap_pre (vec i32) (call "fn:snapshot_moved" (var vars) (var saved)))
+                              (let ok_nd i32 (call "fn:type_own_flags_m" (var ws) (var ok_tid)))
+                              (if (gt (field (field (var s) span) len) (i32 0))
+                                (then (expr (vec_push (var vars) (struct_init "BorrowVar" (field (var s) span) (var ok_tid) (var ok_nd) (i32 0) (i32 0) (i32 0) (i32 -1) (i32 0) (var next_sd) (var loop_depth)))))
+                                (else
+                                  (if (neq (& (var ok_nd) (i32 2)) (i32 0))
+                                    (then (expr (call "fn:bc_err" (var ws) (var ctx) (call "ir::fn:diag_linear_leak") (field (var s) line) (i32 1))))
+                                    (else (if (neq (& (var ok_nd) (i32 1)) (i32 0)) (then (expr (call "fn:add_drop" (var ws) (var sid) (call "buf::fn:span_empty") (var ok_tid) (i32 4)))))))))
+                              (let last_ok i32 (var sid))
+                              (let r_ok i32 (call "fn:check_block" (var ws) (var ctx) (var vars) (field (var s) list_off) (field (var s) list_len) (var next_sd) (var loop_depth) (borrow_mut last_ok) (var nd)))
+                              (let emit_ok i32 (i32 1)) (if (neq (var r_ok) (i32 0)) (then (set emit_ok (i32 0))))
+                              (let ok_dtag i32 (i32 2)) (if (gt (field (var s) list_len) (i32 0)) (then (set ok_dtag (i32 0))))
+                              (expr (call "fn:pop_scope" (var ws) (var ctx) (var vars) (var saved) (var emit_ok) (var last_ok) (var ok_dtag) (field (var s) line)))
+                              (let snap_ok (vec i32) (call "fn:snapshot_moved" (var vars) (var saved)))
+                              (expr (call "fn:restore_moved" (var vars) (borrow snap_pre)))
+                              (let err_nd i32 (call "fn:type_own_flags_m" (var ws) (var err_tid)))
+                              (if (gt (field (var s) inv_len) (i32 0))
+                                (then
+                                  (let err_sp (struct "buf::StrSpan") (struct_init "buf::StrSpan" (field (var s) inv_off) (field (var s) inv_len)))
+                                  (expr (vec_push (var vars) (struct_init "BorrowVar" (var err_sp) (var err_tid) (var err_nd) (i32 0) (i32 0) (i32 0) (i32 -1) (i32 0) (var next_sd) (var loop_depth)))))
+                                (else
+                                  (if (neq (& (var err_nd) (i32 2)) (i32 0))
+                                    (then (expr (call "fn:bc_err" (var ws) (var ctx) (call "ir::fn:diag_linear_leak") (field (var s) line) (i32 1))))
+                                    (else (if (neq (& (var err_nd) (i32 1)) (i32 0)) (then (expr (call "fn:add_drop" (var ws) (var sid) (call "buf::fn:span_empty") (var err_tid) (i32 4)))))))))
+                              (let last_err i32 (var sid))
+                              (let r_err i32 (call "fn:check_block" (var ws) (var ctx) (var vars) (field (var s) else_off) (field (var s) else_len) (var next_sd) (var loop_depth) (borrow_mut last_err) (var nd)))
+                              (let emit_err i32 (i32 1)) (if (neq (var r_err) (i32 0)) (then (set emit_err (i32 0))))
+                              (let err_dtag i32 (i32 3)) (if (gt (field (var s) else_len) (i32 0)) (then (set err_dtag (i32 0))))
+                              (expr (call "fn:pop_scope" (var ws) (var ctx) (var vars) (var saved) (var emit_err) (var last_err) (var err_dtag) (field (var s) line)))
+                              (let snap_err (vec i32) (call "fn:snapshot_moved" (var vars) (var saved)))
+                              (if (and (neq (var r_ok) (i32 0)) (neq (var r_err) (i32 0))) (then (set did_ret (i32 1)))
+                                (else
+                                  (if (eq (var r_ok) (i32 0))
+                                    (then
+                                      (if (neq (var r_err) (i32 0))
+                                        (then (expr (call "fn:restore_moved" (var vars) (borrow snap_ok))))
+                                        (else (expr (call "fn:merge_moved_or" (var ws) (var ctx) (var vars) (borrow snap_ok) (borrow snap_err) (field (var s) line))))))))))
+                            (else
+                              (if (neq (call "fn:check_simple_stmt" (var ws) (var ctx) (var vars) (var sid) (var s) (var scope_depth) (var loop_depth)) (i32 0))
+                                (then (set did_ret (i32 1))))))))))))))
+          (set bi (add (var bi) (i64 1)))))
+      (ret (var did_ret))))
 
   ;; ============================================================================
   ;; Function & Workspace Borrow Checking Driver
@@ -1111,17 +1044,11 @@
       (if (or (lt (var fn_idx) (i64 0)) (gte (var fn_idx) (vec_len (field (deref (var ws)) fns)))) (then (ret)))
       (field_set ctx mod_idx (var mod_idx))
       (let f (struct "ir::IrFn") (deref (vec_borrow (field (deref (var ws)) fns) (var fn_idx))))
-
-      ;; 1. Escaping borrow return check
-      (if (neq (call "fn:type_contains_borrow" (var ws) (field (var f) ret_tid) (i64 32)) (i32 0))
+      (if (neq (call "fn:type_has_prop_m" (var ws) (field (var f) ret_tid) (i32 2) (i64 32)) (i32 0))
         (then (expr (call "fn:bc_err" (var ws) (var ctx) (call "ir::fn:diag_escaping_borrow") (field (var f) line) (i32 1)))))
-
       (let drops_start i64 (vec_len (field (deref (var ws)) drops)))
-
-      ;; 2. Seed lexical BorrowVar scope with function params
       (let vars (vec (struct "BorrowVar")) (vec_new (struct "BorrowVar")))
-      (let poff i64 (cast i64 (field (var f) params_off)))
-      (let plen i64 (cast i64 (field (var f) params_len)))
+      (let poff i64 (cast i64 (field (var f) params_off))) (let plen i64 (cast i64 (field (var f) params_len)))
       (if (and (gte (var poff) (i64 0)) (gt (var plen) (i64 0)))
         (then
           (let pi i64 (i64 0))
@@ -1133,37 +1060,16 @@
               (if (lt (var idx) (vec_len (field (deref (var ws)) params)))
                 (then
                   (let pr (struct "ir::IrParam") (deref (vec_borrow (field (deref (var ws)) params) (var idx))))
-                  (let pnd i32 (call "fn:type_needs_drop_m" (var ws) (field (var pr) type_id) (i64 64)))
+                  (let pnd i32 (call "fn:type_own_flags_m" (var ws) (field (var pr) type_id)))
                   (expr (vec_push (var vars)
                     (struct_init "BorrowVar" (field (var pr) name) (field (var pr) type_id) (var pnd)
                       (i32 0) (i32 0) (i32 0) (i32 -1) (i32 0) (i32 0) (i32 0))))))
               (set pi (add (var pi) (i64 1)))))))
-
-      ;; 3. Walk function body statements
-      (let did_ret i32 (i32 0))
-      (let boff i64 (cast i64 (field (var f) body_off)))
-      (let blen i64 (cast i64 (field (var f) body_len)))
-      (if (and (gte (var boff) (i64 0)) (gt (var blen) (i64 0)))
-        (then
-          (let bi i64 (i64 0))
-          (while (lt (var bi) (var blen))
-            (invariant (gte (var bi) (i64 0)) (lte (var bi) (var blen)))
-            (decreases (sub (var blen) (var bi)))
-            (body
-              (let idx i64 (add (var boff) (var bi)))
-              (if (and (eq (var did_ret) (i32 0)) (lt (var idx) (vec_len (field (deref (var ws)) idx_list))))
-                (then
-                  (let csid i32 (deref (vec_borrow (field (deref (var ws)) idx_list) (var idx))))
-                  (if (neq (call "fn:check_stmt" (var ws) (var ctx) (borrow_mut vars) (var csid) (i32 1) (i32 0) (i64 128)) (i32 0))
-                    (then (set did_ret (i32 1))))))
-              (set bi (add (var bi) (i64 1)))))))
-
-      ;; 4. Function epilogue LIFO drops (if void function falls off the end)
+      (let last_fn i32 (i32 -1))
+      (let did_ret i32 (call "fn:check_block" (var ws) (var ctx) (borrow_mut vars) (field (var f) body_off) (field (var f) body_len) (i32 1) (i32 0) (borrow_mut last_fn) (i64 128)))
       (let emit_epi i32 (i32 1))
       (if (neq (var did_ret) (i32 0)) (then (set emit_epi (i32 0))))
-      (expr (call "fn:pop_scope" (var ws) (borrow_mut vars) (i64 0) (var emit_epi) (i32 -1) (i32 0)))
-
-      ;; 5. Write (drops_off, drops_len) back into ws.fns[fn_idx]
+      (expr (call "fn:pop_scope" (var ws) (var ctx) (borrow_mut vars) (i64 0) (var emit_epi) (i32 -1) (i32 0) (field (var f) line)))
       (let drops_end i64 (vec_len (field (deref (var ws)) drops)))
       (let dlen64 i64 (sub (var drops_end) (var drops_start)))
       (if (and (gte (var drops_start) (i64 0))

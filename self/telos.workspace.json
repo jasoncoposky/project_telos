@@ -48,6 +48,10 @@
       "path": "modules/telos_sh_vc_smt.telos"
     },
     {
+      "name": "telos_sh_vc_expr",
+      "path": "modules/telos_sh_vc_expr.telos"
+    },
+    {
       "name": "telos_sh_vc",
       "path": "modules/telos_sh_vc.telos"
     },
@@ -62,6 +66,10 @@
     {
       "name": "telos_sh_header",
       "path": "modules/telos_sh_header.telos"
+    },
+    {
+      "name": "telos_sh_codegen_conc",
+      "path": "modules/telos_sh_codegen_conc.telos"
     },
     {
       "name": "telos_sh_codegen_expr",

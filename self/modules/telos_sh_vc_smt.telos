@@ -105,7 +105,11 @@
       (if (eq (var k) (call "ir::fn:ty_u16")) (then (ret (i32 16))))
       (if (or (eq (var k) (call "ir::fn:ty_i32")) (eq (var k) (call "ir::fn:ty_u32"))) (then (ret (i32 32))))
       (if (or (eq (var k) (call "ir::fn:ty_i64"))
-              (or (eq (var k) (call "ir::fn:ty_u64")) (eq (var k) (call "ir::fn:ty_raw_ptr"))))
+              (or (eq (var k) (call "ir::fn:ty_u64"))
+                  (or (eq (var k) (call "ir::fn:ty_raw_ptr"))
+                      (or (eq (var k) (call "ir::fn:ty_handle"))
+                          (or (eq (var k) (call "ir::fn:ty_linear_handle"))
+                              (eq (var k) (call "ir::fn:ty_fn_ptr")))))))
         (then (ret (i32 64))))
       (ret (i32 0))))
 

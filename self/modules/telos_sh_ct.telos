@@ -323,6 +323,28 @@
                   (set i (add (var i) (i64 1)))))))
           (ret (var acc))))
 
+      (if (eq (var k) (call "ir::fn:ex_call_indirect"))
+        (then
+          (let any_ci i32 (call "fn:ct_eval_expr_raw" (var ws) (var ctx) (var vars) (field (var e) a) (var nd)))
+          (let ci_off i64 (cast i64 (field (var e) list_off)))
+          (let ci_len i64 (cast i64 (field (var e) list_len)))
+          (if (and (gte (var ci_off) (i64 0)) (gt (var ci_len) (i64 0)))
+            (then
+              (let i i64 (i64 0))
+              (while (lt (var i) (var ci_len))
+                (invariant (gte (var i) (i64 0)) (lte (var i) (var ci_len)))
+                (decreases (sub (var ci_len) (var i)))
+                (body
+                  (let idx i64 (add (var ci_off) (var i)))
+                  (if (lt (var idx) (vec_len (field (deref (var ws)) idx_list)))
+                    (then (set any_ci (| (var any_ci) (call "fn:ct_eval_expr_raw" (var ws) (var ctx) (var vars)
+                            (deref (vec_borrow (field (deref (var ws)) idx_list) (var idx))) (var nd))))))
+                  (set i (add (var i) (i64 1)))))))
+          (if (and (neq (var rec) (i32 0)) (and (neq (var ict) (i32 0)) (neq (var any_ci) (i32 0))))
+            (then (expr (call "fn:ct_add_diag" (var ws) (var ctx) (field (var e) line) (field (var e) col)
+                    (strz_as_slice (str_z "opaque call_indirect with secret in constant_time context"))))))
+          (ret (var any_ci))))
+
       (if (eq (var k) (call "ir::fn:ex_call"))
         (then
           (let arg_s (vec i32) (vec_new i32))

@@ -63,13 +63,19 @@
               (or (eq (var k) (call "ir::fn:ty_u64"))
                   (or (eq (var k) (call "ir::fn:ty_f64"))
                       (or (eq (var k) (call "ir::fn:ty_raw_ptr"))
-                          (or (eq (var k) (call "ir::fn:ty_ref")) (eq (var k) (call "ir::fn:ty_mut_ref")))))))
+                          (or (eq (var k) (call "ir::fn:ty_ref"))
+                              (or (eq (var k) (call "ir::fn:ty_mut_ref"))
+                                  (or (eq (var k) (call "ir::fn:ty_handle"))
+                                      (or (eq (var k) (call "ir::fn:ty_linear_handle"))
+                                          (eq (var k) (call "ir::fn:ty_fn_ptr"))))))))))
         (then (ret (struct_init "AbiLayout" (i64 8) (i64 8)))))
       (if (or (eq (var k) (call "ir::fn:ty_slice")) (eq (var k) (call "ir::fn:ty_mut_slice")))
         (then (ret (struct_init "AbiLayout" (i64 16) (i64 8)))))
       (if (eq (var k) (call "ir::fn:ty_vec"))
         (then (ret (struct_init "AbiLayout" (i64 24) (i64 8)))))
       (let nd i64 (sub (var depth_rem) (i64 1)))
+      (if (eq (var k) (call "ir::fn:ty_atomic"))
+        (then (ret (call "fn:abi_type_layout" (var ws) (field (var t) elem_tid) (var nd)))))
       (if (eq (var k) (call "ir::fn:ty_stack_buf"))
         (then
           (let el (struct "AbiLayout") (call "fn:abi_type_layout" (var ws) (field (var t) elem_tid) (var nd)))
@@ -88,10 +94,11 @@
           (let st (struct "ir::IrStruct") (deref (vec_borrow (field (deref (var ws)) structs) (var s64))))
           (let foff i64 (cast i64 (field (var st) fields_off)))
           (let flen i64 (cast i64 (field (var st) fields_len)))
-          (if (or (lt (var foff) (i64 0)) (lte (var flen) (i64 0)))
-            (then (ret (struct_init "AbiLayout" (i64 1) (i64 1)))))
-          (let off i64 (i64 0))
           (let max_al i64 (i64 1))
+          (if (gt (field (var st) align_bytes) (i32 1)) (then (set max_al (cast i64 (field (var st) align_bytes)))))
+          (if (or (lt (var foff) (i64 0)) (lte (var flen) (i64 0)))
+            (then (ret (struct_init "AbiLayout" (var max_al) (var max_al)))))
+          (let off i64 (i64 0))
           (let fi i64 (i64 0))
           (while (lt (var fi) (var flen))
             (invariant (gte (var fi) (i64 0)) (lte (var fi) (var flen)))
@@ -100,9 +107,11 @@
               (let fidx i64 (add (var foff) (var fi)))
               (if (lt (var fidx) (vec_len (field (deref (var ws)) fields)))
                 (then
-                  (let ftid i32 (field (deref (vec_borrow (field (deref (var ws)) fields) (var fidx))) type_id))
+                  (let irf (struct "ir::IrField") (deref (vec_borrow (field (deref (var ws)) fields) (var fidx))))
+                  (let ftid i32 (field (var irf) type_id))
                   (let fl (struct "AbiLayout") (call "fn:abi_type_layout" (var ws) (var ftid) (var nd)))
                   (let fal i64 (field (var fl) align))
+                  (if (gt (cast i64 (field (var irf) align_bytes)) (var fal)) (then (set fal (cast i64 (field (var irf) align_bytes)))))
                   (if (lt (var fal) (i64 1)) (then (set fal (i64 1))))
                   (if (gt (var fal) (var max_al)) (then (set max_al (var fal))))
                   (set off (call "fn:align_up" (var off) (var fal)))
@@ -152,9 +161,12 @@
           (let fidx i64 (add (var foff) (var fi)))
           (if (lt (var fidx) (vec_len (field (deref (var ws)) fields)))
             (then
-              (let ftid i32 (field (deref (vec_borrow (field (deref (var ws)) fields) (var fidx))) type_id))
+              (let irf (struct "ir::IrField") (deref (vec_borrow (field (deref (var ws)) fields) (var fidx))))
+              (let ftid i32 (field (var irf) type_id))
               (let fl (struct "AbiLayout") (call "fn:abi_type_layout" (var ws) (var ftid) (i64 32)))
-              (set off (call "fn:align_up" (var off) (field (var fl) align)))
+              (let fal i64 (field (var fl) align))
+              (if (gt (cast i64 (field (var irf) align_bytes)) (var fal)) (then (set fal (cast i64 (field (var irf) align_bytes)))))
+              (set off (call "fn:align_up" (var off) (var fal)))
               (if (eq (var fi) (var target_fi)) (then (ret (var off))))
               (let fsz i64 (field (var fl) size))
               (if (and (gte (var off) (i64 0)) (and (gt (var fsz) (i64 0)) (lte (var fsz) (sub (i64 9223372036854775807) (var off)))))
@@ -302,6 +314,8 @@
           (expr (call "fn:abi_mark_eb" (i64 1) (i32 2) (i32 0) (var c0) (var c1) (var f0) (var f1)))
           (ret)))
       (let nd i64 (sub (var depth_rem) (i64 1)))
+      (if (eq (var k) (call "ir::fn:ty_atomic"))
+        (then (expr (call "fn:abi_classify_eb" (var ws) (field (var t) elem_tid) (var base_off) (var c0) (var c1) (var f0) (var f1) (var nd))) (ret)))
       (if (eq (var k) (call "ir::fn:ty_stack_buf"))
         (then
           (let el (struct "AbiLayout") (call "fn:abi_type_layout" (var ws) (field (var t) elem_tid) (i64 32)))
@@ -339,9 +353,12 @@
               (let fidx i64 (add (var foff) (var fi)))
               (if (lt (var fidx) (vec_len (field (deref (var ws)) fields)))
                 (then
-                  (let ftid i32 (field (deref (vec_borrow (field (deref (var ws)) fields) (var fidx))) type_id))
+                  (let irf (struct "ir::IrField") (deref (vec_borrow (field (deref (var ws)) fields) (var fidx))))
+                  (let ftid i32 (field (var irf) type_id))
                   (let fl (struct "AbiLayout") (call "fn:abi_type_layout" (var ws) (var ftid) (i64 32)))
-                  (set off (call "fn:align_up" (var off) (field (var fl) align)))
+                  (let fal i64 (field (var fl) align))
+                  (if (gt (cast i64 (field (var irf) align_bytes)) (var fal)) (then (set fal (cast i64 (field (var irf) align_bytes)))))
+                  (set off (call "fn:align_up" (var off) (var fal)))
                   (if (and (gte (var off) (i64 0)) (lt (var off) (sub (i64 16) (var base_off))))
                     (then (expr (call "fn:abi_classify_eb" (var ws) (var ftid) (add (var base_off) (var off)) (var c0) (var c1) (var f0) (var f1) (var nd)))))
                   (let fsz i64 (field (var fl) size))
@@ -372,14 +389,13 @@
       (if (lte (var nbytes) (i64 4)) (then (ret (i32 1))))
       (ret (i32 2))))
 
-  (fn "fn:abi_classify_fn" (name "abi_classify_fn") (export_c false) (vis public)
-    (params (ws (ref (struct "ir::WorkspaceIr"))) (f (struct "ir::IrFn"))
+  (fn "fn:abi_classify_sig" (name "abi_classify_sig") (export_c false) (vis public)
+    (params (ws (ref (struct "ir::WorkspaceIr"))) (rtid i32) (poff_i32 i32) (plen_i32 i32) (from_idx_list i32)
             (out_ret (mut_ref (struct "AbiArg"))) (out_params (mut_ref (vec (struct "AbiArg")))))
     (ret void) (effects read_mem write_mem alloc)
     (body
       (let rem_gprs i32 (i32 6))
       (let rem_xmms i32 (i32 8))
-      (let rtid i32 (field (var f) ret_tid))
       (let rl (struct "AbiLayout") (call "fn:abi_type_layout" (var ws) (var rtid) (i64 32)))
       (let rkind i32 (call "fn:abi_direct"))
       (let rhi i64 (i64 0))
@@ -413,8 +429,8 @@
       (deref_set out_ret (struct_init "AbiArg" (var rkind) (var rtid) (field (var rl) size) (field (var rl) align) (var rhi) (var rlo_sse) (var rhi_sse)))
 
       (vec_clear (var out_params))
-      (let poff i64 (cast i64 (field (var f) params_off)))
-      (let plen i64 (cast i64 (field (var f) params_len)))
+      (let poff i64 (cast i64 (var poff_i32)))
+      (let plen i64 (cast i64 (var plen_i32)))
       (if (and (gte (var poff) (i64 0)) (gt (var plen) (i64 0)))
         (then
           (let pi i64 (i64 0))
@@ -424,8 +440,13 @@
             (body
               (let pidx i64 (add (var poff) (var pi)))
               (let ptid i32 (i32 -1))
-              (if (lt (var pidx) (vec_len (field (deref (var ws)) params)))
-                (then (set ptid (field (deref (vec_borrow (field (deref (var ws)) params) (var pidx))) type_id))))
+              (if (neq (var from_idx_list) (i32 0))
+                (then
+                  (if (lt (var pidx) (vec_len (field (deref (var ws)) idx_list)))
+                    (then (set ptid (deref (vec_borrow (field (deref (var ws)) idx_list) (var pidx)))))))
+                (else
+                  (if (lt (var pidx) (vec_len (field (deref (var ws)) params)))
+                    (then (set ptid (field (deref (vec_borrow (field (deref (var ws)) params) (var pidx))) type_id))))))
               (let pl (struct "AbiLayout") (call "fn:abi_type_layout" (var ws) (var ptid) (i64 32)))
               (let pkind i32 (call "fn:abi_direct"))
               (let phi i64 (i64 0))
@@ -480,6 +501,14 @@
               (set pi (add (var pi) (i64 1)))))))
       (ret)))
 
+  (fn "fn:abi_classify_fn" (name "abi_classify_fn") (export_c false) (vis public)
+    (params (ws (ref (struct "ir::WorkspaceIr"))) (f (struct "ir::IrFn"))
+            (out_ret (mut_ref (struct "AbiArg"))) (out_params (mut_ref (vec (struct "AbiArg")))))
+    (ret void) (effects read_mem write_mem alloc)
+    (body
+      (expr (call "fn:abi_classify_sig" (var ws) (field (var f) ret_tid) (field (var f) params_off) (field (var f) params_len) (i32 0) (var out_ret) (var out_params)))
+      (ret)))
+
   ;; ============================================================================
   ;; SysV x86_64 External C-ABI Thunk Emitter
   ;; ============================================================================
@@ -493,7 +522,7 @@
       (expr (call "buf::fn:buf_push_i64_dec" (var out) (mul (var nb) (i64 8))))
       (ret)))
 
-  (fn "fn:emit_eb_ty" (name "emit_eb_ty") (export_c false) (vis private)
+  (fn "fn:emit_eb_ty" (name "emit_eb_ty") (export_c false) (vis public)
     (params (out (mut_ref (vec u8))) (nbytes i64) (sse_k i32)) (ret void) (effects read_mem write_mem alloc)
     (body
       (if (eq (var sse_k) (i32 1)) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "float")))) (ret)))
@@ -502,14 +531,14 @@
       (expr (call "fn:emit_int_bytes_ty" (var out) (var nbytes)))
       (ret)))
 
-  (fn "fn:safe_align" (name "safe_align") (export_c false) (vis private)
+  (fn "fn:safe_align" (name "safe_align") (export_c false) (vis public)
     (params (al i64)) (ret i64) (effects)
     (body
       (if (lt (var al) (i64 1)) (then (ret (i64 1))))
       (if (gt (var al) (i64 8)) (then (ret (i64 8))))
       (ret (var al))))
 
-  (fn "fn:abi_result_payload_offset" (name "abi_result_payload_offset") (export_c false) (vis private)
+  (fn "fn:abi_result_payload_offset" (name "abi_result_payload_offset") (export_c false) (vis public)
     (params (ws (ref (struct "ir::WorkspaceIr"))) (tid i32)) (ret i64) (effects read_mem)
     (body
       (let t64 i64 (cast i64 (var tid)))
@@ -522,7 +551,7 @@
       (if (lt (var pal) (i64 1)) (then (set pal (i64 1))))
       (ret (call "fn:align_up" (i64 4) (var pal)))))
 
-  (fn "fn:abi_emit_c_mem_type" (name "abi_emit_c_mem_type") (export_c false) (vis private)
+  (fn "fn:abi_emit_c_mem_type" (name "abi_emit_c_mem_type") (export_c false) (vis public)
     (params (ws (ref (struct "ir::WorkspaceIr"))) (out (mut_ref (vec u8))) (tid i32) (sz i64))
     (ret void) (effects read_mem write_mem alloc)
     (body
@@ -681,8 +710,8 @@
       (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "\n  br label %rpack_done\nrpack_done:\n"))))
       (ret)))
 
-  (fn "fn:emit_c_abi_thunk" (name "emit_c_abi_thunk") (export_c false) (vis public)
-    (params (ws (ref (struct "ir::WorkspaceIr"))) (out (mut_ref (vec u8))) (mod_idx i32) (f (struct "ir::IrFn")))
+  (fn "fn:emit_c_abi_thunk_impl" (name "emit_c_abi_thunk_impl") (export_c false) (vis private)
+    (params (ws (ref (struct "ir::WorkspaceIr"))) (out (mut_ref (vec u8))) (mod_idx i32) (f (struct "ir::IrFn")) (is_fp i32) (fidx i32))
     (ret void) (effects read_mem write_mem alloc)
     (body
       (let ret_a (struct "AbiArg") (struct_init "AbiArg" (i32 0) (i32 -1) (i64 0) (i64 1) (i64 0) (i32 0) (i32 0)))
@@ -695,7 +724,9 @@
       (let r_is_res bool (eq (call "cgty::fn:cg_type_kind" (var ws) (var rtid)) (call "ir::fn:ty_result")))
 
       ;; 1. Thunk function header
-      (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "define "))))
+      (if (neq (var is_fp) (i32 0))
+        (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "define internal ")))))
+        (else (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "define "))))))
       (if (eq (var rk) (call "fn:abi_indirect"))
         (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "void")))))
         (else
@@ -713,8 +744,13 @@
                   (if (and (eq (var rk) (call "fn:abi_direct")) (call "fn:abi_needs_zext" (var ws) (var rtid)))
                     (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "zeroext "))))))
                   (expr (call "cgty::fn:emit_llvm_type" (var ws) (var out) (var rtid) (i32 0) (i64 32)))))))))
-      (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z " @"))))
-      (expr (call "cgty::fn:ws_push_span" (var ws) (var out) (field (var f) name)))
+      (if (neq (var is_fp) (i32 0))
+        (then
+          (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z " @__telos_fpt_"))))
+          (expr (call "buf::fn:buf_push_i64_dec" (var out) (cast i64 (var fidx)))))
+        (else
+          (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z " @"))))
+          (expr (call "cgty::fn:ws_push_span" (var ws) (var out) (field (var f) name)))))
       (expr (call "buf::fn:buf_push_u8" (var out) (cast u8 (i32 40))))
 
       (let emitted_any bool (bool false))
@@ -1023,5 +1059,19 @@
       (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "  ret "))))
       (expr (call "cgty::fn:emit_llvm_type" (var ws) (var out) (var rtid) (i32 1) (i64 32)))
       (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z " %rv\n}\n\n"))))
+      (ret)))
+
+  (fn "fn:emit_c_abi_thunk" (name "emit_c_abi_thunk") (export_c false) (vis public)
+    (params (ws (ref (struct "ir::WorkspaceIr"))) (out (mut_ref (vec u8))) (mod_idx i32) (f (struct "ir::IrFn")))
+    (ret void) (effects read_mem write_mem alloc)
+    (body
+      (expr (call "fn:emit_c_abi_thunk_impl" (var ws) (var out) (var mod_idx) (var f) (i32 0) (i32 -1)))
+      (ret)))
+
+  (fn "fn:emit_c_abi_thunk_fp" (name "emit_c_abi_thunk_fp") (export_c false) (vis public)
+    (params (ws (ref (struct "ir::WorkspaceIr"))) (out (mut_ref (vec u8))) (mod_idx i32) (f (struct "ir::IrFn")) (fidx i32))
+    (ret void) (effects read_mem write_mem alloc)
+    (body
+      (expr (call "fn:emit_c_abi_thunk_impl" (var ws) (var out) (var mod_idx) (var f) (i32 1) (var fidx)))
       (ret)))
 )

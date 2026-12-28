@@ -24,6 +24,10 @@
   (fn "fn:ty_u16" (name "ty_u16") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 16))))
   (fn "fn:ty_f32" (name "ty_f32") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 17))))
   (fn "fn:ty_f64" (name "ty_f64") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 18))))
+  (fn "fn:ty_handle" (name "ty_handle") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 19))))
+  (fn "fn:ty_linear_handle" (name "ty_linear_handle") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 20))))
+  (fn "fn:ty_fn_ptr" (name "ty_fn_ptr") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 21))))
+  (fn "fn:ty_atomic" (name "ty_atomic") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 22))))
 
   ;; ============================================================================
   ;; Expr Kind Constants (ex_* -> i32)
@@ -77,6 +81,10 @@
   (fn "fn:ex_float_lit" (name "ex_float_lit") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 47))))
   (fn "fn:ex_bitcast" (name "ex_bitcast") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 48))))
   (fn "fn:ex_slice_load" (name "ex_slice_load") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 49))))
+  (fn "fn:ex_fn_addr" (name "ex_fn_addr") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 50))))
+  (fn "fn:ex_fn_ptr_null" (name "ex_fn_ptr_null") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 51))))
+  (fn "fn:ex_fn_ptr_is_null" (name "ex_fn_ptr_is_null") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 52))))
+  (fn "fn:ex_call_indirect" (name "ex_call_indirect") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 53))))
 
   ;; ============================================================================
   ;; BinOp / UnOp Constants (op_* -> i32)
@@ -123,14 +131,16 @@
   (fn "fn:st_match_result" (name "st_match_result") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 15))))
 
   ;; ============================================================================
-  ;; Effect Bitmask Constants (eff_* -> i32)
+  ;; Effect Bitmask Constants (eff_* -> i32, exact Stage-0 EffectBits parity)
   ;; ============================================================================
   (fn "fn:eff_pure" (name "eff_pure") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 0))))
   (fn "fn:eff_read_mem" (name "eff_read_mem") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 1))))
   (fn "fn:eff_write_mem" (name "eff_write_mem") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 2))))
   (fn "fn:eff_alloc" (name "eff_alloc") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 4))))
-  (fn "fn:eff_io" (name "eff_io") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 8))))
-  (fn "fn:eff_ffi" (name "eff_ffi") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 16))))
+  (fn "fn:eff_lock" (name "eff_lock") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 8))))
+  (fn "fn:eff_io" (name "eff_io") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 16))))
+  (fn "fn:eff_ffi" (name "eff_ffi") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 32))))
+  (fn "fn:eff_thread" (name "eff_thread") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 64))))
 
   ;; ============================================================================
   ;; Diagnostic Stage & Code Constants (diag_* -> i32)
@@ -165,6 +175,7 @@
   (fn "fn:diag_vc_timeout" (name "diag_vc_timeout") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 19))))
   (fn "fn:diag_codegen" (name "diag_codegen") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 20))))
   (fn "fn:diag_ct_violation" (name "diag_ct_violation") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 21))))
+  (fn "fn:diag_linear_leak" (name "diag_linear_leak") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 22))))
 
   ;; ============================================================================
   ;; Flat Arena IR Structs
@@ -220,13 +231,24 @@
 
   (struct "IrField" (vis public)
     (field name (struct "buf::StrSpan"))
-    (field type_id i32))
+    (field type_id i32)
+    (field align_bytes i32))
 
   (struct "IrStruct" (vis public)
     (field name (struct "buf::StrSpan"))
     (field is_public i32)
     (field fields_off i32)
     (field fields_len i32)
+    (field line i32)
+    (field align_bytes i32)
+    (field is_linear i32))
+
+  (struct "IrGlobal" (vis public)
+    (field id_span (struct "buf::StrSpan"))
+    (field name (struct "buf::StrSpan"))
+    (field is_public i32)
+    (field type_id i32)
+    (field init_expr i32)
     (field line i32))
 
   (struct "IrExtern" (vis public)
@@ -288,7 +310,9 @@
     (field externs_off i32)
     (field externs_len i32)
     (field fns_off i32)
-    (field fns_len i32))
+    (field fns_len i32)
+    (field globals_off i32)
+    (field globals_len i32))
 
   (struct "DropSite" (vis public)
     (field stmt_idx i32)
@@ -329,7 +353,8 @@
     (field topo_order (vec i32))
     (field drops (vec (struct "DropSite")))
     (field diags (vec (struct "Diag")))
-    (field tests (vec (struct "IrTest"))))
+    (field tests (vec (struct "IrTest")))
+    (field globals (vec (struct "IrGlobal"))))
 
   ;; ============================================================================
   ;; Checked Arena Constructors & Mutators
@@ -357,7 +382,8 @@
         (vec_new i32)
         (vec_new (struct "DropSite"))
         (vec_new (struct "Diag"))
-        (vec_new (struct "IrTest"))))))
+        (vec_new (struct "IrTest"))
+        (vec_new (struct "IrGlobal"))))))
 
   ;; Append IrType to workspace types arena; returns new index or -1 on error
   (fn "fn:ws_add_type" (name "ws_add_type") (export_c false) (vis public)
@@ -553,7 +579,10 @@
       (if (neq (call "fn:st_vec_truncate") (i32 10)) (then (ret (i64 8))) (else))
       (if (neq (call "fn:st_deref_set") (i32 11)) (then (ret (i64 32))) (else))
       (if (neq (call "fn:st_field_set") (i32 12)) (then (ret (i64 33))) (else))
-      (if (neq (call "fn:eff_ffi") (i32 16)) (then (ret (i64 9))) (else))
+      (if (neq (call "fn:eff_lock") (i32 8)) (then (ret (i64 34))) (else))
+      (if (neq (call "fn:eff_io") (i32 16)) (then (ret (i64 35))) (else))
+      (if (neq (call "fn:eff_ffi") (i32 32)) (then (ret (i64 9))) (else))
+      (if (neq (call "fn:eff_thread") (i32 64)) (then (ret (i64 36))) (else))
       (if (neq (call "fn:diag_stage_io") (i32 7)) (then (ret (i64 10))) (else))
       (if (neq (call "fn:diag_codegen") (i32 20)) (then (ret (i64 11))) (else))
 

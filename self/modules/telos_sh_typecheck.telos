@@ -85,6 +85,22 @@
                   (expr (call "tce::fn:resolve_type_in_mod" (var ws) (var ctx) (var mod_idx) (field (var ex) ret_tid) (field (var ex) line) (i64 64)))))
               (set ei (add (var ei) (i64 1)))))))
 
+      (let goff i64 (cast i64 (field (var m) globals_off)))
+      (let glen i64 (cast i64 (field (var m) globals_len)))
+      (if (and (gte (var goff) (i64 0)) (gt (var glen) (i64 0)))
+        (then
+          (let gi i64 (i64 0))
+          (while (lt (var gi) (var glen))
+            (invariant (gte (var gi) (i64 0)) (lte (var gi) (var glen)))
+            (decreases (sub (var glen) (var gi)))
+            (body
+              (let gidx i64 (add (var goff) (var gi)))
+              (if (lt (var gidx) (vec_len (field (deref (var ws)) globals)))
+                (then
+                  (let g (struct "ir::IrGlobal") (deref (vec_borrow (field (deref (var ws)) globals) (var gidx))))
+                  (expr (call "tce::fn:resolve_type_in_mod" (var ws) (var ctx) (var mod_idx) (field (var g) type_id) (field (var g) line) (i64 64)))))
+              (set gi (add (var gi) (i64 1)))))))
+
       (let foff i64 (cast i64 (field (var m) fns_off)))
       (let flen i64 (cast i64 (field (var m) fns_len)))
       (if (and (gte (var foff) (i64 0)) (gt (var flen) (i64 0)))
@@ -551,6 +567,28 @@
       (let m64 i64 (cast i64 (var mod_idx)))
       (if (or (lt (var m64) (i64 0)) (gte (var m64) (vec_len (field (deref (var ws)) modules)))) (then (ret)))
       (let m (struct "ir::IrModule") (deref (vec_borrow (field (deref (var ws)) modules) (var m64))))
+      (let goff i64 (cast i64 (field (var m) globals_off)))
+      (let glen i64 (cast i64 (field (var m) globals_len)))
+      (if (and (gte (var goff) (i64 0)) (gt (var glen) (i64 0)))
+        (then
+          (let gi i64 (i64 0))
+          (while (lt (var gi) (var glen))
+            (invariant (gte (var gi) (i64 0)) (lte (var gi) (var glen)))
+            (decreases (sub (var glen) (var gi)))
+            (body
+              (let gidx i64 (add (var goff) (var gi)))
+              (if (lt (var gidx) (vec_len (field (deref (var ws)) globals)))
+                (then
+                  (let g (struct "ir::IrGlobal") (deref (vec_borrow (field (deref (var ws)) globals) (var gidx))))
+                  (field_set ctx mod_idx (var mod_idx))
+                  (field_set ctx fn_eff (i32 0))
+                  (let gscope (vec (struct "tce::ScopeVar")) (vec_new (struct "tce::ScopeVar")))
+                  (let itid i32 (call "tce::fn:check_expr" (var ws) (var ctx) (borrow_mut gscope) (field (var g) init_expr) (i64 128)))
+                  (let exp_t i32 (field (var g) type_id))
+                  (if (eq (call "tce::fn:type_kind" (var ws) (var exp_t)) (call "ir::fn:ty_atomic"))
+                    (then (set exp_t (call "tce::fn:type_elem" (var ws) (var exp_t)))))
+                  (expr (call "tce::fn:expect_eq" (var ws) (var ctx) (var itid) (var exp_t) (field (var g) line) (i32 1)))))
+              (set gi (add (var gi) (i64 1)))))))
       (let foff i64 (cast i64 (field (var m) fns_off)))
       (let flen i64 (cast i64 (field (var m) fns_len)))
       (if (or (lt (var foff) (i64 0)) (lte (var flen) (i64 0))) (then (ret)))
@@ -575,7 +613,7 @@
             (then
               (let t (struct "ir::IrTest") (deref (vec_borrow (field (deref (var ws)) tests) (var ti))))
               (let cur_mod i32 (field (var t) mod_idx)) (let line i32 (field (var t) line))
-              (field_set ctx mod_idx (var cur_mod)) (field_set ctx fn_eff (i32 31))
+              (field_set ctx mod_idx (var cur_mod)) (field_set ctx fn_eff (i32 127))
               (let tgt i32 (var cur_mod)) (let sym_sp (struct "buf::StrSpan") (field (var t) target_span))
               (if (eq (call "tce::fn:split_qual_name" (var ws) (var ctx) (var cur_mod) (field (var t) target_span) (var line) (i32 1) (borrow_mut tgt) (borrow_mut sym_sp)) (i32 0))
                 (then
@@ -642,6 +680,8 @@
       (let p_f32 i32 (call "tce::fn:mk_wrap" (var ws) (call "ir::fn:ty_f32") (i32 -1)))
       (let p_f64 i32 (call "tce::fn:mk_wrap" (var ws) (call "ir::fn:ty_f64") (i32 -1)))
       (let p_raw i32 (call "tce::fn:mk_wrap" (var ws) (call "ir::fn:ty_raw_ptr") (i32 -1)))
+      (let rb_sp (struct "buf::StrSpan") (call "ir::fn:ws_intern_pool" (var ws) (strz_as_slice (str_z "RawBuf"))))
+      (let p_rawbuf i32 (call "tce::fn:mk_type" (var ws) (call "ir::fn:ty_handle") (i32 -1) (i32 -1) (var rb_sp) (i32 -1) (i32 -1) (i64 0)))
       (let p_su8 i32 (call "tce::fn:mk_wrap" (var ws) (call "ir::fn:ty_slice") (var p_u8)))
       (let p_res i32 (call "tce::fn:mk_type" (var ws) (call "ir::fn:ty_result") (var p_i64) (var p_i32) (call "buf::fn:span_empty") (i32 -1) (i32 -1) (i64 0)))
       (let res_sp (struct "buf::StrSpan") (call "ir::fn:ws_intern_pool" (var ws) (strz_as_slice (str_z "result"))))
@@ -649,7 +689,7 @@
       (let ctx (struct "tce::TcCtx")
         (struct_init "tce::TcCtx" (i32 0) (var p_void) (i32 0) (i32 0)
           (var p_void) (var p_bool) (var p_u8) (var p_u16) (var p_i32) (var p_i64) (var p_u32) (var p_u64)
-          (var p_f32) (var p_f64) (var p_raw) (var p_su8) (var p_res) (var res_sp)))
+          (var p_f32) (var p_f64) (var p_raw) (var p_rawbuf) (var p_su8) (var p_res) (var res_sp)))
 
       (let order (vec i32) (vec_new i32))
       (let tlen i64 (vec_len (field (deref (var ws)) topo_order)))
