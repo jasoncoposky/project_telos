@@ -614,7 +614,10 @@
       (if (gte (var k) (call "ir::fn:ex_atomic_new"))
         (then
           (let st i32 (call "fn:check_sync_expr" (var ws) (var ctx) (var e) (var ta) (var tb) (var tc)))
-          (if (neq (var st) (i32 -2)) (then (ret (call "tce::fn:set_expr_tid" (var ws) (var eid) (var st)))))))
+          (if (neq (var st) (i32 -2))
+            (then
+              (expr (call "fn:forbid_thread_handle" (var ws) (var ctx) (var st) (field (var e) line) (field (var e) col)))
+              (ret (call "tce::fn:set_expr_tid" (var ws) (var eid) (var st)))))))
       (let is_ga bool (call "tce::fn:expr_has_lock_guard_auth" (var ws) (var ctx) (var scope) (field (var e) a)))
       (if (gte (field (var e) b) (i32 0))
         (then

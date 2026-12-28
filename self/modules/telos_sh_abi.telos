@@ -254,7 +254,9 @@
           (ret (call "fn:abi_validate_export_type" (var ws) (field (var t) elem_tid) (var ectx) (var nd)))))
       (if (eq (var k) (call "ir::fn:ty_fn_ptr"))
         (then
-          (if (neq (call "fn:abi_validate_export_type" (var ws) (field (var t) elem_tid) (i32 0) (var nd)) (i32 0)) (then (ret (i32 -1))))
+          (let fp_ctx i32 (i32 0))
+          (if (gte (var ctx_mode) (i32 4)) (then (set fp_ctx (i32 4))))
+          (if (neq (call "fn:abi_validate_export_type" (var ws) (field (var t) elem_tid) (var fp_ctx) (var nd)) (i32 0)) (then (ret (i32 -1))))
           (let po i64 (cast i64 (field (var t) struct_mod)))
           (let pl i64 (cast i64 (field (var t) struct_idx)))
           (if (and (gte (var po) (i64 0)) (gt (var pl) (i64 0)))
@@ -268,7 +270,7 @@
                   (if (lt (var idx) (vec_len (field (deref (var ws)) idx_list)))
                     (then
                       (let pt i32 (deref (vec_borrow (field (deref (var ws)) idx_list) (var idx))))
-                      (if (neq (call "fn:abi_validate_export_type" (var ws) (var pt) (i32 0) (var nd)) (i32 0)) (then (ret (i32 -1))))))
+                      (if (neq (call "fn:abi_validate_export_type" (var ws) (var pt) (var fp_ctx) (var nd)) (i32 0)) (then (ret (i32 -1))))))
                   (set pi (add (var pi) (i64 1)))))))
           (ret (i32 0))))
       (if (eq (var k) (call "ir::fn:ty_stack_buf"))
@@ -277,8 +279,7 @@
           (if (and (neq (var ctx_mode) (i32 1)) (and (neq (var ctx_mode) (i32 3)) (neq (var ctx_mode) (i32 5))))
             (then (ret (i32 -1))))
           (ret (call "fn:abi_validate_export_type" (var ws) (field (var t) elem_tid) (i32 2) (var nd)))))
-      (if (or (eq (var k) (call "ir::fn:ty_slice"))
-              (or (eq (var k) (call "ir::fn:ty_mut_slice")) (eq (var k) (call "ir::fn:ty_thread_handle"))))
+      (if (or (eq (var k) (call "ir::fn:ty_slice")) (eq (var k) (call "ir::fn:ty_mut_slice")))
         (then (ret (call "fn:abi_validate_export_type" (var ws) (field (var t) elem_tid) (i32 2) (var nd)))))
       (if (or (eq (var k) (call "ir::fn:ty_ref")) (eq (var k) (call "ir::fn:ty_mut_ref")))
         (then

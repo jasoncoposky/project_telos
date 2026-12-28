@@ -312,9 +312,12 @@
         (then
           (let as i32 (call "fn:ct_eval_expr_raw" (var ws) (var ctx) (var vars) (field (var e) a) (var nd)))
           (let ss i32 (call "fn:ct_eval_expr_raw" (var ws) (var ctx) (var vars) (field (var e) b) (var nd)))
-          (if (and (neq (var rec) (i32 0)) (or (neq (var as) (i32 0)) (neq (var ss) (i32 0))))
-            (then (expr (call "fn:ct_add_diag" (var ws) (var ctx) (field (var e) line) (field (var e) col)
-                    (strz_as_slice (str_z "secret-dependent aligned_alloc_bytes"))))))
+          (if (or (neq (var as) (i32 0)) (neq (var ss) (i32 0)))
+            (then
+              (field_set ctx fn_saw_secret (i32 1))
+              (if (neq (var rec) (i32 0))
+                (then (expr (call "fn:ct_add_diag" (var ws) (var ctx) (field (var e) line) (field (var e) col)
+                        (strz_as_slice (str_z "secret-dependent aligned_alloc_bytes"))))))))
           (ret (i32 0))))
 
       (if (or (eq (var k) (call "ir::fn:ex_vec_push"))

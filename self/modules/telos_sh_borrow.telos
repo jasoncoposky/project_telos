@@ -168,7 +168,9 @@
                                   (if (and (gte (var bs64) (i64 0)) (lt (var bs64) (vec_len (var vars))))
                                     (then
                                       (let bv (struct "bc2::BorrowVar") (deref (vec_borrow (deref (var vars)) (var bs64))))
-                                      (if (or (gt (field (var bv) immut_borrows) (i32 0)) (gt (field (var bv) mut_borrowed) (i32 0)))
+                                      (if (or (gt (field (var bv) immut_borrows) (i32 0))
+                                              (or (gt (field (var bv) mut_borrowed) (i32 0))
+                                                  (call "bc2::fn:slot_is_pinned" (var ctx) (var vars) (var bsl))))
                                         (then (expr (call "bc2::fn:bc_err" (var ws) (var ctx) (call "ir::fn:diag_move_out_borrow") (var line) (var col))))
                                         (else
                                           (if (gt (var loop_depth) (field (var bv) loop_depth))
@@ -285,6 +287,14 @@
             (then (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (field (var e) b) (i32 0) (var loop_depth) (var nd)))))
           (ret)))
 
+      (if (eq (var k) (call "ir::fn:ex_condvar_wait_timeout"))
+        (then
+          (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (field (var e) a) (i32 0) (var loop_depth) (var nd)))
+          (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (field (var e) b) (i32 0) (var loop_depth) (var nd)))
+          (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (field (var e) c) (i32 0) (var loop_depth) (var nd)))
+          (expr (call "bc2::fn:check_lock_guards_unborrowed" (var ws) (var ctx) (var vars) (var line) (var col)))
+          (ret)))
+
       ;; 9. Generic read/borrow subexpressions (field, binop, unop, cast, slice_*, vec_len/cap/get/borrow/as_slice, etc.)
       (if (gte (field (var e) a) (i32 0))
         (then (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (field (var e) a) (i32 0) (var loop_depth) (var nd)))))
@@ -334,12 +344,11 @@
         (then
           (let sl i32 (call "bc2::fn:var_lookup" (var ws) (var vars) (field (var s) span)))
           (let s64 i64 (cast i64 (var sl)))
-          (let set_mc i32 (i32 1))
           (if (and (gte (var s64) (i64 0)) (lt (var s64) (vec_len (var vars))))
             (then
               (if (eq (call "bc2::fn:type_kind_m" (var ws) (field (deref (vec_borrow (deref (var vars)) (var s64))) tid)) (call "ir::fn:ty_thread_handle"))
-                (then (set set_mc (i32 2))))))
-          (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (field (var s) a) (var set_mc) (var loop_depth) (i64 128)))
+                (then (expr (call "bc2::fn:bc_err" (var ws) (var ctx) (call "ir::fn:diag_borrow_conflict") (var line) (var col)))))))
+          (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (field (var s) a) (i32 1) (var loop_depth) (i64 128)))
           (if (and (gte (var s64) (i64 0)) (lt (var s64) (vec_len (var vars))))
             (then
               (let v (struct "bc2::BorrowVar") (deref (vec_borrow (deref (var vars)) (var s64))))
@@ -353,9 +362,7 @@
                     (else
                       (if (neq (& (field (var v) needs_drop) (i32 1)) (i32 0))
                         (then (expr (call "bc2::fn:add_drop" (var ws) (var sid) (field (var v) name) (field (var v) tid) (i32 0)))))))))
-              (expr (call "bc2::fn:var_set_moved" (var vars) (var sl) (i32 0)))
-              (if (eq (var set_mc) (i32 2))
-                (then (expr (call "bc2::fn:record_spawn_pins" (var ws) (var ctx) (var vars) (field (var s) a) (var sl)))))))
+              (expr (call "bc2::fn:var_set_moved" (var vars) (var sl) (i32 0)))))
           (ret (i32 0))))
 
       (if (eq (var k) (call "ir::fn:st_deref_set"))
@@ -475,6 +482,7 @@
         (then
           (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (field (var s) a) (i32 0) (var loop_depth) (i64 128)))
           (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (field (var s) b) (i32 0) (var loop_depth) (i64 128)))
+          (expr (call "bc2::fn:check_lock_guards_unborrowed" (var ws) (var ctx) (var vars) (var line) (var col)))
           (ret (i32 0))))
 
       (if (eq (var k) (call "ir::fn:st_aligned_free_bytes"))
@@ -676,13 +684,19 @@
                                           (expr (vec_push (var vars)
                                             (struct_init "bc2::BorrowVar" (call "buf::fn:span_empty") (i32 -1) (i32 0)
                                               (i32 0) (i32 0) (i32 0) (var raw_ls) (i32 2) (var next_sd) (var loop_depth))))))))
+                                  (let saved_lg i64 (vec_len (field (deref (var ctx)) lock_guards)))
                                   (if (or (gt (field (field (var s) span) len) (i32 0)) (gte (var lk_tgt) (i32 0)))
                                     (then
+                                      (let g_idx i64 (vec_len (var vars)))
                                       (expr (vec_push (var vars)
                                         (struct_init "bc2::BorrowVar" (field (var s) span) (var g_tid) (i32 0)
-                                          (i32 0) (i32 0) (i32 0) (var lk_tgt) (var lk_bm) (var next_sd) (var loop_depth))))))
+                                          (i32 0) (i32 0) (i32 0) (var lk_tgt) (var lk_bm) (var next_sd) (var loop_depth))))
+                                      (if (and (gt (field (field (var s) span) len) (i32 0)) (lte (var g_idx) (i64 2147483647)))
+                                        (then (expr (vec_push (field (var ctx) lock_guards) (cast i32 (var g_idx))))))))
                                   (let last_lk i32 (var sid))
                                   (let r_lk i32 (call "fn:check_block" (var ws) (var ctx) (var vars) (field (var s) list_off) (field (var s) list_len) (var next_sd) (var loop_depth) (borrow_mut last_lk) (var nd)))
+                                  (if (lte (var saved_lg) (vec_len (field (deref (var ctx)) lock_guards)))
+                                    (then (vec_truncate (field (var ctx) lock_guards) (var saved_lg))))
                                   (let emit_lk i32 (i32 1))
                                   (if (neq (var r_lk) (i32 0)) (then (set emit_lk (i32 0))))
                                   (expr (call "bc2::fn:pop_scope" (var ws) (var ctx) (var vars) (var saved_l) (var emit_lk) (var last_lk) (i32 0) (field (var s) line)))
@@ -705,6 +719,7 @@
       (if (or (lt (var fn_idx) (i64 0)) (gte (var fn_idx) (vec_len (field (deref (var ws)) fns)))) (then (ret)))
       (field_set ctx mod_idx (var mod_idx))
       (vec_clear (field (var ctx) pins))
+      (vec_clear (field (var ctx) lock_guards))
       (let f (struct "ir::IrFn") (deref (vec_borrow (field (deref (var ws)) fns) (var fn_idx))))
       (if (neq (call "bc2::fn:type_has_prop_m" (var ws) (field (var f) ret_tid) (i32 2) (i64 32)) (i32 0))
         (then (expr (call "bc2::fn:bc_err" (var ws) (var ctx) (call "ir::fn:diag_escaping_borrow") (field (var f) line) (i32 1)))))
@@ -778,7 +793,7 @@
     (effects read_mem write_mem alloc)
     (body
       (let diag_before i64 (vec_len (field (deref (var ws)) diags)))
-      (let ctx (struct "bc2::BorrowCtx") (struct_init "bc2::BorrowCtx" (i32 0) (i32 0) (vec_new (struct "bc2::SpawnPin"))))
+      (let ctx (struct "bc2::BorrowCtx") (struct_init "bc2::BorrowCtx" (i32 0) (i32 0) (vec_new (struct "bc2::SpawnPin")) (vec_new i32)))
 
       (let order (vec i32) (vec_new i32))
       (let tlen i64 (vec_len (field (deref (var ws)) topo_order)))
