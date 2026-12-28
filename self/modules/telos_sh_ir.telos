@@ -31,6 +31,8 @@
   (fn "fn:ty_arena" (name "ty_arena") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 23))))
   (fn "fn:ty_mutex" (name "ty_mutex") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 24))))
   (fn "fn:ty_arc" (name "ty_arc") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 25))))
+  (fn "fn:ty_condvar" (name "ty_condvar") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 26))))
+  (fn "fn:ty_thread_handle" (name "ty_thread_handle") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 27))))
 
   ;; Memory Order Constants (mo_* -> i32)
   (fn "fn:mo_relaxed" (name "mo_relaxed") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 1))))
@@ -116,6 +118,14 @@
   (fn "fn:ex_arc_from_raw" (name "ex_arc_from_raw") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 72))))
   (fn "fn:ex_arc_borrow_raw" (name "ex_arc_borrow_raw") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 73))))
   (fn "fn:ex_arc_clone_raw" (name "ex_arc_clone_raw") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 74))))
+  (fn "fn:ex_condvar_new" (name "ex_condvar_new") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 75))))
+  (fn "fn:ex_condvar_wait_timeout" (name "ex_condvar_wait_timeout") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 76))))
+  (fn "fn:ex_spawn" (name "ex_spawn") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 77))))
+  (fn "fn:ex_join" (name "ex_join") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 78))))
+  (fn "fn:ex_aligned_alloc_bytes" (name "ex_aligned_alloc_bytes") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 79))))
+  (fn "fn:ex_clock_monotonic_ns" (name "ex_clock_monotonic_ns") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 80))))
+  (fn "fn:ex_cpu_count" (name "ex_cpu_count") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 81))))
+  (fn "fn:ex_os_errno_get" (name "ex_os_errno_get") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 82))))
 
   ;; ============================================================================
   ;; BinOp / UnOp Constants (op_* -> i32)
@@ -162,6 +172,11 @@
   (fn "fn:st_match_result" (name "st_match_result") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 15))))
   (fn "fn:st_atomic_store" (name "st_atomic_store") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 16))))
   (fn "fn:st_with_lock" (name "st_with_lock") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 17))))
+  (fn "fn:st_condvar_wait" (name "st_condvar_wait") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 18))))
+  (fn "fn:st_condvar_notify" (name "st_condvar_notify") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 19))))
+  (fn "fn:st_aligned_free_bytes" (name "st_aligned_free_bytes") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 20))))
+  (fn "fn:st_os_errno_set" (name "st_os_errno_set") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 21))))
+  (fn "fn:st_thread_yield" (name "st_thread_yield") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 22))))
 
   ;; ============================================================================
   ;; Effect Bitmask Constants (eff_* -> i32, exact Stage-0 EffectBits parity)

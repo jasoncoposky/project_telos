@@ -70,10 +70,13 @@
                                           (or (eq (var k) (call "ir::fn:ty_fn_ptr"))
                                               (eq (var k) (call "ir::fn:ty_arc")))))))))))
         (then (ret (struct_init "AbiLayout" (i64 8) (i64 8)))))
-      (if (or (eq (var k) (call "ir::fn:ty_slice")) (eq (var k) (call "ir::fn:ty_mut_slice")))
+      (if (or (eq (var k) (call "ir::fn:ty_slice"))
+              (or (eq (var k) (call "ir::fn:ty_mut_slice")) (eq (var k) (call "ir::fn:ty_thread_handle"))))
         (then (ret (struct_init "AbiLayout" (i64 16) (i64 8)))))
       (if (or (eq (var k) (call "ir::fn:ty_vec")) (eq (var k) (call "ir::fn:ty_arena")))
         (then (ret (struct_init "AbiLayout" (i64 24) (i64 8)))))
+      (if (eq (var k) (call "ir::fn:ty_condvar"))
+        (then (ret (struct_init "AbiLayout" (i64 48) (i64 8)))))
       (let nd i64 (sub (var depth_rem) (i64 1)))
       (if (eq (var k) (call "ir::fn:ty_atomic"))
         (then (ret (call "fn:abi_type_layout" (var ws) (field (var t) elem_tid) (var nd)))))
@@ -195,7 +198,9 @@
                            (or (eq (var k) (call "ir::fn:ty_struct"))
                                (or (eq (var k) (call "ir::fn:ty_stack_buf"))
                                    (or (eq (var k) (call "ir::fn:ty_result"))
-                                       (eq (var k) (call "ir::fn:ty_mutex"))))))))))))
+                                       (or (eq (var k) (call "ir::fn:ty_mutex"))
+                                           (or (eq (var k) (call "ir::fn:ty_condvar"))
+                                               (eq (var k) (call "ir::fn:ty_thread_handle"))))))))))))))
 
   (fn "fn:abi_needs_zext" (name "abi_needs_zext") (export_c false) (vis public)
     (params (ws (ref (struct "ir::WorkspaceIr"))) (tid i32)) (ret bool) (effects read_mem)
@@ -204,8 +209,10 @@
       (ret (or (eq (var k) (call "ir::fn:ty_bool"))
                (or (eq (var k) (call "ir::fn:ty_u8")) (eq (var k) (call "ir::fn:ty_u16")))))))
 
-  ;; Validate C-ABI exportable types (fail-closed on nested Result, stack_buf in Result/slice/top-level)
-  ;; ctx_mode: 0=top-level param/ret, 1=inside struct field/ref, 2=inside result/slice
+  ;; Validate C-ABI exportable types (fail-closed on nested Result, stack_buf in Result/slice/top-level,
+  ;; struct containing mutex across export_c C boundary, and thread_handle anywhere)
+  ;; ctx_mode: 0=export_c top-level, 1=export_c direct ref/mut_ref, 2=inside result/slice,
+  ;;           3=export_c struct field, 4=private fn_addr top-level, 5=private fn_addr ref/struct field
   (fn "fn:abi_validate_export_type" (name "abi_validate_export_type") (export_c false) (vis public)
     (params (ws (ref (struct "ir::WorkspaceIr"))) (tid i32) (ctx_mode i32) (depth_rem i64))
     (ret i32) (effects read_mem)
@@ -218,29 +225,35 @@
       (let t (struct "ir::IrType") (deref (vec_borrow (field (deref (var ws)) types) (var t64))))
       (let k i32 (field (var t) kind))
       (let nd i64 (sub (var depth_rem) (i64 1)))
+      (if (eq (var k) (call "ir::fn:ty_thread_handle")) (then (ret (i32 -1))))
       (if (eq (var k) (call "ir::fn:ty_result"))
         (then
-          (if (neq (var ctx_mode) (i32 0)) (then (ret (i32 -1))))
+          (if (and (neq (var ctx_mode) (i32 0)) (neq (var ctx_mode) (i32 4))) (then (ret (i32 -1))))
           (if (neq (call "fn:abi_validate_export_type" (var ws) (field (var t) elem_tid) (i32 2) (var nd)) (i32 0)) (then (ret (i32 -1))))
           (if (neq (call "fn:abi_validate_export_type" (var ws) (field (var t) err_tid) (i32 2) (var nd)) (i32 0)) (then (ret (i32 -1))))
           (ret (i32 0))))
       (if (eq (var k) (call "ir::fn:ty_mutex"))
         (then
-          (if (neq (var ctx_mode) (i32 1)) (then (ret (i32 -1))))
+          (if (and (neq (var ctx_mode) (i32 1)) (neq (var ctx_mode) (i32 5))) (then (ret (i32 -1))))
           (ret (i32 0))))
-      (if (eq (var k) (call "ir::fn:ty_atomic"))
+      (if (or (eq (var k) (call "ir::fn:ty_atomic")) (eq (var k) (call "ir::fn:ty_condvar")))
         (then
-          (if (and (neq (var ctx_mode) (i32 1)) (neq (var ctx_mode) (i32 3))) (then (ret (i32 -1))))
+          (if (and (neq (var ctx_mode) (i32 1)) (and (neq (var ctx_mode) (i32 3)) (neq (var ctx_mode) (i32 5))))
+            (then (ret (i32 -1))))
           (ret (i32 0))))
       (if (eq (var k) (call "ir::fn:ty_stack_buf"))
         (then
           ;; Fixed-size arrays are only supported in C-ABI as struct fields (T f[N];) or via ref
-          (if (and (neq (var ctx_mode) (i32 1)) (neq (var ctx_mode) (i32 3))) (then (ret (i32 -1))))
+          (if (and (neq (var ctx_mode) (i32 1)) (and (neq (var ctx_mode) (i32 3)) (neq (var ctx_mode) (i32 5))))
+            (then (ret (i32 -1))))
           (ret (call "fn:abi_validate_export_type" (var ws) (field (var t) elem_tid) (i32 2) (var nd)))))
       (if (or (eq (var k) (call "ir::fn:ty_slice")) (eq (var k) (call "ir::fn:ty_mut_slice")))
         (then (ret (call "fn:abi_validate_export_type" (var ws) (field (var t) elem_tid) (i32 2) (var nd)))))
       (if (or (eq (var k) (call "ir::fn:ty_ref")) (eq (var k) (call "ir::fn:ty_mut_ref")))
-        (then (ret (call "fn:abi_validate_export_type" (var ws) (field (var t) elem_tid) (i32 1) (var nd)))))
+        (then
+          (let rctx i32 (i32 1))
+          (if (or (eq (var ctx_mode) (i32 4)) (eq (var ctx_mode) (i32 5))) (then (set rctx (i32 5))))
+          (ret (call "fn:abi_validate_export_type" (var ws) (field (var t) elem_tid) (var rctx) (var nd)))))
       (if (eq (var k) (call "ir::fn:ty_struct"))
         (then
           (let s64 i64 (cast i64 (field (var t) struct_idx)))
@@ -260,7 +273,7 @@
                     (then
                       (let ftid i32 (field (deref (vec_borrow (field (deref (var ws)) fields) (var fidx))) type_id))
                       (let fctx i32 (i32 3))
-                      (if (eq (var ctx_mode) (i32 1)) (then (set fctx (i32 1))))
+                      (if (eq (var ctx_mode) (i32 5)) (then (set fctx (i32 5))))
                       (if (neq (call "fn:abi_validate_export_type" (var ws) (var ftid) (var fctx) (var nd)) (i32 0)) (then (ret (i32 -1))))))
                   (set fi (add (var fi) (i64 1)))))))
           (ret (i32 0))))
@@ -270,7 +283,9 @@
     (params (ws (ref (struct "ir::WorkspaceIr"))) (f (struct "ir::IrFn")))
     (ret i32) (effects read_mem)
     (body
-      (if (neq (call "fn:abi_validate_export_type" (var ws) (field (var f) ret_tid) (i32 0) (i64 32)) (i32 0)) (then (ret (i32 -1))))
+      (let root_ctx i32 (i32 0))
+      (if (eq (field (var f) export_c) (i32 0)) (then (set root_ctx (i32 4))))
+      (if (neq (call "fn:abi_validate_export_type" (var ws) (field (var f) ret_tid) (var root_ctx) (i64 32)) (i32 0)) (then (ret (i32 -1))))
       (let poff i64 (cast i64 (field (var f) params_off)))
       (let plen i64 (cast i64 (field (var f) params_len)))
       (if (and (gte (var poff) (i64 0)) (gt (var plen) (i64 0)))
@@ -284,7 +299,7 @@
               (if (lt (var pidx) (vec_len (field (deref (var ws)) params)))
                 (then
                   (let ptid i32 (field (deref (vec_borrow (field (deref (var ws)) params) (var pidx))) type_id))
-                  (if (neq (call "fn:abi_validate_export_type" (var ws) (var ptid) (i32 0) (i64 32)) (i32 0)) (then (ret (i32 -1))))))
+                  (if (neq (call "fn:abi_validate_export_type" (var ws) (var ptid) (var root_ctx) (i64 32)) (i32 0)) (then (ret (i32 -1))))))
               (set pi (add (var pi) (i64 1)))))))
       (ret (i32 0))))
 

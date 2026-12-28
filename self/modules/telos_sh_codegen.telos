@@ -12,6 +12,7 @@
   (import "telos_sh_header" (as "hdr"))
   (import "telos_sh_codegen_ffi" (as "cgffi"))
   (import "telos_sh_codegen_sync" (as "cgsync"))
+  (import "telos_sh_codegen_os" (as "cgos"))
   (import "telos_sh_codegen_conc" (as "cgconc"))
   (import "telos_sh_codegen_expr" (as "cgex"))
 
@@ -458,6 +459,7 @@
                 (then (set el_t (call "cgty::fn:cg_type_elem" (var ws) (var at)))))))
           (expr (call "cgsync::fn:emit_atomic_store_ir" (var ws) (var st) (var pv) (var vv) (var el_t) (field (var s) c)))
           (ret)))
+      (expr (call "cgex::fn:emit_c24_stmt" (var ws) (var st) (var s)))
       (ret)))
 
   (fn "fn:emit_match_arm_bind" (name "emit_match_arm_bind") (export_c false) (vis private)
@@ -1005,6 +1007,7 @@
       (expr (call "cgty::fn:prescan_and_emit_strings" (var ws) (borrow_mut st) (var out_ll)))
       (expr (call "cgconc::fn:emit_globals" (var ws) (borrow_mut st) (borrow order) (var out_ll)))
       (expr (call "cgty::fn:emit_decls_and_runtime" (var out_ll)))
+      (expr (call "cgos::fn:emit_c24_runtime_decls" (var out_ll)))
       (expr (call "cgffi::fn:emit_extern_decls" (var ws) (borrow order) (var out_ll)))
       (expr (call "cgsync::fn:emit_struct_drop_helpers" (var ws) (borrow order) (var out_ll)))
 
@@ -1032,6 +1035,8 @@
                       (set fi (add (var fi) (i64 1)))))))))
           (set oi (add (var oi) (i64 1)))))
 
+      (if (gt (vec_len (field (var st) spawn_ir)) (i64 0))
+        (then (expr (call "buf::fn:buf_push_slice" (var out_ll) (vec_as_slice (field (var st) spawn_ir))))))
       (expr (call "cgffi::fn:emit_fn_ptr_thunks" (var ws) (borrow_mut st) (var out_ll)))
 
       (if (eq (var test_mode) (i32 0))

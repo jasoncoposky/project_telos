@@ -265,6 +265,12 @@
           (expr (call "cgty::fn:b_v" (var st) (var ptr_val)))
           (expr (call "cgty::fn:b_s" (var st) (strz_as_slice (str_z ")\n"))))
           (ret)))
+      (if (eq (var k) (call "ir::fn:ty_condvar"))
+        (then
+          (expr (call "cgty::fn:b_s" (var st) (strz_as_slice (str_z "  call i32 @pthread_cond_destroy(ptr "))))
+          (expr (call "cgty::fn:b_v" (var st) (var ptr_val)))
+          (expr (call "cgty::fn:b_s" (var st) (strz_as_slice (str_z ")\n"))))
+          (ret)))
       (if (eq (var k) (call "ir::fn:ty_arc"))
         (then
           (let el_tid i32 (field (var t) elem_tid))

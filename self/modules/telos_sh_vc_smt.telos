@@ -359,6 +359,42 @@
       (if (lte (var idx) (i64 2147483647)) (then (ret (cast i32 (var idx)))))
       (ret (i32 -1))))
 
+  (fn "fn:copy_slot_fsyms" (name "copy_slot_fsyms") (export_c false) (vis public)
+    (params (env (mut_ref (struct "VcEnv"))) (src_slot i32) (dst_slot i32))
+    (ret void) (effects read_mem write_mem alloc)
+    (body
+      (if (or (lt (var src_slot) (i32 0)) (or (lt (var dst_slot) (i32 0)) (eq (var src_slot) (var dst_slot))))
+        (then (ret)))
+      (let nf i64 (vec_len (field (deref (var env)) fsyms))) (let fi i64 (i64 0))
+      (while (lt (var fi) (var nf))
+        (invariant (gte (var fi) (i64 0)) (lte (var fi) (var nf))) (decreases (sub (var nf) (var fi)))
+        (body
+          (if (lt (var fi) (vec_len (field (deref (var env)) fsyms)))
+            (then
+              (let fs (struct "FieldSym") (deref (vec_borrow (field (deref (var env)) fsyms) (var fi))))
+              (if (eq (field (var fs) root_slot) (var src_slot))
+                (then
+                  (expr (vec_push (field (var env) fsyms)
+                          (struct_init "FieldSym" (var dst_slot) (field (var fs) field_name)
+                                       (field (var fs) tid) (field (var fs) ver) (field (var fs) len_ver))))))))
+          (set fi (add (var fi) (i64 1)))))
+      (ret)))
+
+  (fn "fn:fsym_bind" (name "fsym_bind") (export_c false) (vis public)
+    (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (env (mut_ref (struct "VcEnv")))
+            (rsl i32) (fn_sp (struct "buf::StrSpan")) (ftid i32)
+            (vsp (struct "buf::StrSpan")) (lsp (struct "buf::StrSpan")))
+    (ret void) (effects read_mem write_mem alloc)
+    (body
+      (if (lt (var rsl) (i32 0)) (then (ret)))
+      (let f64 i64 (cast i64 (call "fn:fsym_get" (var ws) (var env) (var rsl) (var fn_sp) (var ftid))))
+      (if (and (gte (var f64) (i64 0)) (lt (var f64) (vec_len (field (deref (var env)) fsyms))))
+        (then
+          (let fs (struct "FieldSym") (deref (vec_borrow (field (deref (var env)) fsyms) (var f64))))
+          (expr (call "fn:pc_eq_sym" (var env) (i32 0) (field (var fs) ver) (var vsp)))
+          (expr (call "fn:pc_eq_sym" (var env) (i32 1) (field (var fs) len_ver) (var lsp)))))
+      (ret)))
+
   (fn "fn:havoc_slot" (name "havoc_slot") (export_c false) (vis public)
     (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (env (mut_ref (struct "VcEnv"))) (slot i32) (hv i32) (hl i32))
     (ret void) (effects read_mem write_mem alloc)

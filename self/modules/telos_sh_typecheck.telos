@@ -337,6 +337,28 @@
           (let val_t i32 (call "tcc::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) b) (i64 128)))
           (expr (call "tcc::fn:check_atomic_store_stmt" (var ws) (var ctx) (field (var s) a) (var tgt_t) (var val_t) (field (var s) c) (var line) (var col)))
           (ret (i32 0))))
+
+      (if (eq (var k) (call "ir::fn:st_condvar_wait"))
+        (then
+          (let cv_t i32 (call "tcc::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) a) (i64 128)))
+          (let mtx_t i32 (call "tcc::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) b) (i64 128)))
+          (expr (call "tcc::fn:check_condvar_wait_stmt" (var ws) (var ctx) (field (var s) a) (var cv_t) (field (var s) b) (var mtx_t) (var line) (var col)))
+          (ret (i32 0))))
+
+      (if (eq (var k) (call "ir::fn:st_condvar_notify"))
+        (then
+          (let cv_t i32 (call "tcc::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) a) (i64 128)))
+          (expr (call "tcc::fn:check_condvar_notify_stmt" (var ws) (var ctx) (field (var s) a) (var cv_t) (var line) (var col)))
+          (ret (i32 0))))
+
+      (if (or (eq (var k) (call "ir::fn:st_aligned_free_bytes"))
+              (or (eq (var k) (call "ir::fn:st_os_errno_set")) (eq (var k) (call "ir::fn:st_thread_yield"))))
+        (then
+          (let ta i32 (i32 -1))
+          (if (gte (field (var s) a) (i32 0))
+            (then (set ta (call "tcc::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) a) (i64 128)))))
+          (expr (call "tcc::fn:check_c24_os_stmt" (var ws) (var ctx) (var k) (var ta) (var line) (var col)))
+          (ret (i32 0))))
       (ret (i32 0))))
 
   (fn "fn:check_bool_expr_range" (name "check_bool_expr_range") (export_c false) (vis private)
@@ -623,9 +645,10 @@
       (if (or (eq (var k) (call "ir::fn:ty_vec"))
               (or (eq (var k) (call "ir::fn:ty_arena"))
                   (or (eq (var k) (call "ir::fn:ty_linear_handle"))
-                      (or (eq (var k) (call "ir::fn:ty_ref"))
-                          (or (eq (var k) (call "ir::fn:ty_mut_ref"))
-                              (or (eq (var k) (call "ir::fn:ty_slice")) (eq (var k) (call "ir::fn:ty_mut_slice"))))))))
+                      (or (eq (var k) (call "ir::fn:ty_thread_handle"))
+                          (or (eq (var k) (call "ir::fn:ty_ref"))
+                              (or (eq (var k) (call "ir::fn:ty_mut_ref"))
+                                  (or (eq (var k) (call "ir::fn:ty_slice")) (eq (var k) (call "ir::fn:ty_mut_slice")))))))))
         (then (ret (i32 1))))
       (let nd i64 (sub (var depth_rem) (i64 1)))
       (if (or (eq (var k) (call "ir::fn:ty_stack_buf")) (eq (var k) (call "ir::fn:ty_atomic")))
@@ -677,7 +700,8 @@
               (or (eq (var k) (call "ir::fn:ex_float_lit"))
                   (or (eq (var k) (call "ir::fn:ex_handle_null"))
                       (or (eq (var k) (call "ir::fn:ex_fn_ptr_null"))
-                          (or (eq (var k) (call "ir::fn:ex_stack_buf_zero")) (eq (var k) (call "ir::fn:ex_str_z")))))))
+                          (or (eq (var k) (call "ir::fn:ex_stack_buf_zero"))
+                              (or (eq (var k) (call "ir::fn:ex_str_z")) (eq (var k) (call "ir::fn:ex_condvar_new"))))))))
         (then (ret (i32 1))))
       (let nd i64 (sub (var depth_rem) (i64 1)))
       (if (and (eq (var k) (call "ir::fn:ex_unop")) (eq (field (var e) op) (call "ir::fn:op_neg")))

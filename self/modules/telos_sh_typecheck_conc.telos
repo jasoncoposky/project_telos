@@ -73,7 +73,8 @@
       (let nd i64 (sub (var depth_rem) (i64 1)))
       (if (or (eq (var k) (call "ir::fn:ty_vec"))
               (or (eq (var k) (call "ir::fn:ty_stack_buf"))
-                  (or (eq (var k) (call "ir::fn:ty_mutex")) (eq (var k) (call "ir::fn:ty_arc")))))
+                  (or (eq (var k) (call "ir::fn:ty_mutex"))
+                      (or (eq (var k) (call "ir::fn:ty_arc")) (eq (var k) (call "ir::fn:ty_thread_handle"))))))
         (then (ret (call "fn:type_contains_slice" (var ws) (field (var t) elem_tid) (var nd)))))
       (if (eq (var k) (call "ir::fn:ty_result"))
         (then
@@ -160,6 +161,101 @@
         (then (ret (call "tce::fn:err_tm" (var ws) (var ctx) (var line) (var col)))))
       (let inner i32 (call "tce::fn:type_elem" (var ws) (var u)))
       (ret (call "tce::fn:mk_wrap" (var ws) (call "ir::fn:ty_mut_ref") (var inner)))))
+
+  (fn "fn:check_sync_target_kind" (name "check_sync_target_kind") (export_c false) (vis private)
+    (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (ctx (mut_ref (struct "tce::TcCtx")))
+            (eid i32) (tid i32) (want_k i32) (line i32) (col i32))
+    (ret void) (effects read_mem write_mem alloc)
+    (body
+      (if (lt (var tid) (i32 0)) (then (ret)))
+      (if (not (call "fn:is_sync_place_expr" (var ws) (var eid) (i64 32)))
+        (then (expr (call "tce::fn:err_tm" (var ws) (var ctx) (var line) (var col))) (ret)))
+      (let u i32 (var tid))
+      (let step i64 (i64 0))
+      (while (lt (var step) (i64 4))
+        (invariant (gte (var step) (i64 0)) (lte (var step) (i64 4)))
+        (decreases (sub (i64 4) (var step)))
+        (body
+          (let uk i32 (call "tce::fn:type_kind" (var ws) (var u)))
+          (if (or (eq (var uk) (call "ir::fn:ty_ref"))
+                  (or (eq (var uk) (call "ir::fn:ty_mut_ref")) (eq (var uk) (call "ir::fn:ty_arc"))))
+            (then (set u (call "tce::fn:type_elem" (var ws) (var u))))
+            (else (set step (i64 4))))
+          (if (lt (var step) (i64 4)) (then (set step (add (var step) (i64 1)))))))
+      (if (neq (call "tce::fn:type_kind" (var ws) (var u)) (var want_k))
+        (then (expr (call "tce::fn:err_tm" (var ws) (var ctx) (var line) (var col)))))
+      (ret)))
+
+  (fn "fn:check_condvar_wait_stmt" (name "check_condvar_wait_stmt") (export_c false) (vis public)
+    (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (ctx (mut_ref (struct "tce::TcCtx")))
+            (cv_eid i32) (cv_t i32) (mtx_eid i32) (mtx_t i32) (line i32) (col i32))
+    (ret void) (effects read_mem write_mem alloc)
+    (body
+      (expr (call "tce::fn:check_eff" (var ws) (var ctx) (call "ir::fn:eff_lock") (var line) (var col)))
+      (expr (call "fn:check_sync_target_kind" (var ws) (var ctx) (var cv_eid) (var cv_t) (call "ir::fn:ty_condvar") (var line) (var col)))
+      (expr (call "fn:check_sync_target_kind" (var ws) (var ctx) (var mtx_eid) (var mtx_t) (call "ir::fn:ty_mutex") (var line) (var col)))
+      (ret)))
+
+  (fn "fn:check_condvar_notify_stmt" (name "check_condvar_notify_stmt") (export_c false) (vis public)
+    (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (ctx (mut_ref (struct "tce::TcCtx")))
+            (cv_eid i32) (cv_t i32) (line i32) (col i32))
+    (ret void) (effects read_mem write_mem alloc)
+    (body
+      (expr (call "tce::fn:check_eff" (var ws) (var ctx) (call "ir::fn:eff_lock") (var line) (var col)))
+      (expr (call "fn:check_sync_target_kind" (var ws) (var ctx) (var cv_eid) (var cv_t) (call "ir::fn:ty_condvar") (var line) (var col)))
+      (ret)))
+
+  (fn "fn:check_c24_os_stmt" (name "check_c24_os_stmt") (export_c false) (vis public)
+    (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (ctx (mut_ref (struct "tce::TcCtx")))
+            (k i32) (ta i32) (line i32) (col i32))
+    (ret void) (effects read_mem write_mem alloc)
+    (body
+      (if (eq (var k) (call "ir::fn:st_aligned_free_bytes"))
+        (then
+          (expr (call "tce::fn:check_eff" (var ws) (var ctx) (| (call "ir::fn:eff_alloc") (call "ir::fn:eff_ffi")) (var line) (var col)))
+          (if (gte (var ta) (i32 0))
+            (then
+              (let hk i32 (call "tce::fn:type_kind" (var ws) (var ta)))
+              (if (and (neq (var hk) (call "ir::fn:ty_handle")) (neq (var hk) (call "ir::fn:ty_linear_handle")))
+                (then (expr (call "tce::fn:err_tm" (var ws) (var ctx) (var line) (var col)))))))
+          (ret)))
+      (if (eq (var k) (call "ir::fn:st_os_errno_set"))
+        (then
+          (expr (call "tce::fn:check_eff" (var ws) (var ctx) (| (call "ir::fn:eff_write_mem") (call "ir::fn:eff_ffi")) (var line) (var col)))
+          (expr (call "tce::fn:expect_kind" (var ws) (var ctx) (var ta) (call "ir::fn:ty_i32") (var line) (var col)))
+          (ret)))
+      (if (eq (var k) (call "ir::fn:st_thread_yield"))
+        (then (expr (call "tce::fn:check_eff" (var ws) (var ctx) (call "ir::fn:eff_thread") (var line) (var col)))))
+      (ret)))
+
+  (fn "fn:check_spawn_resolved" (name "check_spawn_resolved") (export_c false) (vis private)
+    (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (ctx (mut_ref (struct "tce::TcCtx")))
+            (eid i32) (e (struct "ir::IrExpr")) (arg_tids (ref (vec i32))))
+    (ret i32) (effects read_mem write_mem alloc)
+    (body
+      (let line i32 (field (var e) line))
+      (let col i32 (field (var e) col))
+      (expr (call "tce::fn:check_eff" (var ws) (var ctx) (call "ir::fn:eff_thread") (var line) (var col)))
+      (let na i64 (vec_len (deref (var arg_tids))))
+      (let ai i64 (i64 0))
+      (while (lt (var ai) (var na))
+        (invariant (gte (var ai) (i64 0)) (lte (var ai) (var na)))
+        (decreases (sub (var na) (var ai)))
+        (body
+          (let at i32 (deref (vec_borrow (deref (var arg_tids)) (var ai))))
+          (let ak i32 (call "tce::fn:type_kind" (var ws) (var at)))
+          (if (or (eq (var ak) (call "ir::fn:ty_mut_ref")) (eq (var ak) (call "ir::fn:ty_mut_slice")))
+            (then (expr (call "tce::fn:err_tm" (var ws) (var ctx) (var line) (var col)))))
+          (set ai (add (var ai) (i64 1)))))
+      (let ret_t i32 (call "tce::fn:check_call_resolved" (var ws) (var ctx) (var eid) (var e) (var arg_tids)))
+      (let e64 i64 (cast i64 (var eid)))
+      (if (and (gte (var e64) (i64 0)) (lt (var e64) (vec_len (field (deref (var ws)) exprs))))
+        (then
+          (if (neq (field (deref (vec_borrow (field (deref (var ws)) exprs) (var e64))) callee_is_extern) (i32 0))
+            (then (expr (call "tce::fn:err_tm" (var ws) (var ctx) (var line) (var col))) (ret (i32 -1))))))
+      (if (lt (var ret_t) (i32 0)) (then (ret (i32 -1))))
+      (let th_t i32 (call "tce::fn:mk_wrap" (var ws) (call "ir::fn:ty_thread_handle") (var ret_t)))
+      (ret (call "tce::fn:set_expr_tid" (var ws) (var eid) (var th_t)))))
 
   (fn "fn:check_sync_expr" (name "check_sync_expr") (export_c false) (vis private)
     (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (ctx (mut_ref (struct "tce::TcCtx")))
@@ -308,6 +404,21 @@
             (then (ret (call "tce::fn:mk_wrap" (var ws) (call "ir::fn:ty_ref") (var et)))))
           (ret (call "tce::fn:mk_wrap" (var ws) (call "ir::fn:ty_arc") (var et)))))
 
+      (if (eq (var k) (call "ir::fn:ex_condvar_wait_timeout"))
+        (then
+          (expr (call "tce::fn:check_eff" (var ws) (var ctx) (call "ir::fn:eff_lock") (var line) (var col)))
+          (expr (call "fn:check_sync_target_kind" (var ws) (var ctx) (field (var e) a) (var ta) (call "ir::fn:ty_condvar") (var line) (var col)))
+          (expr (call "fn:check_sync_target_kind" (var ws) (var ctx) (field (var e) b) (var tb) (call "ir::fn:ty_mutex") (var line) (var col)))
+          (expr (call "tce::fn:expect_kind" (var ws) (var ctx) (var tc) (call "ir::fn:ty_i64") (var line) (var col)))
+          (ret (field (deref (var ctx)) prim_bool))))
+
+      (if (eq (var k) (call "ir::fn:ex_aligned_alloc_bytes"))
+        (then
+          (expr (call "tce::fn:check_eff" (var ws) (var ctx) (| (call "ir::fn:eff_alloc") (call "ir::fn:eff_ffi")) (var line) (var col)))
+          (expr (call "tce::fn:expect_kind" (var ws) (var ctx) (var ta) (call "ir::fn:ty_u64") (var line) (var col)))
+          (expr (call "tce::fn:expect_kind" (var ws) (var ctx) (var tb) (call "ir::fn:ty_u64") (var line) (var col)))
+          (ret (field (deref (var ctx)) prim_rawbuf))))
+
       (ret (i32 -2))))
 
   ;; ============================================================================
@@ -335,7 +446,8 @@
           (ret (call "tce::fn:set_expr_tid" (var ws) (var eid) (var leaf_t)))))
 
       (if (or (eq (var k) (call "ir::fn:ex_call"))
-              (or (eq (var k) (call "ir::fn:ex_struct_init")) (eq (var k) (call "ir::fn:ex_call_indirect"))))
+              (or (eq (var k) (call "ir::fn:ex_spawn"))
+                  (or (eq (var k) (call "ir::fn:ex_struct_init")) (eq (var k) (call "ir::fn:ex_call_indirect")))))
         (then
           (let fp_t i32 (i32 -1))
           (if (eq (var k) (call "ir::fn:ex_call_indirect"))
@@ -359,6 +471,8 @@
                   (set i (add (var i) (i64 1)))))))
           (if (eq (var k) (call "ir::fn:ex_call"))
             (then (ret (call "tce::fn:check_call_resolved" (var ws) (var ctx) (var eid) (var e) (borrow args)))))
+          (if (eq (var k) (call "ir::fn:ex_spawn"))
+            (then (ret (call "fn:check_spawn_resolved" (var ws) (var ctx) (var eid) (var e) (borrow args)))))
           (if (eq (var k) (call "ir::fn:ex_call_indirect"))
             (then
               (let rci i32 (call "tce::fn:check_call_indirect_resolved" (var ws) (var ctx) (var e) (var fp_t) (borrow args)))

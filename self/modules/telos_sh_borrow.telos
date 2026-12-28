@@ -67,6 +67,20 @@
                 (then (expr (call "bc2::fn:bc_err" (var ws) (var ctx) (call "ir::fn:diag_borrow_conflict") (var line) (var col)))))))
           (ret)))
 
+      ;; 1b. EX_JOIN (consumes linear thread_handle variable once)
+      (if (eq (var k) (call "ir::fn:ex_join"))
+        (then
+          (let sl i32 (call "bc2::fn:var_lookup" (var ws) (var vars) (field (var e) span)))
+          (let s64 i64 (cast i64 (var sl)))
+          (if (or (lt (var s64) (i64 0)) (gte (var s64) (vec_len (var vars)))) (then (ret)))
+          (let v (struct "bc2::BorrowVar") (deref (vec_borrow (deref (var vars)) (var s64))))
+          (if (neq (field (var v) moved) (i32 0))
+            (then (expr (call "bc2::fn:bc_err" (var ws) (var ctx) (call "ir::fn:diag_use_after_move") (var line) (var col))) (ret)))
+          (if (gt (var loop_depth) (field (var v) loop_depth))
+            (then (expr (call "bc2::fn:bc_err" (var ws) (var ctx) (call "ir::fn:diag_use_after_move_loop") (var line) (var col)))))
+          (expr (call "bc2::fn:var_set_moved" (var vars) (var sl) (i32 1)))
+          (ret)))
+
       ;; 2. Explicit shared/mutable leaf borrows
       (if (or (eq (var k) (call "ir::fn:ex_ref"))
               (or (eq (var k) (call "ir::fn:ex_mut_ref"))
@@ -89,9 +103,10 @@
                 (then (expr (call "bc2::fn:bc_err" (var ws) (var ctx) (call "ir::fn:diag_borrow_conflict") (var line) (var col)))))))
           (ret)))
 
-      ;; 3. EX_CALL, EX_CALL_INDIRECT & EX_STRUCT_INIT (with same-call temporary borrow conflict check)
+      ;; 3. EX_CALL, EX_SPAWN, EX_CALL_INDIRECT & EX_STRUCT_INIT (with same-call temporary borrow conflict check)
       (if (or (eq (var k) (call "ir::fn:ex_call"))
-              (or (eq (var k) (call "ir::fn:ex_struct_init")) (eq (var k) (call "ir::fn:ex_call_indirect"))))
+              (or (eq (var k) (call "ir::fn:ex_spawn"))
+                  (or (eq (var k) (call "ir::fn:ex_struct_init")) (eq (var k) (call "ir::fn:ex_call_indirect")))))
         (then
           (if (eq (var k) (call "ir::fn:ex_call_indirect"))
             (then (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (field (var e) a) (i32 0) (var loop_depth) (var nd)))))
@@ -434,6 +449,20 @@
           (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (field (var s) a) (i32 0) (var loop_depth) (i64 128)))
           (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (field (var s) b) (i32 1) (var loop_depth) (i64 128)))
           (ret (i32 0))))
+
+      (if (eq (var k) (call "ir::fn:st_condvar_wait"))
+        (then
+          (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (field (var s) a) (i32 0) (var loop_depth) (i64 128)))
+          (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (field (var s) b) (i32 0) (var loop_depth) (i64 128)))
+          (ret (i32 0))))
+
+      (if (or (eq (var k) (call "ir::fn:st_condvar_notify"))
+              (or (eq (var k) (call "ir::fn:st_aligned_free_bytes")) (eq (var k) (call "ir::fn:st_os_errno_set"))))
+        (then
+          (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (field (var s) a) (i32 0) (var loop_depth) (i64 128)))
+          (ret (i32 0))))
+
+      (if (eq (var k) (call "ir::fn:st_thread_yield")) (then (ret (i32 0))))
 
       (if (eq (var k) (call "ir::fn:st_expr"))
         (then

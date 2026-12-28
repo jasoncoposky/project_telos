@@ -262,10 +262,11 @@
           (if (or (lt (var elem) (i32 0)) (lt (call "fn:expect_rparen" (var ws) (var toks) (var pos) (var mod_idx)) (i32 0))) (then (ret (i32 -1))))
           (ret (call "fn:add_type_node" (var ws) (var wk) (var elem) (i32 -1) (var emp) (i64 0)))))
 
-      (if (call "buf::fn:span_eq_slice" (var lpool) (var head_sp) (strz_as_slice (str_z "arena")))
+      (let pk0 i32 (call "lex::fn:kw_prim_type" (var lpool) (var head_sp)))
+      (if (or (eq (var pk0) (call "ir::fn:ty_arena")) (eq (var pk0) (call "ir::fn:ty_condvar")))
         (then
           (if (lt (call "fn:expect_rparen" (var ws) (var toks) (var pos) (var mod_idx)) (i32 0)) (then (ret (i32 -1))))
-          (ret (call "fn:add_type_node" (var ws) (call "ir::fn:ty_arena") (i32 -1) (i32 -1) (var emp) (i64 0)))))
+          (ret (call "fn:add_type_node" (var ws) (var pk0) (i32 -1) (i32 -1) (var emp) (i64 0)))))
 
       (let is_struct bool (call "buf::fn:span_eq_slice" (var lpool) (var head_sp) (strz_as_slice (str_z "struct"))))
       (let is_handle bool (call "buf::fn:span_eq_slice" (var lpool) (var head_sp) (strz_as_slice (str_z "handle"))))
@@ -542,7 +543,14 @@
           (if (lt (call "fn:expect_rparen" (var ws) (var toks) (var pos) (var mod_idx)) (i32 0)) (then (ret (i32 -1))))
           (ret (var acc))))
 
-      (if (call "buf::fn:span_eq_slice" (var lpool) (var head_sp) (strz_as_slice (str_z "subslice")))
+      (let nul_ex i32 (call "lex::fn:kw_nullary_ex" (var lpool) (var head_sp)))
+      (if (gt (var nul_ex) (i32 0))
+        (then
+          (if (lt (call "fn:expect_rparen" (var ws) (var toks) (var pos) (var mod_idx)) (i32 0)) (then (ret (i32 -1))))
+          (ret (call "fn:add_expr_op" (var ws) (var nul_ex) (i32 0) (i32 -1) (i32 -1) (i32 -1) (var line) (var col)))))
+
+      (let is_sub bool (call "buf::fn:span_eq_slice" (var lpool) (var head_sp) (strz_as_slice (str_z "subslice"))))
+      (if (or (var is_sub) (call "buf::fn:span_eq_slice" (var lpool) (var head_sp) (strz_as_slice (str_z "condvar_wait_timeout"))))
         (then
           (let a i32 (call "fn:parse_expr" (var ws) (var toks) (var lpool) (var pos) (var mod_idx) (var next_d)))
           (if (lt (var a) (i32 0)) (then (ret (i32 -1))))
@@ -550,7 +558,9 @@
           (if (lt (var b) (i32 0)) (then (ret (i32 -1))))
           (let c i32 (call "fn:parse_expr" (var ws) (var toks) (var lpool) (var pos) (var mod_idx) (var next_d)))
           (if (or (lt (var c) (i32 0)) (lt (call "fn:expect_rparen" (var ws) (var toks) (var pos) (var mod_idx)) (i32 0))) (then (ret (i32 -1))))
-          (ret (call "fn:add_expr_op" (var ws) (call "ir::fn:ex_subslice") (i32 0) (var a) (var b) (var c) (var line) (var col)))))
+          (let tk3 i32 (call "ir::fn:ex_condvar_wait_timeout"))
+          (if (var is_sub) (then (set tk3 (call "ir::fn:ex_subslice"))))
+          (ret (call "fn:add_expr_op" (var ws) (var tk3) (i32 0) (var a) (var b) (var c) (var line) (var col)))))
 
       (let sl_code i32 (call "lex::fn:kw_slice_load" (var lpool) (var head_sp)))
       (if (gt (var sl_code) (i32 0))
@@ -693,7 +703,8 @@
           (ret (call "fn:add_expr_sp" (var ws) (call "ir::fn:ex_field") (var fsp) (var base) (var line) (var col)))))
 
       (let is_call bool (call "buf::fn:span_eq_slice" (var lpool) (var head_sp) (strz_as_slice (str_z "call"))))
-      (if (or (var is_call) (call "buf::fn:span_eq_slice" (var lpool) (var head_sp) (strz_as_slice (str_z "struct_init"))))
+      (let is_spawn bool (call "buf::fn:span_eq_slice" (var lpool) (var head_sp) (strz_as_slice (str_z "spawn"))))
+      (if (or (var is_call) (or (var is_spawn) (call "buf::fn:span_eq_slice" (var lpool) (var head_sp) (strz_as_slice (str_z "struct_init")))))
         (then
           (let name_sp (struct "buf::StrSpan") (var emp))
           (if (lt (call "fn:take_interned" (var ws) (var toks) (var lpool) (var pos) (var mod_idx) (i32 -1) (borrow_mut name_sp)) (i32 0)) (then (ret (i32 -1))))
@@ -714,6 +725,7 @@
           (if (or (lt (var loff) (i32 0)) (gt (var alen64) (i64 2147483647))) (then (ret (i32 -1))))
           (let ek i32 (call "ir::fn:ex_struct_init"))
           (if (var is_call) (then (set ek (call "ir::fn:ex_call"))))
+          (if (var is_spawn) (then (set ek (call "ir::fn:ex_spawn"))))
           (ret (call "fn:add_expr_full" (var ws) (var ek) (i32 0) (i64 0) (var name_sp) (i32 -1)
             (i32 -1) (i32 -1) (i32 -1) (var loff) (cast i32 (var alen64)) (var line) (var col)))))
 
@@ -884,6 +896,27 @@
           (let b i32 (call "fn:parse_expr" (var ws) (var toks) (var lpool) (var pos) (var mod_idx) (var depth_rem)))
           (if (or (lt (var b) (i32 0)) (lt (call "fn:expect_rparen" (var ws) (var toks) (var pos) (var mod_idx)) (i32 0))) (then (ret (i32 -1))))
           (ret (call "fn:add_stmt_s" (var ws) (call "ir::fn:st_atomic_store") (var emp) (i32 -1) (var a) (var b) (var mo) (var line) (var col)))))
+
+      (if (call "buf::fn:span_eq_slice" (var lpool) (var head_sp) (strz_as_slice (str_z "condvar_wait")))
+        (then
+          (let a i32 (call "fn:parse_expr" (var ws) (var toks) (var lpool) (var pos) (var mod_idx) (var depth_rem)))
+          (if (lt (var a) (i32 0)) (then (ret (i32 -1))))
+          (let b i32 (call "fn:parse_expr" (var ws) (var toks) (var lpool) (var pos) (var mod_idx) (var depth_rem)))
+          (if (or (lt (var b) (i32 0)) (lt (call "fn:expect_rparen" (var ws) (var toks) (var pos) (var mod_idx)) (i32 0))) (then (ret (i32 -1))))
+          (ret (call "fn:add_stmt_s" (var ws) (call "ir::fn:st_condvar_wait") (var emp) (i32 -1) (var a) (var b) (i32 -1) (var line) (var col)))))
+
+      (let usc i32 (i32 -1))
+      (let usk i32 (call "lex::fn:kw_unary_stmt" (var lpool) (var head_sp) (borrow_mut usc)))
+      (if (gt (var usk) (i32 0))
+        (then
+          (let a i32 (call "fn:parse_expr" (var ws) (var toks) (var lpool) (var pos) (var mod_idx) (var depth_rem)))
+          (if (or (lt (var a) (i32 0)) (lt (call "fn:expect_rparen" (var ws) (var toks) (var pos) (var mod_idx)) (i32 0))) (then (ret (i32 -1))))
+          (ret (call "fn:add_stmt_s" (var ws) (var usk) (var emp) (i32 -1) (var a) (i32 -1) (var usc) (var line) (var col)))))
+
+      (if (call "buf::fn:span_eq_slice" (var lpool) (var head_sp) (strz_as_slice (str_z "thread_yield")))
+        (then
+          (if (lt (call "fn:expect_rparen" (var ws) (var toks) (var pos) (var mod_idx)) (i32 0)) (then (ret (i32 -1))))
+          (ret (call "fn:add_stmt_s" (var ws) (call "ir::fn:st_thread_yield") (var emp) (i32 -1) (i32 -1) (i32 -1) (i32 -1) (var line) (var col)))))
 
       (ret (i32 -2))))
 

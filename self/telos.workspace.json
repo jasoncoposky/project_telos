@@ -84,6 +84,10 @@
       "path": "modules/telos_sh_codegen_sync.telos"
     },
     {
+      "name": "telos_sh_codegen_os",
+      "path": "modules/telos_sh_codegen_os.telos"
+    },
+    {
       "name": "telos_sh_codegen_conc",
       "path": "modules/telos_sh_codegen_conc.telos"
     },

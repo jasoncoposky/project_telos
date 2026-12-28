@@ -390,7 +390,7 @@
                     (strz_as_slice (str_z "opaque call_indirect with secret in constant_time context"))))))
           (ret (var any_ci))))
 
-      (if (eq (var k) (call "ir::fn:ex_call"))
+      (if (or (eq (var k) (call "ir::fn:ex_call")) (eq (var k) (call "ir::fn:ex_spawn")))
         (then
           (let arg_s (vec i32) (vec_new i32))
           (let any_s i32 (i32 0))
@@ -662,6 +662,15 @@
                       (let vs i32 (call "fn:ct_eval_expr" (var ws) (var ctx) (var vars) (field (var s) b) (i64 128)))
                       (if (neq (var vs) (i32 0))
                         (then (expr (call "fn:ct_expr_mark_target" (var ws) (var ctx) (var vars) (field (var s) a) (i64 16)))))))
+
+                  (if (eq (var k) (call "ir::fn:st_condvar_wait"))
+                    (then
+                      (expr (call "fn:ct_eval_expr" (var ws) (var ctx) (var vars) (field (var s) a) (i64 128)))
+                      (expr (call "fn:ct_eval_expr" (var ws) (var ctx) (var vars) (field (var s) b) (i64 128)))))
+
+                  (if (or (eq (var k) (call "ir::fn:st_condvar_notify"))
+                          (or (eq (var k) (call "ir::fn:st_aligned_free_bytes")) (eq (var k) (call "ir::fn:st_os_errno_set"))))
+                    (then (expr (call "fn:ct_eval_expr" (var ws) (var ctx) (var vars) (field (var s) a) (i64 128)))))
 
                   (if (eq (var k) (call "ir::fn:st_with_lock"))
                     (then

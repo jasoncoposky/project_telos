@@ -484,6 +484,7 @@
       (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "vec_remove"))) (then (ret (call "ir::fn:ex_vec_remove"))))
       (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "vec_extend_slice"))) (then (ret (call "ir::fn:ex_vec_extend_slice"))))
       (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "vec_reserve"))) (then (ret (call "ir::fn:ex_vec_reserve"))))
+      (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "aligned_alloc_bytes"))) (then (ret (call "ir::fn:ex_aligned_alloc_bytes"))))
       (ret (i32 0))))
 
   (fn "fn:kw_ident_ex" (name "kw_ident_ex") (export_c false) (vis public)
@@ -499,6 +500,7 @@
       (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "var_addr_mut"))) (then (ret (call "ir::fn:ex_var_addr_mut"))))
       (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "buf_as_slice"))) (then (ret (call "ir::fn:ex_buf_as_slice"))))
       (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "buf_as_mut_slice"))) (then (ret (call "ir::fn:ex_buf_as_mut_slice"))))
+      (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "join"))) (then (ret (call "ir::fn:ex_join"))))
       (ret (i32 0))))
 
   (fn "fn:kw_effect" (name "kw_effect") (export_c false) (vis public)
@@ -534,6 +536,7 @@
       (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "str_z"))) (then (ret (call "ir::fn:ty_raw_ptr"))))
       (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "raw_ptr"))) (then (ret (call "ir::fn:ty_raw_ptr"))))
       (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "arena"))) (then (ret (call "ir::fn:ty_arena"))))
+      (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "condvar"))) (then (ret (call "ir::fn:ty_condvar"))))
       (ret (i32 -1))))
 
   (fn "fn:kw_wrap_type" (name "kw_wrap_type") (export_c false) (vis public)
@@ -549,6 +552,7 @@
       (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "atomic"))) (then (ret (call "ir::fn:ty_atomic"))))
       (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "mutex"))) (then (ret (call "ir::fn:ty_mutex"))))
       (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "arc"))) (then (ret (call "ir::fn:ty_arc"))))
+      (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "thread_handle"))) (then (ret (call "ir::fn:ty_thread_handle"))))
       (ret (i32 -1))))
 
   (fn "fn:kw_mem_order" (name "kw_mem_order") (export_c false) (vis public)
@@ -586,6 +590,38 @@
       (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "atomic_fetch_add"))) (then (ret (call "ir::fn:ex_atomic_fetch_add"))))
       (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "atomic_fetch_sub"))) (then (ret (call "ir::fn:ex_atomic_fetch_sub"))))
       (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "atomic_swap"))) (then (ret (call "ir::fn:ex_atomic_swap"))))
+      (ret (i32 0))))
+
+  (fn "fn:kw_nullary_ex" (name "kw_nullary_ex") (export_c false) (vis public)
+    (params (pool (ref (vec u8))) (sp (struct "buf::StrSpan")))
+    (ret i32)
+    (effects read_mem)
+    (body
+      (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "condvar_new"))) (then (ret (call "ir::fn:ex_condvar_new"))))
+      (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "clock_monotonic_ns"))) (then (ret (call "ir::fn:ex_clock_monotonic_ns"))))
+      (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "cpu_count"))) (then (ret (call "ir::fn:ex_cpu_count"))))
+      (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "os_errno_get"))) (then (ret (call "ir::fn:ex_os_errno_get"))))
+      (ret (i32 0))))
+
+  ;; Returns st_* code (>0) for 1-expr statements; sets out_c to 0/1 for condvar_notify_one/all
+  (fn "fn:kw_unary_stmt" (name "kw_unary_stmt") (export_c false) (vis public)
+    (params (pool (ref (vec u8))) (sp (struct "buf::StrSpan")) (out_c (mut_ref i32)))
+    (ret i32)
+    (effects read_mem write_mem)
+    (body
+      (deref_set out_c (i32 -1))
+      (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "condvar_notify_one")))
+        (then (deref_set out_c (i32 0)) (ret (call "ir::fn:st_condvar_notify"))))
+      (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "condvar_notify_all")))
+        (then (deref_set out_c (i32 1)) (ret (call "ir::fn:st_condvar_notify"))))
+      (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "aligned_free_bytes")))
+        (then (ret (call "ir::fn:st_aligned_free_bytes"))))
+      (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "os_errno_set")))
+        (then (ret (call "ir::fn:st_os_errno_set"))))
+      (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "vec_clear")))
+        (then (ret (call "ir::fn:st_vec_clear"))))
+      (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "expr")))
+        (then (ret (call "ir::fn:st_expr"))))
       (ret (i32 0))))
 
   ;; Endian slice_load / slice_store classifiers: returns width*2 + is_be (4,5,8,9,16,17) or 0

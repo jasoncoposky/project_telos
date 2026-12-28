@@ -112,6 +112,8 @@
         (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "VC_")))) (expr (call "fn:mangle_type" (var ws) (var out) (field (var t) elem_tid) (var nd))) (ret)))
       (if (eq (var k) (call "ir::fn:ty_arena"))
         (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "AR")))) (ret)))
+      (if (eq (var k) (call "ir::fn:ty_condvar"))
+        (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "CV")))) (ret)))
       (if (eq (var k) (call "ir::fn:ty_atomic"))
         (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "A_")))) (expr (call "fn:mangle_type" (var ws) (var out) (field (var t) elem_tid) (var nd))) (ret)))
       (if (eq (var k) (call "ir::fn:ty_mutex"))
@@ -233,6 +235,11 @@
         (then
           (if (neq (var elab) (i32 0)) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "struct "))))))
           (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "telos_arena"))))
+          (ret)))
+      (if (eq (var k) (call "ir::fn:ty_condvar"))
+        (then
+          (if (neq (var elab) (i32 0)) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "struct "))))))
+          (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "telos_condvar"))))
           (ret)))
       (if (eq (var k) (call "ir::fn:ty_struct"))
         (then
@@ -404,6 +411,13 @@
           (if (call "fn:hdr_mark_key" (var hs) (strz_as_slice (str_z "arena:telos_arena")))
             (then (expr (call "buf::fn:buf_push_slice" (var defs)
                     (strz_as_slice (str_z "#ifndef TELOS_TYPE_telos_arena_DEFINED\n#define TELOS_TYPE_telos_arena_DEFINED\ntypedef struct telos_arena { uint8_t* base; int64_t cap; int64_t offset; } telos_arena;\n#endif\n"))))))
+          (ret)))
+
+      (if (eq (var k) (call "ir::fn:ty_condvar"))
+        (then
+          (if (call "fn:hdr_mark_key" (var hs) (strz_as_slice (str_z "condvar:telos_condvar")))
+            (then (expr (call "buf::fn:buf_push_slice" (var defs)
+                    (strz_as_slice (str_z "#ifndef TELOS_TYPE_telos_condvar_DEFINED\n#define TELOS_TYPE_telos_condvar_DEFINED\ntypedef struct telos_condvar { uint64_t _opaque[6]; } telos_condvar;\n#endif\n"))))))
           (ret)))
 
       (if (eq (var k) (call "ir::fn:ty_struct"))
