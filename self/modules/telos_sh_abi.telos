@@ -265,11 +265,11 @@
       (if (eq (var eb) (i64 0))
         (then
           (if (gt (var cls) (deref (var c0))) (then (deref_set c0 (var cls))))
-          (if (gt (var fflag) (deref (var f0))) (then (deref_set f0 (var fflag))))))
+          (deref_set f0 (| (deref (var f0)) (var fflag)))))
       (if (eq (var eb) (i64 1))
         (then
           (if (gt (var cls) (deref (var c1))) (then (deref_set c1 (var cls))))
-          (if (gt (var fflag) (deref (var f1))) (then (deref_set f1 (var fflag))))))
+          (deref_set f1 (| (deref (var f1)) (var fflag)))))
       (ret)))
 
   (fn "fn:abi_classify_eb" (name "abi_classify_eb") (export_c false) (vis private)
@@ -289,9 +289,13 @@
       (let k i32 (field (var t) kind))
       (let eb i64 (div (var base_off) (i64 8)))
       (if (eq (var k) (call "ir::fn:ty_f32"))
-        (then (expr (call "fn:abi_mark_eb" (var eb) (i32 1) (i32 1) (var c0) (var c1) (var f0) (var f1))) (ret)))
+        (then
+          (let fbit i32 (i32 1))
+          (if (neq (rem (var base_off) (i64 8)) (i64 0)) (then (set fbit (i32 2))))
+          (expr (call "fn:abi_mark_eb" (var eb) (i32 1) (var fbit) (var c0) (var c1) (var f0) (var f1)))
+          (ret)))
       (if (eq (var k) (call "ir::fn:ty_f64"))
-        (then (expr (call "fn:abi_mark_eb" (var eb) (i32 1) (i32 2) (var c0) (var c1) (var f0) (var f1))) (ret)))
+        (then (expr (call "fn:abi_mark_eb" (var eb) (i32 1) (i32 4) (var c0) (var c1) (var f0) (var f1))) (ret)))
       (if (or (eq (var k) (call "ir::fn:ty_slice")) (eq (var k) (call "ir::fn:ty_mut_slice")))
         (then
           (expr (call "fn:abi_mark_eb" (i64 0) (i32 2) (i32 0) (var c0) (var c1) (var f0) (var f1)))
@@ -359,8 +363,10 @@
     (params (cls i32) (fflag i32) (nbytes i64)) (ret i32) (effects)
     (body
       (if (neq (var cls) (i32 1)) (then (ret (i32 0))))
+      (if (neq (& (var fflag) (i32 4)) (i32 0)) (then (ret (i32 2))))
+      (if (eq (var fflag) (i32 3)) (then (ret (i32 3))))
+      (if (eq (var fflag) (i32 1)) (then (ret (i32 1))))
       (if (lte (var nbytes) (i64 4)) (then (ret (i32 1))))
-      (if (eq (var fflag) (i32 1)) (then (ret (i32 3))))
       (ret (i32 2))))
 
   (fn "fn:abi_classify_fn" (name "abi_classify_fn") (export_c false) (vis public)

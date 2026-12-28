@@ -483,7 +483,7 @@
               (let k i32 (field (var s) kind))
               (if (gte (field (var s) a) (i32 0)) (then (expr (call "fn:collect_mods_expr" (var ws) (var env) (var sh) (var mv) (var ml) (field (var s) a) (i64 64)))))
               (if (gte (field (var s) b) (i32 0)) (then (expr (call "fn:collect_mods_expr" (var ws) (var env) (var sh) (var mv) (var ml) (field (var s) b) (i64 64)))))
-              (if (gte (field (var s) c) (i32 0)) (then (expr (call "fn:collect_mods_expr" (var ws) (var env) (var sh) (var mv) (var ml) (field (var s) c) (i64 64)))))
+              (if (and (gte (field (var s) c) (i32 0)) (neq (var k) (call "ir::fn:st_slice_store"))) (then (expr (call "fn:collect_mods_expr" (var ws) (var env) (var sh) (var mv) (var ml) (field (var s) c) (i64 64)))))
               (if (eq (var k) (call "ir::fn:st_let")) (then (expr (vec_push (var sh) (field (var s) span)))))
               (if (or (eq (var k) (call "ir::fn:st_set")) (eq (var k) (call "ir::fn:st_deref_set")))
                 (then (if (not (call "fn:is_shadowed" (var ws) (var sh) (field (var s) span)))
