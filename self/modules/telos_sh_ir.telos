@@ -294,6 +294,7 @@
     (field stmt_idx i32)
     (field local_name (struct "buf::StrSpan"))
     (field local_tid i32)
+    ;; on_ret tags: 0=block/set, 1=ret, 2=empty-match-ok, 3=empty-match-err, 4=inline-wildcard-drop-sentinel
     (field on_ret i32))
 
   (struct "Diag" (vis public)
