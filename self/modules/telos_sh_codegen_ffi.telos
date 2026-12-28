@@ -599,7 +599,8 @@
       (ret (bool false))))
 
   (fn "fn:emit_extern_decls" (name "emit_extern_decls") (export_c false) (vis public)
-    (params (ws (ref (struct "ir::WorkspaceIr"))) (order (ref (vec i32))) (out (mut_ref (vec u8))))
+    (params (ws (ref (struct "ir::WorkspaceIr"))) (st (mut_ref (struct "cgty::CgState")))
+            (order (ref (vec i32))) (out (mut_ref (vec u8))))
     (ret void) (effects read_mem write_mem alloc)
     (body
       (let seen (vec (struct "buf::StrSpan")) (vec_new (struct "buf::StrSpan")))
@@ -628,6 +629,8 @@
                       (if (lt (var eidx) (vec_len (field (deref (var ws)) externs)))
                         (then
                           (let ex (struct "ir::IrExtern") (deref (vec_borrow (field (deref (var ws)) externs) (var eidx))))
+                          (if (neq (call "abi::fn:abi_validate_extern" (var ws) (var ex)) (i32 0))
+                            (then (field_set st err (i32 1))))
                           (if (and (not (call "fn:is_builtin_libc_name" (var ws) (field (var ex) c_name)))
                                    (not (call "cgty::fn:span_in_list" (var ws) (borrow seen) (field (var ex) c_name))))
                             (then

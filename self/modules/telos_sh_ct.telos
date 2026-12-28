@@ -209,13 +209,14 @@
                                                   (eq (var k) (call "ir::fn:ex_stack_buf_zero"))))))))))))
         (then (ret (i32 0))))
 
-      ;; Variable & borrow references
+      ;; Variable, borrow, & join references
       (if (or (eq (var k) (call "ir::fn:ex_var"))
-              (or (eq (var k) (call "ir::fn:ex_ref"))
-                  (or (eq (var k) (call "ir::fn:ex_mut_ref"))
-                      (or (eq (var k) (call "ir::fn:ex_var_addr_mut"))
-                          (or (eq (var k) (call "ir::fn:ex_buf_as_slice"))
-                              (eq (var k) (call "ir::fn:ex_buf_as_mut_slice")))))))
+              (or (eq (var k) (call "ir::fn:ex_join"))
+                  (or (eq (var k) (call "ir::fn:ex_ref"))
+                      (or (eq (var k) (call "ir::fn:ex_mut_ref"))
+                          (or (eq (var k) (call "ir::fn:ex_var_addr_mut"))
+                              (or (eq (var k) (call "ir::fn:ex_buf_as_slice"))
+                                  (eq (var k) (call "ir::fn:ex_buf_as_mut_slice"))))))))
         (then (ret (call "fn:ct_var_is_sec" (var ws) (var vars) (field (var e) span)))))
 
       ;; Public Metadata Exception: slice_len, vec_len, vec_cap return PUBLIC
@@ -296,6 +297,25 @@
             (then (expr (call "fn:ct_add_diag" (var ws) (var ctx) (field (var e) line) (field (var e) col)
                     (strz_as_slice (str_z "secret-dependent arena_alloc length"))))))
           (ret (| (var as) (var ls)))))
+
+      (if (eq (var k) (call "ir::fn:ex_condvar_wait_timeout"))
+        (then
+          (expr (call "fn:ct_eval_expr_raw" (var ws) (var ctx) (var vars) (field (var e) a) (var nd)))
+          (expr (call "fn:ct_eval_expr_raw" (var ws) (var ctx) (var vars) (field (var e) b) (var nd)))
+          (let ts i32 (call "fn:ct_eval_expr_raw" (var ws) (var ctx) (var vars) (field (var e) c) (var nd)))
+          (if (and (neq (var rec) (i32 0)) (neq (var ts) (i32 0)))
+            (then (expr (call "fn:ct_add_diag" (var ws) (var ctx) (field (var e) line) (field (var e) col)
+                    (strz_as_slice (str_z "secret-dependent condvar_wait_timeout"))))))
+          (ret (var ts))))
+
+      (if (eq (var k) (call "ir::fn:ex_aligned_alloc_bytes"))
+        (then
+          (let as i32 (call "fn:ct_eval_expr_raw" (var ws) (var ctx) (var vars) (field (var e) a) (var nd)))
+          (let ss i32 (call "fn:ct_eval_expr_raw" (var ws) (var ctx) (var vars) (field (var e) b) (var nd)))
+          (if (and (neq (var rec) (i32 0)) (or (neq (var as) (i32 0)) (neq (var ss) (i32 0))))
+            (then (expr (call "fn:ct_add_diag" (var ws) (var ctx) (field (var e) line) (field (var e) col)
+                    (strz_as_slice (str_z "secret-dependent aligned_alloc_bytes"))))))
+          (ret (i32 0))))
 
       (if (or (eq (var k) (call "ir::fn:ex_vec_push"))
               (or (eq (var k) (call "ir::fn:ex_vec_extend_slice"))
@@ -668,9 +688,15 @@
                       (expr (call "fn:ct_eval_expr" (var ws) (var ctx) (var vars) (field (var s) a) (i64 128)))
                       (expr (call "fn:ct_eval_expr" (var ws) (var ctx) (var vars) (field (var s) b) (i64 128)))))
 
-                  (if (or (eq (var k) (call "ir::fn:st_condvar_notify"))
-                          (or (eq (var k) (call "ir::fn:st_aligned_free_bytes")) (eq (var k) (call "ir::fn:st_os_errno_set"))))
+                  (if (eq (var k) (call "ir::fn:st_condvar_notify"))
                     (then (expr (call "fn:ct_eval_expr" (var ws) (var ctx) (var vars) (field (var s) a) (i64 128)))))
+
+                  (if (or (eq (var k) (call "ir::fn:st_aligned_free_bytes")) (eq (var k) (call "ir::fn:st_os_errno_set")))
+                    (then
+                      (let xs i32 (call "fn:ct_eval_expr" (var ws) (var ctx) (var vars) (field (var s) a) (i64 128)))
+                      (if (and (neq (var rec) (i32 0)) (neq (var xs) (i32 0)))
+                        (then (expr (call "fn:ct_add_diag" (var ws) (var ctx) (field (var s) line) (field (var s) col)
+                                (strz_as_slice (str_z "secret-dependent OS intrinsic argument"))))))))
 
                   (if (eq (var k) (call "ir::fn:st_with_lock"))
                     (then

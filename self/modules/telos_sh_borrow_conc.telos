@@ -18,9 +18,14 @@
     (field scope_depth i32)
     (field loop_depth i32))
 
+  (struct "SpawnPin" (vis public)
+    (field handle_slot i32)
+    (field pinned_slot i32))
+
   (struct "BorrowCtx" (vis public)
     (field mod_idx i32)
-    (field err_count i32))
+    (field err_count i32)
+    (field pins (vec (struct "SpawnPin"))))
 
   ;; Call-argument temporary use entry: kind 1=shared, 2=mut, 3=move
   (struct "TempUse" (vis public)
@@ -515,6 +520,152 @@
                         (then (expr (call "fn:add_drop" (var ws) (var close_sid) (field (var v) name) (field (var v) tid) (var drop_tag)))))))))))
           (set rem (sub (var rem) (i64 1)))))
       (if (lte (var saved_len) (vec_len (var vars))) (then (vec_truncate (var vars) (var saved_len))))
+      (let pn i64 (vec_len (field (deref (var ctx)) pins)))
+      (let pi i64 (i64 0))
+      (while (lt (var pi) (var pn))
+        (invariant (gte (var pi) (i64 0)) (lte (var pi) (var pn)))
+        (decreases (sub (var pn) (var pi)))
+        (body
+          (if (lt (var pi) (vec_len (field (deref (var ctx)) pins)))
+            (then
+              (let sp (struct "SpawnPin") (deref (vec_borrow (field (deref (var ctx)) pins) (var pi))))
+              (if (gte (cast i64 (field (var sp) handle_slot)) (var saved_len))
+                (then (vec_set (field (var ctx) pins) (var pi) (struct_init "SpawnPin" (i32 -1) (i32 -1)))))))
+          (set pi (add (var pi) (i64 1)))))
+      (ret)))
+
+  ;; ============================================================================
+  ;; Spawn Borrow-Pinning (keeps borrowed locals immutable until join)
+  ;; ============================================================================
+  (fn "fn:slot_is_pinned" (name "slot_is_pinned") (export_c false) (vis public)
+    (params (ctx (mut_ref (struct "BorrowCtx"))) (vars (mut_ref (vec (struct "BorrowVar")))) (slot i32))
+    (ret bool) (effects read_mem)
+    (body
+      (if (lt (var slot) (i32 0)) (then (ret (bool false))))
+      (let n i64 (vec_len (field (deref (var ctx)) pins)))
+      (let i i64 (i64 0))
+      (while (lt (var i) (var n))
+        (invariant (gte (var i) (i64 0)) (lte (var i) (var n)))
+        (decreases (sub (var n) (var i)))
+        (body
+          (let sp (struct "SpawnPin") (deref (vec_borrow (field (deref (var ctx)) pins) (var i))))
+          (if (eq (field (var sp) pinned_slot) (var slot))
+            (then
+              (let h64 i64 (cast i64 (field (var sp) handle_slot)))
+              (if (and (gte (var h64) (i64 0)) (lt (var h64) (vec_len (var vars))))
+                (then
+                  (if (eq (field (deref (vec_borrow (deref (var vars)) (var h64))) moved) (i32 0))
+                    (then (ret (bool true))))))))
+          (set i (add (var i) (i64 1)))))
+      (ret (bool false))))
+
+  (fn "fn:pin_slot_and_target" (name "pin_slot_and_target") (export_c false) (vis private)
+    (params (ctx (mut_ref (struct "BorrowCtx"))) (vars (mut_ref (vec (struct "BorrowVar"))))
+            (h_slot i32) (sl i32))
+    (ret void) (effects read_mem write_mem alloc)
+    (body
+      (let s64 i64 (cast i64 (var sl)))
+      (if (or (lt (var h_slot) (i32 0)) (or (lt (var s64) (i64 0)) (gte (var s64) (vec_len (var vars))))) (then (ret)))
+      (expr (vec_push (field (var ctx) pins) (struct_init "SpawnPin" (var h_slot) (var sl))))
+      (let bt i32 (field (deref (vec_borrow (deref (var vars)) (var s64))) borrow_target))
+      (if (gte (var bt) (i32 0))
+        (then (expr (vec_push (field (var ctx) pins) (struct_init "SpawnPin" (var h_slot) (var bt))))))
+      (ret)))
+
+  (fn "fn:collect_spawn_expr_pins" (name "collect_spawn_expr_pins") (export_c false) (vis private)
+    (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (ctx (mut_ref (struct "BorrowCtx")))
+            (vars (mut_ref (vec (struct "BorrowVar")))) (eid i32) (h_slot i32) (depth_rem i64))
+    (ret void) (effects read_mem write_mem alloc)
+    (requires (gte (var depth_rem) (i64 0))) (decreases (var depth_rem))
+    (body
+      (if (lte (var depth_rem) (i64 0)) (then (ret)))
+      (let e64 i64 (cast i64 (var eid)))
+      (if (or (lt (var e64) (i64 0)) (gte (var e64) (vec_len (field (deref (var ws)) exprs)))) (then (ret)))
+      (let e (struct "ir::IrExpr") (deref (vec_borrow (field (deref (var ws)) exprs) (var e64))))
+      (let k i32 (field (var e) kind))
+      (let nd i64 (sub (var depth_rem) (i64 1)))
+      (if (or (eq (var k) (call "ir::fn:ex_ref"))
+              (or (eq (var k) (call "ir::fn:ex_mut_ref"))
+                  (or (eq (var k) (call "ir::fn:ex_var_addr_mut"))
+                      (or (eq (var k) (call "ir::fn:ex_buf_as_slice")) (eq (var k) (call "ir::fn:ex_buf_as_mut_slice"))))))
+        (then
+          (let sl i32 (call "fn:var_lookup" (var ws) (var vars) (field (var e) span)))
+          (expr (call "fn:pin_slot_and_target" (var ctx) (var vars) (var h_slot) (var sl)))
+          (ret)))
+      (if (eq (var k) (call "ir::fn:ex_var"))
+        (then
+          (let sl i32 (call "fn:var_lookup" (var ws) (var vars) (field (var e) span)))
+          (let s64 i64 (cast i64 (var sl)))
+          (if (and (gte (var s64) (i64 0)) (lt (var s64) (vec_len (var vars))))
+            (then
+              (let bt i32 (field (deref (vec_borrow (deref (var vars)) (var s64))) borrow_target))
+              (if (gte (var bt) (i32 0))
+                (then (expr (call "fn:pin_slot_and_target" (var ctx) (var vars) (var h_slot) (var bt)))))))
+          (ret)))
+      (if (or (eq (var k) (call "ir::fn:ex_vec_as_slice"))
+              (or (eq (var k) (call "ir::fn:ex_vec_as_mut_slice"))
+                  (or (eq (var k) (call "ir::fn:ex_vec_borrow")) (eq (var k) (call "ir::fn:ex_vec_borrow_mut")))))
+        (then
+          (let rsl i32 (call "fn:root_var_slot" (var ws) (var vars) (field (var e) a) (i64 32)))
+          (expr (call "fn:pin_slot_and_target" (var ctx) (var vars) (var h_slot) (var rsl)))))
+      (if (or (eq (var k) (call "ir::fn:ex_call")) (eq (var k) (call "ir::fn:ex_struct_init")))
+        (then
+          (let loff i64 (cast i64 (field (var e) list_off)))
+          (let llen i64 (cast i64 (field (var e) list_len)))
+          (if (and (gte (var loff) (i64 0)) (gt (var llen) (i64 0)))
+            (then
+              (let i i64 (i64 0))
+              (while (lt (var i) (var llen))
+                (invariant (gte (var i) (i64 0)) (lte (var i) (var llen)))
+                (decreases (sub (var llen) (var i)))
+                (body
+                  (let idx i64 (add (var loff) (var i)))
+                  (if (lt (var idx) (vec_len (field (deref (var ws)) idx_list)))
+                    (then
+                      (let ae i32 (deref (vec_borrow (field (deref (var ws)) idx_list) (var idx))))
+                      (expr (call "fn:collect_spawn_expr_pins" (var ws) (var ctx) (var vars) (var ae) (var h_slot) (var nd)))))
+                  (set i (add (var i) (i64 1)))))))
+          (ret)))
+      (if (gte (field (var e) a) (i32 0)) (then (expr (call "fn:collect_spawn_expr_pins" (var ws) (var ctx) (var vars) (field (var e) a) (var h_slot) (var nd)))))
+      (if (gte (field (var e) b) (i32 0)) (then (expr (call "fn:collect_spawn_expr_pins" (var ws) (var ctx) (var vars) (field (var e) b) (var h_slot) (var nd)))))
+      (if (gte (field (var e) c) (i32 0)) (then (expr (call "fn:collect_spawn_expr_pins" (var ws) (var ctx) (var vars) (field (var e) c) (var h_slot) (var nd)))))
+      (ret)))
+
+  (fn "fn:record_spawn_pins" (name "record_spawn_pins") (export_c false) (vis public)
+    (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (ctx (mut_ref (struct "BorrowCtx")))
+            (vars (mut_ref (vec (struct "BorrowVar")))) (spawn_eid i32) (h_slot i32))
+    (ret void) (effects read_mem write_mem alloc)
+    (body
+      (let pn i64 (vec_len (field (deref (var ctx)) pins)))
+      (let pi i64 (i64 0))
+      (while (lt (var pi) (var pn))
+        (invariant (gte (var pi) (i64 0)) (lte (var pi) (var pn)))
+        (decreases (sub (var pn) (var pi)))
+        (body
+          (if (lt (var pi) (vec_len (field (deref (var ctx)) pins)))
+            (then
+              (if (eq (field (deref (vec_borrow (field (deref (var ctx)) pins) (var pi))) handle_slot) (var h_slot))
+                (then (vec_set (field (var ctx) pins) (var pi) (struct_init "SpawnPin" (i32 -1) (i32 -1)))))))
+          (set pi (add (var pi) (i64 1)))))
+      (let e64 i64 (cast i64 (var spawn_eid)))
+      (if (or (lt (var e64) (i64 0)) (gte (var e64) (vec_len (field (deref (var ws)) exprs)))) (then (ret)))
+      (let e (struct "ir::IrExpr") (deref (vec_borrow (field (deref (var ws)) exprs) (var e64))))
+      (if (neq (field (var e) kind) (call "ir::fn:ex_spawn")) (then (ret)))
+      (let loff i64 (cast i64 (field (var e) list_off)))
+      (let llen i64 (cast i64 (field (var e) list_len)))
+      (if (and (gte (var loff) (i64 0)) (gt (var llen) (i64 0)))
+        (then
+          (let i i64 (i64 0))
+          (while (lt (var i) (var llen))
+            (invariant (gte (var i) (i64 0)) (lte (var i) (var llen)))
+            (decreases (sub (var llen) (var i)))
+            (body
+              (let idx i64 (add (var loff) (var i)))
+              (if (lt (var idx) (vec_len (field (deref (var ws)) idx_list)))
+                (then
+                  (let ae i32 (deref (vec_borrow (field (deref (var ws)) idx_list) (var idx))))
+                  (expr (call "fn:collect_spawn_expr_pins" (var ws) (var ctx) (var vars) (var ae) (var h_slot) (i64 32)))))
+              (set i (add (var i) (i64 1)))))))
       (ret)))
 
   ;; ============================================================================
@@ -559,7 +710,8 @@
       (let s64 i64 (cast i64 (var slot)))
       (if (or (lt (var s64) (i64 0)) (gte (var s64) (vec_len (var vars)))) (then (ret)))
       (let v (struct "BorrowVar") (deref (vec_borrow (deref (var vars)) (var s64))))
-      (if (or (gt (field (var v) immut_borrows) (i32 0)) (gt (field (var v) mut_borrowed) (i32 0)))
+      (if (or (gt (field (var v) immut_borrows) (i32 0))
+              (or (gt (field (var v) mut_borrowed) (i32 0)) (call "fn:slot_is_pinned" (var ctx) (var vars) (var slot))))
         (then (expr (call "fn:bc_err" (var ws) (var ctx) (call "ir::fn:diag_borrow_conflict") (var line) (var col)))))
       (ret)))
 

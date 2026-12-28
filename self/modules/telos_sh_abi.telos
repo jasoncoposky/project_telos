@@ -235,11 +235,41 @@
       (if (eq (var k) (call "ir::fn:ty_mutex"))
         (then
           (if (and (neq (var ctx_mode) (i32 1)) (neq (var ctx_mode) (i32 5))) (then (ret (i32 -1))))
+          (let mctx i32 (i32 3))
+          (if (eq (var ctx_mode) (i32 5)) (then (set mctx (i32 5))))
+          (ret (call "fn:abi_validate_export_type" (var ws) (field (var t) elem_tid) (var mctx) (var nd)))))
+      (if (eq (var k) (call "ir::fn:ty_condvar"))
+        (then
+          (if (and (neq (var ctx_mode) (i32 1)) (neq (var ctx_mode) (i32 5))) (then (ret (i32 -1))))
           (ret (i32 0))))
-      (if (or (eq (var k) (call "ir::fn:ty_atomic")) (eq (var k) (call "ir::fn:ty_condvar")))
+      (if (eq (var k) (call "ir::fn:ty_atomic"))
         (then
           (if (and (neq (var ctx_mode) (i32 1)) (and (neq (var ctx_mode) (i32 3)) (neq (var ctx_mode) (i32 5))))
             (then (ret (i32 -1))))
+          (ret (i32 0))))
+      (if (or (eq (var k) (call "ir::fn:ty_vec")) (eq (var k) (call "ir::fn:ty_arc")))
+        (then
+          (let ectx i32 (i32 3))
+          (if (gte (var ctx_mode) (i32 4)) (then (set ectx (i32 5))))
+          (ret (call "fn:abi_validate_export_type" (var ws) (field (var t) elem_tid) (var ectx) (var nd)))))
+      (if (eq (var k) (call "ir::fn:ty_fn_ptr"))
+        (then
+          (if (neq (call "fn:abi_validate_export_type" (var ws) (field (var t) elem_tid) (i32 0) (var nd)) (i32 0)) (then (ret (i32 -1))))
+          (let po i64 (cast i64 (field (var t) struct_mod)))
+          (let pl i64 (cast i64 (field (var t) struct_idx)))
+          (if (and (gte (var po) (i64 0)) (gt (var pl) (i64 0)))
+            (then
+              (let pi i64 (i64 0))
+              (while (lt (var pi) (var pl))
+                (invariant (gte (var pi) (i64 0)) (lte (var pi) (var pl)))
+                (decreases (sub (var pl) (var pi)))
+                (body
+                  (let idx i64 (add (var po) (var pi)))
+                  (if (lt (var idx) (vec_len (field (deref (var ws)) idx_list)))
+                    (then
+                      (let pt i32 (deref (vec_borrow (field (deref (var ws)) idx_list) (var idx))))
+                      (if (neq (call "fn:abi_validate_export_type" (var ws) (var pt) (i32 0) (var nd)) (i32 0)) (then (ret (i32 -1))))))
+                  (set pi (add (var pi) (i64 1)))))))
           (ret (i32 0))))
       (if (eq (var k) (call "ir::fn:ty_stack_buf"))
         (then
@@ -247,7 +277,8 @@
           (if (and (neq (var ctx_mode) (i32 1)) (and (neq (var ctx_mode) (i32 3)) (neq (var ctx_mode) (i32 5))))
             (then (ret (i32 -1))))
           (ret (call "fn:abi_validate_export_type" (var ws) (field (var t) elem_tid) (i32 2) (var nd)))))
-      (if (or (eq (var k) (call "ir::fn:ty_slice")) (eq (var k) (call "ir::fn:ty_mut_slice")))
+      (if (or (eq (var k) (call "ir::fn:ty_slice"))
+              (or (eq (var k) (call "ir::fn:ty_mut_slice")) (eq (var k) (call "ir::fn:ty_thread_handle"))))
         (then (ret (call "fn:abi_validate_export_type" (var ws) (field (var t) elem_tid) (i32 2) (var nd)))))
       (if (or (eq (var k) (call "ir::fn:ty_ref")) (eq (var k) (call "ir::fn:ty_mut_ref")))
         (then
@@ -303,6 +334,28 @@
               (set pi (add (var pi) (i64 1)))))))
       (ret (i32 0))))
 
+  (fn "fn:abi_validate_extern" (name "abi_validate_extern") (export_c false) (vis public)
+    (params (ws (ref (struct "ir::WorkspaceIr"))) (ex (struct "ir::IrExtern")))
+    (ret i32) (effects read_mem)
+    (body
+      (if (neq (call "fn:abi_validate_export_type" (var ws) (field (var ex) ret_tid) (i32 0) (i64 32)) (i32 0)) (then (ret (i32 -1))))
+      (let poff i64 (cast i64 (field (var ex) params_off)))
+      (let plen i64 (cast i64 (field (var ex) params_len)))
+      (if (and (gte (var poff) (i64 0)) (gt (var plen) (i64 0)))
+        (then
+          (let pi i64 (i64 0))
+          (while (lt (var pi) (var plen))
+            (invariant (gte (var pi) (i64 0)) (lte (var pi) (var plen)))
+            (decreases (sub (var plen) (var pi)))
+            (body
+              (let pidx i64 (add (var poff) (var pi)))
+              (if (lt (var pidx) (vec_len (field (deref (var ws)) params)))
+                (then
+                  (let ptid i32 (field (deref (vec_borrow (field (deref (var ws)) params) (var pidx))) type_id))
+                  (if (neq (call "fn:abi_validate_export_type" (var ws) (var ptid) (i32 0) (i64 32)) (i32 0)) (then (ret (i32 -1))))))
+              (set pi (add (var pi) (i64 1)))))))
+      (ret (i32 0))))
+
   ;; ============================================================================
   ;; SysV x86_64 Eightbyte SSE/INTEGER Classifier & Register Tracker (6 GPR, 8 XMM)
   ;; ============================================================================
@@ -345,7 +398,8 @@
           (ret)))
       (if (eq (var k) (call "ir::fn:ty_f64"))
         (then (expr (call "fn:abi_mark_eb" (var eb) (i32 1) (i32 4) (var c0) (var c1) (var f0) (var f1))) (ret)))
-      (if (or (eq (var k) (call "ir::fn:ty_slice")) (eq (var k) (call "ir::fn:ty_mut_slice")))
+      (if (or (eq (var k) (call "ir::fn:ty_slice"))
+              (or (eq (var k) (call "ir::fn:ty_mut_slice")) (eq (var k) (call "ir::fn:ty_thread_handle"))))
         (then
           (expr (call "fn:abi_mark_eb" (i64 0) (i32 2) (i32 0) (var c0) (var c1) (var f0) (var f1)))
           (expr (call "fn:abi_mark_eb" (i64 1) (i32 2) (i32 0) (var c0) (var c1) (var f0) (var f1)))

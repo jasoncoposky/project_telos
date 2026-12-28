@@ -1002,13 +1002,14 @@
       (let order (vec i32) (vec_new i32))
       (expr (call "cgty::fn:build_mod_order" (var ws) (borrow_mut order)))
       (let st (struct "cgty::CgState") (call "cgty::fn:cg_state_new"))
+      (field_set st test_mode (var test_mode))
 
       (expr (call "cgty::fn:emit_header_and_structs" (var ws) (borrow order) (var out_ll)))
       (expr (call "cgty::fn:prescan_and_emit_strings" (var ws) (borrow_mut st) (var out_ll)))
       (expr (call "cgconc::fn:emit_globals" (var ws) (borrow_mut st) (borrow order) (var out_ll)))
       (expr (call "cgty::fn:emit_decls_and_runtime" (var out_ll)))
       (expr (call "cgos::fn:emit_c24_runtime_decls" (var out_ll)))
-      (expr (call "cgffi::fn:emit_extern_decls" (var ws) (borrow order) (var out_ll)))
+      (expr (call "cgffi::fn:emit_extern_decls" (var ws) (borrow_mut st) (borrow order) (var out_ll)))
       (expr (call "cgsync::fn:emit_struct_drop_helpers" (var ws) (borrow order) (var out_ll)))
 
       (let olen i64 (vec_len (var order)))

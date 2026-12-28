@@ -25,8 +25,10 @@
         (body
           (let idx i64 (add (var o64) (var i)))
           (if (lt (var idx) (vec_len (field (deref (var ws)) params)))
-            (then (expr (call "tce::fn:resolve_type_in_mod" (var ws) (var ctx) (var mod_idx)
-                    (field (deref (vec_borrow (field (deref (var ws)) params) (var idx))) type_id) (var line) (i64 64)))))
+            (then
+              (let ptid i32 (field (deref (vec_borrow (field (deref (var ws)) params) (var idx))) type_id))
+              (expr (call "tce::fn:resolve_type_in_mod" (var ws) (var ctx) (var mod_idx) (var ptid) (var line) (i64 64)))
+              (expr (call "tcc::fn:forbid_thread_handle" (var ws) (var ctx) (var ptid) (var line) (i32 1)))))
           (set i (add (var i) (i64 1)))))
       (ret)))
 
@@ -64,8 +66,10 @@
                         (body
                           (let fidx i64 (add (var foff) (var fi)))
                           (if (lt (var fidx) (vec_len (field (deref (var ws)) fields)))
-                            (then (expr (call "tce::fn:resolve_type_in_mod" (var ws) (var ctx) (var mod_idx)
-                                    (field (deref (vec_borrow (field (deref (var ws)) fields) (var fidx))) type_id) (field (var st) line) (i64 64)))))
+                            (then
+                              (let ftid i32 (field (deref (vec_borrow (field (deref (var ws)) fields) (var fidx))) type_id))
+                              (expr (call "tce::fn:resolve_type_in_mod" (var ws) (var ctx) (var mod_idx) (var ftid) (field (var st) line) (i64 64)))
+                              (expr (call "tcc::fn:forbid_thread_handle" (var ws) (var ctx) (var ftid) (field (var st) line) (i32 1)))))
                           (set fi (add (var fi) (i64 1)))))))))
               (set si (add (var si) (i64 1)))))))
 
@@ -83,7 +87,8 @@
                 (then
                   (let ex (struct "ir::IrExtern") (deref (vec_borrow (field (deref (var ws)) externs) (var eidx))))
                   (expr (call "fn:resolve_param_range" (var ws) (var ctx) (var mod_idx) (field (var ex) params_off) (field (var ex) params_len) (field (var ex) line)))
-                  (expr (call "tce::fn:resolve_type_in_mod" (var ws) (var ctx) (var mod_idx) (field (var ex) ret_tid) (field (var ex) line) (i64 64)))))
+                  (expr (call "tce::fn:resolve_type_in_mod" (var ws) (var ctx) (var mod_idx) (field (var ex) ret_tid) (field (var ex) line) (i64 64)))
+                  (expr (call "tcc::fn:forbid_thread_handle" (var ws) (var ctx) (field (var ex) ret_tid) (field (var ex) line) (i32 1)))))
               (set ei (add (var ei) (i64 1)))))))
 
       (let goff i64 (cast i64 (field (var m) globals_off)))
@@ -99,7 +104,8 @@
               (if (lt (var gidx) (vec_len (field (deref (var ws)) globals)))
                 (then
                   (let g (struct "ir::IrGlobal") (deref (vec_borrow (field (deref (var ws)) globals) (var gidx))))
-                  (expr (call "tce::fn:resolve_type_in_mod" (var ws) (var ctx) (var mod_idx) (field (var g) type_id) (field (var g) line) (i64 64)))))
+                  (expr (call "tce::fn:resolve_type_in_mod" (var ws) (var ctx) (var mod_idx) (field (var g) type_id) (field (var g) line) (i64 64)))
+                  (expr (call "tcc::fn:forbid_thread_handle" (var ws) (var ctx) (field (var g) type_id) (field (var g) line) (i32 1)))))
               (set gi (add (var gi) (i64 1)))))))
 
       (let foff i64 (cast i64 (field (var m) fns_off)))
@@ -116,7 +122,8 @@
                 (then
                   (let f (struct "ir::IrFn") (deref (vec_borrow (field (deref (var ws)) fns) (var fidx))))
                   (expr (call "fn:resolve_param_range" (var ws) (var ctx) (var mod_idx) (field (var f) params_off) (field (var f) params_len) (field (var f) line)))
-                  (expr (call "tce::fn:resolve_type_in_mod" (var ws) (var ctx) (var mod_idx) (field (var f) ret_tid) (field (var f) line) (i64 64)))))
+                  (expr (call "tce::fn:resolve_type_in_mod" (var ws) (var ctx) (var mod_idx) (field (var f) ret_tid) (field (var f) line) (i64 64)))
+                  (expr (call "tcc::fn:forbid_thread_handle" (var ws) (var ctx) (field (var f) ret_tid) (field (var f) line) (i32 1)))))
               (set fi (add (var fi) (i64 1)))))))
       (ret)))
 
@@ -138,6 +145,13 @@
           (let tid i32 (field (var s) type_id))
           (let cm i32 (field (deref (var ctx)) mod_idx))
           (expr (call "tce::fn:resolve_type_in_mod" (var ws) (var ctx) (var cm) (var tid) (var line) (i64 64)))
+          (if (eq (call "tce::fn:type_kind" (var ws) (var tid)) (call "ir::fn:ty_thread_handle"))
+            (then
+              (let th_el i32 (call "tce::fn:type_elem" (var ws) (var tid)))
+              (expr (call "tcc::fn:forbid_thread_handle" (var ws) (var ctx) (var th_el) (var line) (var col)))
+              (if (lt (field (var s) a) (i32 0))
+                (then (expr (call "tce::fn:err_tm" (var ws) (var ctx) (var line) (var col))))))
+            (else (expr (call "tcc::fn:forbid_thread_handle" (var ws) (var ctx) (var tid) (var line) (var col)))))
           (if (gte (field (var s) a) (i32 0))
             (then
               (let itid i32 (call "tcc::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) a) (i64 128)))

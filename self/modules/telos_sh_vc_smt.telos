@@ -47,7 +47,10 @@
     (field expr_buf (vec u8))
     (field pc_spans (vec (struct "buf::StrSpan")))
     (field vars (vec (struct "SsaVar")))
-    (field fsyms (vec (struct "FieldSym"))))
+    (field fsyms (vec (struct "FieldSym")))
+    (field last_si_eid i32)
+    (field last_si_vals (vec (struct "ExprRes")))
+    (field lock_slots (vec i32)))
 
   (fn "fn:vc_env_new" (name "vc_env_new") (export_c false) (vis public)
     (params (timeout_ms i32) (strict_ovf i32) (res_sp (struct "buf::StrSpan")))
@@ -57,7 +60,8 @@
         (i32 0) (i32 -1) (var timeout_ms) (var strict_ovf) (i32 0) (i32 0) (i32 0) (i32 0) (i32 0)
         (i64 0) (i64 0) (i64 0) (var res_sp) (call "buf::fn:span_empty")
         (vec_new u8) (vec_new u8) (vec_new (struct "buf::StrSpan"))
-        (vec_new (struct "SsaVar")) (vec_new (struct "FieldSym"))))))
+        (vec_new (struct "SsaVar")) (vec_new (struct "FieldSym"))
+        (i32 -1) (vec_new (struct "ExprRes")) (vec_new i32)))))
 
   ;; ============================================================================
   ;; IR Arena & Type Classification Helpers
@@ -424,6 +428,23 @@
       (if (and (neq (var hl) (i32 0)) (gte (var nl) (i32 0))) (then (set nl (call "fn:decl_const" (var env) (i32 1) (call "ir::fn:ty_i64"))) (expr (call "fn:pc_nonneg" (var env) (var nl)))))
       (if (lt (var s64) (vec_len (field (deref (var env)) vars)))
         (then (vec_set (field (var env) vars) (var s64) (struct_init "SsaVar" (field (var v) name) (field (var v) tid) (var nv) (var nl) (field (var v) fixed_len)))))
+      (ret)))
+
+  (fn "fn:havoc_lock_slots" (name "havoc_lock_slots") (export_c false) (vis public)
+    (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (env (mut_ref (struct "VcEnv"))))
+    (ret void) (effects read_mem write_mem alloc)
+    (body
+      (let n i64 (vec_len (field (deref (var env)) lock_slots)))
+      (let i i64 (i64 0))
+      (while (lt (var i) (var n))
+        (invariant (gte (var i) (i64 0)) (lte (var i) (var n)))
+        (decreases (sub (var n) (var i)))
+        (body
+          (if (lt (var i) (vec_len (field (deref (var env)) lock_slots)))
+            (then
+              (let sl i32 (deref (vec_borrow (field (deref (var env)) lock_slots) (var i))))
+              (expr (call "fn:havoc_slot" (var ws) (var env) (var sl) (i32 1) (i32 1)))))
+          (set i (add (var i) (i64 1)))))
       (ret)))
 
   (fn "fn:resolve_slot" (name "resolve_slot") (export_c false) (vis public)

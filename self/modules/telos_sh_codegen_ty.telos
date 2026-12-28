@@ -36,6 +36,7 @@
     (field fn_drops_off i32)
     (field fn_drops_len i32)
     (field cur_mod i32)
+    (field test_mode i32)
     (field err i32)
     (field expr_str_id (vec i32))
     (field locals (vec (struct "CgLocal")))
@@ -92,7 +93,7 @@
     (body
       (ret (struct_init "CgState"
         (i32 0) (i32 0) (i32 0) (i32 0) (i32 -1) (i32 0) (i32 0) (i32 -1)
-        (i32 0) (i32 0) (i32 0) (i32 0)
+        (i32 0) (i32 0) (i32 0) (i32 0) (i32 0)
         (vec_new i32) (vec_new (struct "CgLocal")) (vec_new (struct "CgActiveLock")) (vec_new u8) (vec_new u8) (vec_new u8)))))
 
   (fn "fn:cg_next_tmp" (name "cg_next_tmp") (export_c false) (vis public)
