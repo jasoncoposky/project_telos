@@ -765,7 +765,7 @@
           (expr (call "fn:check_mut_access" (var ws) (var ctx) (var vars) (field (var s) a) (var line) (var col)))
           (ret (i32 0))))
 
-      (if (eq (var k) (call "ir::fn:st_slice_set"))
+      (if (or (eq (var k) (call "ir::fn:st_slice_set")) (eq (var k) (call "ir::fn:st_slice_store")))
         (then
           (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (field (var s) a) (i32 0) (var loop_depth) (i64 128)))
           (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (field (var s) b) (i32 1) (var loop_depth) (i64 128)))

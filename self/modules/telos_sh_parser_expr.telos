@@ -307,20 +307,39 @@
           (if (var is_i32) (then (set ek (call "ir::fn:ex_i32"))))
           (ret (call "fn:add_expr_lit" (var ws) (var ek) (var iv) (i32 -1) (var line) (var col)))))
 
+      (let is_u16 bool (call "buf::fn:span_eq_slice" (var lpool) (var head_sp) (strz_as_slice (str_z "u16"))))
       (let is_u32 bool (call "buf::fn:span_eq_slice" (var lpool) (var head_sp) (strz_as_slice (str_z "u32"))))
-      (if (or (var is_u32) (call "buf::fn:span_eq_slice" (var lpool) (var head_sp) (strz_as_slice (str_z "u64"))))
+      (if (or (var is_u16) (or (var is_u32) (call "buf::fn:span_eq_slice" (var lpool) (var head_sp) (strz_as_slice (str_z "u64")))))
         (then
           (let vp i64 (deref (var pos)))
           (let ok i32 (i32 0))
           (let uv u64 (call "lex::fn:lex_parse_u64" (var lpool) (call "lex::fn:tok_span" (var toks) (var vp)) (borrow_mut ok)))
           (if (or (neq (call "lex::fn:tok_kind" (var toks) (var vp)) (call "lex::fn:tok_int"))
-                  (or (eq (var ok) (i32 0)) (and (var is_u32) (gt (var uv) (u64 4294967295)))))
+                  (or (eq (var ok) (i32 0))
+                      (or (and (var is_u16) (gt (var uv) (u64 65535)))
+                          (and (var is_u32) (gt (var uv) (u64 4294967295))))))
             (then (ret (call "fn:add_parse_err" (var ws) (var toks) (var pos) (var mod_idx) (strz_as_slice (str_z "bad uint"))))))
           (expr (call "lex::fn:tok_advance" (var toks) (var pos)))
           (if (lt (call "fn:expect_rparen" (var ws) (var toks) (var pos) (var mod_idx)) (i32 0)) (then (ret (i32 -1))))
           (let ek i32 (call "ir::fn:ex_u64"))
           (if (var is_u32) (then (set ek (call "ir::fn:ex_u32"))))
+          (if (var is_u16) (then (set ek (call "ir::fn:ex_u16"))))
           (ret (call "fn:add_expr_lit" (var ws) (var ek) (cast i64 (var uv)) (i32 -1) (var line) (var col)))))
+
+      (let is_f32 bool (call "buf::fn:span_eq_slice" (var lpool) (var head_sp) (strz_as_slice (str_z "f32"))))
+      (if (or (var is_f32) (call "buf::fn:span_eq_slice" (var lpool) (var head_sp) (strz_as_slice (str_z "f64"))))
+        (then
+          (let vp i64 (deref (var pos)))
+          (let vk i32 (call "lex::fn:tok_kind" (var toks) (var vp)))
+          (if (and (neq (var vk) (call "lex::fn:tok_float")) (neq (var vk) (call "lex::fn:tok_int")))
+            (then (ret (call "fn:add_parse_err" (var ws) (var toks) (var pos) (var mod_idx) (strz_as_slice (str_z "bad float"))))))
+          (let fsp (struct "buf::StrSpan") (call "fn:intern_lspan" (var ws) (var lpool) (call "lex::fn:tok_span" (var toks) (var vp))))
+          (expr (call "lex::fn:tok_advance" (var toks) (var pos)))
+          (if (lt (call "fn:expect_rparen" (var ws) (var toks) (var pos) (var mod_idx)) (i32 0)) (then (ret (i32 -1))))
+          (let is64 i32 (i32 1))
+          (if (var is_f32) (then (set is64 (i32 0))))
+          (ret (call "fn:add_expr_full" (var ws) (call "ir::fn:ex_float_lit") (var is64) (i64 0) (var fsp) (i32 -1)
+            (i32 -1) (i32 -1) (i32 -1) (i32 0) (i32 0) (var line) (var col)))))
 
       (if (call "buf::fn:span_eq_slice" (var lpool) (var head_sp) (strz_as_slice (str_z "bool")))
         (then
@@ -450,13 +469,26 @@
           (if (or (lt (var c) (i32 0)) (lt (call "fn:expect_rparen" (var ws) (var toks) (var pos) (var mod_idx)) (i32 0))) (then (ret (i32 -1))))
           (ret (call "fn:add_expr_op" (var ws) (call "ir::fn:ex_subslice") (i32 0) (var a) (var b) (var c) (var line) (var col)))))
 
-      (if (call "buf::fn:span_eq_slice" (var lpool) (var head_sp) (strz_as_slice (str_z "cast")))
+      (let sl_code i32 (call "lex::fn:kw_slice_load" (var lpool) (var head_sp)))
+      (if (gt (var sl_code) (i32 0))
+        (then
+          (let a i32 (call "fn:parse_expr" (var ws) (var toks) (var lpool) (var pos) (var mod_idx) (var next_d)))
+          (if (lt (var a) (i32 0)) (then (ret (i32 -1))))
+          (let b i32 (call "fn:parse_expr" (var ws) (var toks) (var lpool) (var pos) (var mod_idx) (var next_d)))
+          (if (or (lt (var b) (i32 0)) (lt (call "fn:expect_rparen" (var ws) (var toks) (var pos) (var mod_idx)) (i32 0))) (then (ret (i32 -1))))
+          (ret (call "fn:add_expr_full" (var ws) (call "ir::fn:ex_slice_load") (i32 0) (cast i64 (var sl_code)) (var emp) (i32 -1)
+            (var a) (var b) (i32 -1) (i32 0) (i32 0) (var line) (var col)))))
+
+      (let is_cast bool (call "buf::fn:span_eq_slice" (var lpool) (var head_sp) (strz_as_slice (str_z "cast"))))
+      (if (or (var is_cast) (call "buf::fn:span_eq_slice" (var lpool) (var head_sp) (strz_as_slice (str_z "bitcast"))))
         (then
           (let tid i32 (call "fn:parse_type" (var ws) (var toks) (var lpool) (var pos) (var mod_idx) (var next_d)))
           (if (lt (var tid) (i32 0)) (then (ret (i32 -1))))
           (let a i32 (call "fn:parse_expr" (var ws) (var toks) (var lpool) (var pos) (var mod_idx) (var next_d)))
           (if (or (lt (var a) (i32 0)) (lt (call "fn:expect_rparen" (var ws) (var toks) (var pos) (var mod_idx)) (i32 0))) (then (ret (i32 -1))))
-          (ret (call "fn:add_expr_full" (var ws) (call "ir::fn:ex_cast") (i32 0) (i64 0) (var emp) (var tid)
+          (let ek i32 (call "ir::fn:ex_bitcast"))
+          (if (var is_cast) (then (set ek (call "ir::fn:ex_cast"))))
+          (ret (call "fn:add_expr_full" (var ws) (var ek) (i32 0) (i64 0) (var emp) (var tid)
             (var a) (i32 -1) (i32 -1) (i32 0) (i32 0) (var line) (var col)))))
 
       (let is_ok bool (call "buf::fn:span_eq_slice" (var lpool) (var head_sp) (strz_as_slice (str_z "ok"))))
@@ -589,6 +621,17 @@
           (let val_e i32 (call "fn:parse_expr" (var ws) (var toks) (var lpool) (var pos) (var mod_idx) (var depth_rem)))
           (if (or (lt (var val_e) (i32 0)) (lt (call "fn:expect_rparen" (var ws) (var toks) (var pos) (var mod_idx)) (i32 0))) (then (ret (i32 -1))))
           (ret (call "fn:add_stmt_s" (var ws) (call "ir::fn:st_slice_set") (var vsp) (i32 -1) (var idx_e) (var val_e) (i32 -1) (var line) (var col)))))
+
+      (let ss_code i32 (call "lex::fn:kw_slice_store" (var lpool) (var head_sp)))
+      (if (gt (var ss_code) (i32 0))
+        (then
+          (let vsp (struct "buf::StrSpan") (var emp))
+          (if (lt (call "fn:take_interned" (var ws) (var toks) (var lpool) (var pos) (var mod_idx) (call "lex::fn:tok_ident") (borrow_mut vsp)) (i32 0)) (then (ret (i32 -1))))
+          (let off_e i32 (call "fn:parse_expr" (var ws) (var toks) (var lpool) (var pos) (var mod_idx) (var depth_rem)))
+          (if (lt (var off_e) (i32 0)) (then (ret (i32 -1))))
+          (let val_e i32 (call "fn:parse_expr" (var ws) (var toks) (var lpool) (var pos) (var mod_idx) (var depth_rem)))
+          (if (or (lt (var val_e) (i32 0)) (lt (call "fn:expect_rparen" (var ws) (var toks) (var pos) (var mod_idx)) (i32 0))) (then (ret (i32 -1))))
+          (ret (call "fn:add_stmt_s" (var ws) (call "ir::fn:st_slice_store") (var vsp) (i32 -1) (var off_e) (var val_e) (var ss_code) (var line) (var col)))))
 
       (if (call "buf::fn:span_eq_slice" (var lpool) (var head_sp) (strz_as_slice (str_z "vec_set")))
         (then

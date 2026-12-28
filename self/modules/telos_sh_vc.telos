@@ -27,12 +27,16 @@
       (let line i32 (field (var e) line)) (let col i32 (field (var e) col)) (let nd i64 (sub (var depth_rem) (i64 1)))
 
       ;; 1. Literals
-      (if (or (eq (var k) (call "ir::fn:ex_i32"))
-              (or (eq (var k) (call "ir::fn:ex_u32")) (or (eq (var k) (call "ir::fn:ex_i64")) (eq (var k) (call "ir::fn:ex_u64")))))
+      (if (or (eq (var k) (call "ir::fn:ex_u16"))
+              (or (eq (var k) (call "ir::fn:ex_i32"))
+                  (or (eq (var k) (call "ir::fn:ex_u32")) (or (eq (var k) (call "ir::fn:ex_i64")) (eq (var k) (call "ir::fn:ex_u64"))))))
         (then
           (let w i32 (i32 64))
+          (if (eq (var k) (call "ir::fn:ex_u16")) (then (set w (i32 16))))
           (if (or (eq (var k) (call "ir::fn:ex_i32")) (eq (var k) (call "ir::fn:ex_u32"))) (then (set w (i32 32))))
           (ret (struct_init "smt::ExprRes" (call "smt::fn:bv_lit" (var env) (var w) (cast u64 (field (var e) i64_val))) (var emp) (var tid) (i32 1) (field (var e) i64_val)))))
+      (if (eq (var k) (call "ir::fn:ex_float_lit"))
+        (then (ret (call "smt::fn:fresh_res" (var ws) (var env) (var tid)))))
       (if (eq (var k) (call "ir::fn:ex_bool"))
         (then
           (let bs (struct "buf::StrSpan") (call "smt::fn:ebuf_str" (var env) (strz_as_slice (str_z "false"))))
@@ -93,6 +97,9 @@
             (then (ret (struct_init "smt::ExprRes" (call "smt::fn:w1" (var env) (strz_as_slice (str_z "not")) (field (var ar) val_sp)) (var emp) (var tid) (i32 0) (i64 0)))))
           (if (eq (field (var e) op) (call "ir::fn:op_bit_not"))
             (then (ret (struct_init "smt::ExprRes" (call "smt::fn:w1" (var env) (strz_as_slice (str_z "bvnot")) (field (var ar) val_sp)) (var emp) (var tid) (i32 0) (i64 0)))))
+          (let tk_neg i32 (call "smt::fn:type_kind" (var ws) (var tid)))
+          (if (or (eq (var tk_neg) (call "ir::fn:ty_f32")) (eq (var tk_neg) (call "ir::fn:ty_f64")))
+            (then (ret (call "smt::fn:fresh_res" (var ws) (var env) (var tid)))))
           (if (neq (var chk) (i32 0))
             (then
               (field_set env fn_has_signed_arith (i32 1))
@@ -110,6 +117,10 @@
         (then
           (let ar (struct "smt::ExprRes") (call "fn:eval_expr" (var ws) (var env) (field (var e) a) (var chk) (var nd)))
           (ret (call "smt::fn:eval_cast" (var ws) (var env) (var ar) (var tid)))))
+      (if (eq (var k) (call "ir::fn:ex_bitcast"))
+        (then
+          (expr (call "fn:eval_expr" (var ws) (var env) (field (var e) a) (var chk) (var nd)))
+          (ret (call "smt::fn:fresh_res" (var ws) (var env) (var tid)))))
 
       ;; 5. BinOp (with short-circuit and/or)
       (if (eq (var k) (call "ir::fn:ex_binop"))
@@ -162,6 +173,14 @@
           (let sr (struct "smt::ExprRes") (call "fn:eval_expr" (var ws) (var env) (field (var e) a) (var chk) (var nd)))
           (let ir (struct "smt::ExprRes") (call "fn:eval_expr" (var ws) (var env) (field (var e) b) (var chk) (var nd)))
           (if (neq (var chk) (i32 0)) (then (expr (call "smt::fn:check_idx_oob" (var ws) (var env) (field (var sr) len_sp) (var ir) (var line) (var col)))))
+          (ret (call "smt::fn:fresh_res" (var ws) (var env) (var tid)))))
+
+      (if (eq (var k) (call "ir::fn:ex_slice_load"))
+        (then
+          (let sr (struct "smt::ExprRes") (call "fn:eval_expr" (var ws) (var env) (field (var e) a) (var chk) (var nd)))
+          (let ir (struct "smt::ExprRes") (call "fn:eval_expr" (var ws) (var env) (field (var e) b) (var chk) (var nd)))
+          (if (neq (var chk) (i32 0))
+            (then (expr (call "smt::fn:check_slice_range_oob" (var ws) (var env) (field (var sr) len_sp) (var ir) (div (field (var e) i64_val) (i64 2)) (var line) (var col)))))
           (ret (call "smt::fn:fresh_res" (var ws) (var env) (var tid)))))
 
       (if (eq (var k) (call "ir::fn:ex_subslice"))
@@ -548,7 +567,7 @@
                             (struct_init "smt::FieldSym" (var rsl) (field (var fs) field_name) (field (var fs) tid) (var nv) (var nl)))))))))
           (ret (i32 0))))
 
-      (if (eq (var k) (call "ir::fn:st_slice_set"))
+      (if (or (eq (var k) (call "ir::fn:st_slice_set")) (eq (var k) (call "ir::fn:st_slice_store")))
         (then
           (let ir (struct "smt::ExprRes") (call "fn:eval_expr" (var ws) (var env) (field (var s) a) (i32 1) (i64 128)))
           (expr (call "fn:eval_expr" (var ws) (var env) (field (var s) b) (i32 1) (i64 128)))
@@ -560,7 +579,10 @@
               (if (gte (field (var v) fixed_len) (i64 0))
                 (then (set lsp (call "smt::fn:bv_lit" (var env) (i32 64) (cast u64 (field (var v) fixed_len)))))
                 (else (set lsp (call "smt::fn:sym_sp" (var env) (i32 1) (field (var v) len_ver)))))))
-          (expr (call "smt::fn:check_idx_oob" (var ws) (var env) (var lsp) (var ir) (var line) (var col))) (ret (i32 0))))
+          (if (eq (var k) (call "ir::fn:st_slice_set"))
+            (then (expr (call "smt::fn:check_idx_oob" (var ws) (var env) (var lsp) (var ir) (var line) (var col))))
+            (else (expr (call "smt::fn:check_slice_range_oob" (var ws) (var env) (var lsp) (var ir) (cast i64 (div (field (var s) c) (i32 2))) (var line) (var col)))))
+          (ret (i32 0))))
 
       (if (eq (var k) (call "ir::fn:st_vec_set"))
         (then

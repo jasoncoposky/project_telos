@@ -21,6 +21,9 @@
   (fn "fn:ty_ref" (name "ty_ref") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 13))))
   (fn "fn:ty_mut_ref" (name "ty_mut_ref") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 14))))
   (fn "fn:ty_result" (name "ty_result") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 15))))
+  (fn "fn:ty_u16" (name "ty_u16") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 16))))
+  (fn "fn:ty_f32" (name "ty_f32") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 17))))
+  (fn "fn:ty_f64" (name "ty_f64") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 18))))
 
   ;; ============================================================================
   ;; Expr Kind Constants (ex_* -> i32)
@@ -70,6 +73,10 @@
   (fn "fn:ex_vec_cap" (name "ex_vec_cap") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 43))))
   (fn "fn:ex_is_ok" (name "ex_is_ok") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 44))))
   (fn "fn:ex_handle_is_null" (name "ex_handle_is_null") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 45))))
+  (fn "fn:ex_u16" (name "ex_u16") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 46))))
+  (fn "fn:ex_float_lit" (name "ex_float_lit") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 47))))
+  (fn "fn:ex_bitcast" (name "ex_bitcast") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 48))))
+  (fn "fn:ex_slice_load" (name "ex_slice_load") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 49))))
 
   ;; ============================================================================
   ;; BinOp / UnOp Constants (op_* -> i32)
@@ -111,6 +118,7 @@
   (fn "fn:st_vec_truncate" (name "st_vec_truncate") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 10))))
   (fn "fn:st_deref_set" (name "st_deref_set") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 11))))
   (fn "fn:st_field_set" (name "st_field_set") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 12))))
+  (fn "fn:st_slice_store" (name "st_slice_store") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 13))))
 
   ;; ============================================================================
   ;; Effect Bitmask Constants (eff_* -> i32)

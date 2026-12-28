@@ -12,6 +12,7 @@
   (fn "fn:tok_ident" (name "tok_ident") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 3))))
   (fn "fn:tok_string" (name "tok_string") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 4))))
   (fn "fn:tok_int" (name "tok_int") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 5))))
+  (fn "fn:tok_float" (name "tok_float") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 6))))
 
   ;; ============================================================================
   ;; Token Struct
@@ -81,6 +82,55 @@
             (else))
           (set i (add (var i) (i64 1)))))
       (ret (bool true))))
+
+  ;; Check whether a non-empty atom slice is a decimal/scientific float literal (must have '.' or 'e'/'E')
+  (fn "fn:is_float_slice" (name "is_float_slice") (export_c false) (vis private)
+    (params (s (slice u8)))
+    (ret bool)
+    (effects read_mem)
+    (body
+      (let n i64 (slice_len (var s)))
+      (if (lte (var n) (i64 0)) (then (ret (bool false))))
+      (let i i64 (i64 0))
+      (let c0 i32 (cast i32 (slice_index (var s) (i64 0))))
+      (if (or (eq (var c0) (i32 45)) (eq (var c0) (i32 43)))
+        (then (set i (i64 1))))
+      (let has_dot bool (bool false))
+      (let has_exp bool (bool false))
+      (let in_exp bool (bool false))
+      (let exp_sign_ok bool (bool false))
+      (let mant_d i32 (i32 0))
+      (let exp_d i32 (i32 0))
+      (while (lt (var i) (var n))
+        (invariant (gte (var i) (i64 0)) (lte (var i) (var n)))
+        (decreases (sub (var n) (var i)))
+        (body
+          (let c i32 (cast i32 (slice_index (var s) (var i))))
+          (if (call "fn:is_digit" (var c))
+            (then
+              (if (var in_exp)
+                (then (set exp_d (i32 1)) (set exp_sign_ok (bool false)))
+                (else (set mant_d (i32 1)))))
+            (else
+              (if (eq (var c) (i32 46))
+                (then
+                  (if (or (var has_dot) (var in_exp)) (then (ret (bool false))))
+                  (set has_dot (bool true)))
+                (else
+                  (if (or (eq (var c) (i32 101)) (eq (var c) (i32 69)))
+                    (then
+                      (if (or (var in_exp) (eq (var mant_d) (i32 0))) (then (ret (bool false))))
+                      (set has_exp (bool true))
+                      (set in_exp (bool true))
+                      (set exp_sign_ok (bool true)))
+                    (else
+                      (if (and (var exp_sign_ok) (or (eq (var c) (i32 43)) (eq (var c) (i32 45))))
+                        (then (set exp_sign_ok (bool false)))
+                        (else (ret (bool false))))))))))
+          (set i (add (var i) (i64 1)))))
+      (ret (and (eq (var mant_d) (i32 1))
+                (and (or (var has_dot) (var has_exp))
+                     (or (not (var has_exp)) (eq (var exp_d) (i32 1))))))))
 
   ;; Map an escape character byte to its unescaped byte (0..255), or -1 if invalid
   (fn "fn:unescape_char" (name "unescape_char") (export_c false) (vis private)
@@ -261,7 +311,9 @@
       (let kind i32 (call "fn:tok_ident"))
       (if (call "fn:is_int_slice" (subslice (var src) (var start_pos) (var alen)))
         (then (set kind (call "fn:tok_int")))
-        (else))
+        (else
+          (if (call "fn:is_float_slice" (subslice (var src) (var start_pos) (var alen)))
+            (then (set kind (call "fn:tok_float"))))))
       (let sp (struct "buf::StrSpan")
         (call "buf::fn:pool_intern" (var pool) (subslice (var src) (var start_pos) (var alen))))
       (let t_atom (struct "Token")
@@ -462,10 +514,13 @@
       (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "void"))) (then (ret (call "ir::fn:ty_void"))))
       (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "bool"))) (then (ret (call "ir::fn:ty_bool"))))
       (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "u8"))) (then (ret (call "ir::fn:ty_u8"))))
+      (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "u16"))) (then (ret (call "ir::fn:ty_u16"))))
       (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "i32"))) (then (ret (call "ir::fn:ty_i32"))))
       (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "i64"))) (then (ret (call "ir::fn:ty_i64"))))
       (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "u32"))) (then (ret (call "ir::fn:ty_u32"))))
       (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "u64"))) (then (ret (call "ir::fn:ty_u64"))))
+      (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "f32"))) (then (ret (call "ir::fn:ty_f32"))))
+      (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "f64"))) (then (ret (call "ir::fn:ty_f64"))))
       (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "str_z"))) (then (ret (call "ir::fn:ty_raw_ptr"))))
       (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "raw_ptr"))) (then (ret (call "ir::fn:ty_raw_ptr"))))
       (ret (i32 -1))))
@@ -481,6 +536,33 @@
       (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "ref"))) (then (ret (call "ir::fn:ty_ref"))))
       (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "mut_ref"))) (then (ret (call "ir::fn:ty_mut_ref"))))
       (ret (i32 -1))))
+
+  ;; Endian slice_load / slice_store classifiers: returns width*2 + is_be (4,5,8,9,16,17) or 0
+  (fn "fn:kw_slice_load" (name "kw_slice_load") (export_c false) (vis public)
+    (params (pool (ref (vec u8))) (sp (struct "buf::StrSpan")))
+    (ret i32)
+    (effects read_mem)
+    (body
+      (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "slice_load_u16_le"))) (then (ret (i32 4))))
+      (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "slice_load_u16_be"))) (then (ret (i32 5))))
+      (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "slice_load_u32_le"))) (then (ret (i32 8))))
+      (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "slice_load_u32_be"))) (then (ret (i32 9))))
+      (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "slice_load_u64_le"))) (then (ret (i32 16))))
+      (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "slice_load_u64_be"))) (then (ret (i32 17))))
+      (ret (i32 0))))
+
+  (fn "fn:kw_slice_store" (name "kw_slice_store") (export_c false) (vis public)
+    (params (pool (ref (vec u8))) (sp (struct "buf::StrSpan")))
+    (ret i32)
+    (effects read_mem)
+    (body
+      (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "slice_store_u16_le"))) (then (ret (i32 4))))
+      (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "slice_store_u16_be"))) (then (ret (i32 5))))
+      (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "slice_store_u32_le"))) (then (ret (i32 8))))
+      (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "slice_store_u32_be"))) (then (ret (i32 9))))
+      (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "slice_store_u64_le"))) (then (ret (i32 16))))
+      (if (call "buf::fn:span_eq_slice" (var pool) (var sp) (strz_as_slice (str_z "slice_store_u64_be"))) (then (ret (i32 17))))
+      (ret (i32 0))))
 
   ;; ============================================================================
   ;; Token Stream Accessors, Integer Token Decoders, & Manifest JSON Scanner
