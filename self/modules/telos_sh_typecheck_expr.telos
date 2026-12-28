@@ -188,7 +188,7 @@
         (then (ret (call "fn:err_tm" (var ws) (var ctx) (var line) (var col)))))
       (ret (call "fn:type_elem" (var ws) (var u)))))
 
-  (fn "fn:expect_slice_elem" (name "expect_slice_elem") (export_c false) (vis private)
+  (fn "fn:expect_slice_elem" (name "expect_slice_elem") (export_c false) (vis public)
     (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (ctx (mut_ref (struct "TcCtx")))
             (tid i32) (line i32) (col i32))
     (ret i32)

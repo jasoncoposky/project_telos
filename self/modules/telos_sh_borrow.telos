@@ -795,7 +795,29 @@
               (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (var e_doff) (i32 0) (var loop_depth) (i64 128)))
               (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (var e_src) (i32 0) (var loop_depth) (i64 128)))
               (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (var e_soff) (i32 0) (var loop_depth) (i64 128)))
-              (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (var e_len) (i32 0) (var loop_depth) (i64 128)))))
+              (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (var e_len) (i32 0) (var loop_depth) (i64 128)))
+              (let d64 i64 (cast i64 (var e_dst)))
+              (if (and (gte (var d64) (i64 0)) (lt (var d64) (vec_len (field (deref (var ws)) exprs))))
+                (then
+                  (let dtid i32 (field (deref (vec_borrow (field (deref (var ws)) exprs) (var d64))) type_id))
+                  (let dt64 i64 (cast i64 (var dtid)))
+                  (if (and (gte (var dt64) (i64 0)) (lt (var dt64) (vec_len (field (deref (var ws)) types))))
+                    (then
+                      (let dt (struct "ir::IrType") (deref (vec_borrow (field (deref (var ws)) types) (var dt64))))
+                      (let dtk i32 (field (var dt) kind))
+                      (let el_tid i32 (field (var dt) elem_tid))
+                      (if (or (eq (var dtk) (call "ir::fn:ty_ref")) (eq (var dtk) (call "ir::fn:ty_mut_ref")))
+                        (then
+                          (let i64t i64 (cast i64 (var el_tid)))
+                          (if (and (gte (var i64t) (i64 0)) (lt (var i64t) (vec_len (field (deref (var ws)) types))))
+                            (then (set el_tid (field (deref (vec_borrow (field (deref (var ws)) types) (var i64t))) elem_tid))))))
+                      (if (neq (call "fn:type_needs_drop_m" (var ws) (var el_tid) (i64 64)) (i32 0))
+                        (then
+                          (expr (call "ir::fn:ws_add_diag" (var ws) (call "ir::fn:diag_stage_borrow") (call "ir::fn:diag_borrow_conflict")
+                            (field (deref (var ctx)) mod_idx) (var line) (var col)
+                            (strz_as_slice (str_z "slice_copy requires copyable (non-drop) element type")) (strz_as_slice (str_z ""))))
+                          (let ec i32 (field (deref (var ctx)) err_count))
+                          (if (lt (var ec) (i32 2147483647)) (then (field_set ctx err_count (add (var ec) (i32 1)))))))))))))
           (ret (i32 0))))
 
       (if (eq (var k) (call "ir::fn:st_vec_set"))
