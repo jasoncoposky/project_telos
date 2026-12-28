@@ -830,7 +830,7 @@ expect_reject_diag "C2-13. CTSecretViaSpawnJoin"   "[ct=ct_violation]"        "$
 expect_reject_diag "C2-14. VCHavocAcrossCondvar"   "[vc=slice_oob]"           "$OUT_DIR/telos_stage2" verify --input "$C2_NEG_DIR/c2_neg14_cv_havoc.telos"
 
 rm -f "$C2_NEG_DIR/c2_neg15_abi_mtx.ll"
-expect_reject "C2-15. RefWithMutexExportC" "$OUT_DIR/telos_stage2" build --input "$C2_NEG_DIR/c2_neg15_abi_mtx.telos" --emit-ir "$C2_NEG_DIR/c2_neg15_abi_mtx.ll"
+expect_reject_diag "C2-15. RefWithMutexExportC" "LLVM IR emission failed" "$OUT_DIR/telos_stage2" build --input "$C2_NEG_DIR/c2_neg15_abi_mtx.telos" --emit-ir "$C2_NEG_DIR/c2_neg15_abi_mtx.ll"
 if [ -e "$C2_NEG_DIR/c2_neg15_abi_mtx.ll" ]; then
     echo "FAIL: C2-15 fail-closed build emitted .ll artifact on export_c (ref (struct WithMutex))!" >&2
     exit 1
@@ -867,7 +867,7 @@ int64_t c2_ptr_mod64(const void* p) {
 }
 EOF
 
-cc -std=c11 -O2 -Wall -Wextra -Werror -c "$C2_WS/c2_helper.c" -o "$C2_WS/c2_helper.o"
+"${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -c "$C2_WS/c2_helper.c" -o "$C2_WS/c2_helper.o"
 
 cat > "$C2_WS/telos.workspace.json" <<'EOF'
 {
@@ -1094,10 +1094,18 @@ cat > "$C2_WS/modules/c2_suite.telos" <<'EOF'
       (let ws_v i64 (i64 0))
       (match (var ws_res)
         (arm "Ok" ws
-          ;; Timeout test before anyone notifies (5ms)
+          ;; Timeout test before anyone notifies (5ms, bounded retry against POSIX spurious wakeups)
           (with_lock (field (arc_deref (var ws)) mtx) g
-            (let woke bool (condvar_wait_timeout (field (arc_deref (var ws)) cv) (field (arc_deref (var ws)) mtx) (i64 5000000)))
-            (if (var woke) (then (ret (i64 -1)))))
+            (let timed_out bool (bool false))
+            (let tries i64 (i64 8))
+            (while (and (not (var timed_out)) (gt (var tries) (i64 0)))
+              (invariant (gte (var tries) (i64 0)))
+              (decreases (var tries))
+              (body
+                (let woke bool (condvar_wait_timeout (field (arc_deref (var ws)) cv) (field (arc_deref (var ws)) mtx) (i64 5000000)))
+                (if (not (var woke)) (then (set timed_out (bool true))))
+                (set tries (sub (var tries) (i64 1)))))
+            (if (not (var timed_out)) (then (ret (i64 -1)))))
           ;; Spawn notifier thread and wait on condvar until flag == 1
           (let ws_c (arc (struct "WaitState")) (arc_clone (var ws)))
           (let th1 (thread_handle i64) (spawn "fn:cv_notifier" (var ws_c)))
@@ -1274,7 +1282,9 @@ cat > "$C2_DIFF_WS/modules/c2_diff_app.telos" <<'EOF'
       (let add_v i64 (i64 0))
       (if (var ok) (then (set add_v (add (field (var pad) a) (field (var pad) b)))))
       (with_lock (field (arc_deref (var sb)) mtx) g
-        (deref_set g (add (deref (var g)) (var add_v)))
+        (if (and (var ok) (neq (var add_v) (i64 0)))
+          (then (deref_set g (add (i64 10) (var add_v))))
+          (else (deref_set g (i64 -1))))
         (condvar_notify_one (field (arc_deref (var sb)) cv)))
       (ret (var add_v))))
 
@@ -1289,7 +1299,7 @@ cat > "$C2_DIFF_WS/modules/c2_diff_app.telos" <<'EOF'
       ;; SyncBox with align 64 Pad64 + atomic_cas + with_lock + condvar + spawn/join
       (let sb_res (result (arc (struct "SyncBox")) i32)
         (arc_new (struct "SyncBox")
-          (struct_init "SyncBox" (mutex_new i64 (i64 10)) (condvar_new) (atomic_new i64 (i64 1)))))
+          (struct_init "SyncBox" (mutex_new i64 (i64 0)) (condvar_new) (atomic_new i64 (i64 1)))))
       (let mtx_val i64 (i64 0))
       (let w_ret i64 (i64 0))
       (match (var sb_res)
@@ -1298,7 +1308,7 @@ cat > "$C2_DIFF_WS/modules/c2_diff_app.telos" <<'EOF'
           (let th (thread_handle i64) (spawn "fn:worker" (var sbc) (struct_init "Pad64" (i64 13) (i64 17))))
           (with_lock (field (arc_deref (var sb)) mtx) g
             (let spins i64 (i64 1000))
-            (while (and (eq (deref (var g)) (i64 10)) (gt (var spins) (i64 0)))
+            (while (and (eq (deref (var g)) (i64 0)) (gt (var spins) (i64 0)))
               (invariant (gte (var spins) (i64 0)))
               (decreases (var spins))
               (body
