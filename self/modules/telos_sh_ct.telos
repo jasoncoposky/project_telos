@@ -556,7 +556,31 @@
                                 (strz_as_slice (str_z "secret-dependent while condition"))))))
                       (let svw i64 (vec_len (deref (var vars))))
                       (expr (call "fn:ct_walk_block" (var ws) (var ctx) (var vars) (field (var s) list_off) (field (var s) list_len) (var nd)))
-                      (if (lte (var svw) (vec_len (deref (var vars)))) (then (vec_truncate (var vars) (var svw))))))))))
+                      (if (lte (var svw) (vec_len (deref (var vars)))) (then (vec_truncate (var vars) (var svw))))))
+
+                  (if (eq (var k) (call "ir::fn:st_match_result"))
+                    (then
+                      (let ss i32 (call "fn:ct_eval_expr" (var ws) (var ctx) (var vars) (field (var s) a) (i64 128)))
+                      (if (and (neq (var rec) (i32 0)) (neq (var ss) (i32 0)))
+                        (then (expr (call "fn:ct_add_diag" (var ws) (var ctx) (field (var s) line) (field (var s) col)
+                                (strz_as_slice (str_z "secret-dependent match branch"))))))
+                      (let sv_ok i64 (vec_len (deref (var vars))))
+                      (if (gt (field (field (var s) span) len) (i32 0))
+                        (then
+                          (let ok_s i32 (call "fn:ct_let_slot" (var ctx) (var sid) (var ss)))
+                          (expr (vec_push (var vars) (struct_init "CtVar" (field (var s) span) (var sid) (var ok_s))))))
+                      (expr (call "fn:ct_walk_block" (var ws) (var ctx) (var vars) (field (var s) list_off) (field (var s) list_len) (var nd)))
+                      (if (lte (var sv_ok) (vec_len (deref (var vars)))) (then (vec_truncate (var vars) (var sv_ok))))
+                      (let sv_er i64 (vec_len (deref (var vars))))
+                      (if (gt (field (var s) inv_len) (i32 0))
+                        (then
+                          (let err_sp (struct "buf::StrSpan") (struct_init "buf::StrSpan" (field (var s) inv_off) (field (var s) inv_len)))
+                          (let err_sid i32 (var sid))
+                          (if (and (gte (var sid) (i32 0)) (lt (var sid) (i32 1073741824))) (then (set err_sid (add (var sid) (i32 1073741824)))))
+                          (let er_s i32 (call "fn:ct_let_slot" (var ctx) (var err_sid) (var ss)))
+                          (expr (vec_push (var vars) (struct_init "CtVar" (var err_sp) (var err_sid) (var er_s))))))
+                      (expr (call "fn:ct_walk_block" (var ws) (var ctx) (var vars) (field (var s) else_off) (field (var s) else_len) (var nd)))
+                      (if (lte (var sv_er) (vec_len (deref (var vars)))) (then (vec_truncate (var vars) (var sv_er))))))))))
           (set i (add (var i) (i64 1)))))
       (ret)))
 

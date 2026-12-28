@@ -120,6 +120,7 @@
   (fn "fn:st_field_set" (name "st_field_set") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 12))))
   (fn "fn:st_slice_store" (name "st_slice_store") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 13))))
   (fn "fn:st_slice_copy" (name "st_slice_copy") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 14))))
+  (fn "fn:st_match_result" (name "st_match_result") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 15))))
 
   ;; ============================================================================
   ;; Effect Bitmask Constants (eff_* -> i32)

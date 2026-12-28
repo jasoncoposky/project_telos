@@ -993,6 +993,100 @@
               (expr (call "fn:merge_moved_or" (var vars) (borrow snap_pre) (borrow snap_post)))))
           (ret (i32 0))))
 
+      (if (eq (var k) (call "ir::fn:st_match_result"))
+        (then
+          (expr (call "fn:check_expr" (var ws) (var ctx) (var vars) (field (var s) a) (i32 1) (var loop_depth) (i64 128)))
+          (let ok_tid i32 (i32 -1))
+          (let err_tid i32 (i32 -1))
+          (let a64 i64 (cast i64 (field (var s) a)))
+          (if (and (gte (var a64) (i64 0)) (lt (var a64) (vec_len (field (deref (var ws)) exprs))))
+            (then
+              (let stid i32 (field (deref (vec_borrow (field (deref (var ws)) exprs) (var a64))) type_id))
+              (let st64 i64 (cast i64 (var stid)))
+              (if (and (gte (var st64) (i64 0)) (lt (var st64) (vec_len (field (deref (var ws)) types))))
+                (then
+                  (let rt (struct "ir::IrType") (deref (vec_borrow (field (deref (var ws)) types) (var st64))))
+                  (set ok_tid (field (var rt) elem_tid))
+                  (set err_tid (field (var rt) err_tid))))))
+          (let saved i64 (vec_len (var vars)))
+          (let snap_pre (vec i32) (call "fn:snapshot_moved" (var vars) (var saved)))
+
+          ;; Ok arm
+          (if (gt (field (field (var s) span) len) (i32 0))
+            (then
+              (let ok_nd i32 (call "fn:type_needs_drop_m" (var ws) (var ok_tid) (i64 64)))
+              (expr (vec_push (var vars)
+                (struct_init "BorrowVar" (field (var s) span) (var ok_tid) (var ok_nd)
+                  (i32 0) (i32 0) (i32 0) (i32 -1) (i32 0) (var next_sd) (var loop_depth))))))
+          (let r_ok i32 (i32 0))
+          (let last_ok i32 (var sid))
+          (let ooff i64 (cast i64 (field (var s) list_off)))
+          (let olen i64 (cast i64 (field (var s) list_len)))
+          (if (and (gte (var ooff) (i64 0)) (gt (var olen) (i64 0)))
+            (then
+              (let oi i64 (i64 0))
+              (while (lt (var oi) (var olen))
+                (invariant (gte (var oi) (i64 0)) (lte (var oi) (var olen)))
+                (decreases (sub (var olen) (var oi)))
+                (body
+                  (let idx i64 (add (var ooff) (var oi)))
+                  (if (lt (var idx) (vec_len (field (deref (var ws)) idx_list)))
+                    (then
+                      (let csid i32 (deref (vec_borrow (field (deref (var ws)) idx_list) (var idx))))
+                      (set last_ok (var csid))
+                      (if (eq (var r_ok) (i32 0))
+                        (then
+                          (if (neq (call "fn:check_stmt" (var ws) (var ctx) (var vars) (var csid) (var next_sd) (var loop_depth) (var nd)) (i32 0))
+                            (then (set r_ok (i32 1))))))))
+                  (set oi (add (var oi) (i64 1)))))))
+          (let emit_ok i32 (i32 1))
+          (if (neq (var r_ok) (i32 0)) (then (set emit_ok (i32 0))))
+          (expr (call "fn:pop_scope" (var ws) (var vars) (var saved) (var emit_ok) (var last_ok)))
+          (let snap_ok (vec i32) (call "fn:snapshot_moved" (var vars) (var saved)))
+
+          ;; Restore pre-branch moved state and run Err arm
+          (expr (call "fn:restore_moved" (var vars) (borrow snap_pre)))
+          (if (gt (field (var s) inv_len) (i32 0))
+            (then
+              (let err_sp (struct "buf::StrSpan") (struct_init "buf::StrSpan" (field (var s) inv_off) (field (var s) inv_len)))
+              (let err_nd i32 (call "fn:type_needs_drop_m" (var ws) (var err_tid) (i64 64)))
+              (expr (vec_push (var vars)
+                (struct_init "BorrowVar" (var err_sp) (var err_tid) (var err_nd)
+                  (i32 0) (i32 0) (i32 0) (i32 -1) (i32 0) (var next_sd) (var loop_depth))))))
+          (let r_err i32 (i32 0))
+          (let last_err i32 (var sid))
+          (let eoff i64 (cast i64 (field (var s) else_off)))
+          (let elen i64 (cast i64 (field (var s) else_len)))
+          (if (and (gte (var eoff) (i64 0)) (gt (var elen) (i64 0)))
+            (then
+              (let ei i64 (i64 0))
+              (while (lt (var ei) (var elen))
+                (invariant (gte (var ei) (i64 0)) (lte (var ei) (var elen)))
+                (decreases (sub (var elen) (var ei)))
+                (body
+                  (let idx i64 (add (var eoff) (var ei)))
+                  (if (lt (var idx) (vec_len (field (deref (var ws)) idx_list)))
+                    (then
+                      (let csid i32 (deref (vec_borrow (field (deref (var ws)) idx_list) (var idx))))
+                      (set last_err (var csid))
+                      (if (eq (var r_err) (i32 0))
+                        (then
+                          (if (neq (call "fn:check_stmt" (var ws) (var ctx) (var vars) (var csid) (var next_sd) (var loop_depth) (var nd)) (i32 0))
+                            (then (set r_err (i32 1))))))))
+                  (set ei (add (var ei) (i64 1)))))))
+          (let emit_err i32 (i32 1))
+          (if (neq (var r_err) (i32 0)) (then (set emit_err (i32 0))))
+          (expr (call "fn:pop_scope" (var ws) (var vars) (var saved) (var emit_err) (var last_err)))
+          (let snap_err (vec i32) (call "fn:snapshot_moved" (var vars) (var saved)))
+
+          ;; Merge moved flags
+          (if (and (neq (var r_ok) (i32 0)) (neq (var r_err) (i32 0))) (then (ret (i32 1))))
+          (if (neq (var r_ok) (i32 0)) (then (ret (i32 0))))
+          (if (neq (var r_err) (i32 0))
+            (then (expr (call "fn:restore_moved" (var vars) (borrow snap_ok))) (ret (i32 0))))
+          (expr (call "fn:merge_moved_or" (var vars) (borrow snap_ok) (borrow snap_err)))
+          (ret (i32 0))))
+
       (ret (call "fn:check_simple_stmt" (var ws) (var ctx) (var vars) (var sid) (var s) (var scope_depth) (var loop_depth)))))
 
   ;; ============================================================================
