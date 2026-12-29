@@ -383,7 +383,9 @@
     (field vc_passed i64)
     (field loops_proved i64)
     (field bounds_proved i64)
-    (field overflow_proved i32))
+    (field overflow_proved i32)
+    (field proof_cache_hits i64)
+    (field proof_cache_misses i64))
 
   (struct "WorkspaceIr" (vis public)
     (field pool (vec u8))
@@ -596,7 +598,7 @@
     (ret (struct "VerifiedToken"))
     (effects)
     (body
-      (ret (struct_init "VerifiedToken" (i32 0) (i64 0) (i64 0) (i64 0) (i32 0)))))
+      (ret (struct_init "VerifiedToken" (i32 0) (i64 0) (i64 0) (i64 0) (i32 0) (i64 0) (i64 0)))))
 
   ;; Construct a passing VerifiedToken with verification summary counts
   (fn "fn:verified_token_ok" (name "verified_token_ok") (export_c false) (vis public)
@@ -604,7 +606,17 @@
     (ret (struct "VerifiedToken"))
     (effects)
     (body
-      (ret (struct_init "VerifiedToken" (i32 1) (var vc_passed) (var loops_proved) (var bounds_proved) (var overflow_proved)))))
+      (ret (struct_init "VerifiedToken" (i32 1) (var vc_passed) (var loops_proved) (var bounds_proved) (var overflow_proved) (i64 0) (i64 0)))))
+
+  ;; Construct a passing VerifiedToken with verification and proof-cache summary counts
+  (fn "fn:verified_token_ok_cached" (name "verified_token_ok_cached") (export_c false) (vis public)
+    (params (vc_passed i64) (loops_proved i64) (bounds_proved i64) (overflow_proved i32)
+            (proof_cache_hits i64) (proof_cache_misses i64))
+    (ret (struct "VerifiedToken"))
+    (effects)
+    (body
+      (ret (struct_init "VerifiedToken" (i32 1) (var vc_passed) (var loops_proved) (var bounds_proved) (var overflow_proved)
+                        (var proof_cache_hits) (var proof_cache_misses)))))
 
   ;; ============================================================================
   ;; Self-Test Suite (returns 0 on full pass, distinct non-zero code on failure)

@@ -24,9 +24,9 @@ echo "=== [2/6] Stage-0 (C++) -> Stage-1 (Telos) ==="
     --link-obj "$OUT_DIR/telos_host_shim.o" \
     -L/usr/lib/llvm-18/lib -lLLVM-18 -lz3
 
-echo "=== [3/6] Stage-1 (Telos) -> Stage-2 (Telos) [self-verifying all 25 modules + LLVM 18 emit] ==="
+echo "=== [3/6] Stage-1 (Telos) -> Stage-2 (Telos) [self-verifying all workspace modules + LLVM 18 emit] ==="
 LD_LIBRARY_PATH="/usr/lib/llvm-18/lib:${LD_LIBRARY_PATH:-}" \
-    "$OUT_DIR/telos_stage1" ws build --dir "$SELF_DIR" -O2 \
+    "$OUT_DIR/telos_stage1" ws build --no-cache --dir "$SELF_DIR" -O2 \
     --emit-ir  "$OUT_DIR/stage2.ll" \
     --emit-obj "$OUT_DIR/stage2.o" \
     --emit-exe "$OUT_DIR/telos_stage2" \
@@ -34,7 +34,7 @@ LD_LIBRARY_PATH="/usr/lib/llvm-18/lib:${LD_LIBRARY_PATH:-}" \
     -L/usr/lib/llvm-18/lib -lLLVM-18 -lz3
 
 echo "=== [4/6] Stage-2 (Telos) -> Stage-3 (Telos) [standalone, zero LD_LIBRARY_PATH] ==="
-"$OUT_DIR/telos_stage2" ws build --dir "$SELF_DIR" -O2 \
+"$OUT_DIR/telos_stage2" ws build --no-cache --dir "$SELF_DIR" -O2 \
     --emit-ir  "$OUT_DIR/stage3.ll" \
     --emit-obj "$OUT_DIR/stage3.o" \
     --emit-exe "$OUT_DIR/telos_stage3" \

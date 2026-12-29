@@ -2,6 +2,7 @@
   (ir_version 10)
   (import "telos_sh_shim" (as "shim"))
   (import "telos_sh_buf" (as "buf"))
+  (import "telos_sh_cache" (as "cache"))
   (import "telos_sh_ir" (as "ir"))
   (import "telos_sh_parser" (as "parse"))
   (import "telos_sh_typecheck" (as "tc"))
@@ -36,6 +37,7 @@
     (field lto i32)
     (field strict_overflow i32)
     (field no_ct i32)
+    (field no_cache i32)
     (field timeout_ms i32))
 
   (fn "fn:opts_new" (name "opts_new") (export_c false) (vis private)
@@ -49,7 +51,7 @@
         (vec_new (struct "buf::StrSpan"))
         (vec_new (struct "buf::StrSpan"))
         (vec_new (struct "buf::StrSpan"))
-        (i32 2) (i32 0) (i32 0) (i32 0) (i32 5000)))))
+        (i32 2) (i32 0) (i32 0) (i32 0) (i32 0) (i32 5000)))))
 
   (fn "fn:opts_intern" (name "opts_intern") (export_c false) (vis private)
     (params (opts (mut_ref (struct "CliOpts"))) (s (slice u8)))
@@ -110,7 +112,7 @@
     (params (to_stderr i32)) (ret void) (effects ffi io read_mem)
     (body
       (expr (call "fn:print_stream" (var to_stderr)
-        (strz_as_slice (str_z "Usage:\n  telos-self --version | -V\n  telos-self [ws] verify (--dir <ws> | --input <file>) [--strict-overflow] [--no-constant-time] [--timeout-ms <N>]\n  telos-self [ws] test (--dir <ws> | --input <file>) [-O0|-O1|-O2|-O3] [--no-constant-time] [--timeout-ms <N>] [--link-obj <p.o>] [-L <dir>] [-l <lib>]\n  telos-self [ws] build (--dir <ws> | --input <file>) [-O0|-O1|-O2|-O3] [--lto] [--cpu <name>] [--strict-overflow] [--no-constant-time] [--timeout-ms <N>]\n                        [--emit-ir <p.ll>] [--emit-obj <p.o>] [--emit-lib|--emit-archive <p.a>] [--emit-shared <p.so>] [--emit-header <p.h>] [--emit-exe <p>]\n                        [--depfile <p.d>] [--entry-module <m>] [--entry-fn <f>] [--link-obj <p.o>] [-L <dir> | -L<dir>] [-l <lib> | -l<lib>]\n"))))
+        (strz_as_slice (str_z "Usage:\n  telos-self --version | -V\n  telos-self [ws] verify (--dir <ws> | --input <file>) [--strict-overflow] [--no-constant-time] [--no-cache] [--timeout-ms <N>]\n  telos-self [ws] test (--dir <ws> | --input <file>) [-O0|-O1|-O2|-O3] [--no-constant-time] [--no-cache] [--timeout-ms <N>] [--link-obj <p.o>] [-L <dir>] [-l <lib>]\n  telos-self [ws] build (--dir <ws> | --input <file>) [-O0|-O1|-O2|-O3] [--lto] [--cpu <name>] [--strict-overflow] [--no-constant-time] [--no-cache] [--timeout-ms <N>]\n                        [--emit-ir <p.ll>] [--emit-obj <p.o>] [--emit-lib|--emit-archive <p.a>] [--emit-shared <p.so>] [--emit-header <p.h>] [--emit-exe <p>]\n                        [--depfile <p.d>] [--entry-module <m>] [--entry-fn <f>] [--link-obj <p.o>] [-L <dir> | -L<dir>] [-l <lib> | -l<lib>]\n"))))
       (ret)))
 
   (fn "fn:push_stage_name" (name "push_stage_name") (export_c false) (vis private)
@@ -248,6 +250,7 @@
               (or (slice_eq (var arg) (strz_as_slice (str_z "--no-strict-dead-branches")))
                   (slice_eq (var arg) (strz_as_slice (str_z "--no-strict-dead-code"))))) (then (ret (i32 106))))
       (if (slice_eq (var arg) (strz_as_slice (str_z "--no-constant-time"))) (then (ret (i32 107))))
+      (if (slice_eq (var arg) (strz_as_slice (str_z "--no-cache"))) (then (ret (i32 108))))
       (ret (i32 0))))
 
   (fn "fn:set_primary_if_empty" (name "set_primary_if_empty") (export_c false) (vis private)
@@ -302,6 +305,7 @@
       (if (eq (var kind) (i32 105)) (then (field_set opts lto (i32 1)) (ret (i32 0))))
       (if (eq (var kind) (i32 106)) (then (ret (i32 0))))
       (if (eq (var kind) (i32 107)) (then (field_set opts no_ct (i32 1)) (ret (i32 0))))
+      (if (eq (var kind) (i32 108)) (then (field_set opts no_cache (i32 1)) (ret (i32 0))))
       (let alen i64 (slice_len (var arg)))
       (if (gt (var alen) (i64 2))
         (then
@@ -398,9 +402,21 @@
   ;; ============================================================================
   ;; Shared Fail-Closed Verification Pipeline (0=ok, 1=parse/tc/bc/io, 2=vc)
   ;; ============================================================================
+  (fn "fn:open_ws_cache" (name "open_ws_cache") (export_c false) (vis private)
+    (params (opts (ref (struct "CliOpts"))))
+    (ret (struct "cache::WalCache")) (effects ffi io read_mem write_mem alloc)
+    (body
+      (if (and (gt (field (field (deref (var opts)) dir_path) len) (i32 0))
+               (eq (field (deref (var opts)) no_cache) (i32 0)))
+        (then
+          (let dp (vec u8) (call "fn:opts_copy_span" (var opts) (field (deref (var opts)) dir_path)))
+          (ret (call "cache::fn:wal_open" (vec_as_slice (var dp)) (i32 0)))))
+      (ret (call "cache::fn:wal_disabled"))))
+
   (fn "fn:load_and_verify" (name "load_and_verify") (export_c false) (vis private)
     (params (opts (ref (struct "CliOpts"))) (ws (mut_ref (struct "ir::WorkspaceIr")))
-            (tok_out (mut_ref (struct "ir::VerifiedToken"))))
+            (tok_out (mut_ref (struct "ir::VerifiedToken")))
+            (wc (mut_ref (struct "cache::WalCache"))))
     (ret i32) (effects ffi io read_mem write_mem alloc)
     (body
       (if (gt (field (field (deref (var opts)) dir_path) len) (i32 0))
@@ -435,7 +451,9 @@
             (then (expr (call "fn:print_diags" (var ws))) (ret (i32 2))))))
 
       (let tok (struct "ir::VerifiedToken")
-        (call "vc::fn:verify_workspace_vcs_ex" (var ws) (field (deref (var opts)) timeout_ms) (field (deref (var opts)) strict_overflow) (i32 0)))
+        (call "vc::fn:verify_workspace_vcs_cached" (var ws) (field (deref (var opts)) timeout_ms)
+              (field (deref (var opts)) strict_overflow) (i32 0) (var wc)))
+      (expr (call "cache::fn:wal_flush" (var wc)))
       (if (eq (field (var tok) ok) (i32 0))
         (then (expr (call "fn:print_diags" (var ws))) (ret (i32 2))))
       (deref_set tok_out (var tok))
@@ -449,7 +467,8 @@
     (body
       (let ws (struct "ir::WorkspaceIr") (call "ir::fn:ws_new"))
       (let tok (struct "ir::VerifiedToken") (call "ir::fn:verified_token_fail"))
-      (let rc i32 (call "fn:load_and_verify" (var opts) (borrow_mut ws) (borrow_mut tok)))
+      (let wc (struct "cache::WalCache") (call "fn:open_ws_cache" (var opts)))
+      (let rc i32 (call "fn:load_and_verify" (var opts) (borrow_mut ws) (borrow_mut tok) (borrow_mut wc)))
       (if (neq (var rc) (i32 0)) (then (ret (var rc))))
 
       (let out (vec u8) (vec_new u8))
@@ -459,6 +478,10 @@
       (expr (call "buf::fn:buf_push_i64_dec" (borrow_mut out) (field (var tok) loops_proved)))
       (expr (call "buf::fn:buf_push_slice" (borrow_mut out) (strz_as_slice (str_z ",\"slice_bounds_proved\":"))))
       (expr (call "buf::fn:buf_push_i64_dec" (borrow_mut out) (field (var tok) bounds_proved)))
+      (expr (call "buf::fn:buf_push_slice" (borrow_mut out) (strz_as_slice (str_z ",\"proof_cache_hits\":"))))
+      (expr (call "buf::fn:buf_push_i64_dec" (borrow_mut out) (field (var tok) proof_cache_hits)))
+      (expr (call "buf::fn:buf_push_slice" (borrow_mut out) (strz_as_slice (str_z ",\"proof_cache_misses\":"))))
+      (expr (call "buf::fn:buf_push_i64_dec" (borrow_mut out) (field (var tok) proof_cache_misses)))
       (expr (call "buf::fn:buf_push_slice" (borrow_mut out) (strz_as_slice (str_z "}\n"))))
       (expr (call "shim::fn:sh_stdout_slice" (vec_as_slice (var out))))
       (ret (i32 0))))
@@ -604,7 +627,8 @@
     (body
       (let ws (struct "ir::WorkspaceIr") (call "ir::fn:ws_new"))
       (let tok (struct "ir::VerifiedToken") (call "ir::fn:verified_token_fail"))
-      (let rc i32 (call "fn:load_and_verify" (var opts) (borrow_mut ws) (borrow_mut tok)))
+      (let wc (struct "cache::WalCache") (call "fn:open_ws_cache" (var opts)))
+      (let rc i32 (call "fn:load_and_verify" (var opts) (borrow_mut ws) (borrow_mut tok) (borrow_mut wc)))
       (if (neq (var rc) (i32 0)) (then (ret (var rc))))
 
       (let ll_buf (vec u8) (vec_new u8))
@@ -660,7 +684,8 @@
 
       (let ws (struct "ir::WorkspaceIr") (call "ir::fn:ws_new"))
       (let tok (struct "ir::VerifiedToken") (call "ir::fn:verified_token_fail"))
-      (let rc i32 (call "fn:load_and_verify" (var opts) (borrow_mut ws) (borrow_mut tok)))
+      (let wc (struct "cache::WalCache") (call "fn:open_ws_cache" (var opts)))
+      (let rc i32 (call "fn:load_and_verify" (var opts) (borrow_mut ws) (borrow_mut tok) (borrow_mut wc)))
       (if (neq (var rc) (i32 0)) (then (ret (var rc))))
       (if (var has_exe)
         (then (if (neq (call "fn:validate_entry_opts" (var opts) (borrow ws)) (i32 0)) (then (ret (i32 1))))))
@@ -684,6 +709,7 @@
           (if (lt (call "shim::fn:sh_write_file_slice" (vec_as_slice (var h_path)) (vec_as_slice (var h_buf))) (i32 0))
             (then (expr (call "fn:print_err" (strz_as_slice (str_z "failed to write C header file")))) (ret (i32 1))))))
 
+      (let obj_hit i32 (i32 0))
       (if (or (var has_obj) (or (var has_lib) (or (var has_shared) (var has_exe))))
         (then
           (let is_tmp_obj bool (not (var has_obj)))
@@ -703,15 +729,32 @@
           (if (lte (vec_len (var cpu_buf)) (i64 0))
             (then (expr (call "buf::fn:buf_push_slice" (borrow_mut cpu_buf) (strz_as_slice (str_z "generic"))))))
 
-          (let err_buf (vec u8) (vec_new u8))
-          (if (neq (call "shim::fn:sh_llvm_emit_obj_ex" (vec_as_slice (var ll_buf)) (field (deref (var opts)) opt_level)
-                     (vec_as_slice (var cpu_buf)) (vec_as_slice (var obj_path)) (borrow_mut err_buf)) (i32 0))
+          (let use_obj_cache bool (neq (field (var wc) enabled) (i32 0)))
+          (let obj_key (vec u8) (vec_new u8))
+          (if (var use_obj_cache)
             (then
-              (if (var is_tmp_obj) (then (expr (call "shim::fn:sh_unlink" (vec_as_slice (var obj_path))))))
-              (expr (call "shim::fn:sh_stderr_slice" (strz_as_slice (str_z "error: LLVM object emit failed: "))))
-              (expr (call "shim::fn:sh_stderr_slice" (vec_as_slice (var err_buf))))
-              (expr (call "shim::fn:sh_stderr_slice" (strz_as_slice (str_z "\n"))))
-              (ret (i32 1))))
+              (expr (call "cache::fn:obj_cache_key" (field (deref (var opts)) opt_level)
+                          (vec_as_slice (var cpu_buf)) (vec_as_slice (var ll_buf)) (borrow_mut obj_key)))
+              (if (eq (call "cache::fn:obj_cache_try_copy" (borrow wc)
+                            (vec_as_slice (var obj_key)) (vec_as_slice (var obj_path))) (i32 1))
+                (then (set obj_hit (i32 1))))))
+
+          (if (eq (var obj_hit) (i32 0))
+            (then
+              (let err_buf (vec u8) (vec_new u8))
+              (if (neq (call "shim::fn:sh_llvm_emit_obj_ex" (vec_as_slice (var ll_buf)) (field (deref (var opts)) opt_level)
+                         (vec_as_slice (var cpu_buf)) (vec_as_slice (var obj_path)) (borrow_mut err_buf)) (i32 0))
+                (then
+                  (if (var is_tmp_obj) (then (expr (call "shim::fn:sh_unlink" (vec_as_slice (var obj_path))))))
+                  (expr (call "shim::fn:sh_stderr_slice" (strz_as_slice (str_z "error: LLVM object emit failed: "))))
+                  (expr (call "shim::fn:sh_stderr_slice" (vec_as_slice (var err_buf))))
+                  (expr (call "shim::fn:sh_stderr_slice" (strz_as_slice (str_z "\n"))))
+                  (ret (i32 1))))
+              (if (var use_obj_cache)
+                (then
+                  (if (eq (call "cache::fn:obj_cache_store" (borrow_mut wc)
+                                (vec_as_slice (var obj_key)) (vec_as_slice (var obj_path))) (i32 0))
+                    (then (expr (call "cache::fn:wal_flush" (borrow_mut wc)))))))))
 
           (if (var has_lib)
             (then
@@ -775,7 +818,13 @@
       (expr (call "buf::fn:buf_push_i64_dec" (borrow_mut out) (field (var tok) loops_proved)))
       (expr (call "buf::fn:buf_push_slice" (borrow_mut out) (strz_as_slice (str_z ",\"slice_bounds_proved\":"))))
       (expr (call "buf::fn:buf_push_i64_dec" (borrow_mut out) (field (var tok) bounds_proved)))
-      (expr (call "buf::fn:buf_push_slice" (borrow_mut out) (strz_as_slice (str_z "}\n"))))
+      (expr (call "buf::fn:buf_push_slice" (borrow_mut out) (strz_as_slice (str_z ",\"proof_cache_hits\":"))))
+      (expr (call "buf::fn:buf_push_i64_dec" (borrow_mut out) (field (var tok) proof_cache_hits)))
+      (expr (call "buf::fn:buf_push_slice" (borrow_mut out) (strz_as_slice (str_z ",\"proof_cache_misses\":"))))
+      (expr (call "buf::fn:buf_push_i64_dec" (borrow_mut out) (field (var tok) proof_cache_misses)))
+      (if (neq (var obj_hit) (i32 0))
+        (then (expr (call "buf::fn:buf_push_slice" (borrow_mut out) (strz_as_slice (str_z ",\"obj_cache_hit\":true}\n")))))
+        (else (expr (call "buf::fn:buf_push_slice" (borrow_mut out) (strz_as_slice (str_z ",\"obj_cache_hit\":false}\n"))))))
       (expr (call "shim::fn:sh_stdout_slice" (vec_as_slice (var out))))
       (ret (i32 0))))
 

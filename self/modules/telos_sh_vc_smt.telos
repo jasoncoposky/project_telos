@@ -2,6 +2,8 @@
   (ir_version 10)
   (import "telos_sh_shim" (as "shim"))
   (import "telos_sh_buf" (as "buf"))
+  (import "telos_sh_hash" (as "hash"))
+  (import "telos_sh_cache" (as "cache"))
   (import "telos_sh_ir" (as "ir"))
 
   ;; ============================================================================
@@ -41,6 +43,8 @@
     (field vc_passed i64)
     (field loops_proved i64)
     (field bounds_proved i64)
+    (field proof_hits i64)
+    (field proof_misses i64)
     (field result_sp (struct "buf::StrSpan"))
     (field fn_dec_sp (struct "buf::StrSpan"))
     (field decls_buf (vec u8))
@@ -58,7 +62,7 @@
     (body
       (ret (struct_init "VcEnv"
         (i32 0) (i32 -1) (var timeout_ms) (var strict_ovf) (i32 0) (i32 0) (i32 0) (i32 0) (i32 0)
-        (i64 0) (i64 0) (i64 0) (var res_sp) (call "buf::fn:span_empty")
+        (i64 0) (i64 0) (i64 0) (i64 0) (i64 0) (var res_sp) (call "buf::fn:span_empty")
         (vec_new u8) (vec_new u8) (vec_new (struct "buf::StrSpan"))
         (vec_new (struct "SsaVar")) (vec_new (struct "FieldSym"))
         (i32 -1) (vec_new (struct "ExprRes")) (vec_new i32)))))
@@ -689,6 +693,7 @@
 
   (fn "fn:check_vc" (name "check_vc") (export_c false) (vis public)
     (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (env (mut_ref (struct "VcEnv")))
+            (wc (mut_ref (struct "cache::WalCache")))
             (gsp (struct "buf::StrSpan")) (code i32) (is_b i32) (line i32) (col i32))
     (ret i32) (effects ffi read_mem write_mem alloc)
     (body
@@ -715,9 +720,28 @@
       (expr (vec_extend_slice (var smt) (strz_as_slice (str_z "(assert (not "))))
       (expr (call "fn:push_ebuf" (borrow_mut smt) (var env) (var gsp)))
       (expr (vec_extend_slice (var smt) (strz_as_slice (str_z "))\n"))))
+      (let cache_on i32 (field (deref (var wc)) enabled))
+      (let pkey (vec u8) (vec_new u8))
+      (if (neq (var cache_on) (i32 0))
+        (then
+          (expr (call "buf::fn:buf_push_slice" (borrow_mut pkey) (strz_as_slice (str_z "proof:"))))
+          (expr (call "hash::fn:sha256_2_hex" (strz_as_slice (str_z "vc:v1:")) (vec_as_slice (var smt)) (borrow_mut pkey)))
+          (if (neq (call "cache::fn:wal_has_mut" (var wc) (vec_as_slice (var pkey))) (i32 0))
+            (then
+              (let ph i64 (field (deref (var env)) proof_hits))
+              (if (lt (var ph) (i64 9223372036854775807)) (then (field_set env proof_hits (add (var ph) (i64 1)))))
+              (expr (call "fn:inc_pass" (var env) (var is_b)))
+              (ret (i32 1))))))
       (let model (vec u8) (vec_new u8))
       (let rc i32 (call "shim::fn:sh_z3_check" (vec_as_slice (var smt)) (field (deref (var env)) timeout_ms) (borrow_mut model)))
-      (if (eq (var rc) (i32 0)) (then (expr (call "fn:inc_pass" (var env) (var is_b))) (ret (i32 1))))
+      (let pm i64 (field (deref (var env)) proof_misses))
+      (if (lt (var pm) (i64 9223372036854775807)) (then (field_set env proof_misses (add (var pm) (i64 1)))))
+      (if (eq (var rc) (i32 0))
+        (then
+          (if (neq (var cache_on) (i32 0))
+            (then (expr (call "cache::fn:wal_put" (var wc) (vec_as_slice (var pkey)) (strz_as_slice (str_z "U1"))))))
+          (expr (call "fn:inc_pass" (var env) (var is_b)))
+          (ret (i32 1))))
       (if (eq (var rc) (i32 1))
         (then (if (lte (vec_len (var model)) (i64 0)) (then (expr (vec_extend_slice (var model) (strz_as_slice (str_z "counterexample: falsified"))))))
               (expr (call "fn:emit_vc_diag" (var ws) (var env) (var code) (var line) (var col) (vec_as_slice (var model)))) (ret (i32 0))))
@@ -726,6 +750,7 @@
 
   (fn "fn:check_ovf" (name "check_ovf") (export_c false) (vis public)
     (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (env (mut_ref (struct "VcEnv")))
+            (wc (mut_ref (struct "cache::WalCache")))
             (op i32) (w i32) (lr (struct "ExprRes")) (rr (struct "ExprRes")) (line i32) (col i32))
     (ret void) (effects ffi read_mem write_mem alloc)
     (body
@@ -751,10 +776,11 @@
       (let raw (struct "buf::StrSpan") (call "fn:w2" (var env) (vec_as_slice (var bop)) (var a) (var b)))
       (let nar (struct "buf::StrSpan") (call "fn:w1" (var env) (vec_as_slice (var sx)) (var raw)))
       (let goal (struct "buf::StrSpan") (call "fn:w2" (var env) (strz_as_slice (str_z "=")) (var wide) (var nar)))
-      (expr (call "fn:check_vc" (var ws) (var env) (var goal) (call "ir::fn:diag_signed_overflow") (i32 0) (var line) (var col))) (ret)))
+      (expr (call "fn:check_vc" (var ws) (var env) (var wc) (var goal) (call "ir::fn:diag_signed_overflow") (i32 0) (var line) (var col))) (ret)))
 
   (fn "fn:check_div" (name "check_div") (export_c false) (vis public)
     (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (env (mut_ref (struct "VcEnv")))
+            (wc (mut_ref (struct "cache::WalCache")))
             (w i32) (sig bool) (lr (struct "ExprRes")) (rr (struct "ExprRes")) (line i32) (col i32))
     (ret void) (effects ffi read_mem write_mem alloc)
     (body
@@ -764,7 +790,7 @@
           (let z (struct "buf::StrSpan") (call "fn:bv_lit" (var env) (var w) (u64 0)))
           (let eqz (struct "buf::StrSpan") (call "fn:w2" (var env) (strz_as_slice (str_z "=")) (field (var rr) val_sp) (var z)))
           (let nz (struct "buf::StrSpan") (call "fn:w1" (var env) (strz_as_slice (str_z "not")) (var eqz)))
-          (expr (call "fn:check_vc" (var ws) (var env) (var nz) (call "ir::fn:diag_div_by_zero") (i32 0) (var line) (var col)))))
+          (expr (call "fn:check_vc" (var ws) (var env) (var wc) (var nz) (call "ir::fn:diag_div_by_zero") (i32 0) (var line) (var col)))))
       (if (var sig)
         (then
           (field_set env fn_has_signed_arith (i32 1))
@@ -780,10 +806,11 @@
                   (let c2 (struct "buf::StrSpan") (call "fn:w2" (var env) (strz_as_slice (str_z "=")) (field (var rr) val_sp) (var n1)))
                   (let bad (struct "buf::StrSpan") (call "fn:w2" (var env) (strz_as_slice (str_z "and")) (var c1) (var c2)))
                   (let ok (struct "buf::StrSpan") (call "fn:w1" (var env) (strz_as_slice (str_z "not")) (var bad)))
-                  (expr (call "fn:check_vc" (var ws) (var env) (var ok) (call "ir::fn:diag_signed_overflow") (i32 0) (var line) (var col))))))))) (ret)))
+                  (expr (call "fn:check_vc" (var ws) (var env) (var wc) (var ok) (call "ir::fn:diag_signed_overflow") (i32 0) (var line) (var col))))))))) (ret)))
 
   (fn "fn:check_idx_oob" (name "check_idx_oob") (export_c false) (vis public)
     (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (env (mut_ref (struct "VcEnv")))
+            (wc (mut_ref (struct "cache::WalCache")))
             (lsp (struct "buf::StrSpan")) (ir (struct "ExprRes")) (line i32) (col i32))
     (ret void) (effects ffi read_mem write_mem alloc)
     (body
@@ -794,10 +821,11 @@
       (let c1 (struct "buf::StrSpan") (call "fn:w2" (var env) (strz_as_slice (str_z "bvsge")) (var idx64) (var z)))
       (let c2 (struct "buf::StrSpan") (call "fn:w2" (var env) (strz_as_slice (str_z "bvslt")) (var idx64) (var lsp)))
       (let g (struct "buf::StrSpan") (call "fn:w2" (var env) (strz_as_slice (str_z "and")) (var c1) (var c2)))
-      (expr (call "fn:check_vc" (var ws) (var env) (var g) (call "ir::fn:diag_slice_oob") (i32 1) (var line) (var col))) (ret)))
+      (expr (call "fn:check_vc" (var ws) (var env) (var wc) (var g) (call "ir::fn:diag_slice_oob") (i32 1) (var line) (var col))) (ret)))
 
   (fn "fn:check_slice_range_oob" (name "check_slice_range_oob") (export_c false) (vis public)
     (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (env (mut_ref (struct "VcEnv")))
+            (wc (mut_ref (struct "cache::WalCache")))
             (lsp (struct "buf::StrSpan")) (ir (struct "ExprRes")) (width i64) (line i32) (col i32))
     (ret void) (effects ffi read_mem write_mem alloc)
     (body
@@ -812,10 +840,11 @@
       (let c3 (struct "buf::StrSpan") (call "fn:w2" (var env) (strz_as_slice (str_z "bvule")) (var sm) (var lsp)))
       (let g1 (struct "buf::StrSpan") (call "fn:w2" (var env) (strz_as_slice (str_z "and")) (var c1) (var c2)))
       (let g (struct "buf::StrSpan") (call "fn:w2" (var env) (strz_as_slice (str_z "and")) (var g1) (var c3)))
-      (expr (call "fn:check_vc" (var ws) (var env) (var g) (call "ir::fn:diag_slice_oob") (i32 1) (var line) (var col))) (ret)))
+      (expr (call "fn:check_vc" (var ws) (var env) (var wc) (var g) (call "ir::fn:diag_slice_oob") (i32 1) (var line) (var col))) (ret)))
 
   (fn "fn:check_slice_copy_oob" (name "check_slice_copy_oob") (export_c false) (vis public)
     (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (env (mut_ref (struct "VcEnv")))
+            (wc (mut_ref (struct "cache::WalCache")))
             (dst_lsp (struct "buf::StrSpan")) (doff_r (struct "ExprRes"))
             (src_lsp (struct "buf::StrSpan")) (soff_r (struct "ExprRes"))
             (len_r (struct "ExprRes")) (line i32) (col i32))
@@ -849,7 +878,7 @@
       (let s2 (struct "buf::StrSpan") (call "fn:w2" (var env) (strz_as_slice (str_z "and")) (var s1) (var c_srng)))
       (let g1 (struct "buf::StrSpan") (call "fn:w2" (var env) (strz_as_slice (str_z "and")) (var c_len) (var d2)))
       (let g (struct "buf::StrSpan") (call "fn:w2" (var env) (strz_as_slice (str_z "and")) (var g1) (var s2)))
-      (expr (call "fn:check_vc" (var ws) (var env) (var g) (call "ir::fn:diag_slice_oob") (i32 1) (var line) (var col))) (ret)))
+      (expr (call "fn:check_vc" (var ws) (var env) (var wc) (var g) (call "ir::fn:diag_slice_oob") (i32 1) (var line) (var col))) (ret)))
 
   (fn "fn:eval_cast" (name "eval_cast") (export_c false) (vis public)
     (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (env (mut_ref (struct "VcEnv"))) (ar (struct "ExprRes")) (dtid i32))
@@ -898,6 +927,7 @@
 
   (fn "fn:eval_binop" (name "eval_binop") (export_c false) (vis public)
     (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (env (mut_ref (struct "VcEnv")))
+            (wc (mut_ref (struct "cache::WalCache")))
             (e (struct "ir::IrExpr")) (lr (struct "ExprRes")) (rr (struct "ExprRes")) (chk i32))
     (ret (struct "ExprRes")) (effects ffi read_mem write_mem alloc)
     (body
@@ -909,12 +939,12 @@
       (let w i32 (call "fn:kind_width" (var lk)))
       (let a (struct "buf::StrSpan") (field (var lr) val_sp)) (let b (struct "buf::StrSpan") (field (var rr) val_sp))
       (if (or (eq (var op) (call "ir::fn:op_add")) (or (eq (var op) (call "ir::fn:op_sub")) (eq (var op) (call "ir::fn:op_mul"))))
-        (then (if (and (neq (var chk) (i32 0)) (var sig)) (then (expr (call "fn:check_ovf" (var ws) (var env) (var op) (var w) (var lr) (var rr) (field (var e) line) (field (var e) col)))))
+        (then (if (and (neq (var chk) (i32 0)) (var sig)) (then (expr (call "fn:check_ovf" (var ws) (var env) (var wc) (var op) (var w) (var lr) (var rr) (field (var e) line) (field (var e) col)))))
               (if (eq (var op) (call "ir::fn:op_add")) (then (ret (call "fn:w2_res" (var env) (strz_as_slice (str_z "bvadd")) (var a) (var b) (var rtid)))))
               (if (eq (var op) (call "ir::fn:op_sub")) (then (ret (call "fn:w2_res" (var env) (strz_as_slice (str_z "bvsub")) (var a) (var b) (var rtid)))))
               (ret (call "fn:w2_res" (var env) (strz_as_slice (str_z "bvmul")) (var a) (var b) (var rtid)))))
       (if (or (eq (var op) (call "ir::fn:op_div")) (eq (var op) (call "ir::fn:op_mod")))
-        (then (if (neq (var chk) (i32 0)) (then (expr (call "fn:check_div" (var ws) (var env) (var w) (var sig) (var lr) (var rr) (field (var e) line) (field (var e) col)))))
+        (then (if (neq (var chk) (i32 0)) (then (expr (call "fn:check_div" (var ws) (var env) (var wc) (var w) (var sig) (var lr) (var rr) (field (var e) line) (field (var e) col)))))
               (if (eq (var op) (call "ir::fn:op_div"))
                 (then (if (var sig) (then (ret (call "fn:w2_res" (var env) (strz_as_slice (str_z "bvsdiv")) (var a) (var b) (var rtid))))
                         (else (ret (call "fn:w2_res" (var env) (strz_as_slice (str_z "bvudiv")) (var a) (var b) (var rtid)))))))

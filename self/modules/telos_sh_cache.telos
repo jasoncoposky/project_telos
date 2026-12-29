@@ -631,6 +631,19 @@
         (then (ret (i32 1)))
         (else (ret (i32 0))))))
 
+  ;; Check whether live key exists in cache via mutable ref (returns 1 if present, 0 otherwise)
+  (fn "fn:wal_has_mut" (name "wal_has_mut") (export_c false) (vis public)
+    (params (c (mut_ref (struct "WalCache"))) (key (slice u8)))
+    (ret i32)
+    (effects read_mem write_mem)
+    (body
+      (if (eq (field (deref (var c)) enabled) (i32 0)) (then (ret (i32 0))))
+      (let eid i64 (i64 -1))
+      (expr (call "fn:wal_find_slot_mut" (var c) (var key) (borrow_mut eid)))
+      (if (gte (var eid) (i64 0))
+        (then (ret (i32 1)))
+        (else (ret (i32 0))))))
+
   ;; Append value bytes for key into out_val; returns 1 if found, 0 if not found
   (fn "fn:wal_get" (name "wal_get") (export_c false) (vis public)
     (params (c (ref (struct "WalCache"))) (key (slice u8)) (out_val (mut_ref (vec u8))))
