@@ -664,6 +664,11 @@
       (let wc (struct "cache::WalCache") (call "fn:open_ws_cache" (var opts)))
       (let rc i32 (call "fn:load_and_verify" (var opts) (borrow_mut ws) (borrow_mut tok) (borrow_mut wc)))
       (if (neq (var rc) (i32 0)) (then (ret (var rc))))
+      (if (gt (field (field (deref (var opts)) dir_path) len) (i32 0))
+        (then
+          (let dp_c (vec u8) (call "fn:opts_copy_span" (var opts) (field (deref (var opts)) dir_path)))
+          (expr (call "wscli::fn:update_ws_cache_records" (borrow ws) (vec_as_slice (var dp_c)) (borrow_mut wc)))
+          (expr (call "cache::fn:wal_flush" (borrow_mut wc)))))
 
       (let ll_buf (vec u8) (vec_new u8))
       (if (neq (call "cg::fn:emit_workspace_test_llvm_ir" (borrow ws) (borrow tok) (borrow_mut ll_buf)) (i32 0))

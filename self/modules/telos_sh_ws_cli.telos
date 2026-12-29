@@ -101,6 +101,9 @@
     (params (o (mut_ref (vec u8))) (dir (slice u8)) (rel (slice u8)))
     (ret void) (effects read_mem write_mem alloc)
     (body
+      (if (and (gt (slice_len (var rel)) (i64 0))
+               (eq (cast i32 (slice_index (var rel) (i64 0))) (i32 47)))
+        (then (expr (call "fn:ps" (var o) (var rel))) (ret)))
       (let dlen i64 (slice_len (var dir)))
       (if (gt (var dlen) (i64 0))
         (then
@@ -492,17 +495,19 @@
       (if (call "shim::fn:sh_file_exists" (vec_as_slice (var mpath)))
         (then (expr (call "fn:err" (strz_as_slice (str_z "workspace manifest already exists")))) (ret (i32 1))))
 
-      (let mods_dir (vec u8) (vec_new u8))
-      (expr (call "fn:join_path" (borrow_mut mods_dir) (vec_as_slice (var dir_norm)) (strz_as_slice (str_z "modules"))))
-      (if (lt (call "shim::fn:sh_mkdir_p" (vec_as_slice (var mods_dir))) (i32 0))
-        (then (expr (call "fn:err" (strz_as_slice (str_z "failed to create modules directory")))) (ret (i32 1))))
-
       (let mrel (vec u8) (vec_new u8))
       (expr (call "fn:ps" (borrow_mut mrel) (strz_as_slice (str_z "modules/"))))
       (expr (call "fn:ps" (borrow_mut mrel) (vec_as_slice (var eff))))
       (expr (call "fn:ps" (borrow_mut mrel) (strz_as_slice (str_z ".telos"))))
       (let mmod (vec u8) (vec_new u8))
       (expr (call "fn:join_path" (borrow_mut mmod) (vec_as_slice (var dir_norm)) (vec_as_slice (var mrel))))
+      (if (call "shim::fn:sh_file_exists" (vec_as_slice (var mmod)))
+        (then (expr (call "fn:err" (strz_as_slice (str_z "starter module already exists")))) (ret (i32 1))))
+
+      (let mods_dir (vec u8) (vec_new u8))
+      (expr (call "fn:join_path" (borrow_mut mods_dir) (vec_as_slice (var dir_norm)) (strz_as_slice (str_z "modules"))))
+      (if (lt (call "shim::fn:sh_mkdir_p" (vec_as_slice (var mods_dir))) (i32 0))
+        (then (expr (call "fn:err" (strz_as_slice (str_z "failed to create modules directory")))) (ret (i32 1))))
 
       (let msrc (vec u8) (vec_new u8))
       (expr (call "fn:ps" (borrow_mut msrc) (strz_as_slice (str_z "(module \""))))
@@ -516,8 +521,22 @@
       (expr (call "fn:j_str" (borrow_mut mf) (strz_as_slice (str_z ",\n  \"default_format\": \"sexpr\",\n  \"modules\": [\n    {\n      \"name\": ")) (vec_as_slice (var eff))))
       (expr (call "fn:j_str" (borrow_mut mf) (strz_as_slice (str_z ",\n      \"path\": ")) (vec_as_slice (var mrel))))
       (expr (call "fn:ps" (borrow_mut mf) (strz_as_slice (str_z "\n    }\n  ]\n}\n"))))
-      (if (lt (call "shim::fn:sh_write_file_slice" (vec_as_slice (var mpath)) (vec_as_slice (var mf))) (i32 0))
-        (then (expr (call "fn:err" (strz_as_slice (str_z "failed to write workspace manifest")))) (ret (i32 1))))
+
+      (let tpath (vec u8) (vec_new u8))
+      (expr (call "fn:ps" (borrow_mut tpath) (vec_as_slice (var mpath))))
+      (expr (call "fn:j_i64" (borrow_mut tpath) (strz_as_slice (str_z ".tmp.")) (call "shim::fn:sh_getpid")))
+      (if (lt (call "shim::fn:sh_write_file_slice" (vec_as_slice (var tpath)) (vec_as_slice (var mf))) (i32 0))
+        (then
+          (expr (call "shim::fn:sh_unlink" (vec_as_slice (var tpath))))
+          (expr (call "shim::fn:sh_unlink" (vec_as_slice (var mmod))))
+          (expr (call "fn:err" (strz_as_slice (str_z "failed to write workspace manifest"))))
+          (ret (i32 1))))
+      (if (lt (call "shim::fn:sh_rename" (vec_as_slice (var tpath)) (vec_as_slice (var mpath))) (i32 0))
+        (then
+          (expr (call "shim::fn:sh_unlink" (vec_as_slice (var tpath))))
+          (expr (call "shim::fn:sh_unlink" (vec_as_slice (var mmod))))
+          (expr (call "fn:err" (strz_as_slice (str_z "failed to rename workspace manifest"))))
+          (ret (i32 1))))
 
       (let o (vec u8) (vec_new u8))
       (expr (call "fn:j_str" (borrow_mut o) (strz_as_slice (str_z "{\"ok\":true,\"command\":\"ws init\",\"dir\":")) (vec_as_slice (var dir_norm))))
@@ -625,13 +644,10 @@
       (let dir_norm (vec u8) (vec_new u8))
       (expr (call "fn:norm_dir" (var ws_dir) (borrow_mut dir_norm)))
 
+      (let wc (struct "cache::WalCache") (call "cache::fn:wal_disabled"))
       (if (neq (var rebuild) (i32 0))
-        (then
-          (let wp (vec u8) (vec_new u8))
-          (expr (call "fn:join_path" (borrow_mut wp) (vec_as_slice (var dir_norm)) (strz_as_slice (str_z ".telos_ws/cache.wal"))))
-          (expr (call "shim::fn:sh_unlink" (vec_as_slice (var wp))))))
-
-      (let wc (struct "cache::WalCache") (call "cache::fn:wal_open" (vec_as_slice (var dir_norm)) (i32 0)))
+        (then (set wc (call "cache::fn:wal_open_empty" (vec_as_slice (var dir_norm)))))
+        (else (set wc (call "cache::fn:wal_open" (vec_as_slice (var dir_norm)) (i32 0)))))
       (let ws (struct "ir::WorkspaceIr") (call "ir::fn:ws_new"))
 
       (if (neq (call "parse::fn:load_workspace_dir" (borrow_mut ws) (vec_as_slice (var dir_norm))) (i32 0))
@@ -648,7 +664,8 @@
               (var strict_overflow) (i32 0) (borrow_mut wc)))
       (if (eq (field (var tok) ok) (i32 0))
         (then
-          (expr (call "cache::fn:wal_flush" (borrow_mut wc)))
+          (if (eq (var rebuild) (i32 0))
+            (then (expr (call "cache::fn:wal_flush" (borrow_mut wc)))))
           (expr (call "fn:print_diags" (borrow ws)))
           (ret (i32 2))))
 

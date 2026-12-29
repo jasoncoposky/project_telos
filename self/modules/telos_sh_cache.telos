@@ -561,11 +561,11 @@
         (vec_new i32) (vec_new i32) (vec_new u8)
         (i64 0) (i64 0) (i64 0) (i64 0) (i32 0)))))
 
-  ;; Open workspace WAL store at <ws_dir>/.telos_ws/cache.wal (never creates directories or writes disk)
-  (fn "fn:wal_open" (name "wal_open") (export_c false) (vis public)
+  ;; Initialize an empty in-memory WalCache bound to <ws_dir>/.telos_ws/ without reading disk
+  (fn "fn:wal_init_empty" (name "cache_wal_init_empty") (export_c false) (vis private)
     (params (ws_dir (slice u8)) (read_only i32))
     (ret (struct "WalCache"))
-    (effects ffi io read_mem write_mem alloc)
+    (effects read_mem write_mem alloc)
     (body
       (let ro i32 (i32 0))
       (if (neq (var read_only) (i32 0)) (then (set ro (i32 1))))
@@ -602,13 +602,28 @@
         (body
           (expr (vec_push (var buckets) (i32 -1)))
           (set bi (add (var bi) (i64 1)))))
-      (let c (struct "WalCache")
-        (struct_init "WalCache"
-          (i32 1) (var ro)
-          (var ws_v) (var cache_dir) (var wal_path) (var obj_dir) (vec_new u8)
-          (vec_new (struct "buf::StrSpan")) (vec_new (struct "buf::StrSpan"))
-          (vec_new i32) (var buckets) (vec_new u8)
-          (i64 0) (i64 0) (i64 0) (i64 0) (i32 0)))
+      (ret (struct_init "WalCache"
+        (i32 1) (var ro)
+        (var ws_v) (var cache_dir) (var wal_path) (var obj_dir) (vec_new u8)
+        (vec_new (struct "buf::StrSpan")) (vec_new (struct "buf::StrSpan"))
+        (vec_new i32) (var buckets) (vec_new u8)
+        (i64 0) (i64 0) (i64 0) (i64 0) (i32 0)))))
+
+  ;; Open fresh empty writable WalCache at <ws_dir>/.telos_ws/ without reading or altering existing cache.wal
+  (fn "fn:wal_open_empty" (name "wal_open_empty") (export_c false) (vis public)
+    (params (ws_dir (slice u8)))
+    (ret (struct "WalCache"))
+    (effects read_mem write_mem alloc)
+    (body
+      (ret (call "fn:wal_init_empty" (var ws_dir) (i32 0)))))
+
+  ;; Open workspace WAL store at <ws_dir>/.telos_ws/cache.wal (never creates directories or writes disk)
+  (fn "fn:wal_open" (name "wal_open") (export_c false) (vis public)
+    (params (ws_dir (slice u8)) (read_only i32))
+    (ret (struct "WalCache"))
+    (effects ffi io read_mem write_mem alloc)
+    (body
+      (let c (struct "WalCache") (call "fn:wal_init_empty" (var ws_dir) (var read_only)))
       (if (call "shim::fn:sh_file_exists" (vec_as_slice (field (var c) wal_path)))
         (then
           (let raw (vec u8) (vec_new u8))
