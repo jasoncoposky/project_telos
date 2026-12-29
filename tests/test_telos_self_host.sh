@@ -1842,4 +1842,850 @@ C3A_LKC3_JSON="$("$OUT_DIR/telos_stage2" ws lock --dir "$C3A_CLI_DIR" --check)"
 echo "C3A ws lock --check (post rebuild): $C3A_LKC3_JSON"
 c3a_assert_json "ws lock --check post-rebuild" "$C3A_LKC3_JSON" "d['ok'] is True and d['in_sync'] is True"
 
+echo "=== [C3B-1/4] Pure-Telos RFC 8259 JSON Engine (telos_sh_json) & Extra-Field Manifest Parsing ==="
+C3B_JSON_WS="$OUT_DIR/c3b_json"
+rm -rf "$C3B_JSON_WS"
+mkdir -p "$C3B_JSON_WS/modules"
+cp "$SELF_DIR/modules/telos_sh_buf.telos" "$C3B_JSON_WS/modules/"
+cp "$SELF_DIR/modules/telos_sh_json.telos" "$C3B_JSON_WS/modules/"
+
+cat > "$C3B_JSON_WS/telos.workspace.json" <<'EOF'
+{
+  "schema_version": 1,
+  "workspace_name": "c3b_json",
+  "default_format": "sexpr",
+  "modules": [
+    { "name": "telos_sh_buf", "path": "modules/telos_sh_buf.telos" },
+    { "name": "telos_sh_json", "path": "modules/telos_sh_json.telos" },
+    { "name": "c3b_json_test", "path": "modules/c3b_json_test.telos" }
+  ]
+}
+EOF
+
+cat > "$C3B_JSON_WS/modules/c3b_json_test.telos" <<'EOF'
+(module "c3b_json_test"
+  (ir_version 10)
+  (import "telos_sh_buf" (as "buf"))
+  (import "telos_sh_json" (as "json"))
+
+  (fn "fn:make_nested_arr" (name "make_nested_arr") (export_c false) (vis private)
+    (params (depth i64) (out (mut_ref (vec u8))))
+    (ret void)
+    (effects read_mem write_mem alloc)
+    (requires (gte (var depth) (i64 0)) (lte (var depth) (i64 256)))
+    (body
+      (let i i64 (i64 0))
+      (while (lt (var i) (var depth))
+        (invariant (gte (var i) (i64 0)) (lte (var i) (var depth)))
+        (decreases (sub (var depth) (var i)))
+        (body
+          (expr (vec_push (var out) (cast u8 (i32 91))))
+          (set i (add (var i) (i64 1)))))
+      (expr (vec_push (var out) (cast u8 (i32 48))))
+      (set i (i64 0))
+      (while (lt (var i) (var depth))
+        (invariant (gte (var i) (i64 0)) (lte (var i) (var depth)))
+        (decreases (sub (var depth) (var i)))
+        (body
+          (expr (vec_push (var out) (cast u8 (i32 93))))
+          (set i (add (var i) (i64 1)))))
+      (ret)))
+
+  (fn "fn:test_json_types" (name "test_json_types") (export_c false) (vis public)
+    (params) (ret i64) (effects read_mem write_mem alloc)
+    (body
+      (let doc (struct "json::JsonDoc") (call "json::fn:json_doc_new"))
+      (let src (slice u8) (strz_as_slice (str_z "{\"n\":null,\"t\":true,\"f\":false,\"i\":-42,\"big\":9223372036854775807,\"fl\":3.14e-2,\"s\":\"hi\",\"a\":[10,20],\"o\":{\"k\":9}}")))
+      (let root i32 (call "json::fn:json_parse" (var src) (borrow_mut doc)))
+      (if (lt (var root) (i32 0)) (then (ret (i64 10))))
+      (if (neq (call "json::fn:json_node_kind" (borrow doc) (var root)) (call "json::fn:jk_obj")) (then (ret (i64 11))))
+      (let n_id i32 (call "json::fn:json_obj_get" (borrow doc) (var root) (strz_as_slice (str_z "n"))))
+      (if (neq (call "json::fn:json_node_kind" (borrow doc) (var n_id)) (call "json::fn:jk_null")) (then (ret (i64 12))))
+      (let t_id i32 (call "json::fn:json_obj_get" (borrow doc) (var root) (strz_as_slice (str_z "t"))))
+      (let f_id i32 (call "json::fn:json_obj_get" (borrow doc) (var root) (strz_as_slice (str_z "f"))))
+      (let bv i32 (i32 -1))
+      (if (or (eq (call "json::fn:json_get_bool" (borrow doc) (var t_id) (borrow_mut bv)) (i32 0)) (neq (var bv) (i32 1))) (then (ret (i64 13))))
+      (if (or (eq (call "json::fn:json_get_bool" (borrow doc) (var f_id) (borrow_mut bv)) (i32 0)) (neq (var bv) (i32 0))) (then (ret (i64 14))))
+      (let i_id i32 (call "json::fn:json_obj_get" (borrow doc) (var root) (strz_as_slice (str_z "i"))))
+      (let big_id i32 (call "json::fn:json_obj_get" (borrow doc) (var root) (strz_as_slice (str_z "big"))))
+      (let iv i64 (i64 0))
+      (if (or (eq (call "json::fn:json_get_i64" (borrow doc) (var i_id) (borrow_mut iv)) (i32 0)) (neq (var iv) (i64 -42))) (then (ret (i64 15))))
+      (if (or (eq (call "json::fn:json_get_i64" (borrow doc) (var big_id) (borrow_mut iv)) (i32 0)) (neq (var iv) (i64 9223372036854775807))) (then (ret (i64 16))))
+      (let fl_id i32 (call "json::fn:json_obj_get" (borrow doc) (var root) (strz_as_slice (str_z "fl"))))
+      (if (neq (call "json::fn:json_node_kind" (borrow doc) (var fl_id)) (call "json::fn:jk_float")) (then (ret (i64 17))))
+      (let fl_s (vec u8) (vec_new u8))
+      (if (eq (call "json::fn:json_copy_str" (borrow doc) (var fl_id) (borrow_mut fl_s)) (i32 0)) (then (ret (i64 18))))
+      (if (not (slice_eq (vec_as_slice (var fl_s)) (strz_as_slice (str_z "3.14e-2")))) (then (ret (i64 19))))
+      (let s_id i32 (call "json::fn:json_obj_get" (borrow doc) (var root) (strz_as_slice (str_z "s"))))
+      (if (not (call "json::fn:json_str_eq" (borrow doc) (var s_id) (strz_as_slice (str_z "hi")))) (then (ret (i64 20))))
+      (let a_id i32 (call "json::fn:json_obj_get" (borrow doc) (var root) (strz_as_slice (str_z "a"))))
+      (if (neq (call "json::fn:json_arr_len" (borrow doc) (var a_id)) (i64 2)) (then (ret (i64 21))))
+      (let a1 i32 (call "json::fn:json_arr_get" (borrow doc) (var a_id) (i64 1)))
+      (if (or (eq (call "json::fn:json_get_i64" (borrow doc) (var a1) (borrow_mut iv)) (i32 0)) (neq (var iv) (i64 20))) (then (ret (i64 22))))
+      (let o_id i32 (call "json::fn:json_obj_get" (borrow doc) (var root) (strz_as_slice (str_z "o"))))
+      (let k_id i32 (call "json::fn:json_obj_get" (borrow doc) (var o_id) (strz_as_slice (str_z "k"))))
+      (if (or (eq (call "json::fn:json_get_i64" (borrow doc) (var k_id) (borrow_mut iv)) (i32 0)) (neq (var iv) (i64 9))) (then (ret (i64 23))))
+      (ret (i64 1))))
+
+  (fn "fn:test_json_escapes" (name "test_json_escapes") (export_c false) (vis public)
+    (params) (ret i64) (effects read_mem write_mem alloc)
+    (body
+      (let doc (struct "json::JsonDoc") (call "json::fn:json_doc_new"))
+      (let src (slice u8) (strz_as_slice (str_z "\"a\\\"b\\\\c\\nd\\te\\u0041\\uD83D\\uDE00\"")))
+      (let root i32 (call "json::fn:json_parse" (var src) (borrow_mut doc)))
+      (if (lt (var root) (i32 0)) (then (ret (i64 10))))
+      (let out (vec u8) (vec_new u8))
+      (if (eq (call "json::fn:json_copy_str" (borrow doc) (var root) (borrow_mut out)) (i32 0)) (then (ret (i64 11))))
+      ;; Expected bytes: a " b \ c \n d \t e A F0 9F 98 80 (14 bytes)
+      (let sl (slice u8) (vec_as_slice (var out)))
+      (if (neq (slice_len (var sl)) (i64 14)) (then (ret (i64 12))))
+      (if (neq (cast i32 (slice_index (var sl) (i64 0))) (i32 97)) (then (ret (i64 13))))
+      (if (neq (cast i32 (slice_index (var sl) (i64 1))) (i32 34)) (then (ret (i64 14))))
+      (if (neq (cast i32 (slice_index (var sl) (i64 3))) (i32 92)) (then (ret (i64 15))))
+      (if (neq (cast i32 (slice_index (var sl) (i64 5))) (i32 10)) (then (ret (i64 16))))
+      (if (neq (cast i32 (slice_index (var sl) (i64 7))) (i32 9)) (then (ret (i64 17))))
+      (if (neq (cast i32 (slice_index (var sl) (i64 9))) (i32 65)) (then (ret (i64 18))))
+      (if (neq (cast i32 (slice_index (var sl) (i64 10))) (i32 240)) (then (ret (i64 19))))
+      (if (neq (cast i32 (slice_index (var sl) (i64 11))) (i32 159)) (then (ret (i64 20))))
+      (if (neq (cast i32 (slice_index (var sl) (i64 12))) (i32 152)) (then (ret (i64 21))))
+      (if (neq (cast i32 (slice_index (var sl) (i64 13))) (i32 128)) (then (ret (i64 22))))
+      (ret (i64 1))))
+
+  (fn "fn:test_json_rejections" (name "test_json_rejections") (export_c false) (vis public)
+    (params) (ret i64) (effects read_mem write_mem alloc)
+    (body
+      (let d1 (struct "json::JsonDoc") (call "json::fn:json_doc_new"))
+      (if (gte (call "json::fn:json_parse" (strz_as_slice (str_z "01")) (borrow_mut d1)) (i32 0)) (then (ret (i64 10))))
+      (let d2 (struct "json::JsonDoc") (call "json::fn:json_doc_new"))
+      (if (gte (call "json::fn:json_parse" (strz_as_slice (str_z "{\"a\":1} junk")) (borrow_mut d2)) (i32 0)) (then (ret (i64 11))))
+      (let d3 (struct "json::JsonDoc") (call "json::fn:json_doc_new"))
+      (if (gte (call "json::fn:json_parse" (strz_as_slice (str_z "\"\\uD800\"")) (borrow_mut d3)) (i32 0)) (then (ret (i64 12))))
+      (let d4 (struct "json::JsonDoc") (call "json::fn:json_doc_new"))
+      (if (gte (call "json::fn:json_parse" (strz_as_slice (str_z "\"\\uDC00\"")) (borrow_mut d4)) (i32 0)) (then (ret (i64 13))))
+      (let ctl (vec u8) (vec_new u8))
+      (expr (vec_push (var ctl) (cast u8 (i32 34))))
+      (expr (vec_push (var ctl) (cast u8 (i32 10))))
+      (expr (vec_push (var ctl) (cast u8 (i32 34))))
+      (let d5 (struct "json::JsonDoc") (call "json::fn:json_doc_new"))
+      (if (gte (call "json::fn:json_parse" (vec_as_slice (var ctl)) (borrow_mut d5)) (i32 0)) (then (ret (i64 14))))
+      (ret (i64 1))))
+
+  (fn "fn:test_json_depth" (name "test_json_depth") (export_c false) (vis public)
+    (params) (ret i64) (effects read_mem write_mem alloc)
+    (body
+      (let s64 (vec u8) (vec_new u8))
+      (expr (call "fn:make_nested_arr" (i64 64) (borrow_mut s64)))
+      (let d64 (struct "json::JsonDoc") (call "json::fn:json_doc_new"))
+      (if (lt (call "json::fn:json_parse" (vec_as_slice (var s64)) (borrow_mut d64)) (i32 0)) (then (ret (i64 10))))
+      (let s65 (vec u8) (vec_new u8))
+      (expr (call "fn:make_nested_arr" (i64 65) (borrow_mut s65)))
+      (let d65a (struct "json::JsonDoc") (call "json::fn:json_doc_new"))
+      (if (gte (call "json::fn:json_parse" (vec_as_slice (var s65)) (borrow_mut d65a)) (i32 0)) (then (ret (i64 11))))
+      (let d65b (struct "json::JsonDoc") (call "json::fn:json_doc_new"))
+      (if (lt (call "json::fn:json_parse_with_depth" (vec_as_slice (var s65)) (borrow_mut d65b) (i64 128)) (i32 0)) (then (ret (i64 12))))
+      (ret (i64 1))))
+
+  (fn "fn:test_json_dup_key" (name "test_json_dup_key") (export_c false) (vis public)
+    (params) (ret i64) (effects read_mem write_mem alloc)
+    (body
+      (let doc (struct "json::JsonDoc") (call "json::fn:json_doc_new"))
+      (let root i32 (call "json::fn:json_parse" (strz_as_slice (str_z "{\"k\":1,\"k\":2,\"k\":3}")) (borrow_mut doc)))
+      (if (lt (var root) (i32 0)) (then (ret (i64 10))))
+      (let kid i32 (call "json::fn:json_obj_get" (borrow doc) (var root) (strz_as_slice (str_z "k"))))
+      (let iv i64 (i64 0))
+      (if (or (eq (call "json::fn:json_get_i64" (borrow doc) (var kid) (borrow_mut iv)) (i32 0)) (neq (var iv) (i64 3))) (then (ret (i64 11))))
+      (ret (i64 1))))
+
+  (fn "fn:test_json_writer_rt" (name "test_json_writer_rt") (export_c false) (vis public)
+    (params) (ret i64) (effects read_mem write_mem alloc)
+    (body
+      (let raw (vec u8) (vec_new u8))
+      (expr (vec_push (var raw) (cast u8 (i32 34))))
+      (expr (vec_push (var raw) (cast u8 (i32 92))))
+      (expr (vec_push (var raw) (cast u8 (i32 10))))
+      (expr (vec_push (var raw) (cast u8 (i32 9))))
+      (expr (vec_push (var raw) (cast u8 (i32 1))))
+      (let buf (vec u8) (vec_new u8))
+      (expr (vec_extend_slice (var buf) (strz_as_slice (str_z "{\"s\":"))))
+      (expr (call "json::fn:json_push_str" (borrow_mut buf) (vec_as_slice (var raw))))
+      (expr (vec_extend_slice (var buf) (strz_as_slice (str_z ",\"n\":"))))
+      (expr (call "json::fn:json_push_i64" (borrow_mut buf) (i64 -98765)))
+      (expr (vec_extend_slice (var buf) (strz_as_slice (str_z ",\"u\":"))))
+      (expr (call "json::fn:json_push_u64" (borrow_mut buf) (u64 123456)))
+      (expr (vec_extend_slice (var buf) (strz_as_slice (str_z ",\"b\":"))))
+      (expr (call "json::fn:json_push_bool" (borrow_mut buf) (bool true)))
+      (expr (vec_push (var buf) (cast u8 (i32 125))))
+      (let doc (struct "json::JsonDoc") (call "json::fn:json_doc_new"))
+      (let root i32 (call "json::fn:json_parse" (vec_as_slice (var buf)) (borrow_mut doc)))
+      (if (lt (var root) (i32 0)) (then (ret (i64 10))))
+      (let sid i32 (call "json::fn:json_obj_get" (borrow doc) (var root) (strz_as_slice (str_z "s"))))
+      (let decoded (vec u8) (vec_new u8))
+      (if (eq (call "json::fn:json_copy_str" (borrow doc) (var sid) (borrow_mut decoded)) (i32 0)) (then (ret (i64 11))))
+      (if (not (slice_eq (vec_as_slice (var decoded)) (vec_as_slice (var raw)))) (then (ret (i64 12))))
+      (let nid i32 (call "json::fn:json_obj_get" (borrow doc) (var root) (strz_as_slice (str_z "n"))))
+      (let iv i64 (i64 0))
+      (if (or (eq (call "json::fn:json_get_i64" (borrow doc) (var nid) (borrow_mut iv)) (i32 0)) (neq (var iv) (i64 -98765))) (then (ret (i64 13))))
+      (let uid i32 (call "json::fn:json_obj_get" (borrow doc) (var root) (strz_as_slice (str_z "u"))))
+      (if (or (eq (call "json::fn:json_get_i64" (borrow doc) (var uid) (borrow_mut iv)) (i32 0)) (neq (var iv) (i64 123456))) (then (ret (i64 14))))
+      (let bid i32 (call "json::fn:json_obj_get" (borrow doc) (var root) (strz_as_slice (str_z "b"))))
+      (let bv i32 (i32 0))
+      (if (or (eq (call "json::fn:json_get_bool" (borrow doc) (var bid) (borrow_mut bv)) (i32 0)) (neq (var bv) (i32 1))) (then (ret (i64 15))))
+      (ret (i64 1))))
+
+  (fn "fn:test_json_manifest_rollback" (name "test_json_manifest_rollback") (export_c false) (vis public)
+    (params) (ret i64) (effects read_mem write_mem alloc)
+    (body
+      (let ws_name (vec u8) (vec_new u8))
+      (expr (vec_extend_slice (var ws_name) (strz_as_slice (str_z "orig"))))
+      (let pool (vec u8) (vec_new u8))
+      (let mnames (vec (struct "buf::StrSpan")) (vec_new (struct "buf::StrSpan")))
+      (let mpaths (vec (struct "buf::StrSpan")) (vec_new (struct "buf::StrSpan")))
+      (let sp0 (struct "buf::StrSpan") (call "buf::fn:pool_intern" (borrow_mut pool) (strz_as_slice (str_z "seed"))))
+      (expr (vec_push (var mnames) (var sp0)))
+      (expr (vec_push (var mpaths) (var sp0)))
+      (let bad_m (slice u8) (strz_as_slice (str_z "{\"workspace_name\":\"partial\",\"modules\":[{\"name\":\"ok\",\"path\":\"a.telos\"},{\"name\":\"bad\",\"path\":123}]}")))
+      (let rc i32 (call "json::fn:json_parse_manifest" (var bad_m) (borrow_mut ws_name) (borrow_mut pool) (borrow_mut mnames) (borrow_mut mpaths)))
+      (if (gte (var rc) (i32 0)) (then (ret (i64 10))))
+      (if (not (slice_eq (vec_as_slice (var ws_name)) (strz_as_slice (str_z "orig")))) (then (ret (i64 11))))
+      (if (neq (vec_len (var pool)) (i64 4)) (then (ret (i64 12))))
+      (if (neq (vec_len (var mnames)) (i64 1)) (then (ret (i64 13))))
+      (if (neq (vec_len (var mpaths)) (i64 1)) (then (ret (i64 14))))
+      (ret (i64 1))))
+
+  (test "c3b_json_types"             (target "fn:test_json_types")             (args) (expect (i64 1)))
+  (test "c3b_json_escapes"           (target "fn:test_json_escapes")           (args) (expect (i64 1)))
+  (test "c3b_json_rejections"        (target "fn:test_json_rejections")        (args) (expect (i64 1)))
+  (test "c3b_json_depth"             (target "fn:test_json_depth")             (args) (expect (i64 1)))
+  (test "c3b_json_dup_key"           (target "fn:test_json_dup_key")           (args) (expect (i64 1)))
+  (test "c3b_json_writer_rt"         (target "fn:test_json_writer_rt")         (args) (expect (i64 1)))
+  (test "c3b_json_manifest_rollback" (target "fn:test_json_manifest_rollback") (args) (expect (i64 1)))
+)
+EOF
+
+C3B_JSON_OUT="$("$OUT_DIR/telos_stage2" ws test --dir "$C3B_JSON_WS")"
+printf '%s\n' "$C3B_JSON_OUT"
+if [[ "$C3B_JSON_OUT" != *"ws test: 7/7 passed"* ]]; then
+    echo "FAIL: expected 'ws test: 7/7 passed' in C3B JSON ws test output" >&2
+    exit 1
+fi
+
+# Extra-field & reordered-key manifest test
+C3B_MWS="$OUT_DIR/c3b_manifest_ws"
+rm -rf "$C3B_MWS"
+mkdir -p "$C3B_MWS/modules"
+cat > "$C3B_MWS/telos.workspace.json" <<'EOF'
+{
+  "kind": "name",
+  "modules": [
+    { "kind": "name", "path": "modules/m1.telos", "name": "m1" },
+    { "path": "modules/m2.telos", "extra": 42, "name": "m2" }
+  ],
+  "default_format": "sexpr",
+  "workspace_name": "reordered_extra_ws",
+  "schema_version": 1
+}
+EOF
+cat > "$C3B_MWS/modules/m1.telos" <<'EOF'
+(module "m1" (ir_version 10)
+  (fn "fn:one" (name "one") (export_c false) (vis public) (params) (ret i64) (effects) (body (ret (i64 1)))))
+EOF
+cat > "$C3B_MWS/modules/m2.telos" <<'EOF'
+(module "m2" (ir_version 10)
+  (fn "fn:two" (name "two") (export_c false) (vis public) (params) (ret i64) (effects) (body (ret (i64 2)))))
+EOF
+C3B_MWS_JSON="$("$OUT_DIR/telos_stage2" ws status --dir "$C3B_MWS")"
+echo "C3B extra-field manifest ws status: $C3B_MWS_JSON"
+c3a_assert_json "C3B extra-field manifest" "$C3B_MWS_JSON" \
+    "d['ok'] is True and d['workspace_name'] == 'reordered_extra_ws' and d['module_count'] == 2"
+
+echo "=== [C3B-2/4] Bidirectional telos fmt (S-expr <-> Stage-0 JSON IR), Stdin -, Float Normalization & Security Rejections ==="
+C3B_FMT_DIR="$OUT_DIR/c3b_fmt"
+rm -rf "$C3B_FMT_DIR"
+mkdir -p "$C3B_FMT_DIR"
+
+for FMT_MOD in telos_sh_buf telos_sh_codegen_expr; do
+    ORIG="$SELF_DIR/modules/${FMT_MOD}.telos"
+    S2_J1="$C3B_FMT_DIR/${FMT_MOD}_s2_1.json"
+    S2_SX="$C3B_FMT_DIR/${FMT_MOD}_s2.telos"
+    S2_J2="$C3B_FMT_DIR/${FMT_MOD}_s2_2.json"
+    S0_SX="$C3B_FMT_DIR/${FMT_MOD}_s0_from_s2.telos"
+    S0_J="$C3B_FMT_DIR/${FMT_MOD}_s0.json"
+    S2_FROM_S0="$C3B_FMT_DIR/${FMT_MOD}_s2_from_s0.telos"
+
+    "$OUT_DIR/telos_stage2" fmt --input "$ORIG" --to json > "$S2_J1"
+    "$OUT_DIR/telos_stage2" fmt --input - --to sexpr < "$S2_J1" > "$S2_SX"
+    "$OUT_DIR/telos_stage2" fmt --input - --to json < "$S2_SX" > "$S2_J2"
+
+    if ! cmp -s "$S2_J1" "$S2_J2"; then
+        echo "FAIL: telos fmt round-trip not byte-for-byte idempotent for $FMT_MOD" >&2
+        exit 1
+    fi
+    "$TELOS_STAGE0" fmt --input "$S2_J1" --to sexpr > "$S0_SX"
+    if [ ! -s "$S0_SX" ]; then
+        echo "FAIL: Stage-0 fmt produced empty sexpr from Stage-2 JSON for $FMT_MOD" >&2
+        exit 1
+    fi
+    "$TELOS_STAGE0" fmt --input "$ORIG" --to json > "$S0_J"
+    "$OUT_DIR/telos_stage2" fmt --input - --to sexpr < "$S0_J" > "$S2_FROM_S0"
+    if [ ! -s "$S2_FROM_S0" ]; then
+        echo "FAIL: Stage-2 fmt produced empty sexpr from Stage-0 JSON for $FMT_MOD" >&2
+        exit 1
+    fi
+    echo "OK: fmt round-trip idempotent + bidirectional Stage-0 interop verified for $FMT_MOD ($(stat -c %s "$S2_J1") B JSON)"
+done
+
+# Float normalization
+cat > "$C3B_FMT_DIR/float_norm.telos" <<'EOF'
+(module "float_norm"
+  (ir_version 10)
+  (fn "fn:floats" (name "floats") (export_c false) (vis public)
+    (params) (ret f64) (effects)
+    (body
+      (let a f64 (f64 01.5))
+      (let b f64 (f64 -00.5))
+      (let c f64 (f64 +1.5))
+      (let d f64 (f64 1.))
+      (let e f64 (f64 1.e5))
+      (ret (add (add (add (add (var a) (var b)) (var c)) (var d)) (var e)))))
+)
+EOF
+"$OUT_DIR/telos_stage2" fmt --input "$C3B_FMT_DIR/float_norm.telos" --to json > "$C3B_FMT_DIR/float_norm.json"
+python3 - "$C3B_FMT_DIR/float_norm.json" <<'PY'
+import json, sys
+d = json.loads(open(sys.argv[1]).read())
+assert d["module_name"] == "float_norm" and d["ir_version"] == 10
+PY
+"$TELOS_STAGE0" fmt --input "$C3B_FMT_DIR/float_norm.json" --to sexpr > "$C3B_FMT_DIR/float_norm_s0.telos"
+echo "OK: S-expr float normalization emits valid RFC 8259 JSON accepted by json.loads and Stage-0"
+
+# Fail-closed fmt rejections (rc != 0 AND 0 bytes on stdout)
+c3b_expect_fmt_reject() {
+    local label="$1"
+    local stdin_file="$2"
+    shift 2
+    local out_f="$C3B_FMT_DIR/reject_stdout.tmp"
+    rm -f "$out_f"
+    set +e
+    if [ -n "$stdin_file" ]; then
+        "$@" < "$stdin_file" > "$out_f" 2>/dev/null
+    else
+        "$@" > "$out_f" 2>/dev/null
+    fi
+    local rc=$?
+    set -e
+    local sz=0
+    if [ -f "$out_f" ]; then
+        sz="$(stat -c %s "$out_f")"
+    fi
+    if [ "$rc" -eq 0 ]; then
+        echo "FAIL: fmt rejection '$label' unexpectedly succeeded!" >&2
+        exit 1
+    fi
+    if [ "$sz" -ne 0 ]; then
+        echo "FAIL: fmt rejection '$label' leaked $sz bytes to stdout!" >&2
+        exit 1
+    fi
+    echo "OK (fmt rejected rc=$rc, 0 stdout bytes): $label"
+}
+
+cat > "$C3B_FMT_DIR/bad_f64_inj.json" <<'EOF'
+{"ir_version":10,"module_name":"bad_f64","imports":[],"structs":[],"externs":[],"functions":[{"id":"fn:f","name":"f","visibility":"public","export_c":false,"params":[],"ret_type":"f64","effects":[],"requires":[],"ensures":[],"body":[{"kind":"return","value":{"kind":"lit_f64","value":"0.0) (call \"evil\""}}]}],"tests":[]}
+EOF
+cat > "$C3B_FMT_DIR/bad_ident_inj.json" <<'EOF'
+{"ir_version":10,"module_name":"bad_ident","imports":[],"structs":[],"externs":[],"functions":[{"id":"fn:f","name":"f","visibility":"public","export_c":false,"params":[{"name":"x) (ret (i32 0","type":"i32"}],"ret_type":"i32","effects":[],"requires":[],"ensures":[],"body":[{"kind":"return","value":{"kind":"var","name":"x) (ret (i32 0"}}]}],"tests":[]}
+EOF
+cat > "$C3B_FMT_DIR/bad_align.json" <<'EOF'
+{"ir_version":10,"module_name":"bad_align","imports":[],"structs":[{"name":"S","visibility":"public","align":3,"fields":[{"name":"x","type":"i64"}]}],"externs":[],"functions":[],"tests":[]}
+EOF
+cat > "$C3B_FMT_DIR/bad_enums.json" <<'EOF'
+{"ir_version":10,"module_name":"bad_enums","imports":[],"structs":[],"enums":[{"name":"E","variants":["A"]}],"externs":[],"functions":[],"tests":[]}
+EOF
+printf '{not valid json' > "$C3B_FMT_DIR/bad_json.json"
+printf '(module "bad_sexpr" (unclosed' > "$C3B_FMT_DIR/bad_sexpr.telos"
+: > "$C3B_FMT_DIR/empty.in"
+
+c3b_expect_fmt_reject "lit_f64 injection"      "" "$OUT_DIR/telos_stage2" fmt --input "$C3B_FMT_DIR/bad_f64_inj.json" --to sexpr
+c3b_expect_fmt_reject "bare-ident injection"   "" "$OUT_DIR/telos_stage2" fmt --input "$C3B_FMT_DIR/bad_ident_inj.json" --to sexpr
+c3b_expect_fmt_reject "non-pow2 align: 3"      "" "$OUT_DIR/telos_stage2" fmt --input "$C3B_FMT_DIR/bad_align.json" --to sexpr
+c3b_expect_fmt_reject "non-empty enums"        "" "$OUT_DIR/telos_stage2" fmt --input "$C3B_FMT_DIR/bad_enums.json" --to sexpr
+c3b_expect_fmt_reject "malformed JSON"         "" "$OUT_DIR/telos_stage2" fmt --input "$C3B_FMT_DIR/bad_json.json" --to sexpr
+c3b_expect_fmt_reject "malformed S-expr"       "" "$OUT_DIR/telos_stage2" fmt --input "$C3B_FMT_DIR/bad_sexpr.telos" --to json
+c3b_expect_fmt_reject "empty stdin"            "$C3B_FMT_DIR/empty.in" "$OUT_DIR/telos_stage2" fmt --input - --to json
+c3b_expect_fmt_reject "invalid --to yaml"      "" "$OUT_DIR/telos_stage2" fmt --input "$C3B_FMT_DIR/float_norm.telos" --to yaml
+c3b_expect_fmt_reject "disallowed --emit-exe"  "" "$OUT_DIR/telos_stage2" fmt --input "$C3B_FMT_DIR/float_norm.telos" --to json --emit-exe "$C3B_FMT_DIR/nope"
+c3b_expect_fmt_reject "disallowed --lto"       "" "$OUT_DIR/telos_stage2" fmt --input "$C3B_FMT_DIR/float_norm.telos" --to json --lto
+c3b_expect_fmt_reject "duplicate --to"         "" "$OUT_DIR/telos_stage2" fmt --input "$C3B_FMT_DIR/float_norm.telos" --to json --to sexpr
+
+echo "=== [C3B-3/4] Z3 Contract Explainer (explain / ws explain) & Enriched Prisma-Compatible ws verify JSON ==="
+C3B_EXP_WS="$OUT_DIR/c3b_explain"
+rm -rf "$C3B_EXP_WS"
+mkdir -p "$C3B_EXP_WS/modules"
+
+cat > "$C3B_EXP_WS/telos.workspace.json" <<'EOF'
+{
+  "schema_version": 1,
+  "workspace_name": "c3b_explain",
+  "default_format": "sexpr",
+  "modules": [
+    { "name": "exp_mod", "path": "modules/exp_mod.telos" }
+  ]
+}
+EOF
+
+cat > "$C3B_EXP_WS/modules/exp_mod.telos" <<'EOF'
+(module "exp_mod"
+  (ir_version 10)
+
+  (fn "fn:helper_id" (name "helper_id") (export_c false) (vis private)
+    (params (v i64)) (ret i64) (effects)
+    (body (ret (var v))))
+
+  (fn "fn:strong_add" (name "strong_add") (export_c true) (vis public)
+    (params (a i64) (b i64)) (ret i64) (effects)
+    (requires (gte (var a) (i64 0)) (lte (var a) (i64 100))
+              (gte (var b) (i64 0)) (lte (var b) (i64 100)))
+    (ensures (eq (var result) (add (var a) (var b))))
+    (body (ret (add (var a) (var b)))))
+
+  (fn "fn:partial_inc" (name "partial_inc") (export_c false) (vis public)
+    (params (x i64)) (ret i64) (effects)
+    (requires (gte (var x) (i64 0)) (lte (var x) (i64 100)))
+    (ensures (gt (var result) (var x)))
+    (body (ret (add (var x) (i64 1)))))
+
+  (fn "fn:unconstrained_fn" (name "unconstrained_fn") (export_c false) (vis public)
+    (params (x i64)) (ret i64) (effects)
+    (body (ret (var x))))
+
+  (fn "fn:vacuous_fn" (name "vacuous_fn") (export_c false) (vis public)
+    (params (x i64)) (ret i64) (effects)
+    (requires (gt (var x) (i64 10)) (lt (var x) (i64 5)))
+    (ensures (eq (var result) (var x)))
+    (body (ret (var x))))
+
+  (fn "fn:tautological_fn" (name "tautological_fn") (export_c false) (vis public)
+    (params (x i64)) (ret i64) (effects)
+    (ensures (eq (var result) (var result)))
+    (body (ret (var x))))
+
+  (fn "fn:void_mut_ref" (name "void_mut_ref") (export_c false) (vis public)
+    (params (p (mut_ref i64))) (ret void) (effects read_mem write_mem)
+    (requires (gte (deref (var p)) (i64 0)) (lte (deref (var p)) (i64 100)))
+    (ensures (gte (deref (var p)) (i64 0)))
+    (body
+      (deref_set p (add (deref (var p)) (i64 1)))
+      (ret)))
+
+  (fn "fn:pos_only" (name "pos_only") (export_c false) (vis public)
+    (params (x i64)) (ret i64) (effects)
+    (requires (gt (var x) (i64 0)) (lte (var x) (i64 100)))
+    (ensures (gt (var result) (i64 0)))
+    (body (ret (var x))))
+
+  (fn "fn:nonneg_zero" (name "nonneg_zero") (export_c false) (vis public)
+    (params (x i64)) (ret i64) (effects)
+    (requires (gte (var x) (i64 0)) (lte (var x) (i64 100)))
+    (ensures (gte (var result) (i64 0)))
+    (body (ret (var x))))
+
+  (fn "fn:no_false_range" (name "no_false_range") (export_c false) (vis public)
+    (params (x i64) (y i64)) (ret i64) (effects)
+    (requires (and (gte (call "fn:helper_id" (var x)) (i64 0))
+                   (lte (call "fn:helper_id" (var y)) (i64 10))))
+    (ensures (gte (var result) (i64 0)))
+    (body (ret (i64 1))))
+)
+EOF
+
+C3B_EXP_WS_JSON="$("$OUT_DIR/telos_stage2" ws explain --dir "$C3B_EXP_WS" --json)"
+C3B_EXP_WS_MD="$("$OUT_DIR/telos_stage2" ws explain --dir "$C3B_EXP_WS" --markdown)"
+C3B_EXP_MOD_JSON="$("$OUT_DIR/telos_stage2" explain --input "$C3B_EXP_WS/modules/exp_mod.telos" --json)"
+
+python3 - "$C3B_EXP_WS_JSON" "$C3B_EXP_WS_MD" "$C3B_EXP_MOD_JSON" <<'PY'
+import json, sys
+
+ws_rep = json.loads(sys.argv[1])
+ws_md = sys.argv[2]
+mod_rep = json.loads(sys.argv[3])
+
+for label, rep in [("ws explain", ws_rep), ("explain --input", mod_rep)]:
+    assert set(rep.keys()) == {"ok", "workspace_or_module", "error", "functions"}, f"{label}: bad top keys {rep.keys()}"
+    assert rep["ok"] is True and rep["error"] == "", f"{label}: {rep}"
+    assert len(rep["functions"]) == 9, f"{label}: expected 9 public fns, got {len(rep['functions'])}"
+
+req_fn_keys = {
+    "module_name", "fn_id", "fn_name", "signature_display", "is_public", "export_c",
+    "strength", "strength_reason", "requires_english", "requires_sexpr",
+    "ensures_english", "ensures_sexpr", "allowed_effects", "forbidden_effects",
+    "loop_summaries", "security_notes", "valid_examples", "rejected_examples",
+    "mutations_audited", "total_mutants", "killed_by_contract", "killed_by_test",
+    "ambiguity_questions",
+}
+by_name = {fn["fn_name"]: fn for fn in ws_rep["functions"]}
+for name, fn in by_name.items():
+    assert set(fn.keys()) == req_fn_keys, f"{name}: keys mismatch {set(fn.keys()) ^ req_fn_keys}"
+    assert fn["mutations_audited"] is False
+    assert fn["ambiguity_questions"] == []
+
+# All 5 strength grades + void mut_ref
+assert by_name["strong_add"]["strength"] == "strong"
+assert by_name["partial_inc"]["strength"] == "partial"
+assert by_name["unconstrained_fn"]["strength"] == "unconstrained"
+assert by_name["vacuous_fn"]["strength"] == "vacuous"
+assert by_name["tautological_fn"]["strength"] == "tautological"
+assert by_name["void_mut_ref"]["strength"] == "partial"
+
+# Concrete distinct Z3 valid & rejected witnesses
+sa = by_name["strong_add"]
+assert len(sa["valid_examples"]) >= 2, f"expected >=2 valid witnesses: {sa['valid_examples']}"
+seen_args = {tuple((a["name"], a["value"]) for a in ex["args"]) for ex in sa["valid_examples"]}
+assert len(seen_args) == len(sa["valid_examples"]), f"duplicate valid witnesses: {sa['valid_examples']}"
+assert len(sa["rejected_examples"]) >= 1, f"expected rejected examples: {sa['rejected_examples']}"
+for rex in sa["rejected_examples"]:
+    assert rex["kind"] == "near_miss_rejected"
+    assert rex["violated_clause"] != ""
+
+# Vacuous fn has 0 valid examples
+assert len(by_name["vacuous_fn"]["valid_examples"]) == 0
+
+# pos_only has ZERO false zero_boundary labels; nonneg_zero HAS zero_boundary
+pos_kinds = [ex["kind"] for ex in by_name["pos_only"]["valid_examples"]]
+nn_kinds = [ex["kind"] for ex in by_name["nonneg_zero"]["valid_examples"]]
+assert "zero_boundary" not in pos_kinds, f"false zero_boundary on pos_only: {by_name['pos_only']['valid_examples']}"
+assert "zero_boundary" in nn_kinds, f"missing zero_boundary on nonneg_zero: {by_name['nonneg_zero']['valid_examples']}"
+
+# no_false_range keeps both calls (not falsely folded into a single chained range)
+nfr_eng = by_name["no_false_range"]["requires_english"][0]
+assert "x" in nfr_eng and "y" in nfr_eng and "and" in nfr_eng, f"unexpected no_false_range rendering: {nfr_eng!r}"
+
+# Markdown output sanity
+assert "# Contract Explanation:" in ws_md and "STRONG" in ws_md and "VACUOUS" in ws_md
+print("OK: ws explain (--json/--markdown) & explain --input verified (5/5 strength grades + Z3 witnesses + edge cases)")
+PY
+
+# Fail-closed explain CLI rejections
+expect_reject "explain --json --markdown conflict" "$OUT_DIR/telos_stage2" ws explain --dir "$C3B_EXP_WS" --json --markdown
+expect_reject "explain --with-mutations rejected"  "$OUT_DIR/telos_stage2" explain --input "$C3B_EXP_WS/modules/exp_mod.telos" --with-mutations
+expect_reject "explain unknown --module rejected"  "$OUT_DIR/telos_stage2" ws explain --dir "$C3B_EXP_WS" --module no_such_mod --json
+
+# Enriched Prisma-compatible ws verify JSON (passing + failing VC)
+C3B_VERIFY_OK_WS="$OUT_DIR/c3b_verify_ok"
+rm -rf "$C3B_VERIFY_OK_WS"
+mkdir -p "$C3B_VERIFY_OK_WS/modules"
+cat > "$C3B_VERIFY_OK_WS/telos.workspace.json" <<'EOF'
+{
+  "schema_version": 1,
+  "workspace_name": "c3b_verify_ok",
+  "default_format": "sexpr",
+  "modules": [
+    { "name": "v_ok", "path": "modules/v_ok.telos" }
+  ]
+}
+EOF
+cat > "$C3B_VERIFY_OK_WS/modules/v_ok.telos" <<'EOF'
+(module "v_ok" (ir_version 10)
+  (fn "fn:inc" (name "inc") (export_c false) (vis public)
+    (params (x i64)) (ret i64) (effects)
+    (requires (gte (var x) (i64 0)) (lte (var x) (i64 100)))
+    (ensures (gt (var result) (var x)))
+    (body (ret (add (var x) (i64 1))))))
+EOF
+C3B_V_OK1="$("$OUT_DIR/telos_stage2" ws verify --dir "$C3B_VERIFY_OK_WS")"
+C3B_V_OK2="$("$OUT_DIR/telos_stage2" ws verify --dir "$C3B_VERIFY_OK_WS")"
+python3 - "$C3B_V_OK1" "$C3B_V_OK2" <<'PY'
+import json, sys
+d1, d2 = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+for d in (d1, d2):
+    assert d["ok"] is True
+    assert d["ordered_module_names"] == ["v_ok"]
+    assert d["report"]["vc_checks_passed"] >= 1 and d["report"]["vc_checks_failed"] == 0
+    assert d["module_reports"] == {"v_ok": {"ok": True}}
+    assert d["diagnostics"] == []
+    assert "vc_checks_passed" in d and "proof_cache_hits" in d
+assert d2["proof_cache_hits"] >= 1
+print("OK: enriched ws verify PASS JSON schema verified")
+PY
+
+C3B_VERIFY_BAD_WS="$OUT_DIR/c3b_verify_bad"
+rm -rf "$C3B_VERIFY_BAD_WS"
+mkdir -p "$C3B_VERIFY_BAD_WS/modules"
+cat > "$C3B_VERIFY_BAD_WS/telos.workspace.json" <<'EOF'
+{
+  "schema_version": 1,
+  "workspace_name": "c3b_verify_bad",
+  "default_format": "sexpr",
+  "modules": [
+    { "name": "v_bad", "path": "modules/v_bad.telos" }
+  ]
+}
+EOF
+cat > "$C3B_VERIFY_BAD_WS/modules/v_bad.telos" <<'EOF'
+(module "v_bad" (ir_version 10)
+  (fn "fn:bad_div" (name "bad_div") (export_c false) (vis public)
+    (params (a i64) (b i64)) (ret i64) (effects)
+    (body (ret (div (var a) (var b))))))
+EOF
+set +e
+"$OUT_DIR/telos_stage2" ws verify --dir "$C3B_VERIFY_BAD_WS" > "$C3B_VERIFY_BAD_WS/stdout.json" 2> "$C3B_VERIFY_BAD_WS/stderr.txt"
+C3B_VBAD_RC=$?
+set -e
+if [ "$C3B_VBAD_RC" -eq 0 ]; then
+    echo "FAIL: failing VC ws verify unexpectedly exited 0" >&2
+    exit 1
+fi
+python3 - "$C3B_VERIFY_BAD_WS/stdout.json" "$C3B_VERIFY_BAD_WS/stderr.txt" <<'PY'
+import json, sys
+out = open(sys.argv[1]).read()
+err = open(sys.argv[2]).read()
+d = json.loads(out)
+assert d["ok"] is False, d
+assert d["report"]["vc_checks_failed"] >= 1, d
+assert len(d["diagnostics"]) >= 1 and d["diagnostics"][0]["stage"] == "vc", d
+assert "[vc=" in err, f"missing [vc=...] on stderr: {err!r}"
+print("OK: enriched ws verify FAIL JSON (stdout) + [vc=...] diagnostic (stderr) verified")
+PY
+
+echo "=== [C3B-4/4] Core 11-Tool Pure-Telos JSON-RPC 2.0 Stdio MCP Server (mcp --stdio & --stdio) ==="
+C3B_MCP_DIR="$OUT_DIR/c3b_mcp"
+rm -rf "$C3B_MCP_DIR"
+mkdir -p "$C3B_MCP_DIR/ws/modules"
+
+cat > "$C3B_MCP_DIR/ws/telos.workspace.json" <<'EOF'
+{
+  "schema_version": 1,
+  "workspace_name": "c3b_mcp_ws",
+  "default_format": "sexpr",
+  "modules": [
+    { "name": "mcp_mod", "path": "modules/mcp_mod.telos" }
+  ]
+}
+EOF
+
+cat > "$C3B_MCP_DIR/ws/modules/mcp_mod.telos" <<'EOF'
+(module "mcp_mod"
+  (ir_version 10)
+  (fn "fn:add_pos" (name "add_pos") (export_c true) (vis public)
+    (params (a i64) (b i64)) (ret i64) (effects)
+    (requires (gte (var a) (i64 0)) (lte (var a) (i64 100))
+              (gte (var b) (i64 0)) (lte (var b) (i64 100)))
+    (ensures (eq (var result) (add (var a) (var b))))
+    (body (ret (add (var a) (var b)))))
+  (test "t_add_pos" (target "fn:add_pos") (args (i64 20) (i64 22)) (expect (i64 42)))
+)
+EOF
+
+python3 - "$OUT_DIR/telos_stage2" "$C3B_MCP_DIR" <<'PY'
+import json, os, select, subprocess, sys
+
+stage2, base_dir = sys.argv[1], sys.argv[2]
+ws_dir = os.path.join(base_dir, "ws")
+mod_path = os.path.join(ws_dir, "modules", "mcp_mod.telos")
+mod_src = open(mod_path, "r", encoding="utf-8").read()
+bad_vc_src = '(module "bad_vc" (ir_version 10) (fn "fn:bad" (name "bad") (vis public) (params (a i64) (b i64)) (ret i64) (effects) (body (ret (div (var a) (var b))))))'
+
+def run_session(argv):
+    return subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+def send_raw(p, line_bytes):
+    p.stdin.write(line_bytes)
+    p.stdin.flush()
+
+def send_rpc(p, obj):
+    send_raw(p, (json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8"))
+
+def recv_rpc(p, timeout=30.0):
+    r, _, _ = select.select([p.stdout], [], [], timeout)
+    assert r, "timed out waiting for MCP response"
+    line = p.stdout.readline()
+    assert line, "EOF while waiting for MCP response"
+    return json.loads(line.decode("utf-8"))
+
+def call_tool(p, rid, name, args):
+    send_rpc(p, {"jsonrpc": "2.0", "id": rid, "method": "tools/call", "params": {"name": name, "arguments": args}})
+    resp = recv_rpc(p)
+    assert resp["jsonrpc"] == "2.0" and resp["id"] == rid and "result" in resp, resp
+    res = resp["result"]
+    payload = json.loads(res["content"][0]["text"])
+    return res, payload
+
+# 1. Alias test: --stdio handles initialize + silent notifications/initialized + ping
+p_alias = run_session([stage2, "--stdio"])
+try:
+    send_rpc(p_alias, {"jsonrpc": "2.0", "id": "init-alias", "method": "initialize", "params": {"protocolVersion": "2024-11-05"}})
+    r = recv_rpc(p_alias)
+    assert r["id"] == "init-alias" and r["result"]["protocolVersion"] == "2024-11-05" and r["result"]["serverInfo"]["name"] == "telos"
+    send_rpc(p_alias, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+    send_rpc(p_alias, {"jsonrpc": "2.0", "id": 99, "method": "ping"})
+    r2 = recv_rpc(p_alias)
+    assert r2 == {"jsonrpc": "2.0", "id": 99, "result": {}}, f"notification leaked or bad ping: {r2}"
+    p_alias.stdin.close()
+    assert p_alias.wait(timeout=10) == 0
+finally:
+    if p_alias.poll() is None:
+        p_alias.kill()
+
+# 2. Full 11-tool + protocol/security harness on `mcp --stdio`
+p = run_session([stage2, "mcp", "--stdio"])
+try:
+    # initialize
+    send_rpc(p, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}})
+    r = recv_rpc(p)
+    assert r["id"] == 1 and r["result"]["protocolVersion"] == "2024-11-05" and r["result"]["serverInfo"]["name"] == "telos"
+
+    # silent notifications/initialized (0 bytes emitted before next response)
+    send_rpc(p, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+    r_ready, _, _ = select.select([p.stdout], [], [], 0.15)
+    assert not r_ready, "notifications/initialized unexpectedly emitted stdout bytes!"
+
+    # ping with int & string IDs
+    send_rpc(p, {"jsonrpc": "2.0", "id": 2, "method": "ping"})
+    assert recv_rpc(p) == {"jsonrpc": "2.0", "id": 2, "result": {}}
+    send_rpc(p, {"jsonrpc": "2.0", "id": "str-ping", "method": "ping"})
+    assert recv_rpc(p) == {"jsonrpc": "2.0", "id": "str-ping", "result": {}}
+
+    # resources/list & resources/read
+    send_rpc(p, {"jsonrpc": "2.0", "id": 3, "method": "resources/list"})
+    rl = recv_rpc(p)
+    assert any(res["uri"] == "telos://schema/ir-v10" for res in rl["result"]["resources"]), rl
+    send_rpc(p, {"jsonrpc": "2.0", "id": 4, "method": "resources/read", "params": {"uri": "telos://schema/ir-v10"}})
+    rr = recv_rpc(p)
+    assert rr["result"]["contents"][0]["uri"] == "telos://schema/ir-v10" and len(rr["result"]["contents"][0]["text"]) > 100
+
+    # tools/list -> exact 11 tools
+    send_rpc(p, {"jsonrpc": "2.0", "id": 5, "method": "tools/list"})
+    tl = recv_rpc(p)
+    expected_tools = {
+        "telos_get_schema", "telos_convert_format", "telos_verify", "telos_run_tests",
+        "telos_build_native", "telos_ws_status", "telos_ws_verify", "telos_ws_build",
+        "telos_ws_sync", "telos_ws_lock", "telos_explain_contracts",
+    }
+    got_tools = {t["name"] for t in tl["result"]["tools"]}
+    assert len(tl["result"]["tools"]) == 11 and got_tools == expected_tools, f"got {got_tools}"
+
+    # Tool 1: telos_get_schema
+    res, pay = call_tool(p, 10, "telos_get_schema", {"format": "sexpr"})
+    assert not res["isError"] and pay["ok"] is True and pay["ir_version"] == 10 and len(pay["schema"]) > 100
+
+    # Tool 2: telos_convert_format
+    res, pay = call_tool(p, 11, "telos_convert_format", {"source": mod_src, "to": "json"})
+    assert not res["isError"] and pay["ok"] is True and json.loads(pay["output"])["module_name"] == "mcp_mod"
+
+    # Tool 3: telos_verify
+    res, pay = call_tool(p, 12, "telos_verify", {"source": mod_src})
+    assert not res["isError"] and pay["ok"] is True and pay["vc_checks_passed"] >= 1
+
+    # Tool 4: telos_run_tests (ZERO stdout pollution verified by clean JSON-RPC frame!)
+    res, pay = call_tool(p, 13, "telos_run_tests", {"source": mod_src})
+    assert not res["isError"] and pay["ok"] is True and pay["exit_code"] == 0 and pay["tests_count"] == 1
+
+    # Tool 5: telos_build_native (.ll, .o, .h)
+    bn_ll = os.path.join(base_dir, "bn.ll")
+    bn_o  = os.path.join(base_dir, "bn.o")
+    bn_h  = os.path.join(base_dir, "bn.h")
+    res, pay = call_tool(p, 14, "telos_build_native", {
+        "source": mod_src, "opt_level": "O2", "emit_ir": bn_ll, "emit_obj": bn_o, "emit_header": bn_h
+    })
+    assert not res["isError"] and pay["ok"] is True
+    for fp in (bn_ll, bn_o, bn_h):
+        assert os.path.isfile(fp) and os.path.getsize(fp) > 0, f"missing artifact {fp}"
+
+    # Tool 6: telos_ws_status
+    res, pay = call_tool(p, 15, "telos_ws_status", {"dir": ws_dir})
+    assert not res["isError"] and pay["ok"] is True and pay["workspace_name"] == "c3b_mcp_ws"
+
+    # Tool 7: telos_ws_verify
+    res, pay = call_tool(p, 16, "telos_ws_verify", {"dir": ws_dir})
+    assert not res["isError"] and pay["ok"] is True and pay["ordered_module_names"] == ["mcp_mod"]
+
+    # Tool 8: telos_ws_build (.o, .h)
+    wb_o = os.path.join(base_dir, "wb.o")
+    wb_h = os.path.join(base_dir, "wb.h")
+    res, pay = call_tool(p, 17, "telos_ws_build", {"dir": ws_dir, "opt_level": "O2", "emit_obj": wb_o, "emit_header": wb_h})
+    assert not res["isError"] and pay["ok"] is True
+    assert os.path.getsize(wb_o) > 0 and os.path.getsize(wb_h) > 0
+
+    # Tool 9: telos_ws_sync
+    res, pay = call_tool(p, 18, "telos_ws_sync", {"dir": ws_dir, "rebuild": False})
+    assert not res["isError"] and pay["ok"] is True
+
+    # Tool 10: telos_ws_lock (write + check ok)
+    res, pay = call_tool(p, 19, "telos_ws_lock", {"dir": ws_dir, "check": False})
+    assert not res["isError"] and pay["ok"] is True
+    res, pay = call_tool(p, 20, "telos_ws_lock", {"dir": ws_dir, "check": True})
+    assert not res["isError"] and pay["ok"] is True and pay["in_sync"] is True
+
+    # Tool 11: telos_explain_contracts (real Z3 witnesses)
+    res, pay = call_tool(p, 21, "telos_explain_contracts", {"dir": ws_dir})
+    assert not res["isError"] and pay["ok"] is True and len(pay["functions"]) == 1
+    assert pay["functions"][0]["strength"] == "strong" and len(pay["functions"][0]["valid_examples"]) >= 2
+
+    # --- Fail-closed protocol & security errors ---
+    # Malformed JSON -> -32700
+    send_raw(p, b"{bad json\n")
+    e = recv_rpc(p)
+    assert e["error"]["code"] == -32700 and e["id"] is None, e
+
+    # Invalid Request (missing jsonrpc 2.0) -> -32600
+    send_rpc(p, {"jsonrpc": "1.0", "id": 30, "method": "ping"})
+    e = recv_rpc(p)
+    assert e["error"]["code"] == -32600, e
+
+    # Depth 65 -> -32700
+    send_raw(p, (("[" * 65) + "0" + ("]" * 65) + "\n").encode("utf-8"))
+    e = recv_rpc(p)
+    assert e["error"]["code"] == -32700 and e["id"] is None, e
+
+    # Oversize >4 MiB line -> -32600 AND server stays alive for subsequent ping
+    send_raw(p, b'{"jsonrpc":"2.0","id":31,"method":"ping","x":"' + (b"A" * (4 * 1024 * 1024 + 128)) + b'"}\n')
+    e = recv_rpc(p)
+    assert e["error"]["code"] == -32600 and e["id"] is None, e
+    send_rpc(p, {"jsonrpc": "2.0", "id": 32, "method": "ping"})
+    assert recv_rpc(p) == {"jsonrpc": "2.0", "id": 32, "result": {}}
+
+    # Unknown method -> -32601
+    send_rpc(p, {"jsonrpc": "2.0", "id": 33, "method": "no/such/method"})
+    e = recv_rpc(p)
+    assert e["error"]["code"] == -32601 and e["id"] == 33, e
+
+    # Unknown tool -> -32602
+    send_rpc(p, {"jsonrpc": "2.0", "id": 34, "method": "tools/call", "params": {"name": "no_such_tool", "arguments": {}}})
+    e = recv_rpc(p)
+    assert e["error"]["code"] == -32602 and e["id"] == 34, e
+
+    # Primitive params -> -32602
+    send_rpc(p, {"jsonrpc": "2.0", "id": 35, "method": "tools/call", "params": 42})
+    e = recv_rpc(p)
+    assert e["error"]["code"] == -32602 and e["id"] == 35, e
+
+    # Bad VC in telos_verify & telos_build_native (no artifact emitted!)
+    res, pay = call_tool(p, 36, "telos_verify", {"source": bad_vc_src})
+    assert res["isError"] is True and pay["ok"] is False and pay["report"]["vc_checks_failed"] >= 1
+    bad_ll = os.path.join(base_dir, "must_not_exist.ll")
+    res, pay = call_tool(p, 37, "telos_build_native", {"source": bad_vc_src, "emit_ir": bad_ll})
+    assert res["isError"] is True and pay["ok"] is False and not os.path.exists(bad_ll)
+
+    # Path & argument security rejections
+    res, pay = call_tool(p, 38, "telos_build_native", {"source": mod_src, "emit_exe": os.path.join(base_dir, "x\u0000-wrapper")})
+    assert res["isError"] is True and pay["ok"] is False
+    res, pay = call_tool(p, 39, "telos_build_native", {"source": mod_src, "emit_exe": "-"})
+    assert res["isError"] is True and pay["ok"] is False
+    res, pay = call_tool(p, 40, "telos_ws_status", {"dir": ""})
+    assert res["isError"] is True and pay["ok"] is False
+    res, pay = call_tool(p, 41, "telos_build_native", {"source": mod_src, "opt_level": "O1", "emit_ir": bad_ll})
+    assert res["isError"] is True and pay["ok"] is False and not os.path.exists(bad_ll)
+
+    # Lockfile drift on telos_ws_lock (check: true)
+    with open(mod_path, "a", encoding="utf-8") as mf:
+        mf.write("\n;; mcp drift check\n")
+    res, pay = call_tool(p, 42, "telos_ws_lock", {"dir": ws_dir, "check": True})
+    assert res["isError"] is True and pay["ok"] is False and pay["in_sync"] is False
+
+    p.stdin.close()
+    assert p.wait(timeout=10) == 0
+    print("OK: MCP stdio server (mcp --stdio & --stdio) verified across all 11 tools + protocol & security error gates")
+finally:
+    if p.poll() is None:
+        p.kill()
+PY
+
 echo "SELF-HOST FIXED POINT VERIFIED: Stage-2 == Stage-3 (IR + ELF .o bit-for-bit identical)"
