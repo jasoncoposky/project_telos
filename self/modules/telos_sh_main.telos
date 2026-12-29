@@ -10,9 +10,11 @@
   (import "telos_sh_borrow" (as "bc"))
   (import "telos_sh_vc" (as "vc"))
   (import "telos_sh_codegen" (as "cg"))
+  (import "telos_sh_ws_cli" (as "wscli"))
 
   ;; ============================================================================
-  ;; CLI Options State (cmd: 0=invalid, 1=version, 2=verify, 3=build, 4=help)
+  ;; CLI Options State (cmd: 0=invalid, 1=version, 2=verify, 3=build, 4=help,
+  ;;                         5=test, 6=ws init, 7=ws status, 8=ws sync, 9=ws lock)
   ;; ============================================================================
   (struct "CliOpts" (vis private)
     (field pool (vec u8))
@@ -30,6 +32,7 @@
     (field depfile_path (struct "buf::StrSpan"))
     (field entry_module (struct "buf::StrSpan"))
     (field entry_fn (struct "buf::StrSpan"))
+    (field ws_name (struct "buf::StrSpan"))
     (field link_objs (vec (struct "buf::StrSpan")))
     (field link_dirs (vec (struct "buf::StrSpan")))
     (field link_libs (vec (struct "buf::StrSpan")))
@@ -38,6 +41,8 @@
     (field strict_overflow i32)
     (field no_ct i32)
     (field no_cache i32)
+    (field rebuild i32)
+    (field check_only i32)
     (field timeout_ms i32))
 
   (fn "fn:opts_new" (name "opts_new") (export_c false) (vis private)
@@ -47,11 +52,11 @@
       (ret (struct_init "CliOpts"
         (vec_new u8) (i32 0)
         (var emp) (var emp) (var emp) (var emp) (var emp) (var emp) (var emp)
-        (var emp) (var emp) (var emp) (var emp) (var emp) (var emp)
+        (var emp) (var emp) (var emp) (var emp) (var emp) (var emp) (var emp)
         (vec_new (struct "buf::StrSpan"))
         (vec_new (struct "buf::StrSpan"))
         (vec_new (struct "buf::StrSpan"))
-        (i32 2) (i32 0) (i32 0) (i32 0) (i32 0) (i32 5000)))))
+        (i32 2) (i32 0) (i32 0) (i32 0) (i32 0) (i32 0) (i32 0) (i32 5000)))))
 
   (fn "fn:opts_intern" (name "opts_intern") (export_c false) (vis private)
     (params (opts (mut_ref (struct "CliOpts"))) (s (slice u8)))
@@ -112,7 +117,7 @@
     (params (to_stderr i32)) (ret void) (effects ffi io read_mem)
     (body
       (expr (call "fn:print_stream" (var to_stderr)
-        (strz_as_slice (str_z "Usage:\n  telos-self --version | -V\n  telos-self [ws] verify (--dir <ws> | --input <file>) [--strict-overflow] [--no-constant-time] [--no-cache] [--timeout-ms <N>]\n  telos-self [ws] test (--dir <ws> | --input <file>) [-O0|-O1|-O2|-O3] [--no-constant-time] [--no-cache] [--timeout-ms <N>] [--link-obj <p.o>] [-L <dir>] [-l <lib>]\n  telos-self [ws] build (--dir <ws> | --input <file>) [-O0|-O1|-O2|-O3] [--lto] [--cpu <name>] [--strict-overflow] [--no-constant-time] [--no-cache] [--timeout-ms <N>]\n                        [--emit-ir <p.ll>] [--emit-obj <p.o>] [--emit-lib|--emit-archive <p.a>] [--emit-shared <p.so>] [--emit-header <p.h>] [--emit-exe <p>]\n                        [--depfile <p.d>] [--entry-module <m>] [--entry-fn <f>] [--link-obj <p.o>] [-L <dir> | -L<dir>] [-l <lib> | -l<lib>]\n"))))
+        (strz_as_slice (str_z "Usage:\n  telos-self --version | -V\n  telos-self ws init [--dir <ws>] [--name <name>]\n  telos-self ws status [--dir <ws>]\n  telos-self ws sync [--dir <ws>] [--rebuild] [--strict-overflow] [--timeout-ms <N>]\n  telos-self ws lock [--dir <ws>] [--check]\n  telos-self [ws] verify (--dir <ws> | --input <file>) [--strict-overflow] [--no-constant-time] [--no-cache] [--timeout-ms <N>]\n  telos-self [ws] test (--dir <ws> | --input <file>) [-O0|-O1|-O2|-O3] [--no-constant-time] [--no-cache] [--timeout-ms <N>] [--link-obj <p.o>] [-L <dir>] [-l <lib>]\n  telos-self [ws] build (--dir <ws> | --input <file>) [-O0|-O1|-O2|-O3] [--lto] [--cpu <name>] [--strict-overflow] [--no-constant-time] [--no-cache] [--timeout-ms <N>]\n                        [--emit-ir <p.ll>] [--emit-obj <p.o>] [--emit-lib|--emit-archive <p.a>] [--emit-shared <p.so>] [--emit-header <p.h>] [--emit-exe <p>]\n                        [--depfile <p.d>] [--entry-module <m>] [--entry-fn <f>] [--link-obj <p.o>] [-L <dir> | -L<dir>] [-l <lib> | -l<lib>]\n"))))
       (ret)))
 
   (fn "fn:push_stage_name" (name "push_stage_name") (export_c false) (vis private)
@@ -239,6 +244,7 @@
       (if (slice_eq (var arg) (strz_as_slice (str_z "--depfile"))) (then (ret (i32 14))))
       (if (slice_eq (var arg) (strz_as_slice (str_z "--entry-module"))) (then (ret (i32 15))))
       (if (slice_eq (var arg) (strz_as_slice (str_z "--entry-fn"))) (then (ret (i32 16))))
+      (if (slice_eq (var arg) (strz_as_slice (str_z "--name"))) (then (ret (i32 17))))
       (if (slice_eq (var arg) (strz_as_slice (str_z "-O0"))) (then (ret (i32 100))))
       (if (slice_eq (var arg) (strz_as_slice (str_z "-O1"))) (then (ret (i32 101))))
       (if (slice_eq (var arg) (strz_as_slice (str_z "-O2"))) (then (ret (i32 102))))
@@ -251,6 +257,8 @@
                   (slice_eq (var arg) (strz_as_slice (str_z "--no-strict-dead-code"))))) (then (ret (i32 106))))
       (if (slice_eq (var arg) (strz_as_slice (str_z "--no-constant-time"))) (then (ret (i32 107))))
       (if (slice_eq (var arg) (strz_as_slice (str_z "--no-cache"))) (then (ret (i32 108))))
+      (if (slice_eq (var arg) (strz_as_slice (str_z "--rebuild"))) (then (ret (i32 109))))
+      (if (slice_eq (var arg) (strz_as_slice (str_z "--check"))) (then (ret (i32 110))))
       (ret (i32 0))))
 
   (fn "fn:set_primary_if_empty" (name "set_primary_if_empty") (export_c false) (vis private)
@@ -291,6 +299,7 @@
       (if (eq (var kind) (i32 14)) (then (field_set opts depfile_path (var vsp)) (ret (i32 0))))
       (if (eq (var kind) (i32 15)) (then (field_set opts entry_module (var vsp)) (ret (i32 0))))
       (if (eq (var kind) (i32 16)) (then (field_set opts entry_fn (var vsp)) (ret (i32 0))))
+      (if (eq (var kind) (i32 17)) (then (field_set opts ws_name (var vsp)) (ret (i32 0))))
       (ret (i32 1))))
 
   (fn "fn:apply_noarg_flag" (name "apply_noarg_flag") (export_c false) (vis private)
@@ -306,6 +315,8 @@
       (if (eq (var kind) (i32 106)) (then (ret (i32 0))))
       (if (eq (var kind) (i32 107)) (then (field_set opts no_ct (i32 1)) (ret (i32 0))))
       (if (eq (var kind) (i32 108)) (then (field_set opts no_cache (i32 1)) (ret (i32 0))))
+      (if (eq (var kind) (i32 109)) (then (field_set opts rebuild (i32 1)) (ret (i32 0))))
+      (if (eq (var kind) (i32 110)) (then (field_set opts check_only (i32 1)) (ret (i32 0))))
       (let alen i64 (slice_len (var arg)))
       (if (gt (var alen) (i64 2))
         (then
@@ -368,7 +379,19 @@
                             (else
                               (if (slice_eq (vec_as_slice (var a2)) (strz_as_slice (str_z "test")))
                                 (then (field_set opts cmd (i32 5)))
-                                (else (expr (call "fn:print_err" (strz_as_slice (str_z "unknown ws subcommand")))) (ret (i32 1)))))))))
+                                (else
+                                  (if (slice_eq (vec_as_slice (var a2)) (strz_as_slice (str_z "init")))
+                                    (then (field_set opts cmd (i32 6)))
+                                    (else
+                                      (if (slice_eq (vec_as_slice (var a2)) (strz_as_slice (str_z "status")))
+                                        (then (field_set opts cmd (i32 7)))
+                                        (else
+                                          (if (slice_eq (vec_as_slice (var a2)) (strz_as_slice (str_z "sync")))
+                                            (then (field_set opts cmd (i32 8)))
+                                            (else
+                                              (if (slice_eq (vec_as_slice (var a2)) (strz_as_slice (str_z "lock")))
+                                                (then (field_set opts cmd (i32 9)))
+                                                (else (expr (call "fn:print_err" (strz_as_slice (str_z "unknown ws subcommand")))) (ret (i32 1)))))))))))))))))
                     (else (expr (call "fn:print_err" (strz_as_slice (str_z "unknown command")))) (ret (i32 1))))))))))
 
       (let arg (vec u8) (vec_new u8))
@@ -393,6 +416,12 @@
 
       (let has_dir bool (gt (field (field (deref (var opts)) dir_path) len) (i32 0)))
       (let has_inp bool (gt (field (field (deref (var opts)) input_path) len) (i32 0)))
+      (let c_val i32 (field (deref (var opts)) cmd))
+      (if (and (gte (var c_val) (i32 6)) (lte (var c_val) (i32 9)))
+        (then
+          (if (var has_inp)
+            (then (expr (call "fn:print_err" (strz_as_slice (str_z "--input is not valid for this ws subcommand")))) (ret (i32 1))))
+          (ret (i32 0))))
       (if (and (not (var has_dir)) (not (var has_inp)))
         (then (expr (call "fn:print_err" (strz_as_slice (str_z "missing --dir or --input")))) (ret (i32 1))))
       (if (and (var has_dir) (var has_inp))
@@ -470,6 +499,11 @@
       (let wc (struct "cache::WalCache") (call "fn:open_ws_cache" (var opts)))
       (let rc i32 (call "fn:load_and_verify" (var opts) (borrow_mut ws) (borrow_mut tok) (borrow_mut wc)))
       (if (neq (var rc) (i32 0)) (then (ret (var rc))))
+      (if (gt (field (field (deref (var opts)) dir_path) len) (i32 0))
+        (then
+          (let dp_c (vec u8) (call "fn:opts_copy_span" (var opts) (field (deref (var opts)) dir_path)))
+          (expr (call "wscli::fn:update_ws_cache_records" (borrow ws) (vec_as_slice (var dp_c)) (borrow_mut wc)))
+          (expr (call "cache::fn:wal_flush" (borrow_mut wc)))))
 
       (let out (vec u8) (vec_new u8))
       (expr (call "buf::fn:buf_push_slice" (borrow_mut out) (strz_as_slice (str_z "{\"ok\":true,\"vc_checks_passed\":"))))
@@ -687,6 +721,11 @@
       (let wc (struct "cache::WalCache") (call "fn:open_ws_cache" (var opts)))
       (let rc i32 (call "fn:load_and_verify" (var opts) (borrow_mut ws) (borrow_mut tok) (borrow_mut wc)))
       (if (neq (var rc) (i32 0)) (then (ret (var rc))))
+      (if (gt (field (field (deref (var opts)) dir_path) len) (i32 0))
+        (then
+          (let dp_c (vec u8) (call "fn:opts_copy_span" (var opts) (field (deref (var opts)) dir_path)))
+          (expr (call "wscli::fn:update_ws_cache_records" (borrow ws) (vec_as_slice (var dp_c)) (borrow_mut wc)))
+          (expr (call "cache::fn:wal_flush" (borrow_mut wc)))))
       (if (var has_exe)
         (then (if (neq (call "fn:validate_entry_opts" (var opts) (borrow ws)) (i32 0)) (then (ret (i32 1))))))
 
@@ -729,7 +768,9 @@
           (if (lte (vec_len (var cpu_buf)) (i64 0))
             (then (expr (call "buf::fn:buf_push_slice" (borrow_mut cpu_buf) (strz_as_slice (str_z "generic"))))))
 
-          (let use_obj_cache bool (neq (field (var wc) enabled) (i32 0)))
+          (let use_obj_cache bool
+            (and (neq (field (var wc) enabled) (i32 0))
+                 (not (slice_eq (vec_as_slice (var cpu_buf)) (strz_as_slice (str_z "native"))))))
           (let obj_key (vec u8) (vec_new u8))
           (if (var use_obj_cache)
             (then
@@ -848,5 +889,23 @@
       (if (eq (var c) (i32 2)) (then (ret (call "fn:run_verify" (borrow opts)))))
       (if (eq (var c) (i32 3)) (then (ret (call "fn:run_build" (borrow opts)))))
       (if (eq (var c) (i32 5)) (then (ret (call "fn:run_test" (borrow opts)))))
+      (if (eq (var c) (i32 6))
+        (then
+          (let dp (vec u8) (call "fn:opts_copy_span" (borrow opts) (field (var opts) dir_path)))
+          (let wn (vec u8) (call "fn:opts_copy_span" (borrow opts) (field (var opts) ws_name)))
+          (ret (call "wscli::fn:run_ws_init" (vec_as_slice (var dp)) (vec_as_slice (var wn))))))
+      (if (eq (var c) (i32 7))
+        (then
+          (let dp (vec u8) (call "fn:opts_copy_span" (borrow opts) (field (var opts) dir_path)))
+          (ret (call "wscli::fn:run_ws_status" (vec_as_slice (var dp))))))
+      (if (eq (var c) (i32 8))
+        (then
+          (let dp (vec u8) (call "fn:opts_copy_span" (borrow opts) (field (var opts) dir_path)))
+          (ret (call "wscli::fn:run_ws_sync" (vec_as_slice (var dp)) (field (var opts) timeout_ms)
+                     (field (var opts) strict_overflow) (field (var opts) rebuild)))))
+      (if (eq (var c) (i32 9))
+        (then
+          (let dp (vec u8) (call "fn:opts_copy_span" (borrow opts) (field (var opts) dir_path)))
+          (ret (call "wscli::fn:run_ws_lock" (vec_as_slice (var dp)) (field (var opts) check_only)))))
       (ret (i32 1))))
 )

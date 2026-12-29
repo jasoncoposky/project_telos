@@ -108,6 +108,10 @@
       "path": "modules/telos_sh_codegen.telos"
     },
     {
+      "name": "telos_sh_ws_cli",
+      "path": "modules/telos_sh_ws_cli.telos"
+    },
+    {
       "name": "telos_sh_main",
       "path": "modules/telos_sh_main.telos"
     }

@@ -665,6 +665,28 @@
         (then (expr (vec_extend_slice (var out_val) (subslice (vec_as_slice (field (deref (var c)) pool)) (var off) (var len))))))
       (ret (i32 1))))
 
+  ;; Append value bytes for key into out_val via mutable ref; returns 1 if found, 0 if not found
+  (fn "fn:wal_get_mut" (name "wal_get_mut") (export_c false) (vis public)
+    (params (c (mut_ref (struct "WalCache"))) (key (slice u8)) (out_val (mut_ref (vec u8))))
+    (ret i32)
+    (effects read_mem write_mem alloc)
+    (body
+      (if (eq (field (deref (var c)) enabled) (i32 0)) (then (ret (i32 0))))
+      (let eid i64 (i64 -1))
+      (expr (call "fn:wal_find_slot_mut" (var c) (var key) (borrow_mut eid)))
+      (if (or (lt (var eid) (i64 0)) (gte (var eid) (vec_len (field (deref (var c)) vals))))
+        (then (ret (i32 0))))
+      (let vsp (struct "buf::StrSpan") (deref (vec_borrow (field (deref (var c)) vals) (var eid))))
+      (let plen i64 (vec_len (field (deref (var c)) pool)))
+      (let off i64 (cast i64 (field (var vsp) off)))
+      (let len i64 (cast i64 (field (var vsp) len)))
+      (if (or (lt (var off) (i64 0)) (or (lt (var len) (i64 0))
+              (or (gt (var off) (var plen)) (gt (var len) (sub (var plen) (var off))))))
+        (then (ret (i32 0))))
+      (if (gt (var len) (i64 0))
+        (then (expr (vec_extend_slice (var out_val) (subslice (vec_as_slice (field (deref (var c)) pool)) (var off) (var len))))))
+      (ret (i32 1))))
+
   ;; Insert or update key -> val in memory and append PUT record to pending WAL buffer
   (fn "fn:wal_put" (name "wal_put") (export_c false) (vis public)
     (params (c (mut_ref (struct "WalCache"))) (key (slice u8)) (val (slice u8)))
