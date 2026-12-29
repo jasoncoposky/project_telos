@@ -53,10 +53,24 @@ static void copy_err_msg(void* err_ptr, int64_t err_cap, const char* msg) {
     dst[n] = '\0';
 }
 
+static int dup2_retry(int oldfd, int newfd) {
+    int r;
+    do {
+        r = dup2(oldfd, newfd);
+    } while (r < 0 && errno == EINTR);
+    return r;
+}
+
 static int32_t run_exec(const char* prog, char* const argv[]) {
+    fflush(NULL);
     pid_t pid = fork();
     if (pid < 0) return -1;
     if (pid == 0) {
+        int devnull = open("/dev/null", O_RDONLY);
+        if (devnull < 0) _exit(126);
+        if (dup2_retry(devnull, STDIN_FILENO) < 0) _exit(126);
+        if (devnull != STDIN_FILENO) (void)close(devnull);
+        if (dup2_retry(STDERR_FILENO, STDOUT_FILENO) < 0) _exit(126);
         execvp(prog, argv);
         _exit(127);
     }
@@ -282,8 +296,11 @@ int32_t telos_sh_llvm_emit_object_ex(const void* ll_ptr, int64_t ll_len,
         LLVMInitializeNativeAsmParser();
         g_llvm_initialized = 1;
     }
-    char* out_path = dup_cstr(out_path_ptr, out_path_len);
-    if (out_path == NULL) return -1;
+    char* out_path = dup_path_cstr(out_path_ptr, out_path_len);
+    if (out_path == NULL) {
+        copy_err_msg(err_ptr, err_cap, "invalid output path");
+        return -1;
+    }
 
     LLVMContextRef ctx = LLVMContextCreate();
     LLVMModuleRef mod = NULL;
@@ -397,10 +414,10 @@ int32_t telos_sh_llvm_emit_object(const void* ll_ptr, int64_t ll_len,
 }
 
 int32_t telos_sh_run_exe(const void* path_ptr, int64_t path_len) {
-    if (path_ptr == NULL || path_len <= 0) return -1;
-    char* path = dup_cstr(path_ptr, path_len);
+    char* path = dup_path_cstr(path_ptr, path_len);
     if (path == NULL) return -1;
     char* argv[2] = { path, NULL };
+    fflush(NULL);
     pid_t pid = fork();
     if (pid < 0) {
         free(path);
@@ -432,6 +449,7 @@ int32_t telos_sh_run_exe_capture(const void* path_ptr, int64_t path_len,
         return -1;
     }
     char* argv[2] = { path, NULL };
+    fflush(NULL);
     pid_t pid = fork();
     if (pid < 0) {
         free(path);
@@ -440,16 +458,13 @@ int32_t telos_sh_run_exe_capture(const void* path_ptr, int64_t path_len,
     }
     if (pid == 0) {
         int devnull = open("/dev/null", O_RDONLY);
-        if (devnull >= 0) {
-            (void)dup2(devnull, STDIN_FILENO);
-            if (devnull != STDIN_FILENO) (void)close(devnull);
-        }
-        int outfd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-        if (outfd < 0) {
-            _exit(126);
-        }
-        (void)dup2(outfd, STDOUT_FILENO);
-        (void)dup2(outfd, STDERR_FILENO);
+        if (devnull < 0) _exit(126);
+        if (dup2_retry(devnull, STDIN_FILENO) < 0) _exit(126);
+        if (devnull != STDIN_FILENO) (void)close(devnull);
+        int outfd = open(out_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+        if (outfd < 0) _exit(126);
+        if (dup2_retry(outfd, STDOUT_FILENO) < 0) _exit(126);
+        if (dup2_retry(outfd, STDERR_FILENO) < 0) _exit(126);
         if (outfd != STDOUT_FILENO && outfd != STDERR_FILENO) {
             (void)close(outfd);
         }
@@ -581,9 +596,8 @@ int32_t telos_sh_file_exists(const void* path_ptr, int64_t path_len) {
 
 int32_t telos_sh_link_archive(const void* obj_path_ptr, int64_t obj_path_len,
                               const void* out_a_ptr, int64_t out_a_len) {
-    if (obj_path_ptr == NULL || obj_path_len <= 0 || out_a_ptr == NULL || out_a_len <= 0) return -1;
-    char* obj_path = dup_cstr(obj_path_ptr, obj_path_len);
-    char* out_a = dup_cstr(out_a_ptr, out_a_len);
+    char* obj_path = dup_path_cstr(obj_path_ptr, obj_path_len);
+    char* out_a = dup_path_cstr(out_a_ptr, out_a_len);
     if (obj_path == NULL || out_a == NULL) { free(obj_path); free(out_a); return -1; }
     char* argv[5] = { "ar", "rcs", out_a, obj_path, NULL };
     int32_t rc = run_exec("ar", argv);

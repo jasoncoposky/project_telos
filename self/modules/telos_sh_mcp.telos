@@ -102,13 +102,23 @@
       (expr (call "shim::fn:sh_stdout_slice" (vec_as_slice (var frame))))
       (ret)))
 
-  (fn "fn:send_parse_error_null" (name "mcp_send_parse_error_null") (export_c false) (vis private)
+  (fn "fn:send_oversize_error_null" (name "mcp_send_oversize_error_null") (export_c false) (vis private)
     (params)
     (ret void) (effects ffi io read_mem)
     (body
       (expr (call "shim::fn:sh_stdout_slice"
-        (strz_as_slice (str_z "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}\n"))))
+        (strz_as_slice (str_z "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Invalid Request: line exceeds 4 MiB limit\"}}\n"))))
       (ret)))
+
+  (fn "fn:params_is_valid_opt" (name "mcp_params_is_valid_opt") (export_c false) (vis private)
+    (params (doc (ref (struct "json::JsonDoc"))) (params_nid i32))
+    (ret bool) (effects read_mem)
+    (body
+      (if (lt (var params_nid) (i32 0)) (then (ret (bool true))))
+      (let k i32 (call "json::fn:json_node_kind" (var doc) (var params_nid)))
+      (ret (or (eq (var k) (call "json::fn:jk_obj"))
+               (or (eq (var k) (call "json::fn:jk_arr"))
+                   (eq (var k) (call "json::fn:jk_null")))))))
 
   ;; ============================================================================
   ;; Single JSON-RPC 2.0 Request Handler
@@ -143,7 +153,7 @@
       (ret)))
 
   (fn "fn:handle_tools_call" (name "mcp_handle_tools_call") (export_c false) (vis private)
-    (params (doc (ref (struct "json::JsonDoc"))) (id_nid i32) (params_nid i32))
+    (params (doc (ref (struct "json::JsonDoc"))) (id_nid i32) (params_nid i32) (seq i64))
     (ret void) (effects ffi io read_mem write_mem alloc)
     (body
       (if (or (lt (var params_nid) (i32 0))
@@ -166,7 +176,7 @@
 
       (let payload (vec u8) (vec_new u8))
       (let is_err i32 (i32 0))
-      (let drc i32 (call "mcpt::fn:mcp_dispatch_tool" (var doc) (var name_nid) (var args_nid) (borrow_mut payload) (borrow_mut is_err)))
+      (let drc i32 (call "mcpt::fn:mcp_dispatch_tool" (var doc) (var name_nid) (var args_nid) (var seq) (borrow_mut payload) (borrow_mut is_err)))
       (if (lt (var drc) (i32 0))
         (then
           (expr (call "fn:send_rpc_error" (var doc) (var id_nid) (i64 -32602) (str_z "Invalid params: unknown tool")))
@@ -182,15 +192,15 @@
       (ret)))
 
   (fn "fn:handle_mcp_line" (name "mcp_handle_mcp_line") (export_c false) (vis private)
-    (params (line (slice u8)))
+    (params (line (slice u8)) (seq i64))
     (ret void) (effects ffi io read_mem write_mem alloc)
     (body
       (if (call "fn:is_blank_line" (var line)) (then (ret)))
       (let doc (struct "json::JsonDoc") (call "json::fn:json_doc_new"))
-      (let root i32 (call "json::fn:json_parse_with_depth" (var line) (borrow_mut doc) (i64 512)))
+      (let root i32 (call "json::fn:json_parse" (var line) (borrow_mut doc)))
       (if (lt (var root) (i32 0))
         (then
-          (expr (call "fn:send_parse_error_null"))
+          (expr (call "fn:send_rpc_error" (borrow doc) (i32 -1) (i64 -32700) (str_z "Parse error")))
           (ret)))
       (if (neq (call "json::fn:json_node_kind" (borrow doc) (var root)) (call "json::fn:jk_obj"))
         (then
@@ -226,6 +236,8 @@
 
       (if (call "json::fn:json_str_eq" (borrow doc) (var meth_nid) (strz_as_slice (str_z "initialize")))
         (then
+          (if (not (call "fn:params_is_valid_opt" (borrow doc) (var params_nid)))
+            (then (expr (call "fn:send_rpc_error" (borrow doc) (var id_nid) (i64 -32602) (str_z "Invalid params"))) (ret)))
           (expr (call "mcps::fn:mcp_emit_initialize_result" (borrow_mut out)))
           (expr (call "fn:send_rpc_result" (borrow doc) (var id_nid) (vec_as_slice (var out))))
           (ret)))
@@ -233,11 +245,15 @@
       (if (or (call "json::fn:json_str_eq" (borrow doc) (var meth_nid) (strz_as_slice (str_z "ping")))
               (call "json::fn:json_str_eq" (borrow doc) (var meth_nid) (strz_as_slice (str_z "notifications/initialized"))))
         (then
+          (if (not (call "fn:params_is_valid_opt" (borrow doc) (var params_nid)))
+            (then (expr (call "fn:send_rpc_error" (borrow doc) (var id_nid) (i64 -32602) (str_z "Invalid params"))) (ret)))
           (expr (call "fn:send_rpc_result" (borrow doc) (var id_nid) (strz_as_slice (str_z "{}"))))
           (ret)))
 
       (if (call "json::fn:json_str_eq" (borrow doc) (var meth_nid) (strz_as_slice (str_z "resources/list")))
         (then
+          (if (not (call "fn:params_is_valid_opt" (borrow doc) (var params_nid)))
+            (then (expr (call "fn:send_rpc_error" (borrow doc) (var id_nid) (i64 -32602) (str_z "Invalid params"))) (ret)))
           (expr (call "mcps::fn:mcp_emit_resources_list" (borrow_mut out)))
           (expr (call "fn:send_rpc_result" (borrow doc) (var id_nid) (vec_as_slice (var out))))
           (ret)))
@@ -249,13 +265,15 @@
 
       (if (call "json::fn:json_str_eq" (borrow doc) (var meth_nid) (strz_as_slice (str_z "tools/list")))
         (then
+          (if (not (call "fn:params_is_valid_opt" (borrow doc) (var params_nid)))
+            (then (expr (call "fn:send_rpc_error" (borrow doc) (var id_nid) (i64 -32602) (str_z "Invalid params"))) (ret)))
           (expr (call "mcps::fn:mcp_emit_tools_list" (borrow_mut out)))
           (expr (call "fn:send_rpc_result" (borrow doc) (var id_nid) (vec_as_slice (var out))))
           (ret)))
 
       (if (call "json::fn:json_str_eq" (borrow doc) (var meth_nid) (strz_as_slice (str_z "tools/call")))
         (then
-          (expr (call "fn:handle_tools_call" (borrow doc) (var id_nid) (var params_nid)))
+          (expr (call "fn:handle_tools_call" (borrow doc) (var id_nid) (var params_nid) (var seq)))
           (ret)))
 
       (expr (call "fn:send_rpc_error" (borrow doc) (var id_nid) (i64 -32601) (str_z "Method not found")))
@@ -270,25 +288,21 @@
     (ret i32) (effects ffi io read_mem write_mem alloc)
     (body
       (let line (vec u8) (vec_new u8))
-      (let consec_err i64 (i64 0))
       (let iter i64 (i64 0))
       (let max_iter i64 (i64 1000000000))
       (while (lt (var iter) (var max_iter))
-        (invariant (gte (var iter) (i64 0)) (lte (var iter) (var max_iter))
-                   (gte (var consec_err) (i64 0)) (lte (var consec_err) (i64 64)))
+        (invariant (gte (var iter) (i64 0)) (lte (var iter) (var max_iter)))
         (decreases (sub (var max_iter) (var iter)))
         (body
           (vec_clear (var line))
           (let rc i32 (call "shim::fn:sh_read_line_stdin_vec" (borrow_mut line) (i64 4194304)))
           (if (eq (var rc) (i32 0)) (then (ret (i32 0))))
-          (if (lt (var rc) (i32 0))
-            (then
-              (expr (call "fn:send_parse_error_null"))
-              (set consec_err (add (var consec_err) (i64 1)))
-              (if (gte (var consec_err) (i64 64)) (then (ret (i32 1)))))
+          (if (eq (var rc) (i32 -2))
+            (then (expr (call "fn:send_oversize_error_null")))
             (else
-              (set consec_err (i64 0))
-              (expr (call "fn:handle_mcp_line" (vec_as_slice (var line))))))
+              (if (lt (var rc) (i32 0))
+                (then (ret (i32 1)))
+                (else (expr (call "fn:handle_mcp_line" (vec_as_slice (var line)) (var iter)))))))
           (set iter (add (var iter) (i64 1)))))
       (ret (i32 0))))
 )
