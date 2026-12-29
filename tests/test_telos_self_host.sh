@@ -12,16 +12,16 @@ OUT_DIR="$3"
 
 mkdir -p "$OUT_DIR"
 
-echo "=== [1/6] Compiling C11 host shim ==="
-cc -std=c11 -O2 -Wall -Wextra -Werror \
-    -I/usr/lib/llvm-18/include \
-    -c "$SELF_DIR/shim/telos_host_shim.c" \
-    -o "$OUT_DIR/telos_host_shim.o"
+echo "=== [1/6] Verifying zero C host shim (100% pure-Telos FFI) ==="
+if [ -e "$SELF_DIR/shim/telos_host_shim.c" ]; then
+    echo "FAIL: legacy C host shim still exists at $SELF_DIR/shim/telos_host_shim.c" >&2
+    exit 1
+fi
+rm -f "$OUT_DIR/telos_host_shim.o"
 
 echo "=== [2/6] Stage-0 (C++) -> Stage-1 (Telos) ==="
 "$TELOS_STAGE0" ws build --dir "$SELF_DIR" -O2 \
     --emit-exe "$OUT_DIR/telos_stage1" \
-    --link-obj "$OUT_DIR/telos_host_shim.o" \
     -L/usr/lib/llvm-18/lib -lLLVM-18 -lz3
 
 echo "=== [3/6] Stage-1 (Telos) -> Stage-2 (Telos) [self-verifying all workspace modules + LLVM 18 emit] ==="
@@ -30,7 +30,6 @@ LD_LIBRARY_PATH="/usr/lib/llvm-18/lib:${LD_LIBRARY_PATH:-}" \
     --emit-ir  "$OUT_DIR/stage2.ll" \
     --emit-obj "$OUT_DIR/stage2.o" \
     --emit-exe "$OUT_DIR/telos_stage2" \
-    --link-obj "$OUT_DIR/telos_host_shim.o" \
     -L/usr/lib/llvm-18/lib -lLLVM-18 -lz3
 
 echo "=== [4/6] Stage-2 (Telos) -> Stage-3 (Telos) [standalone, zero LD_LIBRARY_PATH] ==="
@@ -38,7 +37,6 @@ echo "=== [4/6] Stage-2 (Telos) -> Stage-3 (Telos) [standalone, zero LD_LIBRARY_
     --emit-ir  "$OUT_DIR/stage3.ll" \
     --emit-obj "$OUT_DIR/stage3.o" \
     --emit-exe "$OUT_DIR/telos_stage3" \
-    --link-obj "$OUT_DIR/telos_host_shim.o" \
     -L/usr/lib/llvm-18/lib -lLLVM-18 -lz3
 
 echo "=== [5/6] Hard Bit-for-Bit Fixed-Point Verification (Stage-2 == Stage-3) ==="

@@ -808,7 +808,7 @@
       (ret (i32 0))))
 
   (fn "fn:run_test" (name "run_test") (export_c false) (vis private)
-    (params (opts (ref (struct "CliOpts")))) (ret i32) (effects ffi io read_mem write_mem alloc)
+    (params (opts (ref (struct "CliOpts")))) (ret i32) (effects ffi io read_mem write_mem alloc lock)
     (body
       (let ws (struct "ir::WorkspaceIr") (call "ir::fn:ws_new"))
       (let tok (struct "ir::VerifiedToken") (call "ir::fn:verified_token_fail"))
@@ -861,7 +861,7 @@
       (ret (var run_rc))))
 
   (fn "fn:run_build" (name "run_build") (export_c false) (vis private)
-    (params (opts (ref (struct "CliOpts")))) (ret i32) (effects ffi io read_mem write_mem alloc)
+    (params (opts (ref (struct "CliOpts")))) (ret i32) (effects ffi io read_mem write_mem alloc lock)
     (body
       (let has_ir bool (gt (field (field (deref (var opts)) emit_ir) len) (i32 0)))
       (let has_obj bool (gt (field (field (deref (var opts)) emit_obj) len) (i32 0)))

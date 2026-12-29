@@ -154,7 +154,7 @@
 
   (fn "fn:handle_tools_call" (name "mcp_handle_tools_call") (export_c false) (vis private)
     (params (doc (ref (struct "json::JsonDoc"))) (id_nid i32) (params_nid i32) (seq i64))
-    (ret void) (effects ffi io read_mem write_mem alloc)
+    (ret void) (effects ffi io read_mem write_mem alloc lock)
     (body
       (if (or (lt (var params_nid) (i32 0))
               (neq (call "json::fn:json_node_kind" (var doc) (var params_nid)) (call "json::fn:jk_obj")))
@@ -193,7 +193,7 @@
 
   (fn "fn:handle_mcp_line" (name "mcp_handle_mcp_line") (export_c false) (vis private)
     (params (line (slice u8)) (seq i64))
-    (ret void) (effects ffi io read_mem write_mem alloc)
+    (ret void) (effects ffi io read_mem write_mem alloc lock)
     (body
       (if (call "fn:is_blank_line" (var line)) (then (ret)))
       (let doc (struct "json::JsonDoc") (call "json::fn:json_doc_new"))

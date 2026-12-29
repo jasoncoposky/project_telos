@@ -1101,7 +1101,7 @@
   ;; Self-Tests: Fail-Closed Gate, Multi-Module LLVM Emit, Determinism & Self-Compile
   ;; ============================================================================
   (fn "fn:test_sh_codegen_all" (name "test_sh_codegen_all") (export_c true) (vis public)
-    (params) (ret i64) (effects ffi io read_mem write_mem alloc)
+    (params) (ret i64) (effects ffi io read_mem write_mem alloc lock)
     (body
       (let ws (struct "ir::WorkspaceIr") (call "ir::fn:ws_new"))
       (if (lt (call "parse::fn:parse_module_bytes" (borrow_mut ws)
@@ -1144,7 +1144,7 @@
 
   ;; Self-Compilation Proof: full pipeline on ALL modules of project_telos/self -> ELF .o via LLVM 18!
   (fn "fn:test_sh_codegen_self_compile" (name "test_sh_codegen_self_compile") (export_c true) (vis public)
-    (params) (ret i64) (effects ffi io read_mem write_mem alloc)
+    (params) (ret i64) (effects ffi io read_mem write_mem alloc lock)
     (body
       (let ws (struct "ir::WorkspaceIr") (call "ir::fn:ws_new"))
       (if (neq (call "parse::fn:load_workspace_dir" (borrow_mut ws) (strz_as_slice (str_z "/home/darkfell/dev/project_telos/self"))) (i32 0)) (then (ret (i64 1))))

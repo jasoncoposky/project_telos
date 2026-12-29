@@ -292,7 +292,7 @@
             (emit_ir (slice u8)) (emit_obj (slice u8)) (emit_lib (slice u8))
             (emit_hdr (slice u8)) (emit_exe (slice u8))
             (out (mut_ref (vec u8))) (is_err (mut_ref i32)))
-    (ret void) (effects ffi io read_mem write_mem alloc)
+    (ret void) (effects ffi io read_mem write_mem alloc lock)
     (body
       (let has_ir bool (gt (slice_len (var emit_ir)) (i64 0)))
       (let has_obj bool (gt (slice_len (var emit_obj)) (i64 0)))
@@ -530,7 +530,7 @@
 
   (fn "fn:tool_run_tests" (name "mcpt_tool_run_tests") (export_c false) (vis private)
     (params (doc (ref (struct "json::JsonDoc"))) (args_nid i32) (seq i64) (out (mut_ref (vec u8))) (is_err (mut_ref i32)))
-    (ret void) (effects ffi io read_mem write_mem alloc)
+    (ret void) (effects ffi io read_mem write_mem alloc lock)
     (body
       (let dir_v (vec u8) (vec_new u8))
       (let src_v (vec u8) (vec_new u8))
@@ -648,7 +648,7 @@
 
   (fn "fn:tool_build_native" (name "mcpt_tool_build_native") (export_c false) (vis private)
     (params (doc (ref (struct "json::JsonDoc"))) (args_nid i32) (seq i64) (out (mut_ref (vec u8))) (is_err (mut_ref i32)))
-    (ret void) (effects ffi io read_mem write_mem alloc)
+    (ret void) (effects ffi io read_mem write_mem alloc lock)
     (body
       (let src (vec u8) (vec_new u8))
       (let err (vec u8) (vec_new u8))
@@ -751,7 +751,7 @@
 
   (fn "fn:tool_ws_build" (name "mcpt_tool_ws_build") (export_c false) (vis private)
     (params (doc (ref (struct "json::JsonDoc"))) (args_nid i32) (seq i64) (out (mut_ref (vec u8))) (is_err (mut_ref i32)))
-    (ret void) (effects ffi io read_mem write_mem alloc)
+    (ret void) (effects ffi io read_mem write_mem alloc lock)
     (body
       (let dir_v (vec u8) (vec_new u8))
       (let err (vec u8) (vec_new u8))
@@ -896,7 +896,7 @@
   (fn "fn:mcp_dispatch_tool" (name "mcp_dispatch_tool") (export_c false) (vis public)
     (params (doc (ref (struct "json::JsonDoc"))) (name_nid i32) (args_nid i32) (seq i64)
             (out (mut_ref (vec u8))) (is_err (mut_ref i32)))
-    (ret i32) (effects ffi io read_mem write_mem alloc)
+    (ret i32) (effects ffi io read_mem write_mem alloc lock)
     (body
       (vec_clear (var out))
       (deref_set is_err (i32 0))

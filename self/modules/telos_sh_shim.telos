@@ -1,28 +1,8 @@
 (module "telos_sh_shim"
   (ir_version 10)
   (import "telos_sh_posix" (as "posix"))
-
-  ;; Remaining C11 host shim externs (replaced by telos_sh_z3_ffi & telos_sh_llvm_ffi in C3C.2)
-  (extern "ext:telos_sh_z3_check_smt2" (c_name "telos_sh_z3_check_smt2")
-    (params (smt_ptr (handle "RawBuf")) (smt_len i64) (timeout_ms i32)
-            (model_ptr (handle "RawBuf")) (model_cap i64) (model_len_out (handle "RawBuf")))
-    (ret i32)
-    (effects ffi read_mem write_mem alloc))
-
-  (extern "ext:telos_sh_llvm_emit_object" (c_name "telos_sh_llvm_emit_object")
-    (params (ll_ptr (handle "RawBuf")) (ll_len i64) (opt_level i32)
-            (out_path_ptr (handle "RawBuf")) (out_path_len i64)
-            (err_ptr (handle "RawBuf")) (err_cap i64))
-    (ret i32)
-    (effects ffi io read_mem write_mem alloc))
-
-  (extern "ext:telos_sh_llvm_emit_object_ex" (c_name "telos_sh_llvm_emit_object_ex")
-    (params (ll_ptr (handle "RawBuf")) (ll_len i64) (opt_level i32)
-            (cpu_ptr (handle "RawBuf")) (cpu_len i64)
-            (out_path_ptr (handle "RawBuf")) (out_path_len i64)
-            (err_ptr (handle "RawBuf")) (err_cap i64))
-    (ret i32)
-    (effects ffi io read_mem write_mem alloc))
+  (import "telos_sh_z3_ffi" (as "z3ffi"))
+  (import "telos_sh_llvm_ffi" (as "llvmffi"))
 
   ;; Store process argc/argv from main()
   (fn "fn:sh_set_argv" (name "sh_set_argv") (export_c false) (vis public)
@@ -97,58 +77,15 @@
     (ret i32)
     (effects ffi read_mem write_mem alloc)
     (body
-      (let mbuf (stack_buf u8 4096) (stack_buf_zero u8 4096))
-      (let mlen i64 (i64 0))
-      (let rc i32 (call "ext:telos_sh_z3_check_smt2"
-        (slice_as_raw_ptr (var smt))
-        (slice_len (var smt))
-        (var timeout_ms)
-        (slice_as_raw_ptr (buf_as_mut_slice mbuf))
-        (i64 4096)
-        (var_addr_mut mlen)))
-      (if (and (eq (var rc) (i32 1)) (gt (var mlen) (i64 0)))
-        (then
-          (let clen i64 (var mlen))
-          (if (gt (var clen) (i64 4096))
-            (then (set clen (i64 4096)))
-            (else))
-          (let mprev i64 (vec_len (var model_out)))
-          (expr (vec_extend_slice (var model_out) (subslice (buf_as_slice mbuf) (i64 0) (var clen))))
-          (if (eq (vec_len (var model_out)) (var mprev))
-            (then (ret (i32 -1)))
-            (else)))
-        (else))
-      (ret (var rc))))
+      (ret (call "z3ffi::fn:z3_check_smt2" (var smt) (var timeout_ms) (var model_out)))))
 
   ;; Emit native ELF object from LLVM 18 .ll text; appends error message to err_out on failure
   (fn "fn:sh_llvm_emit_obj" (name "sh_llvm_emit_obj") (export_c false) (vis public)
     (params (ll (slice u8)) (opt_level i32) (out_path (slice u8)) (err_out (mut_ref (vec u8))))
     (ret i32)
-    (effects ffi io read_mem write_mem alloc)
+    (effects ffi io read_mem write_mem alloc lock)
     (body
-      (let ebuf (stack_buf u8 1024) (stack_buf_zero u8 1024))
-      (let rc i32 (call "ext:telos_sh_llvm_emit_object"
-        (slice_as_raw_ptr (var ll))
-        (slice_len (var ll))
-        (var opt_level)
-        (slice_as_raw_ptr (var out_path))
-        (slice_len (var out_path))
-        (slice_as_raw_ptr (buf_as_mut_slice ebuf))
-        (i64 1024)))
-      (if (lt (var rc) (i32 0))
-        (then
-          (let elen i64 (i64 0))
-          (while (and (lt (var elen) (i64 1024)) (neq (cast i32 (slice_index (buf_as_slice ebuf) (var elen))) (i32 0)))
-            (invariant (gte (var elen) (i64 0)) (lte (var elen) (i64 1024)))
-            (decreases (sub (i64 1024) (var elen)))
-            (body
-              (set elen (add (var elen) (i64 1)))))
-          (if (gt (var elen) (i64 0))
-            (then
-              (expr (vec_extend_slice (var err_out) (subslice (buf_as_slice ebuf) (i64 0) (var elen)))))
-            (else)))
-        (else))
-      (ret (var rc))))
+      (ret (call "llvmffi::fn:llvm_emit_obj" (var ll) (var opt_level) (var out_path) (var err_out)))))
 
   ;; Archive object file into static library (.a) via `ar rcs`
   (fn "fn:sh_link_archive" (name "sh_link_archive") (export_c false) (vis public)
@@ -170,33 +107,9 @@
   (fn "fn:sh_llvm_emit_obj_ex" (name "sh_llvm_emit_obj_ex") (export_c false) (vis public)
     (params (ll (slice u8)) (opt_level i32) (cpu (slice u8)) (out_path (slice u8)) (err_out (mut_ref (vec u8))))
     (ret i32)
-    (effects ffi io read_mem write_mem alloc)
+    (effects ffi io read_mem write_mem alloc lock)
     (body
-      (let ebuf (stack_buf u8 1024) (stack_buf_zero u8 1024))
-      (let rc i32 (call "ext:telos_sh_llvm_emit_object_ex"
-        (slice_as_raw_ptr (var ll))
-        (slice_len (var ll))
-        (var opt_level)
-        (slice_as_raw_ptr (var cpu))
-        (slice_len (var cpu))
-        (slice_as_raw_ptr (var out_path))
-        (slice_len (var out_path))
-        (slice_as_raw_ptr (buf_as_mut_slice ebuf))
-        (i64 1024)))
-      (if (lt (var rc) (i32 0))
-        (then
-          (let elen i64 (i64 0))
-          (while (and (lt (var elen) (i64 1024)) (neq (cast i32 (slice_index (buf_as_slice ebuf) (var elen))) (i32 0)))
-            (invariant (gte (var elen) (i64 0)) (lte (var elen) (i64 1024)))
-            (decreases (sub (i64 1024) (var elen)))
-            (body
-              (set elen (add (var elen) (i64 1)))))
-          (if (gt (var elen) (i64 0))
-            (then
-              (expr (vec_extend_slice (var err_out) (subslice (buf_as_slice ebuf) (i64 0) (var elen)))))
-            (else)))
-        (else))
-      (ret (var rc))))
+      (ret (call "llvmffi::fn:llvm_emit_obj_ex" (var ll) (var opt_level) (var cpu) (var out_path) (var err_out)))))
 
   ;; Execute native binary directly (fork+execv+waitpid); returns exit code or -1 on error
   (fn "fn:sh_run_exe" (name "sh_run_exe") (export_c false) (vis public)

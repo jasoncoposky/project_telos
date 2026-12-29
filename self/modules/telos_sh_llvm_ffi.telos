@@ -1,0 +1,349 @@
+(module "telos_sh_llvm_ffi"
+  (ir_version 10)
+  (import "telos_sh_posix" (as "posix"))
+
+  ;; ============================================================================
+  ;; Pure-Telos Direct libLLVM-18 C API Bindings (x86-64 ELF Object Emission)
+  ;; Verified LLVM 18 ABI constants (llvm-c/Analysis.h, TargetMachine.h, Error.h):
+  ;;   LLVMReturnStatusAction = 2
+  ;;   LLVMCodeGenLevelNone = 0, Less = 1, Default = 2, Aggressive = 3
+  ;;   LLVMRelocPIC = 2, LLVMCodeModelDefault = 0, LLVMObjectFile = 1
+  ;;   LLVMErrorSuccess = 0
+  ;; ============================================================================
+
+  ;; X86 target initialization (5 functions)
+  (extern "ext:llvm_init_x86_target_info" (c_name "LLVMInitializeX86TargetInfo")
+    (params) (ret void) (effects ffi))
+  (extern "ext:llvm_init_x86_target" (c_name "LLVMInitializeX86Target")
+    (params) (ret void) (effects ffi))
+  (extern "ext:llvm_init_x86_target_mc" (c_name "LLVMInitializeX86TargetMC")
+    (params) (ret void) (effects ffi))
+  (extern "ext:llvm_init_x86_asm_printer" (c_name "LLVMInitializeX86AsmPrinter")
+    (params) (ret void) (effects ffi))
+  (extern "ext:llvm_init_x86_asm_parser" (c_name "LLVMInitializeX86AsmParser")
+    (params) (ret void) (effects ffi))
+
+  ;; Context, memory buffer, IR parsing, verification
+  (extern "ext:llvm_context_create" (c_name "LLVMContextCreate")
+    (params) (ret u64) (effects ffi alloc))
+  (extern "ext:llvm_create_mem_buf_copy" (c_name "LLVMCreateMemoryBufferWithMemoryRangeCopy")
+    (params (input_data (handle "RawBuf")) (input_len i64) (buf_name (handle "RawBuf")))
+    (ret u64) (effects ffi read_mem alloc))
+  (extern "ext:llvm_parse_ir_in_context" (c_name "LLVMParseIRInContext")
+    (params (ctx u64) (mb u64) (out_m (handle "RawBuf")) (out_msg (handle "RawBuf")))
+    (ret i32) (effects ffi read_mem write_mem alloc))
+  (extern "ext:llvm_verify_module" (c_name "LLVMVerifyModule")
+    (params (m u64) (action i32) (out_msg (handle "RawBuf")))
+    (ret i32) (effects ffi read_mem write_mem alloc))
+
+  ;; Target triple, CPU, TargetMachine, DataLayout
+  (extern "ext:llvm_get_default_target_triple" (c_name "LLVMGetDefaultTargetTriple")
+    (params) (ret u64) (effects ffi alloc))
+  (extern "ext:llvm_get_target_from_triple" (c_name "LLVMGetTargetFromTriple")
+    (params (triple u64) (out_t (handle "RawBuf")) (out_err (handle "RawBuf")))
+    (ret i32) (effects ffi read_mem write_mem alloc))
+  (extern "ext:llvm_get_host_cpu_name" (c_name "LLVMGetHostCPUName")
+    (params) (ret u64) (effects ffi alloc))
+  (extern "ext:llvm_get_host_cpu_features" (c_name "LLVMGetHostCPUFeatures")
+    (params) (ret u64) (effects ffi alloc))
+  (extern "ext:llvm_create_target_machine" (c_name "LLVMCreateTargetMachine")
+    (params (t u64) (triple u64) (cpu u64) (features u64) (level i32) (reloc i32) (code_model i32))
+    (ret u64) (effects ffi read_mem alloc))
+  (extern "ext:llvm_get_target" (c_name "LLVMGetTarget")
+    (params (m u64)) (ret u64) (effects ffi read_mem))
+  (extern "ext:llvm_set_target" (c_name "LLVMSetTarget")
+    (params (m u64) (triple u64)) (ret void) (effects ffi read_mem write_mem alloc))
+  (extern "ext:llvm_get_data_layout_str" (c_name "LLVMGetDataLayoutStr")
+    (params (m u64)) (ret u64) (effects ffi read_mem))
+  (extern "ext:llvm_create_target_data_layout" (c_name "LLVMCreateTargetDataLayout")
+    (params (tm u64)) (ret u64) (effects ffi read_mem alloc))
+  (extern "ext:llvm_set_module_data_layout" (c_name "LLVMSetModuleDataLayout")
+    (params (m u64) (dl u64)) (ret void) (effects ffi read_mem write_mem alloc))
+  (extern "ext:llvm_dispose_target_data" (c_name "LLVMDisposeTargetData")
+    (params (td u64)) (ret void) (effects ffi))
+
+  ;; New Pass Manager, Error, Object Emission
+  (extern "ext:llvm_create_pb_opts" (c_name "LLVMCreatePassBuilderOptions")
+    (params) (ret u64) (effects ffi alloc))
+  (extern "ext:llvm_run_passes" (c_name "LLVMRunPasses")
+    (params (m u64) (passes (handle "RawBuf")) (tm u64) (opts u64))
+    (ret u64) (effects ffi read_mem write_mem alloc))
+  (extern "ext:llvm_dispose_pb_opts" (c_name "LLVMDisposePassBuilderOptions")
+    (params (opts u64)) (ret void) (effects ffi))
+  (extern "ext:llvm_get_error_message" (c_name "LLVMGetErrorMessage")
+    (params (err u64)) (ret u64) (effects ffi read_mem alloc))
+  (extern "ext:llvm_dispose_error_message" (c_name "LLVMDisposeErrorMessage")
+    (params (emsg u64)) (ret void) (effects ffi))
+  (extern "ext:llvm_tm_emit_to_file" (c_name "LLVMTargetMachineEmitToFile")
+    (params (tm u64) (m u64) (filename (handle "RawBuf")) (codegen i32) (out_err (handle "RawBuf")))
+    (ret i32) (effects ffi io read_mem write_mem alloc))
+
+  ;; Resource disposal
+  (extern "ext:llvm_dispose_message" (c_name "LLVMDisposeMessage")
+    (params (msg u64)) (ret void) (effects ffi))
+  (extern "ext:llvm_dispose_target_machine" (c_name "LLVMDisposeTargetMachine")
+    (params (tm u64)) (ret void) (effects ffi))
+  (extern "ext:llvm_dispose_module" (c_name "LLVMDisposeModule")
+    (params (m u64)) (ret void) (effects ffi))
+  (extern "ext:llvm_context_dispose" (c_name "LLVMContextDispose")
+    (params (ctx u64)) (ret void) (effects ffi))
+  (extern "ext:c_sched_yield" (c_name "sched_yield")
+    (params) (ret i32) (effects ffi))
+
+  ;; Thread-safe one-time target initialization state (0=uninit, 1=in_progress, 2=ready)
+  (global "g:sh_llvm_init" "g_telos_sh_llvm_init" (vis private) (atomic i64) (i64 0))
+
+  ;; ============================================================================
+  ;; Private Helpers
+  ;; ============================================================================
+
+  (fn "fn:ensure_llvm_init" (name "ensure_llvm_init") (export_c false) (vis private)
+    (params) (ret bool) (effects ffi lock)
+    (body
+      (if (eq (atomic_load acquire (var g_telos_sh_llvm_init)) (i64 2)) (then (ret (bool true))))
+      (if (atomic_cas acq_rel acquire (var g_telos_sh_llvm_init) (i64 0) (i64 1))
+        (then
+          (expr (call "ext:llvm_init_x86_target_info"))
+          (expr (call "ext:llvm_init_x86_target"))
+          (expr (call "ext:llvm_init_x86_target_mc"))
+          (expr (call "ext:llvm_init_x86_asm_printer"))
+          (expr (call "ext:llvm_init_x86_asm_parser"))
+          (atomic_store release (var g_telos_sh_llvm_init) (i64 2))
+          (ret (bool true))))
+      (let rem i64 (i64 1000000))
+      (while (and (gt (var rem) (i64 0)) (neq (atomic_load acquire (var g_telos_sh_llvm_init)) (i64 2)))
+        (invariant (gte (var rem) (i64 0)) (lte (var rem) (i64 1000000)))
+        (decreases (var rem))
+        (body
+          (expr (call "ext:c_sched_yield"))
+          (set rem (sub (var rem) (i64 1)))))
+      (ret (eq (atomic_load acquire (var g_telos_sh_llvm_init)) (i64 2)))))
+
+  (fn "fn:cstr_nonempty" (name "cstr_nonempty") (export_c false) (vis private)
+    (params (addr u64)) (ret bool) (effects ffi read_mem)
+    (body
+      (if (eq (var addr) (u64 0)) (then (ret (bool false))))
+      (ret (neq (cast i32 (slice_index (raw_ptr_as_slice (call "posix::fn:u64_to_raw" (var addr)) (i64 1)) (i64 0))) (i32 0)))))
+
+  (fn "fn:append_err_z" (name "append_err_z") (export_c false) (vis private)
+    (params (err_out (mut_ref (vec u8))) (fallback str_z)) (ret void) (effects read_mem write_mem alloc)
+    (body
+      (expr (vec_extend_slice (var err_out) (strz_as_slice (var fallback))))
+      (ret)))
+
+  (fn "fn:append_err_cstr_or" (name "append_err_cstr_or") (export_c false) (vis private)
+    (params (err_out (mut_ref (vec u8))) (msg_addr u64) (fallback str_z))
+    (ret void) (effects ffi read_mem write_mem alloc)
+    (body
+      (if (call "fn:cstr_nonempty" (var msg_addr))
+        (then (expr (call "posix::fn:copy_cstr_u64_to_vec" (var msg_addr) (i64 1024) (var err_out))))
+        (else (expr (vec_extend_slice (var err_out) (strz_as_slice (var fallback))))))
+      (ret)))
+
+  ;; Deterministic disposal of all owned LLVM handles in exact teardown order
+  (fn "fn:cleanup_llvm" (name "cleanup_llvm") (export_c false) (vis private)
+    (params (msg u64) (tm u64) (triple u64) (host_cpu u64) (host_features u64) (mod u64) (ctx u64))
+    (ret void) (effects ffi)
+    (body
+      (if (neq (var msg) (u64 0)) (then (expr (call "ext:llvm_dispose_message" (var msg)))))
+      (if (neq (var tm) (u64 0)) (then (expr (call "ext:llvm_dispose_target_machine" (var tm)))))
+      (if (neq (var triple) (u64 0)) (then (expr (call "ext:llvm_dispose_message" (var triple)))))
+      (if (neq (var host_cpu) (u64 0)) (then (expr (call "ext:llvm_dispose_message" (var host_cpu)))))
+      (if (neq (var host_features) (u64 0)) (then (expr (call "ext:llvm_dispose_message" (var host_features)))))
+      (if (neq (var mod) (u64 0)) (then (expr (call "ext:llvm_dispose_module" (var mod)))))
+      (if (neq (var ctx) (u64 0)) (then (expr (call "ext:llvm_context_dispose" (var ctx)))))
+      (ret)))
+
+  ;; ============================================================================
+  ;; Public ELF Object Emission API
+  ;; Return codes:
+  ;;   0  = success
+  ;;  -1  = invalid args / invalid output path / invalid cpu name / context OOM
+  ;;  -2  = LLVM IR parse failed
+  ;;  -3  = LLVM module verify failed
+  ;;  -4  = LLVM target lookup failed
+  ;;  -5  = LLVMCreateTargetMachine failed
+  ;;  -6  = LLVMRunPasses failed
+  ;;  -7  = LLVMTargetMachineEmitToFile failed
+  ;; ============================================================================
+
+  (fn "fn:llvm_emit_obj_ex" (name "llvm_emit_obj_ex") (export_c false) (vis public)
+    (params (ll (slice u8)) (opt_level i32) (cpu (slice u8)) (out_path (slice u8)) (err_out (mut_ref (vec u8))))
+    (ret i32) (effects ffi io read_mem write_mem alloc lock)
+    (body
+      (if (or (lte (slice_len (var ll)) (i64 0)) (lte (slice_len (var out_path)) (i64 0)))
+        (then
+          (expr (call "fn:append_err_z" (var err_out) (str_z "invalid arguments to llvm_emit_obj_ex")))
+          (ret (i32 -1))))
+
+      (let out_path_c (vec u8) (vec_new u8))
+      (if (neq (call "posix::fn:make_cstr_vec" (var out_path) (bool true) (borrow_mut out_path_c)) (i32 0))
+        (then
+          (expr (call "fn:append_err_z" (var err_out) (str_z "invalid output path")))
+          (ret (i32 -1))))
+
+      (if (not (call "fn:ensure_llvm_init"))
+        (then
+          (expr (call "fn:append_err_z" (var err_out) (str_z "LLVM target initialization failed")))
+          (ret (i32 -1))))
+
+      (let ctx u64 (call "ext:llvm_context_create"))
+      (if (eq (var ctx) (u64 0))
+        (then
+          (expr (call "fn:append_err_z" (var err_out) (str_z "LLVMContextCreate failed")))
+          (ret (i32 -1))))
+
+      (let mb u64 (call "ext:llvm_create_mem_buf_copy"
+        (slice_as_raw_ptr (var ll))
+        (slice_len (var ll))
+        (slice_as_raw_ptr (strz_as_slice (str_z "telos_mod")))))
+      (if (eq (var mb) (u64 0))
+        (then
+          (expr (call "fn:append_err_z" (var err_out) (str_z "LLVMCreateMemoryBufferWithMemoryRangeCopy failed")))
+          (expr (call "fn:cleanup_llvm" (u64 0) (u64 0) (u64 0) (u64 0) (u64 0) (u64 0) (var ctx)))
+          (ret (i32 -2))))
+
+      ;; NOTE: LLVMParseIRInContext ALWAYS takes ownership of mb on both success and failure.
+      (let mod u64 (u64 0))
+      (let msg u64 (u64 0))
+      (if (neq (call "ext:llvm_parse_ir_in_context" (var ctx) (var mb) (var_addr_mut mod) (var_addr_mut msg)) (i32 0))
+        (then
+          (expr (call "fn:append_err_cstr_or" (var err_out) (var msg) (str_z "LLVM IR parse failed")))
+          (expr (call "fn:cleanup_llvm" (var msg) (u64 0) (u64 0) (u64 0) (u64 0) (var mod) (var ctx)))
+          (ret (i32 -2))))
+      (if (neq (var msg) (u64 0))
+        (then (expr (call "ext:llvm_dispose_message" (var msg))) (set msg (u64 0))))
+      (if (eq (var mod) (u64 0))
+        (then
+          (expr (call "fn:append_err_z" (var err_out) (str_z "LLVM IR parse failed")))
+          (expr (call "fn:cleanup_llvm" (u64 0) (u64 0) (u64 0) (u64 0) (u64 0) (u64 0) (var ctx)))
+          (ret (i32 -2))))
+
+      ;; LLVMReturnStatusAction = 2
+      (if (neq (call "ext:llvm_verify_module" (var mod) (i32 2) (var_addr_mut msg)) (i32 0))
+        (then
+          (expr (call "fn:append_err_cstr_or" (var err_out) (var msg) (str_z "LLVM module verify failed")))
+          (expr (call "fn:cleanup_llvm" (var msg) (u64 0) (u64 0) (u64 0) (u64 0) (var mod) (var ctx)))
+          (ret (i32 -3))))
+      (if (neq (var msg) (u64 0))
+        (then (expr (call "ext:llvm_dispose_message" (var msg))) (set msg (u64 0))))
+
+      (let triple u64 (call "ext:llvm_get_default_target_triple"))
+      (if (eq (var triple) (u64 0))
+        (then
+          (expr (call "fn:append_err_z" (var err_out) (str_z "LLVMGetDefaultTargetTriple failed")))
+          (expr (call "fn:cleanup_llvm" (u64 0) (u64 0) (u64 0) (u64 0) (u64 0) (var mod) (var ctx)))
+          (ret (i32 -4))))
+
+      (let target u64 (u64 0))
+      (if (neq (call "ext:llvm_get_target_from_triple" (var triple) (var_addr_mut target) (var_addr_mut msg)) (i32 0))
+        (then
+          (expr (call "fn:append_err_cstr_or" (var err_out) (var msg) (str_z "LLVM target lookup failed")))
+          (expr (call "fn:cleanup_llvm" (var msg) (u64 0) (var triple) (u64 0) (u64 0) (var mod) (var ctx)))
+          (ret (i32 -4))))
+      (if (neq (var msg) (u64 0))
+        (then (expr (call "ext:llvm_dispose_message" (var msg))) (set msg (u64 0))))
+      (if (eq (var target) (u64 0))
+        (then
+          (expr (call "fn:append_err_z" (var err_out) (str_z "LLVM target lookup returned null")))
+          (expr (call "fn:cleanup_llvm" (u64 0) (u64 0) (var triple) (u64 0) (u64 0) (var mod) (var ctx)))
+          (ret (i32 -4))))
+
+      ;; Map opt_level -> LLVMCodeGenOptLevel + NewPM pipeline string
+      (let pass_str str_z (str_z "default<O2>"))
+      (let cg_opt i32 (i32 2))
+      (if (lte (var opt_level) (i32 0))
+        (then (set pass_str (str_z "default<O0>")) (set cg_opt (i32 0)))
+        (else
+          (if (eq (var opt_level) (i32 1))
+            (then (set pass_str (str_z "default<O1>")) (set cg_opt (i32 1)))
+            (else
+              (if (gte (var opt_level) (i32 3))
+                (then (set pass_str (str_z "default<O3>")) (set cg_opt (i32 3))))))))
+
+      ;; Map cpu -> target CPU + feature string
+      (let generic_addr u64 (call "posix::fn:slice_ptr_u64" (strz_as_slice (str_z "generic"))))
+      (let empty_addr u64 (call "posix::fn:slice_ptr_u64" (strz_as_slice (str_z ""))))
+      (let cpu_addr u64 (var generic_addr))
+      (let feat_addr u64 (var empty_addr))
+      (let host_cpu u64 (u64 0))
+      (let host_features u64 (u64 0))
+      (let cpu_c (vec u8) (vec_new u8))
+      (if (gt (slice_len (var cpu)) (i64 0))
+        (then
+          (if (slice_eq (var cpu) (strz_as_slice (str_z "generic")))
+            (then
+              (set cpu_addr (var generic_addr))
+              (set feat_addr (var empty_addr)))
+            (else
+              (if (slice_eq (var cpu) (strz_as_slice (str_z "native")))
+                (then
+                  (set host_cpu (call "ext:llvm_get_host_cpu_name"))
+                  (set host_features (call "ext:llvm_get_host_cpu_features"))
+                  (if (call "fn:cstr_nonempty" (var host_cpu))
+                    (then (set cpu_addr (var host_cpu)))
+                    (else (set cpu_addr (var generic_addr))))
+                  (if (neq (var host_features) (u64 0))
+                    (then (set feat_addr (var host_features)))
+                    (else (set feat_addr (var empty_addr)))))
+                (else
+                  (if (neq (call "posix::fn:make_cstr_vec" (var cpu) (bool true) (borrow_mut cpu_c)) (i32 0))
+                    (then
+                      (expr (call "fn:append_err_z" (var err_out) (str_z "invalid cpu name")))
+                      (expr (call "fn:cleanup_llvm" (u64 0) (u64 0) (var triple) (var host_cpu) (var host_features) (var mod) (var ctx)))
+                      (ret (i32 -1))))
+                  (set cpu_addr (call "posix::fn:slice_ptr_u64" (vec_as_slice (var cpu_c))))
+                  (set feat_addr (var empty_addr))))))))
+
+      ;; LLVMRelocPIC = 2, LLVMCodeModelDefault = 0
+      (let tm u64 (call "ext:llvm_create_target_machine"
+        (var target) (var triple) (var cpu_addr) (var feat_addr) (var cg_opt) (i32 2) (i32 0)))
+      (if (eq (var tm) (u64 0))
+        (then
+          (expr (call "fn:append_err_z" (var err_out) (str_z "LLVMCreateTargetMachine failed")))
+          (expr (call "fn:cleanup_llvm" (u64 0) (u64 0) (var triple) (var host_cpu) (var host_features) (var mod) (var ctx)))
+          (ret (i32 -5))))
+
+      (if (not (call "fn:cstr_nonempty" (call "ext:llvm_get_target" (var mod))))
+        (then (expr (call "ext:llvm_set_target" (var mod) (var triple)))))
+      (if (not (call "fn:cstr_nonempty" (call "ext:llvm_get_data_layout_str" (var mod))))
+        (then
+          (let dl u64 (call "ext:llvm_create_target_data_layout" (var tm)))
+          (if (neq (var dl) (u64 0))
+            (then
+              (expr (call "ext:llvm_set_module_data_layout" (var mod) (var dl)))
+              (expr (call "ext:llvm_dispose_target_data" (var dl)))))))
+
+      (let pb_opts u64 (call "ext:llvm_create_pb_opts"))
+      (if (eq (var pb_opts) (u64 0))
+        (then
+          (expr (call "fn:append_err_z" (var err_out) (str_z "LLVMCreatePassBuilderOptions failed")))
+          (expr (call "fn:cleanup_llvm" (u64 0) (var tm) (var triple) (var host_cpu) (var host_features) (var mod) (var ctx)))
+          (ret (i32 -6))))
+      (let perr u64 (call "ext:llvm_run_passes" (var mod) (slice_as_raw_ptr (strz_as_slice (var pass_str))) (var tm) (var pb_opts)))
+      (expr (call "ext:llvm_dispose_pb_opts" (var pb_opts)))
+
+      (let rc i32 (i32 0))
+      (if (neq (var perr) (u64 0))
+        (then
+          (let emsg u64 (call "ext:llvm_get_error_message" (var perr)))
+          (expr (call "fn:append_err_cstr_or" (var err_out) (var emsg) (str_z "LLVMRunPasses failed")))
+          (if (neq (var emsg) (u64 0)) (then (expr (call "ext:llvm_dispose_error_message" (var emsg)))))
+          (set rc (i32 -6)))
+        (else
+          ;; LLVMObjectFile = 1
+          (if (neq (call "ext:llvm_tm_emit_to_file" (var tm) (var mod)
+                (slice_as_raw_ptr (vec_as_slice (var out_path_c))) (i32 1) (var_addr_mut msg)) (i32 0))
+            (then
+              (expr (call "fn:append_err_cstr_or" (var err_out) (var msg) (str_z "LLVMTargetMachineEmitToFile failed")))
+              (set rc (i32 -7))))))
+
+      (expr (call "fn:cleanup_llvm" (var msg) (var tm) (var triple) (var host_cpu) (var host_features) (var mod) (var ctx)))
+      (ret (var rc))))
+
+  (fn "fn:llvm_emit_obj" (name "llvm_emit_obj") (export_c false) (vis public)
+    (params (ll (slice u8)) (opt_level i32) (out_path (slice u8)) (err_out (mut_ref (vec u8))))
+    (ret i32) (effects ffi io read_mem write_mem alloc lock)
+    (body
+      (ret (call "fn:llvm_emit_obj_ex" (var ll) (var opt_level) (strz_as_slice (str_z "generic")) (var out_path) (var err_out)))))
+)

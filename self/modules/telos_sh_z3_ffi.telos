@@ -1,0 +1,139 @@
+(module "telos_sh_z3_ffi"
+  (ir_version 10)
+  (import "telos_sh_posix" (as "posix"))
+
+  ;; ============================================================================
+  ;; Pure-Telos Direct libz3 C API Bindings
+  ;; Verified ABI constants (z3_api.h):
+  ;;   Z3_OK = 0, Z3_L_FALSE = -1, Z3_L_UNDEF = 0, Z3_L_TRUE = 1
+  ;; ============================================================================
+
+  (extern "ext:z3_mk_config" (c_name "Z3_mk_config")
+    (params) (ret u64) (effects ffi alloc))
+  (extern "ext:z3_set_param_value" (c_name "Z3_set_param_value")
+    (params (cfg u64) (param_id (handle "RawBuf")) (param_val (handle "RawBuf")))
+    (ret void) (effects ffi read_mem write_mem))
+  (extern "ext:z3_mk_context" (c_name "Z3_mk_context")
+    (params (cfg u64)) (ret u64) (effects ffi alloc))
+  (extern "ext:z3_del_config" (c_name "Z3_del_config")
+    (params (cfg u64)) (ret void) (effects ffi))
+  (extern "ext:z3_set_error_handler" (c_name "Z3_set_error_handler")
+    (params (ctx u64) (h (fn_ptr (params u64 i32) (ret void) (effects))))
+    (ret void) (effects ffi))
+  (extern "ext:z3_mk_solver" (c_name "Z3_mk_solver")
+    (params (ctx u64)) (ret u64) (effects ffi alloc))
+  (extern "ext:z3_solver_inc_ref" (c_name "Z3_solver_inc_ref")
+    (params (ctx u64) (s u64)) (ret void) (effects ffi))
+  (extern "ext:z3_solver_from_string" (c_name "Z3_solver_from_string")
+    (params (ctx u64) (s u64) (smt_str (handle "RawBuf")))
+    (ret void) (effects ffi read_mem write_mem alloc))
+  (extern "ext:z3_get_error_code" (c_name "Z3_get_error_code")
+    (params (ctx u64)) (ret i32) (effects ffi read_mem))
+  (extern "ext:z3_solver_check" (c_name "Z3_solver_check")
+    (params (ctx u64) (s u64)) (ret i32) (effects ffi read_mem write_mem alloc))
+  (extern "ext:z3_solver_get_model" (c_name "Z3_solver_get_model")
+    (params (ctx u64) (s u64)) (ret u64) (effects ffi read_mem alloc))
+  (extern "ext:z3_model_inc_ref" (c_name "Z3_model_inc_ref")
+    (params (ctx u64) (m u64)) (ret void) (effects ffi))
+  (extern "ext:z3_model_to_string" (c_name "Z3_model_to_string")
+    (params (ctx u64) (m u64)) (ret u64) (effects ffi read_mem alloc))
+  (extern "ext:z3_model_dec_ref" (c_name "Z3_model_dec_ref")
+    (params (ctx u64) (m u64)) (ret void) (effects ffi))
+  (extern "ext:z3_solver_dec_ref" (c_name "Z3_solver_dec_ref")
+    (params (ctx u64) (s u64)) (ret void) (effects ffi))
+  (extern "ext:z3_del_context" (c_name "Z3_del_context")
+    (params (ctx u64)) (ret void) (effects ffi))
+
+  ;; Exported C-ABI no-op Z3 error handler (prevents Z3 from aborting on parse/API errors)
+  (fn "fn:z3_noop_err" (name "z3_noop_err") (export_c true) (vis public)
+    (params (c u64) (e i32)) (ret void) (effects)
+    (body (ret)))
+
+  ;; Check SMT-LIB2 formula via Z3:
+  ;;   0  = UNSAT (Z3_L_FALSE = -1)
+  ;;   1  = SAT   (Z3_L_TRUE  =  1; appends up to 4096 bytes of model to model_out)
+  ;;   2  = UNKNOWN (Z3_L_UNDEF = 0)
+  ;;  -1  = invalid input / allocation failure
+  ;;  -2  = Z3 parse/API error before check
+  ;;  -3  = Z3 error during check
+  (fn "fn:z3_check_smt2" (name "z3_check_smt2") (export_c false) (vis public)
+    (params (smt (slice u8)) (timeout_ms i32) (model_out (mut_ref (vec u8))))
+    (ret i32) (effects ffi read_mem write_mem alloc)
+    (body
+      (if (lte (slice_len (var smt)) (i64 0)) (then (ret (i32 -1))))
+      (let smt_c (vec u8) (vec_new u8))
+      (if (neq (call "posix::fn:make_cstr_vec" (var smt) (bool true) (borrow_mut smt_c)) (i32 0))
+        (then (ret (i32 -1))))
+      (let cfg u64 (call "ext:z3_mk_config"))
+      (if (eq (var cfg) (u64 0)) (then (ret (i32 -1))))
+
+      (let tbuf (stack_buf u8 32) (stack_buf_zero u8 32))
+      (if (gt (var timeout_ms) (i32 0))
+        (then
+          (let rev (stack_buf u8 16) (stack_buf_zero u8 16))
+          (let v i64 (cast i64 (var timeout_ms)))
+          (let dlen i64 (i64 0))
+          (while (and (gt (var v) (i64 0)) (lt (var dlen) (i64 16)))
+            (invariant (gte (var v) (i64 0)) (gte (var dlen) (i64 0)) (lte (var dlen) (i64 16)))
+            (decreases (sub (i64 16) (var dlen)))
+            (body
+              (let dig i64 (% (var v) (i64 10)))
+              (slice_set rev (var dlen) (cast u8 (add (i64 48) (var dig))))
+              (set v (div (var v) (i64 10)))
+              (set dlen (add (var dlen) (i64 1)))))
+          (let i i64 (i64 0))
+          (while (lt (var i) (var dlen))
+            (invariant (gte (var i) (i64 0)) (lte (var i) (var dlen)) (lte (var dlen) (i64 16)))
+            (decreases (sub (var dlen) (var i)))
+            (body
+              (slice_set tbuf (var i) (slice_index (buf_as_slice rev) (sub (sub (var dlen) (i64 1)) (var i))))
+              (set i (add (var i) (i64 1)))))
+          (slice_set tbuf (var dlen) (cast u8 (i32 0)))
+          (expr (call "ext:z3_set_param_value" (var cfg)
+            (slice_as_raw_ptr (strz_as_slice (str_z "timeout")))
+            (slice_as_raw_ptr (buf_as_slice tbuf))))))
+
+      (let ctx u64 (call "ext:z3_mk_context" (var cfg)))
+      (expr (call "ext:z3_del_config" (var cfg)))
+      (if (eq (var ctx) (u64 0)) (then (ret (i32 -1))))
+
+      (expr (call "ext:z3_set_error_handler" (var ctx) (fn_addr "fn:z3_noop_err")))
+      (let solver u64 (call "ext:z3_mk_solver" (var ctx)))
+      (if (eq (var solver) (u64 0))
+        (then
+          (expr (call "ext:z3_del_context" (var ctx)))
+          (ret (i32 -1))))
+
+      (expr (call "ext:z3_solver_inc_ref" (var ctx) (var solver)))
+      (expr (call "ext:z3_solver_from_string" (var ctx) (var solver)
+        (slice_as_raw_ptr (vec_as_slice (var smt_c)))))
+
+      (let rc i32 (i32 -2))
+      (if (eq (call "ext:z3_get_error_code" (var ctx)) (i32 0))
+        (then
+          (let res i32 (call "ext:z3_solver_check" (var ctx) (var solver)))
+          (if (neq (call "ext:z3_get_error_code" (var ctx)) (i32 0))
+            (then (set rc (i32 -3)))
+            (else
+              (if (eq (var res) (i32 -1))
+                (then (set rc (i32 0)))
+                (else
+                  (if (eq (var res) (i32 1))
+                    (then
+                      (set rc (i32 1))
+                      (let m u64 (call "ext:z3_solver_get_model" (var ctx) (var solver)))
+                      (if (neq (var m) (u64 0))
+                        (then
+                          (expr (call "ext:z3_model_inc_ref" (var ctx) (var m)))
+                          (let ms u64 (call "ext:z3_model_to_string" (var ctx) (var m)))
+                          (if (neq (var ms) (u64 0))
+                            (then
+                              (if (lt (call "posix::fn:copy_cstr_u64_to_vec" (var ms) (i64 4096) (var model_out)) (i64 0))
+                                (then (set rc (i32 -1))))))
+                          (expr (call "ext:z3_model_dec_ref" (var ctx) (var m))))))
+                    (else (set rc (i32 2))))))))))
+
+      (expr (call "ext:z3_solver_dec_ref" (var ctx) (var solver)))
+      (expr (call "ext:z3_del_context" (var ctx)))
+      (ret (var rc))))
+)

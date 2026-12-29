@@ -8,6 +8,14 @@
       "path": "modules/telos_sh_posix.telos"
     },
     {
+      "name": "telos_sh_z3_ffi",
+      "path": "modules/telos_sh_z3_ffi.telos"
+    },
+    {
+      "name": "telos_sh_llvm_ffi",
+      "path": "modules/telos_sh_llvm_ffi.telos"
+    },
+    {
       "name": "telos_sh_shim",
       "path": "modules/telos_sh_shim.telos"
     },
