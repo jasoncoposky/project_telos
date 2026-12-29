@@ -116,6 +116,22 @@
       "path": "modules/telos_sh_ws_cli.telos"
     },
     {
+      "name": "telos_sh_fmt_json_emit",
+      "path": "modules/telos_sh_fmt_json_emit.telos"
+    },
+    {
+      "name": "telos_sh_fmt_json_expr",
+      "path": "modules/telos_sh_fmt_json_expr.telos"
+    },
+    {
+      "name": "telos_sh_fmt_json",
+      "path": "modules/telos_sh_fmt_json.telos"
+    },
+    {
+      "name": "telos_sh_fmt_sexpr",
+      "path": "modules/telos_sh_fmt_sexpr.telos"
+    },
+    {
       "name": "telos_sh_main",
       "path": "modules/telos_sh_main.telos"
     }

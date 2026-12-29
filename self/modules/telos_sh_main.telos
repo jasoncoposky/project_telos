@@ -11,10 +11,12 @@
   (import "telos_sh_vc" (as "vc"))
   (import "telos_sh_codegen" (as "cg"))
   (import "telos_sh_ws_cli" (as "wscli"))
+  (import "telos_sh_fmt_sexpr" (as "fmts"))
 
   ;; ============================================================================
   ;; CLI Options State (cmd: 0=invalid, 1=version, 2=verify, 3=build, 4=help,
-  ;;                         5=test, 6=ws init, 7=ws status, 8=ws sync, 9=ws lock)
+  ;;                         5=test, 6=ws init, 7=ws status, 8=ws sync, 9=ws lock,
+  ;;                         10=fmt)
   ;; ============================================================================
   (struct "CliOpts" (vis private)
     (field pool (vec u8))
@@ -33,6 +35,7 @@
     (field entry_module (struct "buf::StrSpan"))
     (field entry_fn (struct "buf::StrSpan"))
     (field ws_name (struct "buf::StrSpan"))
+    (field to_fmt (struct "buf::StrSpan"))
     (field link_objs (vec (struct "buf::StrSpan")))
     (field link_dirs (vec (struct "buf::StrSpan")))
     (field link_libs (vec (struct "buf::StrSpan")))
@@ -53,6 +56,7 @@
         (vec_new u8) (i32 0)
         (var emp) (var emp) (var emp) (var emp) (var emp) (var emp) (var emp)
         (var emp) (var emp) (var emp) (var emp) (var emp) (var emp) (var emp)
+        (var emp)
         (vec_new (struct "buf::StrSpan"))
         (vec_new (struct "buf::StrSpan"))
         (vec_new (struct "buf::StrSpan"))
@@ -117,7 +121,7 @@
     (params (to_stderr i32)) (ret void) (effects ffi io read_mem)
     (body
       (expr (call "fn:print_stream" (var to_stderr)
-        (strz_as_slice (str_z "Usage:\n  telos-self --version | -V\n  telos-self ws init [--dir <ws>] [--name <name>]\n  telos-self ws status [--dir <ws>]\n  telos-self ws sync [--dir <ws>] [--rebuild] [--strict-overflow] [--timeout-ms <N>]\n  telos-self ws lock [--dir <ws>] [--check]\n  telos-self [ws] verify (--dir <ws> | --input <file>) [--strict-overflow] [--no-constant-time] [--no-cache] [--timeout-ms <N>]\n  telos-self [ws] test (--dir <ws> | --input <file>) [-O0|-O1|-O2|-O3] [--no-constant-time] [--no-cache] [--timeout-ms <N>] [--link-obj <p.o>] [-L <dir>] [-l <lib>]\n  telos-self [ws] build (--dir <ws> | --input <file>) [-O0|-O1|-O2|-O3] [--lto] [--cpu <name>] [--strict-overflow] [--no-constant-time] [--no-cache] [--timeout-ms <N>]\n                        [--emit-ir <p.ll>] [--emit-obj <p.o>] [--emit-lib|--emit-archive <p.a>] [--emit-shared <p.so>] [--emit-header <p.h>] [--emit-exe <p>]\n                        [--depfile <p.d>] [--entry-module <m>] [--entry-fn <f>] [--link-obj <p.o>] [-L <dir> | -L<dir>] [-l <lib> | -l<lib>]\n"))))
+        (strz_as_slice (str_z "Usage:\n  telos-self --version | -V\n  telos-self fmt --input <file|-> --to json|sexpr [--out <file>]\n  telos-self ws init [--dir <ws>] [--name <name>]\n  telos-self ws status [--dir <ws>]\n  telos-self ws sync [--dir <ws>] [--rebuild] [--strict-overflow] [--timeout-ms <N>]\n  telos-self ws lock [--dir <ws>] [--check]\n  telos-self [ws] verify (--dir <ws> | --input <file>) [--strict-overflow] [--no-constant-time] [--no-cache] [--timeout-ms <N>]\n  telos-self [ws] test (--dir <ws> | --input <file>) [-O0|-O1|-O2|-O3] [--no-constant-time] [--no-cache] [--timeout-ms <N>] [--link-obj <p.o>] [-L <dir>] [-l <lib>]\n  telos-self [ws] build (--dir <ws> | --input <file>) [-O0|-O1|-O2|-O3] [--lto] [--cpu <name>] [--strict-overflow] [--no-constant-time] [--no-cache] [--timeout-ms <N>]\n                        [--emit-ir <p.ll>] [--emit-obj <p.o>] [--emit-lib|--emit-archive <p.a>] [--emit-shared <p.so>] [--emit-header <p.h>] [--emit-exe <p>]\n                        [--depfile <p.d>] [--entry-module <m>] [--entry-fn <f>] [--link-obj <p.o>] [-L <dir> | -L<dir>] [-l <lib> | -l<lib>]\n"))))
       (ret)))
 
   (fn "fn:push_stage_name" (name "push_stage_name") (export_c false) (vis private)
@@ -223,7 +227,8 @@
     (params (arg (slice u8))) (ret i32) (effects read_mem)
     (body
       (if (slice_eq (var arg) (strz_as_slice (str_z "--dir"))) (then (ret (i32 1))))
-      (if (slice_eq (var arg) (strz_as_slice (str_z "--input"))) (then (ret (i32 2))))
+      (if (or (slice_eq (var arg) (strz_as_slice (str_z "--input")))
+              (slice_eq (var arg) (strz_as_slice (str_z "-i")))) (then (ret (i32 2))))
       (if (slice_eq (var arg) (strz_as_slice (str_z "--timeout-ms"))) (then (ret (i32 3))))
       (if (slice_eq (var arg) (strz_as_slice (str_z "--emit-ir"))) (then (ret (i32 4))))
       (if (slice_eq (var arg) (strz_as_slice (str_z "--emit-obj"))) (then (ret (i32 5))))
@@ -245,6 +250,7 @@
       (if (slice_eq (var arg) (strz_as_slice (str_z "--entry-module"))) (then (ret (i32 15))))
       (if (slice_eq (var arg) (strz_as_slice (str_z "--entry-fn"))) (then (ret (i32 16))))
       (if (slice_eq (var arg) (strz_as_slice (str_z "--name"))) (then (ret (i32 17))))
+      (if (slice_eq (var arg) (strz_as_slice (str_z "--to"))) (then (ret (i32 18))))
       (if (slice_eq (var arg) (strz_as_slice (str_z "-O0"))) (then (ret (i32 100))))
       (if (slice_eq (var arg) (strz_as_slice (str_z "-O1"))) (then (ret (i32 101))))
       (if (slice_eq (var arg) (strz_as_slice (str_z "-O2"))) (then (ret (i32 102))))
@@ -300,6 +306,12 @@
       (if (eq (var kind) (i32 15)) (then (field_set opts entry_module (var vsp)) (ret (i32 0))))
       (if (eq (var kind) (i32 16)) (then (field_set opts entry_fn (var vsp)) (ret (i32 0))))
       (if (eq (var kind) (i32 17)) (then (field_set opts ws_name (var vsp)) (ret (i32 0))))
+      (if (eq (var kind) (i32 18))
+        (then
+          (if (and (not (slice_eq (var val) (strz_as_slice (str_z "json"))))
+                   (not (slice_eq (var val) (strz_as_slice (str_z "sexpr")))))
+            (then (expr (call "fn:print_err" (strz_as_slice (str_z "invalid --to format (expected json or sexpr)")))) (ret (i32 1))))
+          (field_set opts to_fmt (var vsp)) (ret (i32 0))))
       (ret (i32 1))))
 
   (fn "fn:apply_noarg_flag" (name "apply_noarg_flag") (export_c false) (vis private)
@@ -364,35 +376,38 @@
               (if (slice_eq (vec_as_slice (var a1)) (strz_as_slice (str_z "test")))
                 (then (field_set opts cmd (i32 5)))
                 (else
-                  (if (slice_eq (vec_as_slice (var a1)) (strz_as_slice (str_z "ws")))
-                    (then
-                      (if (lte (var argc) (i64 2))
-                        (then (expr (call "fn:print_err" (strz_as_slice (str_z "missing ws subcommand")))) (ret (i32 1))))
-                      (let a2 (vec u8) (vec_new u8))
-                      (if (neq (call "fn:read_arg" (i64 2) (var argc) (borrow_mut a2)) (i32 0)) (then (ret (i32 1))))
-                      (set idx (i64 3))
-                      (if (slice_eq (vec_as_slice (var a2)) (strz_as_slice (str_z "verify")))
-                        (then (field_set opts cmd (i32 2)))
-                        (else
-                          (if (slice_eq (vec_as_slice (var a2)) (strz_as_slice (str_z "build")))
-                            (then (field_set opts cmd (i32 3)))
+                  (if (slice_eq (vec_as_slice (var a1)) (strz_as_slice (str_z "fmt")))
+                    (then (field_set opts cmd (i32 10)))
+                    (else
+                      (if (slice_eq (vec_as_slice (var a1)) (strz_as_slice (str_z "ws")))
+                        (then
+                          (if (lte (var argc) (i64 2))
+                            (then (expr (call "fn:print_err" (strz_as_slice (str_z "missing ws subcommand")))) (ret (i32 1))))
+                          (let a2 (vec u8) (vec_new u8))
+                          (if (neq (call "fn:read_arg" (i64 2) (var argc) (borrow_mut a2)) (i32 0)) (then (ret (i32 1))))
+                          (set idx (i64 3))
+                          (if (slice_eq (vec_as_slice (var a2)) (strz_as_slice (str_z "verify")))
+                            (then (field_set opts cmd (i32 2)))
                             (else
-                              (if (slice_eq (vec_as_slice (var a2)) (strz_as_slice (str_z "test")))
-                                (then (field_set opts cmd (i32 5)))
+                              (if (slice_eq (vec_as_slice (var a2)) (strz_as_slice (str_z "build")))
+                                (then (field_set opts cmd (i32 3)))
                                 (else
-                                  (if (slice_eq (vec_as_slice (var a2)) (strz_as_slice (str_z "init")))
-                                    (then (field_set opts cmd (i32 6)))
+                                  (if (slice_eq (vec_as_slice (var a2)) (strz_as_slice (str_z "test")))
+                                    (then (field_set opts cmd (i32 5)))
                                     (else
-                                      (if (slice_eq (vec_as_slice (var a2)) (strz_as_slice (str_z "status")))
-                                        (then (field_set opts cmd (i32 7)))
+                                      (if (slice_eq (vec_as_slice (var a2)) (strz_as_slice (str_z "init")))
+                                        (then (field_set opts cmd (i32 6)))
                                         (else
-                                          (if (slice_eq (vec_as_slice (var a2)) (strz_as_slice (str_z "sync")))
-                                            (then (field_set opts cmd (i32 8)))
+                                          (if (slice_eq (vec_as_slice (var a2)) (strz_as_slice (str_z "status")))
+                                            (then (field_set opts cmd (i32 7)))
                                             (else
-                                              (if (slice_eq (vec_as_slice (var a2)) (strz_as_slice (str_z "lock")))
-                                                (then (field_set opts cmd (i32 9)))
-                                                (else (expr (call "fn:print_err" (strz_as_slice (str_z "unknown ws subcommand")))) (ret (i32 1)))))))))))))))))
-                    (else (expr (call "fn:print_err" (strz_as_slice (str_z "unknown command")))) (ret (i32 1))))))))))
+                                              (if (slice_eq (vec_as_slice (var a2)) (strz_as_slice (str_z "sync")))
+                                                (then (field_set opts cmd (i32 8)))
+                                                (else
+                                                  (if (slice_eq (vec_as_slice (var a2)) (strz_as_slice (str_z "lock")))
+                                                    (then (field_set opts cmd (i32 9)))
+                                                    (else (expr (call "fn:print_err" (strz_as_slice (str_z "unknown ws subcommand")))) (ret (i32 1)))))))))))))))))
+                        (else (expr (call "fn:print_err" (strz_as_slice (str_z "unknown command")))) (ret (i32 1))))))))))))
 
       (let arg (vec u8) (vec_new u8))
       (let val (vec u8) (vec_new u8))
@@ -421,6 +436,15 @@
         (then
           (if (var has_inp)
             (then (expr (call "fn:print_err" (strz_as_slice (str_z "--input is not valid for this ws subcommand")))) (ret (i32 1))))
+          (ret (i32 0))))
+      (if (eq (var c_val) (i32 10))
+        (then
+          (if (var has_dir)
+            (then (expr (call "fn:print_err" (strz_as_slice (str_z "--dir is not valid for fmt")))) (ret (i32 1))))
+          (if (not (var has_inp))
+            (then (expr (call "fn:print_err" (strz_as_slice (str_z "fmt requires --input <file|->")))) (ret (i32 1))))
+          (if (lte (field (field (deref (var opts)) to_fmt) len) (i32 0))
+            (then (expr (call "fn:print_err" (strz_as_slice (str_z "fmt requires --to json|sexpr")))) (ret (i32 1))))
           (ret (i32 0))))
       (if (and (not (var has_dir)) (not (var has_inp)))
         (then (expr (call "fn:print_err" (strz_as_slice (str_z "missing --dir or --input")))) (ret (i32 1))))
@@ -912,5 +936,14 @@
         (then
           (let dp (vec u8) (call "fn:opts_copy_span" (borrow opts) (field (var opts) dir_path)))
           (ret (call "wscli::fn:run_ws_lock" (vec_as_slice (var dp)) (field (var opts) check_only)))))
+      (if (eq (var c) (i32 10))
+        (then
+          (let ip (vec u8) (call "fn:opts_copy_span" (borrow opts) (field (var opts) input_path)))
+          (let tf (vec u8) (call "fn:opts_copy_span" (borrow opts) (field (var opts) to_fmt)))
+          (let op (vec u8) (call "fn:opts_copy_span" (borrow opts) (field (var opts) emit_exe)))
+          (let to_id i32 (i32 0))
+          (if (slice_eq (vec_as_slice (var tf)) (strz_as_slice (str_z "json")))
+            (then (set to_id (i32 1))))
+          (ret (call "fmts::fn:run_fmt" (vec_as_slice (var ip)) (var to_id) (vec_as_slice (var op))))))
       (ret (i32 1))))
 )
