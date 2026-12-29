@@ -2,10 +2,10 @@
   (ir_version 10)
   (import "telos_sh_shim" (as "shim"))
   (import "telos_sh_buf" (as "buf"))
+  (import "telos_sh_json" (as "js"))
   (import "telos_sh_hash" (as "hash"))
   (import "telos_sh_cache" (as "cache"))
   (import "telos_sh_ir" (as "ir"))
-  (import "telos_sh_lexer" (as "lex"))
   (import "telos_sh_parser" (as "parse"))
   (import "telos_sh_typecheck" (as "tc"))
   (import "telos_sh_borrow" (as "bc"))
@@ -39,29 +39,7 @@
     (params (o (mut_ref (vec u8))) (s (slice u8)))
     (ret void) (effects read_mem write_mem alloc)
     (body
-      (expr (call "fn:pb" (var o) (cast u8 (i32 34))))
-      (let n i64 (slice_len (var s)))
-      (let i i64 (i64 0))
-      (while (lt (var i) (var n))
-        (invariant (gte (var i) (i64 0)) (lte (var i) (var n)))
-        (decreases (sub (var n) (var i)))
-        (body
-          (let b u8 (slice_index (var s) (var i)))
-          (let c i32 (cast i32 (var b)))
-          (if (eq (var c) (i32 34)) (then (expr (call "fn:ps" (var o) (strz_as_slice (str_z "\\\"")))))
-            (else (if (eq (var c) (i32 92)) (then (expr (call "fn:ps" (var o) (strz_as_slice (str_z "\\\\")))))
-              (else (if (eq (var c) (i32 8)) (then (expr (call "fn:ps" (var o) (strz_as_slice (str_z "\\b")))))
-                (else (if (eq (var c) (i32 12)) (then (expr (call "fn:ps" (var o) (strz_as_slice (str_z "\\f")))))
-                  (else (if (eq (var c) (i32 10)) (then (expr (call "fn:ps" (var o) (strz_as_slice (str_z "\\n")))))
-                    (else (if (eq (var c) (i32 13)) (then (expr (call "fn:ps" (var o) (strz_as_slice (str_z "\\r")))))
-                      (else (if (eq (var c) (i32 9)) (then (expr (call "fn:ps" (var o) (strz_as_slice (str_z "\\t")))))
-                        (else (if (lt (var c) (i32 32))
-                          (then
-                            (expr (call "fn:ps" (var o) (strz_as_slice (str_z "\\u00"))))
-                            (expr (call "buf::fn:buf_push_u8_hex2" (var o) (var b))))
-                          (else (expr (call "fn:pb" (var o) (var b)))))))))))))))))))
-          (set i (add (var i) (i64 1)))))
-      (expr (call "fn:pb" (var o) (cast u8 (i32 34))))
+      (expr (call "js::fn:json_push_str" (var o) (var s)))
       (ret)))
 
   (fn "fn:j_str" (name "wscli_j_str") (export_c false) (vis private)
@@ -186,96 +164,8 @@
       (ret)))
 
   ;; ============================================================================
-  ;; Manifest Scanner & WAL Metadata Helpers
+  ;; Manifest Loader & WAL Metadata Helpers
   ;; ============================================================================
-
-  (fn "fn:json_scan_str" (name "wscli_json_scan_str") (export_c false) (vis private)
-    (params (src (slice u8)) (start i64) (o (mut_ref (vec u8))) (cp i32))
-    (ret i64) (effects read_mem write_mem alloc)
-    (requires (gte (var start) (i64 0)) (lt (var start) (slice_len (var src))))
-    (ensures (or (lt (var result) (i64 0))
-                 (and (gt (var result) (var start)) (lte (var result) (slice_len (var src))))))
-    (body
-      (let n i64 (slice_len (var src)))
-      (if (neq (cast i32 (slice_index (var src) (var start))) (i32 34)) (then (ret (i64 -1))))
-      (let pos i64 (add (var start) (i64 1)))
-      (let closed bool (bool false))
-      (while (and (lt (var pos) (var n)) (not (var closed)))
-        (invariant (gt (var pos) (var start)) (lte (var pos) (var n)))
-        (decreases (sub (var n) (var pos)))
-        (body
-          (let c i32 (cast i32 (slice_index (var src) (var pos))))
-          (set pos (add (var pos) (i64 1)))
-          (if (eq (var c) (i32 34)) (then (set closed (bool true)))
-            (else (if (eq (var c) (i32 92))
-              (then
-                (if (gte (var pos) (var n)) (then (ret (i64 -1))))
-                (let e i32 (cast i32 (slice_index (var src) (var pos))))
-                (set pos (add (var pos) (i64 1)))
-                (if (neq (var cp) (i32 0))
-                  (then
-                    (let b u8 (cast u8 (var e)))
-                    (if (eq (var e) (i32 110)) (then (set b (cast u8 (i32 10)))))
-                    (if (eq (var e) (i32 116)) (then (set b (cast u8 (i32 9)))))
-                    (if (eq (var e) (i32 114)) (then (set b (cast u8 (i32 13)))))
-                    (if (eq (var e) (i32 98)) (then (set b (cast u8 (i32 8)))))
-                    (if (eq (var e) (i32 102)) (then (set b (cast u8 (i32 12)))))
-                    (expr (call "fn:pb" (var o) (var b))))))
-              (else (if (neq (var cp) (i32 0)) (then (expr (call "fn:pb" (var o) (cast u8 (var c))))))))))))
-      (if (not (var closed)) (then (ret (i64 -1))))
-      (ret (var pos))))
-
-  (fn "fn:extract_ws_name" (name "wscli_extract_ws_name") (export_c false) (vis private)
-    (params (src (slice u8)) (o (mut_ref (vec u8))))
-    (ret i32) (effects read_mem write_mem alloc)
-    (body
-      (let n i64 (slice_len (var src)))
-      (let pos i64 (i64 0))
-      (let depth i64 (i64 0))
-      (let exp_k i32 (i32 0))
-      (let want_v i32 (i32 0))
-      (let tmp (vec u8) (vec_new u8))
-      (while (lt (var pos) (var n))
-        (invariant (gte (var pos) (i64 0)) (lte (var pos) (var n)))
-        (decreases (sub (var n) (var pos)))
-        (body
-          (let c i32 (cast i32 (slice_index (var src) (var pos))))
-          (if (eq (var c) (i32 34))
-            (then
-              (let cp i32 (i32 0))
-              (if (and (eq (var depth) (i64 1)) (or (neq (var exp_k) (i32 0)) (neq (var want_v) (i32 0)))) (then (set cp (i32 1))))
-              (vec_clear (var tmp))
-              (let np i64 (call "fn:json_scan_str" (var src) (var pos) (borrow_mut tmp) (var cp)))
-              (if (or (lte (var np) (var pos)) (gt (var np) (var n))) (then (ret (i32 -1))))
-              (set pos (var np))
-              (if (eq (var depth) (i64 1))
-                (then
-                  (if (neq (var exp_k) (i32 0))
-                    (then
-                      (set exp_k (i32 0))
-                      (if (slice_eq (vec_as_slice (var tmp)) (strz_as_slice (str_z "workspace_name"))) (then (set want_v (i32 1)))))
-                    (else (if (neq (var want_v) (i32 0))
-                      (then (expr (call "fn:ps" (var o) (vec_as_slice (var tmp)))) (ret (i32 1)))))))))
-            (else
-              (set pos (add (var pos) (i64 1)))
-              (if (or (eq (var c) (i32 123)) (eq (var c) (i32 91)))
-                (then
-                  (if (gte (var depth) (i64 1000000)) (then (ret (i32 -1))))
-                  (set depth (add (var depth) (i64 1)))
-                  (set want_v (i32 0))
-                  (if (and (eq (var c) (i32 123)) (eq (var depth) (i64 1))) (then (set exp_k (i32 1)))))
-                (else (if (or (eq (var c) (i32 125)) (eq (var c) (i32 93)))
-                  (then
-                    (if (lte (var depth) (i64 0)) (then (ret (i32 -1))))
-                    (set depth (sub (var depth) (i64 1)))
-                    (set want_v (i32 0)))
-                  (else (if (and (eq (var c) (i32 44)) (eq (var depth) (i64 1)))
-                    (then (set exp_k (i32 1)) (set want_v (i32 0)))
-                    (else (if (and (neq (var want_v) (i32 0))
-                                   (and (neq (var c) (i32 58)) (and (neq (var c) (i32 32))
-                                        (and (neq (var c) (i32 9)) (and (neq (var c) (i32 10)) (neq (var c) (i32 13)))))))
-                      (then (set want_v (i32 0))))))))))))))
-      (ret (i32 0))))
 
   ;; Read & parse <dir_norm>/telos.workspace.json; emits error when emit_err != 0
   (fn "fn:load_manifest" (name "wscli_load_manifest") (export_c false) (vis private)
@@ -290,9 +180,8 @@
         (then
           (if (neq (var emit_err) (i32 0)) (then (expr (call "fn:err" (strz_as_slice (str_z "failed to read telos.workspace.json"))))))
           (ret (i32 -1))))
-      (if (or (neq (call "lex::fn:lex_manifest_modules" (vec_as_slice (deref (var mbytes)))
-                     (var mpool) (var mod_names) (var mod_paths)) (i32 0))
-              (lt (call "fn:extract_ws_name" (vec_as_slice (deref (var mbytes))) (var ws_name_v)) (i32 0)))
+      (if (neq (call "js::fn:json_parse_manifest" (vec_as_slice (deref (var mbytes)))
+                 (var ws_name_v) (var mpool) (var mod_names) (var mod_paths)) (i32 0))
         (then
           (if (neq (var emit_err) (i32 0)) (then (expr (call "fn:err" (strz_as_slice (str_z "invalid telos.workspace.json"))))))
           (ret (i32 -2))))

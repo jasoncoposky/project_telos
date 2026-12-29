@@ -148,6 +148,75 @@ void telos_sh_stderr_write(const void* ptr, int64_t len) {
     fflush(stderr);
 }
 
+int64_t telos_sh_read_stdin_chunk(void* out_ptr, int64_t out_cap) {
+    if (out_ptr == NULL || out_cap <= 0) return -1;
+    for (;;) {
+        errno = 0;
+        size_t n = fread(out_ptr, 1u, (size_t)out_cap, stdin);
+        if (n > 0u) {
+            if (ferror(stdin) && errno == EINTR) clearerr(stdin);
+            return (int64_t)n;
+        }
+        if (feof(stdin)) return 0;
+        if (ferror(stdin)) {
+            if (errno == EINTR) {
+                clearerr(stdin);
+                continue;
+            }
+            return -1;
+        }
+        return 0;
+    }
+}
+
+/* Status codes written to *status_out:
+ *   0 = complete '\n'-terminated line (no '\r' stripped in this chunk)
+ *   1 = chunk filled out_cap bytes (more bytes of same line remain)
+ *   2 = clean EOF with 0 bytes read
+ *   3 = EOF after len > 0 bytes without trailing '\n'
+ *   4 = complete '\r\n'-terminated line (trailing '\r' already stripped)
+ *  -1 = invalid arguments or read error (function returns -1) */
+int64_t telos_sh_read_line_stdin(void* out_ptr, int64_t out_cap, int32_t* status_out) {
+    if (out_ptr == NULL || out_cap <= 0 || status_out == NULL) {
+        if (status_out != NULL) *status_out = -1;
+        return -1;
+    }
+    uint8_t* dst = (uint8_t*)out_ptr;
+    int64_t len = 0;
+    while (len < out_cap) {
+        errno = 0;
+        int ch = fgetc(stdin);
+        if (ch == EOF) {
+            if (ferror(stdin)) {
+                if (errno == EINTR) {
+                    clearerr(stdin);
+                    continue;
+                }
+                *status_out = -1;
+                return -1;
+            }
+            if (len == 0) {
+                *status_out = 2;
+                return 0;
+            }
+            *status_out = 3;
+            return len;
+        }
+        if (ch == '\n') {
+            if (len > 0 && dst[len - 1] == '\r') {
+                len--;
+                *status_out = 4;
+            } else {
+                *status_out = 0;
+            }
+            return len;
+        }
+        dst[len++] = (uint8_t)ch;
+    }
+    *status_out = 1;
+    return len;
+}
+
 int32_t telos_sh_z3_check_smt2(const void* smt_ptr, int64_t smt_len,
                                int32_t timeout_ms, void* model_ptr,
                                int64_t model_cap, int64_t* model_len_out) {
