@@ -3,6 +3,7 @@
 # Provides:
 #   TELOS_EXECUTABLE                 Path to the `telos` compiler/workspace CLI
 #   TELOS_STDLIB_DIR                 Path to the bundled verified Telos stdlib
+#   Telos::telos                     Imported executable target for `telos`
 #   telos_add_workspace_library(...) Build a Telos workspace as a static (.a) or shared (.so) C-ABI library
 #   telos_add_workspace_executable(...) Build a Telos workspace into a standalone native executable
 
@@ -10,12 +11,21 @@ include(CMakeParseArguments)
 
 get_filename_component(_TELOS_CONFIG_DIR "${CMAKE_CURRENT_LIST_FILE}" DIRECTORY)
 
-if(NOT DEFINED TELOS_EXECUTABLE OR NOT EXISTS "${TELOS_EXECUTABLE}")
+if(DEFINED TELOS_EXECUTABLE AND (NOT EXISTS "${TELOS_EXECUTABLE}" OR IS_DIRECTORY "${TELOS_EXECUTABLE}"))
+    unset(TELOS_EXECUTABLE CACHE)
+    unset(TELOS_EXECUTABLE)
+endif()
+
+if(NOT DEFINED TELOS_EXECUTABLE OR NOT EXISTS "${TELOS_EXECUTABLE}" OR IS_DIRECTORY "${TELOS_EXECUTABLE}")
     find_program(TELOS_EXECUTABLE
         NAMES telos
         HINTS
+            "${_TELOS_CONFIG_DIR}"
             "${_TELOS_CONFIG_DIR}/../../../bin"
+            "${_TELOS_CONFIG_DIR}/../../../../bin"
             "${_TELOS_CONFIG_DIR}/../build"
+            "${_TELOS_CONFIG_DIR}/../build-ninja"
+            "${_TELOS_CONFIG_DIR}/../build-debug"
             "${_TELOS_CONFIG_DIR}/../bin"
     )
 endif()
@@ -23,12 +33,14 @@ endif()
 if(NOT DEFINED TELOS_STDLIB_DIR OR NOT EXISTS "${TELOS_STDLIB_DIR}")
     if(EXISTS "${_TELOS_CONFIG_DIR}/../../../share/telos/stdlib/telos.workspace.json")
         get_filename_component(TELOS_STDLIB_DIR "${_TELOS_CONFIG_DIR}/../../../share/telos/stdlib" ABSOLUTE)
+    elseif(EXISTS "${_TELOS_CONFIG_DIR}/../../../../share/telos/stdlib/telos.workspace.json")
+        get_filename_component(TELOS_STDLIB_DIR "${_TELOS_CONFIG_DIR}/../../../../share/telos/stdlib" ABSOLUTE)
     elseif(EXISTS "${_TELOS_CONFIG_DIR}/../stdlib/telos.workspace.json")
         get_filename_component(TELOS_STDLIB_DIR "${_TELOS_CONFIG_DIR}/../stdlib" ABSOLUTE)
     endif()
 endif()
 
-if(NOT TELOS_EXECUTABLE)
+if(NOT TELOS_EXECUTABLE OR NOT EXISTS "${TELOS_EXECUTABLE}" OR IS_DIRECTORY "${TELOS_EXECUTABLE}")
     set(Telos_FOUND FALSE)
     if(Telos_FIND_REQUIRED)
         message(FATAL_ERROR "Telos compiler executable (`telos`) not found. Set -DTELOS_EXECUTABLE=/path/to/telos.")
@@ -38,6 +50,13 @@ endif()
 
 set(Telos_FOUND TRUE)
 set(TELOS_VERSION "1.0.0")
+
+if(NOT TARGET Telos::telos)
+    add_executable(Telos::telos IMPORTED GLOBAL)
+    set_target_properties(Telos::telos PROPERTIES
+        IMPORTED_LOCATION "${TELOS_EXECUTABLE}"
+    )
+endif()
 
 # telos_add_workspace_library(<target>
 #     WORKSPACE <dir>

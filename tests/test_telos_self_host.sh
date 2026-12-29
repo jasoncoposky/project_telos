@@ -19,25 +19,31 @@ if [ -e "$SELF_DIR/shim/telos_host_shim.c" ]; then
 fi
 rm -f "$OUT_DIR/telos_host_shim.o"
 
-echo "=== [2/6] Stage-0 (C++) -> Stage-1 (Telos) ==="
+LLVM_LIB_DIR="${TELOS_LLVM_LIB_DIR:-/usr/lib/llvm-18/lib}"
+Z3_LINK_ARGS=()
+if [ -n "${TELOS_Z3_LIB_DIR:-}" ]; then
+    Z3_LINK_ARGS+=("-L${TELOS_Z3_LIB_DIR}")
+fi
+
+echo "=== [2/6] Stage-0 -> Stage-1 (Telos) ==="
 "$TELOS_STAGE0" ws build --dir "$SELF_DIR" -O2 \
     --emit-exe "$OUT_DIR/telos_stage1" \
-    -L/usr/lib/llvm-18/lib -lLLVM-18 -lz3
+    "-L${LLVM_LIB_DIR}" "${Z3_LINK_ARGS[@]}" -lLLVM-18 -lz3
 
 echo "=== [3/6] Stage-1 (Telos) -> Stage-2 (Telos) [self-verifying all workspace modules + LLVM 18 emit] ==="
-LD_LIBRARY_PATH="/usr/lib/llvm-18/lib:${LD_LIBRARY_PATH:-}" \
+LD_LIBRARY_PATH="${LLVM_LIB_DIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
     "$OUT_DIR/telos_stage1" ws build --no-cache --dir "$SELF_DIR" -O2 \
     --emit-ir  "$OUT_DIR/stage2.ll" \
     --emit-obj "$OUT_DIR/stage2.o" \
     --emit-exe "$OUT_DIR/telos_stage2" \
-    -L/usr/lib/llvm-18/lib -lLLVM-18 -lz3
+    "-L${LLVM_LIB_DIR}" "${Z3_LINK_ARGS[@]}" -lLLVM-18 -lz3
 
 echo "=== [4/6] Stage-2 (Telos) -> Stage-3 (Telos) [standalone, zero LD_LIBRARY_PATH] ==="
-"$OUT_DIR/telos_stage2" ws build --no-cache --dir "$SELF_DIR" -O2 \
+env -u LD_LIBRARY_PATH "$OUT_DIR/telos_stage2" ws build --no-cache --dir "$SELF_DIR" -O2 \
     --emit-ir  "$OUT_DIR/stage3.ll" \
     --emit-obj "$OUT_DIR/stage3.o" \
     --emit-exe "$OUT_DIR/telos_stage3" \
-    -L/usr/lib/llvm-18/lib -lLLVM-18 -lz3
+    "-L${LLVM_LIB_DIR}" "${Z3_LINK_ARGS[@]}" -lLLVM-18 -lz3
 
 echo "=== [5/6] Hard Bit-for-Bit Fixed-Point Verification (Stage-2 == Stage-3) ==="
 SHA_LL_2="$(sha256sum "$OUT_DIR/stage2.ll" | awk '{print $1}')"
