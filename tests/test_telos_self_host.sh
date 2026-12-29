@@ -1792,7 +1792,17 @@ if [ "$C3A_LKC2_RC" -ne 1 ]; then
 fi
 c3a_assert_json "ws lock --check drift" "$C3A_LKC2_JSON" "d['ok'] is False and d['in_sync'] is False"
 
-# 7. Break VC temporarily -> ws sync --rebuild MUST fail AND leave existing cache.wal SHA-256 bit-for-bit untouched
+# 6b. Incremental ws sync (without --rebuild) reuses cached proofs and clears dirty status
+C3A_INC_SYNC_JSON="$("$OUT_DIR/telos_stage2" ws sync --dir "$C3A_CLI_DIR")"
+echo "C3A ws sync (incremental): $C3A_INC_SYNC_JSON"
+c3a_assert_json "ws sync incremental" "$C3A_INC_SYNC_JSON" \
+    "d['ok'] is True and d['rebuilt'] is False and d['proof_cache_hits'] >= 3 and d['proof_cache_misses'] == 0"
+C3A_ST3B_JSON="$("$OUT_DIR/telos_stage2" ws status --dir "$C3A_CLI_DIR")"
+echo "C3A ws status (post incremental sync): $C3A_ST3B_JSON"
+c3a_assert_json "ws status post-inc-sync" "$C3A_ST3B_JSON" \
+    "d['ok'] is True and d['dirty_modules'] == 0 and d['modules'][0]['status'] == 'clean'"
+
+# 7. Break VC temporarily -> ws sync --rebuild MUST fail (rc=2, [vc=slice_oob]) AND leave existing cache.wal SHA-256 bit-for-bit untouched
 WAL_PRE_REBUILD_SHA="$(sha256sum "$C3A_CLI_DIR/.telos_ws/cache.wal" | awk '{print $1}')"
 cat > "$C3A_CLI_DIR/modules/demo_ws.telos" <<'EOF'
 (module "demo_ws"
@@ -1803,11 +1813,11 @@ cat > "$C3A_CLI_DIR/modules/demo_ws.telos" <<'EOF'
 )
 EOF
 set +e
-"$OUT_DIR/telos_stage2" ws sync --dir "$C3A_CLI_DIR" --rebuild >/dev/null 2>&1
+BROKEN_SYNC_OUT="$("$OUT_DIR/telos_stage2" ws sync --dir "$C3A_CLI_DIR" --rebuild 2>&1)"
 BROKEN_SYNC_RC=$?
 set -e
-if [ "$BROKEN_SYNC_RC" -eq 0 ]; then
-    echo "FAIL: ws sync --rebuild unexpectedly succeeded on broken VC module!" >&2
+if [ "$BROKEN_SYNC_RC" -ne 2 ] || [[ "$BROKEN_SYNC_OUT" != *"[vc=slice_oob]"* ]]; then
+    echo "FAIL: ws sync --rebuild expected rc=2 + [vc=slice_oob], got rc=$BROKEN_SYNC_RC: $BROKEN_SYNC_OUT" >&2
     exit 1
 fi
 WAL_POST_BROKEN_SHA="$(sha256sum "$C3A_CLI_DIR/.telos_ws/cache.wal" | awk '{print $1}')"
@@ -1815,7 +1825,7 @@ if [ "$WAL_PRE_REBUILD_SHA" != "$WAL_POST_BROKEN_SHA" ]; then
     echo "FAIL: failed ws sync --rebuild mutated existing cache.wal ($WAL_PRE_REBUILD_SHA -> $WAL_POST_BROKEN_SHA)" >&2
     exit 1
 fi
-echo "OK: failed ws sync --rebuild (rc=$BROKEN_SYNC_RC) left existing cache.wal untouched ($WAL_PRE_REBUILD_SHA)"
+echo "OK: failed ws sync --rebuild (rc=$BROKEN_SYNC_RC, matched '[vc=slice_oob]') left existing cache.wal untouched ($WAL_PRE_REBUILD_SHA)"
 
 # 8. Restore valid edit -> ws sync --rebuild succeeds, clean status, ws lock + ws lock --check pass
 cp "$C3A_CLI_ROOT/demo_ws.valid.telos" "$C3A_CLI_DIR/modules/demo_ws.telos"
