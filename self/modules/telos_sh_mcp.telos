@@ -285,7 +285,7 @@
 
   (fn "fn:run_mcp_stdio" (name "run_mcp_stdio") (export_c false) (vis public)
     (params)
-    (ret i32) (effects ffi io read_mem write_mem alloc)
+    (ret i32) (effects ffi io read_mem write_mem alloc lock)
     (body
       (let line (vec u8) (vec_new u8))
       (let iter i64 (i64 0))

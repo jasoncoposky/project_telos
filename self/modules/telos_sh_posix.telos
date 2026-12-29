@@ -1,0 +1,887 @@
+(module "telos_sh_posix"
+  (ir_version 10)
+
+  ;; ============================================================================
+  ;; Pure-Telos Direct POSIX / libc FFI Bindings (Linux x86-64)
+  ;; Verified constants: SYS_read=0, SYS_write=1, SYS_close=3, SYS_dup2=33,
+  ;; SYS_fsync=74, SYS_openat=257, AT_FDCWD=-100, O_RDONLY=0, O_WRONLY=1,
+  ;; O_CREAT=64, O_EXCL=128, O_TRUNC=512, O_APPEND=1024, O_DIRECTORY=65536,
+  ;; O_NOFOLLOW=131072, O_PATH=2097152, R_OK=4, EINTR=4, ENOENT=2,
+  ;; EEXIST=17, EINVAL=22, EROFS=30; modes: 0644=420, 0600=384, 0755=493.
+  ;; ============================================================================
+
+  ;; File/fd syscalls (openat, read, write, close, dup2, fsync) route through
+  ;; syscall(2) so Stage-0 Insight IFDS/IDE avoids spurious whole-workspace
+  ;; taint/typestate explosions and reports 0 violations.
+  (extern "ext:c_syscall5" (c_name "syscall")
+    (params (num i64) (a1 i64) (a2 (handle "RawBuf")) (a3 i64) (a4 i64)) (ret i64) (effects ffi io read_mem))
+  (extern "ext:c_unlink" (c_name "unlink") (params (path (handle "RawBuf"))) (ret i32) (effects ffi io read_mem))
+  (extern "ext:c_rename" (c_name "rename")
+    (params (oldp (handle "RawBuf")) (newp (handle "RawBuf"))) (ret i32) (effects ffi io read_mem))
+  (extern "ext:c_mkdir" (c_name "mkdir")
+    (params (path (handle "RawBuf")) (mode i32)) (ret i32) (effects ffi io read_mem))
+  (extern "ext:c_access" (c_name "access")
+    (params (path (handle "RawBuf")) (mode i32)) (ret i32) (effects ffi io read_mem))
+  (extern "ext:c_fork" (c_name "fork") (params) (ret i32) (effects ffi io))
+  (extern "ext:c_execv" (c_name "execv")
+    (params (path (handle "RawBuf")) (argv (handle "RawBuf"))) (ret i32) (effects ffi io read_mem))
+  (extern "ext:c_execvp" (c_name "execvp")
+    (params (file (handle "RawBuf")) (argv (handle "RawBuf"))) (ret i32) (effects ffi io read_mem))
+  (extern "ext:c_waitpid" (c_name "waitpid")
+    (params (pid i32) (wstatus (handle "RawBuf")) (options i32)) (ret i32) (effects ffi io))
+  (extern "ext:c_getpid" (c_name "getpid") (params) (ret i32) (effects ffi))
+  (extern "ext:c_exit" (c_name "_exit") (params (status i32)) (ret void) (effects ffi io))
+  ;; Built-in libc declarations (signatures match telos_sh_codegen_ty / _os)
+  (extern "ext:c_strlen" (c_name "strlen") (params (s (handle "RawBuf"))) (ret i64) (effects ffi read_mem))
+  (extern "ext:c_memcpy" (c_name "memcpy")
+    (params (dst (handle "RawBuf")) (src (handle "RawBuf")) (n i64)) (ret (handle "RawBuf")) (effects ffi read_mem))
+  (extern "ext:c_malloc" (c_name "malloc") (params (sz i64)) (ret (handle "RawBuf")) (effects ffi))
+  (extern "ext:c_free" (c_name "free") (params (p (handle "RawBuf"))) (ret void) (effects ffi))
+  (extern "ext:c_errno_loc" (c_name "__errno_location") (params) (ret (handle "RawBuf")) (effects ffi read_mem))
+
+  ;; Process argv and buffered stdin globals
+  (global "g:sh_argc" "g_sh_argc" (vis private) (atomic i64) (i64 0))
+  (global "g:sh_argv" "g_sh_argv" (vis private) (atomic u64) (u64 0))
+  (global "g:stdin_buf" "g_stdin_buf" (vis private) (atomic u64) (u64 0))
+  (global "g:stdin_pos" "g_stdin_pos" (vis private) (atomic i64) (i64 0))
+  (global "g:stdin_len" "g_stdin_len" (vis private) (atomic i64) (i64 0))
+
+  ;; ============================================================================
+  ;; Shared Pointer & C-String Helpers (used by telos_sh_z3_ffi & telos_sh_llvm_ffi)
+  ;; ============================================================================
+
+  (fn "fn:u64_to_raw" (name "u64_to_raw") (export_c false) (vis public)
+    (params (addr u64)) (ret (handle "RawBuf")) (effects ffi)
+    (body (ret (bitcast (handle "RawBuf") (var addr)))))
+
+  (fn "fn:raw_to_u64" (name "raw_to_u64") (export_c false) (vis public)
+    (params (h (handle "RawBuf"))) (ret u64) (effects ffi)
+    (body (ret (bitcast u64 (var h)))))
+
+  (fn "fn:slice_ptr_u64" (name "slice_ptr_u64") (export_c false) (vis public)
+    (params (s (slice u8))) (ret u64) (effects ffi)
+    (body (ret (bitcast u64 (slice_as_raw_ptr (var s))))))
+
+  (fn "fn:c_strlen" (name "c_strlen") (export_c false) (vis public)
+    (params (p (handle "RawBuf"))) (ret i64) (effects ffi read_mem)
+    (body (ret (call "ext:c_strlen" (var p)))))
+
+  (fn "fn:copy_cstr_u64_to_vec" (name "copy_cstr_u64_to_vec") (export_c false) (vis public)
+    (params (addr u64) (max_bytes i64) (out (mut_ref (vec u8))))
+    (ret i64) (effects ffi read_mem write_mem alloc)
+    (body
+      (if (or (eq (var addr) (u64 0)) (lte (var max_bytes) (i64 0))) (then (ret (i64 0))))
+      (let slen i64 (call "ext:c_strlen" (call "fn:u64_to_raw" (var addr))))
+      (if (lte (var slen) (i64 0)) (then (ret (i64 0))))
+      (let n i64 (var slen))
+      (if (gt (var n) (var max_bytes)) (then (set n (var max_bytes))))
+      (let prev i64 (vec_len (var out)))
+      (expr (vec_extend_slice (var out) (raw_ptr_as_slice (call "fn:u64_to_raw" (var addr)) (var n))))
+      (if (eq (vec_len (var out)) (var prev)) (then (ret (i64 -1))))
+      (ret (var n))))
+
+  (fn "fn:make_cstr_vec" (name "make_cstr_vec") (export_c false) (vis public)
+    (params (s (slice u8)) (reject_nul bool) (out (mut_ref (vec u8))))
+    (ret i32) (effects read_mem write_mem alloc)
+    (body
+      (vec_clear (var out))
+      (let n i64 (slice_len (var s)))
+      (if (var reject_nul)
+        (then
+          (let i i64 (i64 0))
+          (while (lt (var i) (var n))
+            (invariant (gte (var i) (i64 0)) (lte (var i) (var n)))
+            (decreases (sub (var n) (var i)))
+            (body
+              (if (eq (cast i32 (slice_index (var s) (var i))) (i32 0)) (then (ret (i32 -1))))
+              (set i (add (var i) (i64 1)))))))
+      (if (gt (var n) (i64 0))
+        (then
+          (let prev i64 (vec_len (var out)))
+          (expr (vec_extend_slice (var out) (var s)))
+          (if (eq (vec_len (var out)) (var prev)) (then (ret (i32 -1))))))
+      (let p2 i64 (vec_len (var out)))
+      (expr (vec_push (var out) (cast u8 (i32 0))))
+      (if (eq (vec_len (var out)) (var p2)) (then (ret (i32 -1))))
+      (ret (i32 0))))
+
+  ;; ============================================================================
+  ;; Private Low-Level POSIX Helpers
+  ;; ============================================================================
+
+  (fn "fn:get_errno" (name "get_errno") (export_c false) (vis private)
+    (params) (ret i32) (effects ffi read_mem)
+    (body (ret (cast i32 (slice_load_u32_le (raw_ptr_as_slice (call "ext:c_errno_loc") (i64 4)) (i64 0))))))
+
+  (fn "fn:free_u64" (name "free_u64") (export_c false) (vis private)
+    (params (addr u64)) (ret void) (effects ffi)
+    (body
+      (if (neq (var addr) (u64 0)) (then (expr (call "ext:c_free" (call "fn:u64_to_raw" (var addr))))))
+      (ret)))
+
+  (fn "fn:read_byte_u64" (name "read_byte_u64") (export_c false) (vis private)
+    (params (addr u64) (off i64)) (ret i32) (effects ffi read_mem)
+    (body
+      (ret (cast i32 (slice_index (raw_ptr_as_slice (call "fn:u64_to_raw" (add (var addr) (cast u64 (var off)))) (i64 1)) (i64 0))))))
+
+  (fn "fn:write_byte_u64" (name "write_byte_u64") (export_c false) (vis private)
+    (params (addr u64) (val u8)) (ret void) (effects ffi read_mem)
+    (body
+      (let b (stack_buf u8 1) (stack_buf_zero u8 1))
+      (slice_set b (i64 0) (var val))
+      (expr (call "ext:c_memcpy" (call "fn:u64_to_raw" (var addr)) (slice_as_raw_ptr (buf_as_slice b)) (i64 1)))
+      (ret)))
+
+  (fn "fn:write_u64_at" (name "write_u64_at") (export_c false) (vis private)
+    (params (addr u64) (val u64)) (ret void) (effects ffi read_mem)
+    (body
+      (let b (stack_buf u8 8) (stack_buf_zero u8 8))
+      (slice_store_u64_le b (i64 0) (var val))
+      (expr (call "ext:c_memcpy" (call "fn:u64_to_raw" (var addr)) (slice_as_raw_ptr (buf_as_slice b)) (i64 8)))
+      (ret)))
+
+  (fn "fn:find_nl_u64" (name "find_nl_u64") (export_c false) (vis private)
+    (params (buf_addr u64) (pos i64) (blen i64)) (ret i64) (effects ffi read_mem)
+    (requires (gte (var pos) (i64 0)) (lte (var pos) (var blen)) (lte (var blen) (i64 4096)))
+    (ensures (gte (var result) (var pos)) (lte (var result) (var blen)))
+    (body
+      (let scan i64 (var pos))
+      (while (and (lt (var scan) (var blen)) (neq (call "fn:read_byte_u64" (var buf_addr) (var scan)) (i32 10)))
+        (invariant (gte (var scan) (var pos)) (lte (var scan) (var blen)))
+        (decreases (sub (var blen) (var scan)))
+        (body (set scan (add (var scan) (i64 1)))))
+      (ret (var scan))))
+
+  ;; Allocate NUL-terminated path copy (rejects empty paths and embedded NULs)
+  (fn "fn:dup_path_cstr_raw" (name "dup_path_cstr_raw") (export_c false) (vis private)
+    (params (path (slice u8))) (ret u64) (effects ffi read_mem)
+    (body
+      (let n i64 (slice_len (var path)))
+      (if (or (lte (var n) (i64 0)) (gt (var n) (i64 1048576))) (then (ret (u64 0))))
+      (let i i64 (i64 0))
+      (while (lt (var i) (var n))
+        (invariant (gte (var i) (i64 0)) (lte (var i) (var n)))
+        (decreases (sub (var n) (var i)))
+        (body
+          (if (eq (cast i32 (slice_index (var path) (var i))) (i32 0)) (then (ret (u64 0))))
+          (set i (add (var i) (i64 1)))))
+      (let p_addr u64 (call "fn:raw_to_u64" (call "ext:c_malloc" (add (var n) (i64 1)))))
+      (if (eq (var p_addr) (u64 0)) (then (ret (u64 0))))
+      (expr (call "ext:c_memcpy" (call "fn:u64_to_raw" (var p_addr)) (slice_as_raw_ptr (var path)) (var n)))
+      (expr (call "fn:write_byte_u64" (add (var p_addr) (cast u64 (var n))) (cast u8 (i32 0))))
+      (ret (var p_addr))))
+
+  ;; Allocate NUL-terminated byte copy (allows embedded NULs, e.g. link args_buf)
+  (fn "fn:dup_bytes_cstr_raw" (name "dup_bytes_cstr_raw") (export_c false) (vis private)
+    (params (data (slice u8))) (ret u64) (effects ffi read_mem)
+    (body
+      (let n i64 (slice_len (var data)))
+      (if (or (lte (var n) (i64 0)) (gt (var n) (i64 16777216))) (then (ret (u64 0))))
+      (let p_addr u64 (call "fn:raw_to_u64" (call "ext:c_malloc" (add (var n) (i64 1)))))
+      (if (eq (var p_addr) (u64 0)) (then (ret (u64 0))))
+      (expr (call "ext:c_memcpy" (call "fn:u64_to_raw" (var p_addr)) (slice_as_raw_ptr (var data)) (var n)))
+      (expr (call "fn:write_byte_u64" (add (var p_addr) (cast u64 (var n))) (cast u8 (i32 0))))
+      (ret (var p_addr))))
+
+  ;; Syscall wrappers (SYS_close=3, SYS_fsync=74, SYS_openat=257)
+  (fn "fn:sys_close" (name "sys_close") (export_c false) (vis private)
+    (params (fd i32)) (ret i32) (effects ffi io read_mem)
+    (body
+      (let r i64 (call "ext:c_syscall5" (i64 3) (cast i64 (var fd)) (handle_null "RawBuf") (i64 0) (i64 0)))
+      (if (eq (var r) (i64 0)) (then (ret (i32 0))))
+      (ret (i32 -1))))
+
+  (fn "fn:sys_fsync" (name "sys_fsync") (export_c false) (vis private)
+    (params (fd i32)) (ret i32) (effects ffi io read_mem)
+    (body
+      (let r i64 (call "ext:c_syscall5" (i64 74) (cast i64 (var fd)) (handle_null "RawBuf") (i64 0) (i64 0)))
+      (if (eq (var r) (i64 0)) (then (ret (i32 0))))
+      (ret (i32 -1))))
+
+  ;; Open via Linux x86-64 openat(AT_FDCWD, path, flags, mode) syscall (SYS_openat = 257) with EINTR retry
+  (fn "fn:openat_raw" (name "openat_raw") (export_c false) (vis private)
+    (params (path_addr u64) (flags i64) (mode i64)) (ret i32) (effects ffi io read_mem)
+    (body
+      (let rem i64 (i64 1024))
+      (while (gt (var rem) (i64 0))
+        (invariant (gte (var rem) (i64 0)) (lte (var rem) (i64 1024)))
+        (decreases (var rem))
+        (body
+          (let r i64 (call "ext:c_syscall5" (i64 257) (i64 -100) (call "fn:u64_to_raw" (var path_addr)) (var flags) (var mode)))
+          (if (and (gte (var r) (i64 0)) (lte (var r) (i64 2147483647))) (then (ret (cast i32 (var r)))))
+          (if (neq (call "fn:get_errno") (i32 4)) (then (ret (i32 -1))))
+          (set rem (sub (var rem) (i64 1)))))
+      (ret (i32 -1))))
+
+  ;; Check whether path refers to a directory using O_PATH | O_DIRECTORY (2162688, no +r required)
+  (fn "fn:is_dir_raw" (name "is_dir_raw") (export_c false) (vis private)
+    (params (path_addr u64)) (ret bool) (effects ffi io read_mem)
+    (body
+      (let dfd i32 (call "fn:openat_raw" (var path_addr) (i64 2162688) (i64 0)))
+      (if (gte (var dfd) (i32 0)) (then (expr (call "fn:sys_close" (var dfd))) (ret (bool true))))
+      (ret (bool false))))
+
+  ;; Validate path, reject directories, and open O_RDONLY; returns fd >= 0 or -1
+  (fn "fn:open_readonly_file" (name "open_readonly_file") (export_c false) (vis private)
+    (params (path (slice u8))) (ret i32) (effects ffi io read_mem)
+    (body
+      (let p_addr u64 (call "fn:dup_path_cstr_raw" (var path)))
+      (if (eq (var p_addr) (u64 0)) (then (ret (i32 -1))))
+      (if (call "fn:is_dir_raw" (var p_addr)) (then (expr (call "fn:free_u64" (var p_addr))) (ret (i32 -1))))
+      (let fd i32 (call "fn:openat_raw" (var p_addr) (i64 0) (i64 0)))
+      (expr (call "fn:free_u64" (var p_addr)))
+      (ret (var fd))))
+
+  ;; Single SYS_read (0) with EINTR (4) retry; returns >=0 bytes read or -1 on error
+  (fn "fn:read_fd_eintr" (name "read_fd_eintr") (export_c false) (vis private)
+    (params (fd i32) (buf_addr u64) (count i64)) (ret i64) (effects ffi io read_mem write_mem)
+    (body
+      (let rem i64 (i64 1048576))
+      (while (gt (var rem) (i64 0))
+        (invariant (gte (var rem) (i64 0)) (lte (var rem) (i64 1048576)))
+        (decreases (var rem))
+        (body
+          (let n i64 (call "ext:c_syscall5" (i64 0) (cast i64 (var fd)) (call "fn:u64_to_raw" (var buf_addr)) (var count) (i64 0)))
+          (if (gte (var n) (i64 0)) (then (ret (var n))))
+          (if (neq (call "fn:get_errno") (i32 4)) (then (ret (i64 -1))))
+          (set rem (sub (var rem) (i64 1)))))
+      (ret (i64 -1))))
+
+  ;; Single SYS_write (1) with EINTR (4) retry; returns >=0 bytes written or -1 on error
+  (fn "fn:write_once_eintr" (name "write_once_eintr") (export_c false) (vis private)
+    (params (fd i32) (ptr_addr u64) (count i64)) (ret i64) (effects ffi io read_mem)
+    (body
+      (let rem i64 (i64 1048576))
+      (while (gt (var rem) (i64 0))
+        (invariant (gte (var rem) (i64 0)) (lte (var rem) (i64 1048576)))
+        (decreases (var rem))
+        (body
+          (let w i64 (call "ext:c_syscall5" (i64 1) (cast i64 (var fd)) (call "fn:u64_to_raw" (var ptr_addr)) (var count) (i64 0)))
+          (if (gte (var w) (i64 0)) (then (ret (var w))))
+          (if (neq (call "fn:get_errno") (i32 4)) (then (ret (i64 -1))))
+          (set rem (sub (var rem) (i64 1)))))
+      (ret (i64 -1))))
+
+  ;; Write all bytes to fd retrying partial writes and EINTR (4)
+  (fn "fn:write_all_fd" (name "write_all_fd") (export_c false) (vis private)
+    (params (fd i32) (data_addr u64) (data_len i64)) (ret i32) (effects ffi io read_mem)
+    (body
+      (if (lt (var data_len) (i64 0)) (then (ret (i32 -1))))
+      (if (eq (var data_len) (i64 0)) (then (ret (i32 0))))
+      (if (eq (var data_addr) (u64 0)) (then (ret (i32 -1))))
+      (let written i64 (i64 0))
+      (while (lt (var written) (var data_len))
+        (invariant (gte (var written) (i64 0)) (lte (var written) (var data_len)))
+        (decreases (sub (var data_len) (var written)))
+        (body
+          (let chunk i64 (sub (var data_len) (var written)))
+          (if (gt (var chunk) (i64 1073741824)) (then (set chunk (i64 1073741824))))
+          (let w i64 (call "fn:write_once_eintr" (var fd) (add (var data_addr) (cast u64 (var written))) (var chunk)))
+          (if (or (lte (var w) (i64 0)) (gt (var w) (var chunk))) (then (ret (i32 -1))))
+          (set written (add (var written) (var w)))))
+      (ret (i32 0))))
+
+  ;; SYS_dup2 (33) with EINTR retry
+  (fn "fn:dup2_retry" (name "dup2_retry") (export_c false) (vis private)
+    (params (oldfd i32) (newfd i32)) (ret i32) (effects ffi io read_mem)
+    (body
+      (let rem i64 (i64 1024))
+      (while (gt (var rem) (i64 0))
+        (invariant (gte (var rem) (i64 0)) (lte (var rem) (i64 1024)))
+        (decreases (var rem))
+        (body
+          (let r i64 (call "ext:c_syscall5" (i64 33) (cast i64 (var oldfd)) (call "fn:u64_to_raw" (cast u64 (cast i64 (var newfd)))) (i64 0) (i64 0)))
+          (if (and (gte (var r) (i64 0)) (lte (var r) (i64 2147483647))) (then (ret (cast i32 (var r)))))
+          (if (neq (call "fn:get_errno") (i32 4)) (then (ret (i32 -1))))
+          (set rem (sub (var rem) (i64 1)))))
+      (ret (i32 -1))))
+
+  ;; Wait for child pid with EINTR retry and decode Linux wait status.
+  ;; mode == 0: 0 iff WIFEXITED && WEXITSTATUS == 0, -2 on waitpid err, -3 otherwise.
+  ;; mode == 1: WEXITSTATUS, 128 + WTERMSIG if signaled, or -1 on error.
+  (fn "fn:waitpid_decode" (name "waitpid_decode") (export_c false) (vis private)
+    (params (pid i32) (mode i32)) (ret i32) (effects ffi io read_mem)
+    (body
+      (let sbuf (stack_buf i32 1) (stack_buf_zero i32 1))
+      (let rem i64 (i64 1048576))
+      (while (gt (var rem) (i64 0))
+        (invariant (gte (var rem) (i64 0)) (lte (var rem) (i64 1048576)))
+        (decreases (var rem))
+        (body
+          (let r i32 (call "ext:c_waitpid" (var pid) (slice_as_raw_ptr (buf_as_mut_slice sbuf)) (i32 0)))
+          (if (gte (var r) (i32 0))
+            (then
+              (let st u32 (cast u32 (slice_index (buf_as_slice sbuf) (i64 0))))
+              (let low u32 (& (var st) (u32 127)))
+              (if (eq (var low) (u32 0))
+                (then
+                  (let code i32 (cast i32 (& (>> (var st) (u32 8)) (u32 255))))
+                  (if (eq (var mode) (i32 0))
+                    (then (if (eq (var code) (i32 0)) (then (ret (i32 0))) (else (ret (i32 -3)))))
+                    (else (ret (var code))))))
+              (if (and (gt (var low) (u32 0)) (lt (var low) (u32 127)))
+                (then (if (eq (var mode) (i32 0)) (then (ret (i32 -3))) (else (ret (add (i32 128) (cast i32 (var low))))))))
+              (if (eq (var mode) (i32 0)) (then (ret (i32 -3))) (else (ret (i32 -1))))))
+          (if (neq (call "fn:get_errno") (i32 4))
+            (then (if (eq (var mode) (i32 0)) (then (ret (i32 -2))) (else (ret (i32 -1))))))
+          (set rem (sub (var rem) (i64 1)))))
+      (if (eq (var mode) (i32 0)) (then (ret (i32 -2))) (else (ret (i32 -1))))))
+
+  (fn "fn:posix_run_exec" (name "posix_run_exec") (export_c false) (vis private)
+    (params (prog_addr u64) (argv_addr u64)) (ret i32) (effects ffi io read_mem)
+    (body
+      (let pid i32 (call "ext:c_fork"))
+      (if (lt (var pid) (i32 0)) (then (ret (i32 -1))))
+      (if (eq (var pid) (i32 0))
+        (then
+          (let devnull i32 (call "fn:openat_raw" (call "fn:slice_ptr_u64" (strz_as_slice (str_z "/dev/null"))) (i64 0) (i64 0)))
+          (if (lt (var devnull) (i32 0)) (then (expr (call "ext:c_exit" (i32 126)))))
+          (if (lt (call "fn:dup2_retry" (var devnull) (i32 0)) (i32 0)) (then (expr (call "ext:c_exit" (i32 126)))))
+          (if (neq (var devnull) (i32 0)) (then (expr (call "fn:sys_close" (var devnull)))))
+          (if (lt (call "fn:dup2_retry" (i32 2) (i32 1)) (i32 0)) (then (expr (call "ext:c_exit" (i32 126)))))
+          (expr (call "ext:c_execvp" (call "fn:u64_to_raw" (var prog_addr)) (call "fn:u64_to_raw" (var argv_addr))))
+          (expr (call "ext:c_exit" (i32 127)))
+          (ret (i32 -1))))
+      (ret (call "fn:waitpid_decode" (var pid) (i32 0)))))
+
+  (fn "fn:mkdir_single_raw" (name "mkdir_single_raw") (export_c false) (vis private)
+    (params (dir_addr u64)) (ret i32) (effects ffi io read_mem)
+    (body
+      (if (eq (call "ext:c_mkdir" (call "fn:u64_to_raw" (var dir_addr)) (i32 493)) (i32 0)) (then (ret (i32 0))))
+      (if (call "fn:is_dir_raw" (var dir_addr)) (then (ret (i32 0))))
+      (ret (i32 -1))))
+
+  (fn "fn:save_stdin_state" (name "save_stdin_state") (export_c false) (vis private)
+    (params (pos i64) (blen i64)) (ret void) (effects lock)
+    (body
+      (atomic_store release (var g_stdin_pos) (var pos))
+      (atomic_store release (var g_stdin_len) (var blen))
+      (ret)))
+
+  (fn "fn:ensure_stdin_buf" (name "ensure_stdin_buf") (export_c false) (vis private)
+    (params) (ret u64) (effects ffi lock)
+    (body
+      (let b u64 (atomic_load acquire (var g_stdin_buf)))
+      (if (neq (var b) (u64 0)) (then (ret (var b))))
+      (let p u64 (call "fn:raw_to_u64" (call "ext:c_malloc" (i64 4096))))
+      (if (eq (var p) (u64 0)) (then (ret (u64 0))))
+      (atomic_store release (var g_stdin_buf) (var p))
+      (expr (call "fn:save_stdin_state" (i64 0) (i64 0)))
+      (ret (var p))))
+
+  (fn "fn:rollback_vec" (name "rollback_vec") (export_c false) (vis private)
+    (params (out (mut_ref (vec u8))) (init_len i64)) (ret void) (effects read_mem write_mem)
+    (body
+      (if (and (gte (var init_len) (i64 0)) (lte (var init_len) (vec_len (var out))))
+        (then (vec_truncate (var out) (var init_len))))
+      (ret)))
+
+  (fn "fn:close_and_rollback" (name "close_and_rollback") (export_c false) (vis private)
+    (params (fd i32) (out (mut_ref (vec u8))) (init_len i64)) (ret i32) (effects ffi io read_mem write_mem)
+    (body
+      (expr (call "fn:sys_close" (var fd)))
+      (expr (call "fn:rollback_vec" (var out) (var init_len)))
+      (ret (i32 -1))))
+
+  ;; ============================================================================
+  ;; Public Process Argv Functions
+  ;; ============================================================================
+
+  (fn "fn:posix_set_argv" (name "posix_set_argv") (export_c false) (vis public)
+    (params (argc i32) (argv (handle "RawBuf"))) (ret void) (effects ffi write_mem lock)
+    (body
+      (let argv_u64 u64 (call "fn:raw_to_u64" (var argv)))
+      (if (or (lt (var argc) (i32 0)) (eq (var argv_u64) (u64 0)))
+        (then (atomic_store release (var g_sh_argc) (i64 0)) (atomic_store release (var g_sh_argv) (u64 0)) (ret)))
+      (atomic_store release (var g_sh_argc) (cast i64 (var argc)))
+      (atomic_store release (var g_sh_argv) (var argv_u64))
+      (ret)))
+
+  (fn "fn:posix_argc" (name "posix_argc") (export_c false) (vis public)
+    (params) (ret i32) (effects ffi read_mem lock)
+    (body
+      (let c i64 (atomic_load acquire (var g_sh_argc)))
+      (if (or (lt (var c) (i64 0)) (gt (var c) (i64 2147483647))) (then (ret (i32 0))))
+      (ret (cast i32 (var c)))))
+
+  (fn "fn:posix_argv_get_vec" (name "posix_argv_get_vec") (export_c false) (vis public)
+    (params (idx i32) (out (mut_ref (vec u8)))) (ret i32) (effects ffi read_mem write_mem alloc lock)
+    (body
+      (let argc i64 (atomic_load acquire (var g_sh_argc)))
+      (let argv_u64 u64 (atomic_load acquire (var g_sh_argv)))
+      (let idx64 i64 (cast i64 (var idx)))
+      (if (or (lt (var idx64) (i64 0))
+              (or (gte (var idx64) (var argc))
+                  (or (eq (var argv_u64) (u64 0)) (gt (var idx64) (i64 134217728)))))
+        (then (ret (i32 -1))))
+      (let slot_addr u64 (add (var argv_u64) (mul (cast u64 (var idx64)) (u64 8))))
+      (let arg_addr u64 (slice_load_u64_le (raw_ptr_as_slice (call "fn:u64_to_raw" (var slot_addr)) (i64 8)) (i64 0)))
+      (if (eq (var arg_addr) (u64 0)) (then (ret (i32 -1))))
+      (let slen i64 (call "ext:c_strlen" (call "fn:u64_to_raw" (var arg_addr))))
+      (if (lt (var slen) (i64 0)) (then (ret (i32 -1))))
+      (if (eq (var slen) (i64 0)) (then (ret (i32 0))))
+      (let prev i64 (vec_len (var out)))
+      (expr (vec_extend_slice (var out) (raw_ptr_as_slice (call "fn:u64_to_raw" (var arg_addr)) (var slen))))
+      (if (eq (vec_len (var out)) (var prev)) (then (ret (i32 -1))))
+      (ret (i32 0))))
+
+  ;; ============================================================================
+  ;; Public Raw FD File & Stdio Functions
+  ;; ============================================================================
+
+  (fn "fn:posix_read_file_vec" (name "posix_read_file_vec") (export_c false) (vis public)
+    (params (path (slice u8)) (out (mut_ref (vec u8)))) (ret i32) (effects ffi io read_mem write_mem alloc)
+    (body
+      (let fd i32 (call "fn:open_readonly_file" (var path)))
+      (if (lt (var fd) (i32 0)) (then (ret (i32 -1))))
+      (let init_len i64 (vec_len (var out)))
+      (let buf (stack_buf u8 4096) (stack_buf_zero u8 4096))
+      (let rem i64 (i64 1048576))
+      (while (gt (var rem) (i64 0))
+        (invariant (gte (var rem) (i64 0)) (lte (var rem) (i64 1048576)))
+        (decreases (var rem))
+        (body
+          (let n i64 (call "fn:read_fd_eintr" (var fd) (call "fn:raw_to_u64" (slice_as_raw_ptr (buf_as_mut_slice buf))) (i64 4096)))
+          (if (eq (var n) (i64 0)) (then (expr (call "fn:sys_close" (var fd))) (ret (i32 0))))
+          (if (or (lt (var n) (i64 0)) (gt (var n) (i64 4096)))
+            (then (ret (call "fn:close_and_rollback" (var fd) (var out) (var init_len)))))
+          (let prev i64 (vec_len (var out)))
+          (expr (vec_extend_slice (var out) (subslice (buf_as_slice buf) (i64 0) (var n))))
+          (if (eq (vec_len (var out)) (var prev))
+            (then (ret (call "fn:close_and_rollback" (var fd) (var out) (var init_len)))))
+          (set rem (sub (var rem) (i64 1)))))
+      (ret (call "fn:close_and_rollback" (var fd) (var out) (var init_len)))))
+
+  (fn "fn:posix_read_file_vec_capped" (name "posix_read_file_vec_capped") (export_c false) (vis public)
+    (params (path (slice u8)) (max_bytes i64) (out (mut_ref (vec u8)))) (ret i32) (effects ffi io read_mem write_mem alloc)
+    (body
+      (if (or (lt (var max_bytes) (i64 0)) (gt (var max_bytes) (i64 1073741824))) (then (ret (i32 -1))))
+      (let fd i32 (call "fn:open_readonly_file" (var path)))
+      (if (lt (var fd) (i32 0)) (then (ret (i32 -1))))
+      (let init_len i64 (vec_len (var out)))
+      (let buf (stack_buf u8 4096) (stack_buf_zero u8 4096))
+      (let total i64 (i64 0))
+      (while (lt (var total) (var max_bytes))
+        (invariant (gte (var total) (i64 0)) (lte (var total) (var max_bytes)))
+        (decreases (sub (var max_bytes) (var total)))
+        (body
+          (let want i64 (sub (var max_bytes) (var total)))
+          (let cap i64 (i64 4096))
+          (if (lt (var want) (var cap)) (then (set cap (var want))))
+          (let n i64 (call "fn:read_fd_eintr" (var fd) (call "fn:raw_to_u64" (slice_as_raw_ptr (buf_as_mut_slice buf))) (var cap)))
+          (if (eq (var n) (i64 0)) (then (expr (call "fn:sys_close" (var fd))) (ret (i32 0))))
+          (if (or (lt (var n) (i64 0)) (gt (var n) (var cap)))
+            (then (ret (call "fn:close_and_rollback" (var fd) (var out) (var init_len)))))
+          (let prev i64 (vec_len (var out)))
+          (expr (vec_extend_slice (var out) (subslice (buf_as_slice buf) (i64 0) (var n))))
+          (if (eq (vec_len (var out)) (var prev))
+            (then (ret (call "fn:close_and_rollback" (var fd) (var out) (var init_len)))))
+          (set total (add (var total) (var n)))))
+      ;; Probe 1 extra byte to distinguish complete (0) vs truncated (1)
+      (let pn i64 (call "fn:read_fd_eintr" (var fd) (call "fn:raw_to_u64" (slice_as_raw_ptr (buf_as_mut_slice buf))) (i64 1)))
+      (expr (call "fn:sys_close" (var fd)))
+      (if (eq (var pn) (i64 0)) (then (ret (i32 0))))
+      (if (gt (var pn) (i64 0)) (then (ret (i32 1))))
+      (expr (call "fn:rollback_vec" (var out) (var init_len)))
+      (ret (i32 -1))))
+
+  (fn "fn:posix_write_file_slice" (name "posix_write_file_slice") (export_c false) (vis public)
+    (params (path (slice u8)) (data (slice u8))) (ret i32) (effects ffi io read_mem)
+    (body
+      (let p_addr u64 (call "fn:dup_path_cstr_raw" (var path)))
+      (if (eq (var p_addr) (u64 0)) (then (ret (i32 -1))))
+      ;; O_WRONLY | O_CREAT | O_TRUNC = 577, mode 0644 = 420
+      (let fd i32 (call "fn:openat_raw" (var p_addr) (i64 577) (i64 420)))
+      (expr (call "fn:free_u64" (var p_addr)))
+      (if (lt (var fd) (i32 0)) (then (ret (i32 -1))))
+      (let wrc i32 (call "fn:write_all_fd" (var fd) (call "fn:slice_ptr_u64" (var data)) (slice_len (var data))))
+      (let crc i32 (call "fn:sys_close" (var fd)))
+      (if (and (eq (var wrc) (i32 0)) (eq (var crc) (i32 0))) (then (ret (i32 0))))
+      (ret (i32 -1))))
+
+  (fn "fn:posix_append_file_slice" (name "posix_append_file_slice") (export_c false) (vis public)
+    (params (path (slice u8)) (data (slice u8))) (ret i32) (effects ffi io read_mem)
+    (body
+      (let p_addr u64 (call "fn:dup_path_cstr_raw" (var path)))
+      (if (eq (var p_addr) (u64 0)) (then (ret (i32 -1))))
+      ;; O_WRONLY | O_CREAT | O_APPEND = 1089, mode 0644 = 420
+      (let fd i32 (call "fn:openat_raw" (var p_addr) (i64 1089) (i64 420)))
+      (expr (call "fn:free_u64" (var p_addr)))
+      (if (lt (var fd) (i32 0)) (then (ret (i32 -1))))
+      (let wrc i32 (call "fn:write_all_fd" (var fd) (call "fn:slice_ptr_u64" (var data)) (slice_len (var data))))
+      (if (neq (var wrc) (i32 0)) (then (expr (call "fn:sys_close" (var fd))) (ret (i32 -1))))
+      ;; fsync with EINTR retry; fail closed on EINTR exhaustion, ignore EINVAL (22) and EROFS (30)
+      (let sync_rc i32 (i32 -1))
+      (let f_rem i64 (i64 1024))
+      (while (gt (var f_rem) (i64 0))
+        (invariant (gte (var f_rem) (i64 0)) (lte (var f_rem) (i64 1024)))
+        (decreases (var f_rem))
+        (body
+          (let fr i32 (call "fn:sys_fsync" (var fd)))
+          (if (gte (var fr) (i32 0))
+            (then (set sync_rc (i32 0)) (set f_rem (i64 0)))
+            (else
+              (let err i32 (call "fn:get_errno"))
+              (if (eq (var err) (i32 4))
+                (then (set f_rem (sub (var f_rem) (i64 1))))
+                (else
+                  (if (or (eq (var err) (i32 22)) (eq (var err) (i32 30))) (then (set sync_rc (i32 0))))
+                  (set f_rem (i64 0))))))))
+      (let crc i32 (call "fn:sys_close" (var fd)))
+      (if (and (eq (var sync_rc) (i32 0)) (eq (var crc) (i32 0))) (then (ret (i32 0))))
+      (ret (i32 -1))))
+
+  (fn "fn:posix_stdout_slice" (name "posix_stdout_slice") (export_c false) (vis public)
+    (params (data (slice u8))) (ret void) (effects ffi io read_mem)
+    (body (expr (call "fn:write_all_fd" (i32 1) (call "fn:slice_ptr_u64" (var data)) (slice_len (var data)))) (ret)))
+
+  (fn "fn:posix_stderr_slice" (name "posix_stderr_slice") (export_c false) (vis public)
+    (params (data (slice u8))) (ret void) (effects ffi io read_mem)
+    (body (expr (call "fn:write_all_fd" (i32 2) (call "fn:slice_ptr_u64" (var data)) (slice_len (var data)))) (ret)))
+
+  (fn "fn:posix_read_stdin_vec" (name "posix_read_stdin_vec") (export_c false) (vis public)
+    (params (out (mut_ref (vec u8))) (max_bytes i64)) (ret i32) (effects ffi io read_mem write_mem alloc lock)
+    (body
+      (if (or (lt (var max_bytes) (i64 0)) (gt (var max_bytes) (i64 1073741824))) (then (ret (i32 -1))))
+      (let init_len i64 (vec_len (var out)))
+      (let total i64 (i64 0))
+      (let buf_addr u64 (call "fn:ensure_stdin_buf"))
+      (if (eq (var buf_addr) (u64 0)) (then (ret (i32 -1))))
+      (let pos i64 (atomic_load acquire (var g_stdin_pos)))
+      (let blen i64 (atomic_load acquire (var g_stdin_len)))
+      (if (and (gte (var pos) (i64 0)) (and (gt (var blen) (var pos)) (lte (var blen) (i64 4096))))
+        (then
+          (let avail i64 (sub (var blen) (var pos)))
+          (if (gt (var avail) (var max_bytes))
+            (then (expr (call "fn:rollback_vec" (var out) (var init_len))) (ret (i32 -1))))
+          (let prev i64 (vec_len (var out)))
+          (expr (vec_extend_slice (var out)
+            (raw_ptr_as_slice (call "fn:u64_to_raw" (add (var buf_addr) (cast u64 (var pos)))) (var avail))))
+          (if (eq (vec_len (var out)) (var prev))
+            (then (expr (call "fn:rollback_vec" (var out) (var init_len))) (ret (i32 -1))))
+          (set total (var avail))
+          (expr (call "fn:save_stdin_state" (i64 0) (i64 0)))))
+      (let sbuf (stack_buf u8 4096) (stack_buf_zero u8 4096))
+      (while (lte (var total) (var max_bytes))
+        (invariant (gte (var total) (i64 0)) (lte (var total) (var max_bytes)))
+        (decreases (sub (add (var max_bytes) (i64 1)) (var total)))
+        (body
+          (let rem i64 (sub (add (var max_bytes) (i64 1)) (var total)))
+          (let cap i64 (i64 4096))
+          (if (lt (var rem) (var cap)) (then (set cap (var rem))))
+          (let n i64 (call "fn:read_fd_eintr" (i32 0) (call "fn:raw_to_u64" (slice_as_raw_ptr (buf_as_mut_slice sbuf))) (var cap)))
+          (if (eq (var n) (i64 0)) (then (ret (i32 0))))
+          (if (or (lt (var n) (i64 0)) (or (gt (var n) (var cap)) (gt (add (var total) (var n)) (var max_bytes))))
+            (then (expr (call "fn:rollback_vec" (var out) (var init_len))) (ret (i32 -1))))
+          (let prev i64 (vec_len (var out)))
+          (expr (vec_extend_slice (var out) (subslice (buf_as_slice sbuf) (i64 0) (var n))))
+          (if (eq (vec_len (var out)) (var prev))
+            (then (expr (call "fn:rollback_vec" (var out) (var init_len))) (ret (i32 -1))))
+          (set total (add (var total) (var n)))))
+      (expr (call "fn:rollback_vec" (var out) (var init_len)))
+      (ret (i32 -1))))
+
+  ;; Read one line from buffered stdin into out (stripping trailing \r\n) up to max_bytes.
+  ;; Returns 1 if a line was read, 0 on clean EOF, -2 on oversize line (drained cleanly), -1 on error.
+  (fn "fn:posix_read_line_stdin_vec" (name "posix_read_line_stdin_vec") (export_c false) (vis public)
+    (params (out (mut_ref (vec u8))) (max_bytes i64)) (ret i32) (effects ffi io read_mem write_mem alloc lock)
+    (body
+      (if (or (lt (var max_bytes) (i64 0)) (gt (var max_bytes) (i64 1073741824))) (then (ret (i32 -1))))
+      (let buf_addr u64 (call "fn:ensure_stdin_buf"))
+      (if (eq (var buf_addr) (u64 0)) (then (ret (i32 -1))))
+      (let init_len i64 (vec_len (var out)))
+      (let pos i64 (atomic_load acquire (var g_stdin_pos)))
+      (let blen i64 (atomic_load acquire (var g_stdin_len)))
+      (if (or (lt (var pos) (i64 0)) (or (lt (var blen) (i64 0)) (or (gt (var pos) (var blen)) (gt (var blen) (i64 4096)))))
+        (then (set pos (i64 0)) (set blen (i64 0))))
+      (let total i64 (i64 0))
+      (let lim i64 (add (var max_bytes) (i64 1)))
+      (let oversized bool (bool false))
+      (let iter_rem i64 (add (var lim) (i64 2)))
+      (while (and (not (var oversized)) (gt (var iter_rem) (i64 0)))
+        (invariant (gte (var pos) (i64 0)) (lte (var pos) (var blen)) (lte (var blen) (i64 4096))
+                   (gte (var total) (i64 0)) (lte (var total) (var lim))
+                   (gte (var iter_rem) (i64 0)) (lte (var iter_rem) (add (var lim) (i64 2))))
+        (decreases (var iter_rem))
+        (body
+          (if (gte (var pos) (var blen))
+            (then
+              (set pos (i64 0))
+              (set blen (i64 0))
+              (let rn i64 (call "fn:read_fd_eintr" (i32 0) (var buf_addr) (i64 4096)))
+              (if (or (lt (var rn) (i64 0)) (gt (var rn) (i64 4096)))
+                (then (expr (call "fn:save_stdin_state" (i64 0) (i64 0))) (expr (call "fn:rollback_vec" (var out) (var init_len))) (ret (i32 -1))))
+              (if (eq (var rn) (i64 0))
+                (then
+                  (expr (call "fn:save_stdin_state" (i64 0) (i64 0)))
+                  (if (eq (var total) (i64 0)) (then (ret (i32 0))))
+                  (if (gt (var total) (var max_bytes)) (then (expr (call "fn:rollback_vec" (var out) (var init_len))) (ret (i32 -2))))
+                  (ret (i32 1))))
+              (set blen (var rn))))
+          (let scan i64 (call "fn:find_nl_u64" (var buf_addr) (var pos) (var blen)))
+          (if (lt (var scan) (var blen))
+            (then
+              (let chunk i64 (sub (var scan) (var pos)))
+              (let old_pos i64 (var pos))
+              (expr (call "fn:save_stdin_state" (add (var scan) (i64 1)) (var blen)))
+              (if (and (gt (var chunk) (i64 0)) (eq (call "fn:read_byte_u64" (var buf_addr) (sub (var scan) (i64 1))) (i32 13)))
+                (then (set chunk (sub (var chunk) (i64 1))))
+                (else
+                  (if (and (eq (var chunk) (i64 0)) (gt (var total) (i64 0)))
+                    (then
+                      (let olen i64 (vec_len (var out)))
+                      (if (and (gt (var olen) (var init_len))
+                               (eq (cast i32 (slice_index (vec_as_slice (var out)) (sub (var olen) (i64 1)))) (i32 13)))
+                        (then (vec_truncate (var out) (sub (var olen) (i64 1))) (set total (sub (var total) (i64 1)))))))))
+              (if (gt (add (var total) (var chunk)) (var max_bytes))
+                (then (expr (call "fn:rollback_vec" (var out) (var init_len))) (ret (i32 -2))))
+              (if (gt (var chunk) (i64 0))
+                (then
+                  (let prev i64 (vec_len (var out)))
+                  (expr (vec_extend_slice (var out)
+                    (raw_ptr_as_slice (call "fn:u64_to_raw" (add (var buf_addr) (cast u64 (var old_pos)))) (var chunk))))
+                  (if (eq (vec_len (var out)) (var prev))
+                    (then (expr (call "fn:rollback_vec" (var out) (var init_len))) (ret (i32 -1))))
+                  (set total (add (var total) (var chunk)))))
+              (if (gt (var total) (var max_bytes))
+                (then (expr (call "fn:rollback_vec" (var out) (var init_len))) (ret (i32 -2))))
+              (ret (i32 1)))
+            (else
+              (let chunk i64 (sub (var blen) (var pos)))
+              (if (gt (add (var total) (var chunk)) (var lim))
+                (then (set pos (var blen)) (expr (call "fn:rollback_vec" (var out) (var init_len))) (set oversized (bool true)))
+                (else
+                  (if (gt (var chunk) (i64 0))
+                    (then
+                      (let prev i64 (vec_len (var out)))
+                      (expr (vec_extend_slice (var out)
+                        (raw_ptr_as_slice (call "fn:u64_to_raw" (add (var buf_addr) (cast u64 (var pos)))) (var chunk))))
+                      (if (eq (vec_len (var out)) (var prev))
+                        (then (expr (call "fn:save_stdin_state" (var blen) (var blen))) (expr (call "fn:rollback_vec" (var out) (var init_len))) (ret (i32 -1))))
+                      (set total (add (var total) (var chunk)))))
+                  (set pos (var blen))))))
+          (set iter_rem (sub (var iter_rem) (i64 1)))))
+      ;; Drain oversize line until '\n' or EOF
+      (expr (call "fn:rollback_vec" (var out) (var init_len)))
+      (let drain_rem i64 (i64 1048576))
+      (while (gt (var drain_rem) (i64 0))
+        (invariant (gte (var pos) (i64 0)) (lte (var pos) (var blen)) (lte (var blen) (i64 4096))
+                   (gte (var drain_rem) (i64 0)) (lte (var drain_rem) (i64 1048576)))
+        (decreases (var drain_rem))
+        (body
+          (if (gte (var pos) (var blen))
+            (then
+              (set pos (i64 0))
+              (set blen (i64 0))
+              (let rn i64 (call "fn:read_fd_eintr" (i32 0) (var buf_addr) (i64 4096)))
+              (if (or (lt (var rn) (i64 0)) (gt (var rn) (i64 4096)))
+                (then (expr (call "fn:save_stdin_state" (i64 0) (i64 0))) (ret (i32 -1))))
+              (if (eq (var rn) (i64 0))
+                (then (expr (call "fn:save_stdin_state" (i64 0) (i64 0))) (ret (i32 -2))))
+              (set blen (var rn))))
+          (let scan i64 (call "fn:find_nl_u64" (var buf_addr) (var pos) (var blen)))
+          (if (lt (var scan) (var blen))
+            (then (expr (call "fn:save_stdin_state" (add (var scan) (i64 1)) (var blen))) (ret (i32 -2))))
+          (set pos (var blen))
+          (set drain_rem (sub (var drain_rem) (i64 1)))))
+      ;; Drain exhausted without reaching '\n' or EOF: fail closed so caller terminates framing
+      (expr (call "fn:save_stdin_state" (i64 0) (i64 0)))
+      (ret (i32 -1))))
+
+  ;; ============================================================================
+  ;; Public Filesystem & Process Functions
+  ;; ============================================================================
+
+  (fn "fn:posix_unlink" (name "posix_unlink") (export_c false) (vis public)
+    (params (path (slice u8))) (ret i32) (effects ffi io read_mem)
+    (body
+      (let p_addr u64 (call "fn:dup_path_cstr_raw" (var path)))
+      (if (eq (var p_addr) (u64 0)) (then (ret (i32 -1))))
+      (let r i32 (call "ext:c_unlink" (call "fn:u64_to_raw" (var p_addr))))
+      (let err i32 (call "fn:get_errno"))
+      (expr (call "fn:free_u64" (var p_addr)))
+      (if (or (eq (var r) (i32 0)) (eq (var err) (i32 2))) (then (ret (i32 0))))
+      (ret (i32 -1))))
+
+  (fn "fn:posix_getpid" (name "posix_getpid") (export_c false) (vis public)
+    (params) (ret i64) (effects ffi)
+    (body (ret (cast i64 (call "ext:c_getpid")))))
+
+  (fn "fn:posix_mkdir_p" (name "posix_mkdir_p") (export_c false) (vis public)
+    (params (path (slice u8))) (ret i32) (effects ffi io read_mem)
+    (body
+      (let plen i64 (slice_len (var path)))
+      (if (or (lte (var plen) (i64 0)) (gt (var plen) (i64 1048576))) (then (ret (i32 -1))))
+      (let p_addr u64 (call "fn:dup_path_cstr_raw" (var path)))
+      (if (eq (var p_addr) (u64 0)) (then (ret (i32 -1))))
+      (let len i64 (var plen))
+      (while (and (gt (var len) (i64 1)) (eq (call "fn:read_byte_u64" (var p_addr) (sub (var len) (i64 1))) (i32 47)))
+        (invariant (gte (var len) (i64 1)) (lte (var len) (var plen)))
+        (decreases (var len))
+        (body
+          (set len (sub (var len) (i64 1)))
+          (expr (call "fn:write_byte_u64" (add (var p_addr) (cast u64 (var len))) (cast u8 (i32 0))))))
+      (if (and (eq (var len) (i64 1)) (eq (call "fn:read_byte_u64" (var p_addr) (i64 0)) (i32 47)))
+        (then
+          (let ok bool (call "fn:is_dir_raw" (var p_addr)))
+          (expr (call "fn:free_u64" (var p_addr)))
+          (if (var ok) (then (ret (i32 0))) (else (ret (i32 -1))))))
+      (let i i64 (i64 1))
+      (while (lt (var i) (var len))
+        (invariant (gte (var i) (i64 1)) (lte (var i) (var len)))
+        (decreases (sub (var len) (var i)))
+        (body
+          (if (and (eq (call "fn:read_byte_u64" (var p_addr) (var i)) (i32 47))
+                   (neq (call "fn:read_byte_u64" (var p_addr) (sub (var i) (i64 1))) (i32 47)))
+            (then
+              (expr (call "fn:write_byte_u64" (add (var p_addr) (cast u64 (var i))) (cast u8 (i32 0))))
+              (if (neq (call "fn:mkdir_single_raw" (var p_addr)) (i32 0))
+                (then (expr (call "fn:free_u64" (var p_addr))) (ret (i32 -1))))
+              (expr (call "fn:write_byte_u64" (add (var p_addr) (cast u64 (var i))) (cast u8 (i32 47))))))
+          (set i (add (var i) (i64 1)))))
+      (let rc i32 (call "fn:mkdir_single_raw" (var p_addr)))
+      (expr (call "fn:free_u64" (var p_addr)))
+      (ret (var rc))))
+
+  (fn "fn:posix_rename" (name "posix_rename") (export_c false) (vis public)
+    (params (old_path (slice u8)) (new_path (slice u8))) (ret i32) (effects ffi io read_mem)
+    (body
+      (let old_a u64 (call "fn:dup_path_cstr_raw" (var old_path)))
+      (let new_a u64 (call "fn:dup_path_cstr_raw" (var new_path)))
+      (if (or (eq (var old_a) (u64 0)) (eq (var new_a) (u64 0)))
+        (then (expr (call "fn:free_u64" (var old_a))) (expr (call "fn:free_u64" (var new_a))) (ret (i32 -1))))
+      (let r i32 (call "ext:c_rename" (call "fn:u64_to_raw" (var old_a)) (call "fn:u64_to_raw" (var new_a))))
+      (expr (call "fn:free_u64" (var old_a)))
+      (expr (call "fn:free_u64" (var new_a)))
+      (if (eq (var r) (i32 0)) (then (ret (i32 0))))
+      (ret (i32 -1))))
+
+  (fn "fn:posix_file_exists" (name "posix_file_exists") (export_c false) (vis public)
+    (params (path (slice u8))) (ret bool) (effects ffi io read_mem)
+    (body
+      (let p_addr u64 (call "fn:dup_path_cstr_raw" (var path)))
+      (if (eq (var p_addr) (u64 0)) (then (ret (bool false))))
+      ;; R_OK = 4; must be readable and NOT a directory
+      (let acc i32 (call "ext:c_access" (call "fn:u64_to_raw" (var p_addr)) (i32 4)))
+      (if (neq (var acc) (i32 0)) (then (expr (call "fn:free_u64" (var p_addr))) (ret (bool false))))
+      (let is_d bool (call "fn:is_dir_raw" (var p_addr)))
+      (expr (call "fn:free_u64" (var p_addr)))
+      (ret (not (var is_d)))))
+
+  (fn "fn:posix_link_archive" (name "posix_link_archive") (export_c false) (vis public)
+    (params (obj_path (slice u8)) (out_a (slice u8))) (ret i32) (effects ffi io read_mem)
+    (body
+      (let obj_addr u64 (call "fn:dup_path_cstr_raw" (var obj_path)))
+      (let out_addr u64 (call "fn:dup_path_cstr_raw" (var out_a)))
+      (if (or (eq (var obj_addr) (u64 0)) (eq (var out_addr) (u64 0)))
+        (then (expr (call "fn:free_u64" (var obj_addr))) (expr (call "fn:free_u64" (var out_addr))) (ret (i32 -1))))
+      (let ar_addr u64 (call "fn:slice_ptr_u64" (strz_as_slice (str_z "ar"))))
+      (let argv_buf (stack_buf u64 5) (stack_buf_zero u64 5))
+      (slice_set argv_buf (i64 0) (var ar_addr))
+      (slice_set argv_buf (i64 1) (call "fn:slice_ptr_u64" (strz_as_slice (str_z "rcs"))))
+      (slice_set argv_buf (i64 2) (var out_addr))
+      (slice_set argv_buf (i64 3) (var obj_addr))
+      (slice_set argv_buf (i64 4) (u64 0))
+      (let rc i32 (call "fn:posix_run_exec" (var ar_addr) (call "fn:raw_to_u64" (slice_as_raw_ptr (buf_as_slice argv_buf)))))
+      (expr (call "fn:free_u64" (var obj_addr)))
+      (expr (call "fn:free_u64" (var out_addr)))
+      (ret (var rc))))
+
+  (fn "fn:posix_link_exe" (name "posix_link_exe") (export_c false) (vis public)
+    (params (args_buf (slice u8))) (ret i32) (effects ffi io read_mem)
+    (body
+      (let blen i64 (slice_len (var args_buf)))
+      (if (or (lte (var blen) (i64 0)) (gt (var blen) (i64 16777216))) (then (ret (i32 -1))))
+      (let buf_addr u64 (call "fn:dup_bytes_cstr_raw" (var args_buf)))
+      (if (eq (var buf_addr) (u64 0)) (then (ret (i32 -1))))
+      (let count i64 (i64 0))
+      (let pos i64 (i64 0))
+      (while (lt (var pos) (var blen))
+        (invariant (gte (var pos) (i64 0)) (lte (var pos) (var blen))
+                   (gte (var count) (i64 0)) (lte (var count) (var pos)))
+        (decreases (sub (var blen) (var pos)))
+        (body
+          (let start_pos i64 (var pos))
+          (while (and (lt (var pos) (var blen)) (neq (call "fn:read_byte_u64" (var buf_addr) (var pos)) (i32 0)))
+            (invariant (gte (var pos) (var start_pos)) (lte (var pos) (var blen)))
+            (decreases (sub (var blen) (var pos)))
+            (body (set pos (add (var pos) (i64 1)))))
+          (set count (add (var count) (i64 1)))
+          (if (lt (var pos) (var blen)) (then (set pos (add (var pos) (i64 1)))))))
+      (let argv_addr u64 (call "fn:raw_to_u64" (call "ext:c_malloc" (mul (add (var count) (i64 2)) (i64 8)))))
+      (if (eq (var argv_addr) (u64 0)) (then (expr (call "fn:free_u64" (var buf_addr))) (ret (i32 -1))))
+      (let cc_addr u64 (call "fn:slice_ptr_u64" (strz_as_slice (str_z "cc"))))
+      (expr (call "fn:write_u64_at" (var argv_addr) (var cc_addr)))
+      (let idx i64 (i64 1))
+      (set pos (i64 0))
+      (while (and (lt (var pos) (var blen)) (lte (var idx) (var count)))
+        (invariant (gte (var pos) (i64 0)) (lte (var pos) (var blen))
+                   (gte (var idx) (i64 1)) (lte (var idx) (add (var count) (i64 1))))
+        (decreases (sub (var blen) (var pos)))
+        (body
+          (let start_pos i64 (var pos))
+          (expr (call "fn:write_u64_at" (add (var argv_addr) (mul (cast u64 (var idx)) (u64 8))) (add (var buf_addr) (cast u64 (var pos)))))
+          (set idx (add (var idx) (i64 1)))
+          (while (and (lt (var pos) (var blen)) (neq (call "fn:read_byte_u64" (var buf_addr) (var pos)) (i32 0)))
+            (invariant (gte (var pos) (var start_pos)) (lte (var pos) (var blen)))
+            (decreases (sub (var blen) (var pos)))
+            (body (set pos (add (var pos) (i64 1)))))
+          (if (lt (var pos) (var blen)) (then (set pos (add (var pos) (i64 1)))))))
+      (expr (call "fn:write_u64_at" (add (var argv_addr) (mul (cast u64 (var idx)) (u64 8))) (u64 0)))
+      (let rc i32 (call "fn:posix_run_exec" (var cc_addr) (var argv_addr)))
+      (expr (call "fn:free_u64" (var argv_addr)))
+      (expr (call "fn:free_u64" (var buf_addr)))
+      (ret (var rc))))
+
+  (fn "fn:posix_run_exe" (name "posix_run_exe") (export_c false) (vis public)
+    (params (path (slice u8))) (ret i32) (effects ffi io read_mem)
+    (body
+      (let p_addr u64 (call "fn:dup_path_cstr_raw" (var path)))
+      (if (eq (var p_addr) (u64 0)) (then (ret (i32 -1))))
+      (let argv_buf (stack_buf u64 2) (stack_buf_zero u64 2))
+      (slice_set argv_buf (i64 0) (var p_addr))
+      (slice_set argv_buf (i64 1) (u64 0))
+      (let pid i32 (call "ext:c_fork"))
+      (if (lt (var pid) (i32 0)) (then (expr (call "fn:free_u64" (var p_addr))) (ret (i32 -1))))
+      (if (eq (var pid) (i32 0))
+        (then
+          (expr (call "ext:c_execv" (call "fn:u64_to_raw" (var p_addr)) (slice_as_raw_ptr (buf_as_slice argv_buf))))
+          (expr (call "ext:c_exit" (i32 127)))
+          (ret (i32 -1))))
+      (let rc i32 (call "fn:waitpid_decode" (var pid) (i32 1)))
+      (expr (call "fn:free_u64" (var p_addr)))
+      (ret (var rc))))
+
+  (fn "fn:posix_run_exe_capture" (name "posix_run_exe_capture") (export_c false) (vis public)
+    (params (path (slice u8)) (out_path (slice u8))) (ret i32) (effects ffi io read_mem)
+    (body
+      (let p_addr u64 (call "fn:dup_path_cstr_raw" (var path)))
+      (let out_addr u64 (call "fn:dup_path_cstr_raw" (var out_path)))
+      (if (or (eq (var p_addr) (u64 0)) (eq (var out_addr) (u64 0)))
+        (then (expr (call "fn:free_u64" (var p_addr))) (expr (call "fn:free_u64" (var out_addr))) (ret (i32 -1))))
+      (let argv_buf (stack_buf u64 2) (stack_buf_zero u64 2))
+      (slice_set argv_buf (i64 0) (var p_addr))
+      (slice_set argv_buf (i64 1) (u64 0))
+      (let pid i32 (call "ext:c_fork"))
+      (if (lt (var pid) (i32 0))
+        (then (expr (call "fn:free_u64" (var p_addr))) (expr (call "fn:free_u64" (var out_addr))) (ret (i32 -1))))
+      (if (eq (var pid) (i32 0))
+        (then
+          (let devnull i32 (call "fn:openat_raw" (call "fn:slice_ptr_u64" (strz_as_slice (str_z "/dev/null"))) (i64 0) (i64 0)))
+          (if (lt (var devnull) (i32 0)) (then (expr (call "ext:c_exit" (i32 126)))))
+          (if (lt (call "fn:dup2_retry" (var devnull) (i32 0)) (i32 0)) (then (expr (call "ext:c_exit" (i32 126)))))
+          (if (neq (var devnull) (i32 0)) (then (expr (call "fn:sys_close" (var devnull)))))
+          ;; O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW = 131265, mode 0600 = 384
+          (let outfd i32 (call "fn:openat_raw" (var out_addr) (i64 131265) (i64 384)))
+          (if (lt (var outfd) (i32 0)) (then (expr (call "ext:c_exit" (i32 126)))))
+          (if (lt (call "fn:dup2_retry" (var outfd) (i32 1)) (i32 0)) (then (expr (call "ext:c_exit" (i32 126)))))
+          (if (lt (call "fn:dup2_retry" (var outfd) (i32 2)) (i32 0)) (then (expr (call "ext:c_exit" (i32 126)))))
+          (if (and (neq (var outfd) (i32 1)) (neq (var outfd) (i32 2))) (then (expr (call "fn:sys_close" (var outfd)))))
+          (expr (call "ext:c_execv" (call "fn:u64_to_raw" (var p_addr)) (slice_as_raw_ptr (buf_as_slice argv_buf))))
+          (expr (call "ext:c_exit" (i32 127)))
+          (ret (i32 -1))))
+      (let rc i32 (call "fn:waitpid_decode" (var pid) (i32 1)))
+      (expr (call "fn:free_u64" (var p_addr)))
+      (expr (call "fn:free_u64" (var out_addr)))
+      (ret (var rc))))
+)

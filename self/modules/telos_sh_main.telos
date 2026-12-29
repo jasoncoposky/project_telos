@@ -230,7 +230,7 @@
   ;; ============================================================================
   (fn "fn:read_arg" (name "read_arg") (export_c false) (vis private)
     (params (idx i64) (argc i64) (out (mut_ref (vec u8))))
-    (ret i32) (effects ffi read_mem write_mem alloc)
+    (ret i32) (effects ffi read_mem write_mem alloc lock)
     (body
       (vec_clear (var out))
       (if (or (lt (var idx) (i64 0)) (or (gte (var idx) (var argc)) (gt (var idx) (i64 2147483647))))
@@ -449,7 +449,7 @@
 
   (fn "fn:parse_cli" (name "parse_cli") (export_c false) (vis private)
     (params (opts (mut_ref (struct "CliOpts"))))
-    (ret i32) (effects ffi io read_mem write_mem alloc)
+    (ret i32) (effects ffi io read_mem write_mem alloc lock)
     (body
       (let argc i64 (cast i64 (call "shim::fn:sh_argc")))
       (if (lte (var argc) (i64 1))
@@ -1030,7 +1030,7 @@
   ;; ============================================================================
   (fn "fn:main" (name "main") (export_c true) (vis public)
     (params (argc i32) (argv (handle "RawBuf")))
-    (ret i32) (effects ffi io read_mem write_mem alloc)
+    (ret i32) (effects ffi io read_mem write_mem alloc lock)
     (body
       (expr (call "shim::fn:sh_set_argv" (var argc) (var argv)))
       (let opts (struct "CliOpts") (call "fn:opts_new"))

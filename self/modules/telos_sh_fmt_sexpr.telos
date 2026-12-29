@@ -1254,7 +1254,7 @@
   (fn "fn:run_fmt" (name "run_fmt") (export_c false) (vis public)
     (params (in_path (slice u8)) (to_fmt i32) (out_path (slice u8)))
     (ret i32)
-    (effects ffi io read_mem write_mem alloc)
+    (effects ffi io read_mem write_mem alloc lock)
     (body
       (if (or (lte (slice_len (var in_path)) (i64 0))
               (and (neq (var to_fmt) (i32 0)) (neq (var to_fmt) (i32 1))))

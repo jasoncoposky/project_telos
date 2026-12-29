@@ -4,6 +4,10 @@
   "default_format": "sexpr",
   "modules": [
     {
+      "name": "telos_sh_posix",
+      "path": "modules/telos_sh_posix.telos"
+    },
+    {
       "name": "telos_sh_shim",
       "path": "modules/telos_sh_shim.telos"
     },
