@@ -2154,28 +2154,38 @@ python3 - "$C3B_FMT_DIR/float_norm.json" <<'PY'
 import json, sys
 d = json.loads(open(sys.argv[1]).read())
 assert d["module_name"] == "float_norm" and d["ir_version"] == 10
+body = d["functions"][0]["body"]
+vals = [st["init"]["value"] for st in body[:5]]
+assert all(st["init"]["kind"] == "lit_f64" for st in body[:5]), body[:5]
+assert vals == [1.5, -0.5, 1.5, 1.0, 1e5], f"unexpected normalized floats: {vals!r}"
 PY
 "$TELOS_STAGE0" fmt --input "$C3B_FMT_DIR/float_norm.json" --to sexpr > "$C3B_FMT_DIR/float_norm_s0.telos"
-echo "OK: S-expr float normalization emits valid RFC 8259 JSON accepted by json.loads and Stage-0"
+echo "OK: S-expr float normalization emits valid RFC 8259 JSON ([1.5, -0.5, 1.5, 1.0, 1e5]) accepted by json.loads and Stage-0"
 
-# Fail-closed fmt rejections (rc != 0 AND 0 bytes on stdout)
+# Fail-closed fmt rejections (rc != 0, 0 bytes on stdout, exact stderr diagnostic)
 c3b_expect_fmt_reject() {
     local label="$1"
-    local stdin_file="$2"
-    shift 2
+    local expect_pat="$2"
+    local stdin_file="$3"
+    shift 3
     local out_f="$C3B_FMT_DIR/reject_stdout.tmp"
-    rm -f "$out_f"
+    local err_f="$C3B_FMT_DIR/reject_stderr.tmp"
+    rm -f "$out_f" "$err_f"
     set +e
     if [ -n "$stdin_file" ]; then
-        "$@" < "$stdin_file" > "$out_f" 2>/dev/null
+        "$@" < "$stdin_file" > "$out_f" 2> "$err_f"
     else
-        "$@" > "$out_f" 2>/dev/null
+        "$@" > "$out_f" 2> "$err_f"
     fi
     local rc=$?
     set -e
     local sz=0
     if [ -f "$out_f" ]; then
         sz="$(stat -c %s "$out_f")"
+    fi
+    local err_txt=""
+    if [ -f "$err_f" ]; then
+        err_txt="$(cat "$err_f")"
     fi
     if [ "$rc" -eq 0 ]; then
         echo "FAIL: fmt rejection '$label' unexpectedly succeeded!" >&2
@@ -2185,7 +2195,11 @@ c3b_expect_fmt_reject() {
         echo "FAIL: fmt rejection '$label' leaked $sz bytes to stdout!" >&2
         exit 1
     fi
-    echo "OK (fmt rejected rc=$rc, 0 stdout bytes): $label"
+    if [[ "$err_txt" != *"$expect_pat"* ]]; then
+        echo "FAIL: fmt rejection '$label' stderr mismatch (expected '$expect_pat'): $err_txt" >&2
+        exit 1
+    fi
+    echo "OK (fmt rejected rc=$rc, 0 stdout bytes, matched '$expect_pat'): $label"
 }
 
 cat > "$C3B_FMT_DIR/bad_f64_inj.json" <<'EOF'
@@ -2204,17 +2218,17 @@ printf '{not valid json' > "$C3B_FMT_DIR/bad_json.json"
 printf '(module "bad_sexpr" (unclosed' > "$C3B_FMT_DIR/bad_sexpr.telos"
 : > "$C3B_FMT_DIR/empty.in"
 
-c3b_expect_fmt_reject "lit_f64 injection"      "" "$OUT_DIR/telos_stage2" fmt --input "$C3B_FMT_DIR/bad_f64_inj.json" --to sexpr
-c3b_expect_fmt_reject "bare-ident injection"   "" "$OUT_DIR/telos_stage2" fmt --input "$C3B_FMT_DIR/bad_ident_inj.json" --to sexpr
-c3b_expect_fmt_reject "non-pow2 align: 3"      "" "$OUT_DIR/telos_stage2" fmt --input "$C3B_FMT_DIR/bad_align.json" --to sexpr
-c3b_expect_fmt_reject "non-empty enums"        "" "$OUT_DIR/telos_stage2" fmt --input "$C3B_FMT_DIR/bad_enums.json" --to sexpr
-c3b_expect_fmt_reject "malformed JSON"         "" "$OUT_DIR/telos_stage2" fmt --input "$C3B_FMT_DIR/bad_json.json" --to sexpr
-c3b_expect_fmt_reject "malformed S-expr"       "" "$OUT_DIR/telos_stage2" fmt --input "$C3B_FMT_DIR/bad_sexpr.telos" --to json
-c3b_expect_fmt_reject "empty stdin"            "$C3B_FMT_DIR/empty.in" "$OUT_DIR/telos_stage2" fmt --input - --to json
-c3b_expect_fmt_reject "invalid --to yaml"      "" "$OUT_DIR/telos_stage2" fmt --input "$C3B_FMT_DIR/float_norm.telos" --to yaml
-c3b_expect_fmt_reject "disallowed --emit-exe"  "" "$OUT_DIR/telos_stage2" fmt --input "$C3B_FMT_DIR/float_norm.telos" --to json --emit-exe "$C3B_FMT_DIR/nope"
-c3b_expect_fmt_reject "disallowed --lto"       "" "$OUT_DIR/telos_stage2" fmt --input "$C3B_FMT_DIR/float_norm.telos" --to json --lto
-c3b_expect_fmt_reject "duplicate --to"         "" "$OUT_DIR/telos_stage2" fmt --input "$C3B_FMT_DIR/float_norm.telos" --to json --to sexpr
+c3b_expect_fmt_reject "lit_f64 injection"      "invalid function declaration in JSON IR"            "" "$OUT_DIR/telos_stage2" fmt --input "$C3B_FMT_DIR/bad_f64_inj.json" --to sexpr
+c3b_expect_fmt_reject "bare-ident injection"   "invalid function declaration in JSON IR"            "" "$OUT_DIR/telos_stage2" fmt --input "$C3B_FMT_DIR/bad_ident_inj.json" --to sexpr
+c3b_expect_fmt_reject "non-pow2 align: 3"      "invalid struct declaration in JSON IR"              "" "$OUT_DIR/telos_stage2" fmt --input "$C3B_FMT_DIR/bad_align.json" --to sexpr
+c3b_expect_fmt_reject "non-empty enums"        "unsupported non-empty enums in JSON IR"             "" "$OUT_DIR/telos_stage2" fmt --input "$C3B_FMT_DIR/bad_enums.json" --to sexpr
+c3b_expect_fmt_reject "malformed JSON"         "invalid JSON IR module"                             "" "$OUT_DIR/telos_stage2" fmt --input "$C3B_FMT_DIR/bad_json.json" --to sexpr
+c3b_expect_fmt_reject "malformed S-expr"       "unknown decl"                                       "" "$OUT_DIR/telos_stage2" fmt --input "$C3B_FMT_DIR/bad_sexpr.telos" --to json
+c3b_expect_fmt_reject "empty stdin"            "empty input"                                        "$C3B_FMT_DIR/empty.in" "$OUT_DIR/telos_stage2" fmt --input - --to json
+c3b_expect_fmt_reject "invalid --to yaml"      "invalid --to format"                                "" "$OUT_DIR/telos_stage2" fmt --input "$C3B_FMT_DIR/float_norm.telos" --to yaml
+c3b_expect_fmt_reject "disallowed --emit-exe"  "flag is not valid for fmt"                          "" "$OUT_DIR/telos_stage2" fmt --input "$C3B_FMT_DIR/float_norm.telos" --to json --emit-exe "$C3B_FMT_DIR/nope"
+c3b_expect_fmt_reject "disallowed --lto"       "flag is not valid for fmt"                          "" "$OUT_DIR/telos_stage2" fmt --input "$C3B_FMT_DIR/float_norm.telos" --to json --lto
+c3b_expect_fmt_reject "duplicate --to"         "duplicate --to flag"                                "" "$OUT_DIR/telos_stage2" fmt --input "$C3B_FMT_DIR/float_norm.telos" --to json --to sexpr
 
 echo "=== [C3B-3/4] Z3 Contract Explainer (explain / ws explain) & Enriched Prisma-Compatible ws verify JSON ==="
 C3B_EXP_WS="$OUT_DIR/c3b_explain"
@@ -2348,9 +2362,10 @@ for rex in sa["rejected_examples"]:
 # Vacuous fn has 0 valid examples
 assert len(by_name["vacuous_fn"]["valid_examples"]) == 0
 
-# pos_only has ZERO false zero_boundary labels; nonneg_zero HAS zero_boundary
+# pos_only has ZERO false zero_boundary labels (with >=2 witnesses including diverse); nonneg_zero HAS zero_boundary
 pos_kinds = [ex["kind"] for ex in by_name["pos_only"]["valid_examples"]]
 nn_kinds = [ex["kind"] for ex in by_name["nonneg_zero"]["valid_examples"]]
+assert len(pos_kinds) >= 2 and "diverse" in pos_kinds, f"expected >=2 witnesses with diverse on pos_only: {by_name['pos_only']['valid_examples']}"
 assert "zero_boundary" not in pos_kinds, f"false zero_boundary on pos_only: {by_name['pos_only']['valid_examples']}"
 assert "zero_boundary" in nn_kinds, f"missing zero_boundary on nonneg_zero: {by_name['nonneg_zero']['valid_examples']}"
 
@@ -2363,10 +2378,10 @@ assert "# Contract Explanation:" in ws_md and "STRONG" in ws_md and "VACUOUS" in
 print("OK: ws explain (--json/--markdown) & explain --input verified (5/5 strength grades + Z3 witnesses + edge cases)")
 PY
 
-# Fail-closed explain CLI rejections
-expect_reject "explain --json --markdown conflict" "$OUT_DIR/telos_stage2" ws explain --dir "$C3B_EXP_WS" --json --markdown
-expect_reject "explain --with-mutations rejected"  "$OUT_DIR/telos_stage2" explain --input "$C3B_EXP_WS/modules/exp_mod.telos" --with-mutations
-expect_reject "explain unknown --module rejected"  "$OUT_DIR/telos_stage2" ws explain --dir "$C3B_EXP_WS" --module no_such_mod --json
+# Fail-closed explain CLI rejections (with exact diagnostic assertions)
+expect_reject_diag "explain --json --markdown conflict" "cannot specify both --json and --markdown"      "$OUT_DIR/telos_stage2" ws explain --dir "$C3B_EXP_WS" --json --markdown
+expect_reject_diag "explain --with-mutations rejected"  "--with-mutations is only valid for ws explain"  "$OUT_DIR/telos_stage2" explain --input "$C3B_EXP_WS/modules/exp_mod.telos" --with-mutations
+expect_reject_diag "explain unknown --module rejected"  "Module 'no_such_mod' not found in workspace"    "$OUT_DIR/telos_stage2" ws explain --dir "$C3B_EXP_WS" --module no_such_mod --json
 
 # Enriched Prisma-compatible ws verify JSON (passing + failing VC)
 C3B_VERIFY_OK_WS="$OUT_DIR/c3b_verify_ok"
@@ -2429,8 +2444,8 @@ set +e
 "$OUT_DIR/telos_stage2" ws verify --dir "$C3B_VERIFY_BAD_WS" > "$C3B_VERIFY_BAD_WS/stdout.json" 2> "$C3B_VERIFY_BAD_WS/stderr.txt"
 C3B_VBAD_RC=$?
 set -e
-if [ "$C3B_VBAD_RC" -eq 0 ]; then
-    echo "FAIL: failing VC ws verify unexpectedly exited 0" >&2
+if [ "$C3B_VBAD_RC" -ne 2 ]; then
+    echo "FAIL: failing VC ws verify expected rc=2, got rc=$C3B_VBAD_RC" >&2
     exit 1
 fi
 python3 - "$C3B_VERIFY_BAD_WS/stdout.json" "$C3B_VERIFY_BAD_WS/stderr.txt" <<'PY'
@@ -2440,9 +2455,9 @@ err = open(sys.argv[2]).read()
 d = json.loads(out)
 assert d["ok"] is False, d
 assert d["report"]["vc_checks_failed"] >= 1, d
-assert len(d["diagnostics"]) >= 1 and d["diagnostics"][0]["stage"] == "vc", d
-assert "[vc=" in err, f"missing [vc=...] on stderr: {err!r}"
-print("OK: enriched ws verify FAIL JSON (stdout) + [vc=...] diagnostic (stderr) verified")
+assert len(d["diagnostics"]) >= 1 and d["diagnostics"][0]["stage"] == "vc" and d["diagnostics"][0]["code"] == "div_by_zero", d
+assert "[vc=div_by_zero]" in err, f"missing [vc=div_by_zero] on stderr: {err!r}"
+print("OK: enriched ws verify FAIL JSON (stdout, rc=2, div_by_zero) + [vc=div_by_zero] diagnostic (stderr) verified")
 PY
 
 echo "=== [C3B-4/4] Core 11-Tool Pure-Telos JSON-RPC 2.0 Stdio MCP Server (mcp --stdio & --stdio) ==="
@@ -2475,7 +2490,7 @@ cat > "$C3B_MCP_DIR/ws/modules/mcp_mod.telos" <<'EOF'
 EOF
 
 python3 - "$OUT_DIR/telos_stage2" "$C3B_MCP_DIR" <<'PY'
-import json, os, select, subprocess, sys
+import json, os, select, signal, subprocess, sys, threading, time
 
 stage2, base_dir = sys.argv[1], sys.argv[2]
 ws_dir = os.path.join(base_dir, "ws")
@@ -2483,209 +2498,272 @@ mod_path = os.path.join(ws_dir, "modules", "mcp_mod.telos")
 mod_src = open(mod_path, "r", encoding="utf-8").read()
 bad_vc_src = '(module "bad_vc" (ir_version 10) (fn "fn:bad" (name "bad") (vis public) (params (a i64) (b i64)) (ret i64) (effects) (body (ret (div (var a) (var b))))))'
 
-def run_session(argv):
-    return subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+def _on_alarm(signum, frame):
+    raise TimeoutError("C3B-4/4 MCP harness exceeded global 120s watchdog")
 
-def send_raw(p, line_bytes):
-    p.stdin.write(line_bytes)
-    p.stdin.flush()
+signal.signal(signal.SIGALRM, _on_alarm)
+signal.alarm(120)
 
-def send_rpc(p, obj):
-    send_raw(p, (json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8"))
+class McpClient:
+    def __init__(self, argv, err_log_path):
+        self.err_file = open(err_log_path, "wb")
+        self.proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=self.err_file,
+        )
+        self.buf = bytearray()
 
-def recv_rpc(p, timeout=30.0):
-    r, _, _ = select.select([p.stdout], [], [], timeout)
-    assert r, "timed out waiting for MCP response"
-    line = p.stdout.readline()
-    assert line, "EOF while waiting for MCP response"
-    return json.loads(line.decode("utf-8"))
+    def send_raw(self, data, timeout=30.0):
+        exc = []
+        def _writer():
+            try:
+                self.proc.stdin.write(data)
+                self.proc.stdin.flush()
+            except Exception as e:
+                exc.append(e)
+        t = threading.Thread(target=_writer, daemon=True)
+        t.start()
+        t.join(timeout=timeout)
+        if t.is_alive():
+            raise TimeoutError(f"send_raw timed out after {timeout}s ({len(data)} bytes)")
+        if exc:
+            raise exc[0]
 
-def call_tool(p, rid, name, args):
-    send_rpc(p, {"jsonrpc": "2.0", "id": rid, "method": "tools/call", "params": {"name": name, "arguments": args}})
-    resp = recv_rpc(p)
-    assert resp["jsonrpc"] == "2.0" and resp["id"] == rid and "result" in resp, resp
-    res = resp["result"]
-    payload = json.loads(res["content"][0]["text"])
-    return res, payload
+    def send_rpc(self, obj, timeout=30.0):
+        self.send_raw((json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8"), timeout=timeout)
 
-# 1. Alias test: --stdio handles initialize + silent notifications/initialized + ping
-p_alias = run_session([stage2, "--stdio"])
+    def recv_rpc(self, timeout=30.0):
+        fd = self.proc.stdout.fileno()
+        deadline = time.monotonic() + timeout
+        while True:
+            nl = self.buf.find(b"\n")
+            if nl >= 0:
+                line = bytes(self.buf[:nl])
+                del self.buf[:nl + 1]
+                return json.loads(line.decode("utf-8"))
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError(f"timed out waiting for MCP response ({timeout}s)")
+            r, _, _ = select.select([fd], [], [], rem)
+            if not r:
+                raise TimeoutError(f"timed out waiting for MCP response ({timeout}s)")
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                raise EOFError("EOF while waiting for MCP response")
+            self.buf.extend(chunk)
+
+    def assert_silent(self, wait_s=0.15):
+        assert not self.buf, f"unexpected buffered stdout bytes: {bytes(self.buf)!r}"
+        fd = self.proc.stdout.fileno()
+        r, _, _ = select.select([fd], [], [], wait_s)
+        assert not r, "unexpected stdout bytes emitted on silent notification!"
+
+    def call_tool(self, rid, name, args):
+        self.send_rpc({"jsonrpc": "2.0", "id": rid, "method": "tools/call", "params": {"name": name, "arguments": args}})
+        resp = self.recv_rpc()
+        assert resp["jsonrpc"] == "2.0" and resp["id"] == rid and "result" in resp, resp
+        res = resp["result"]
+        payload = json.loads(res["content"][0]["text"])
+        return res, payload
+
+    def finish_and_assert_clean(self):
+        self.proc.stdin.close()
+        rc = self.proc.wait(timeout=10)
+        assert rc == 0, f"MCP server exited with non-zero rc={rc}"
+
+    def close(self):
+        try:
+            if self.proc.poll() is None:
+                self.proc.kill()
+                self.proc.wait(timeout=5)
+        finally:
+            for stream in (self.proc.stdin, self.proc.stdout, self.err_file):
+                try:
+                    if stream and not stream.closed:
+                        stream.close()
+                except Exception:
+                    pass
+
 try:
-    send_rpc(p_alias, {"jsonrpc": "2.0", "id": "init-alias", "method": "initialize", "params": {"protocolVersion": "2024-11-05"}})
-    r = recv_rpc(p_alias)
-    assert r["id"] == "init-alias" and r["result"]["protocolVersion"] == "2024-11-05" and r["result"]["serverInfo"]["name"] == "telos"
-    send_rpc(p_alias, {"jsonrpc": "2.0", "method": "notifications/initialized"})
-    send_rpc(p_alias, {"jsonrpc": "2.0", "id": 99, "method": "ping"})
-    r2 = recv_rpc(p_alias)
-    assert r2 == {"jsonrpc": "2.0", "id": 99, "result": {}}, f"notification leaked or bad ping: {r2}"
-    p_alias.stdin.close()
-    assert p_alias.wait(timeout=10) == 0
+    # 1. Alias test: --stdio handles initialize + silent notifications/initialized + ping
+    c_alias = McpClient([stage2, "--stdio"], os.path.join(base_dir, "mcp_alias_stderr.log"))
+    try:
+        c_alias.send_rpc({"jsonrpc": "2.0", "id": "init-alias", "method": "initialize", "params": {"protocolVersion": "2024-11-05"}})
+        r = c_alias.recv_rpc()
+        assert r["id"] == "init-alias" and r["result"]["protocolVersion"] == "2024-11-05" and r["result"]["serverInfo"]["name"] == "telos"
+        c_alias.send_rpc({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        c_alias.assert_silent()
+        c_alias.send_rpc({"jsonrpc": "2.0", "id": 99, "method": "ping"})
+        r2 = c_alias.recv_rpc()
+        assert r2 == {"jsonrpc": "2.0", "id": 99, "result": {}}, f"notification leaked or bad ping: {r2}"
+        c_alias.finish_and_assert_clean()
+    finally:
+        c_alias.close()
+
+    # 2. Full 11-tool + protocol/security harness on `mcp --stdio`
+    c = McpClient([stage2, "mcp", "--stdio"], os.path.join(base_dir, "mcp_main_stderr.log"))
+    try:
+        # initialize
+        c.send_rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}})
+        r = c.recv_rpc()
+        assert r["id"] == 1 and r["result"]["protocolVersion"] == "2024-11-05" and r["result"]["serverInfo"]["name"] == "telos"
+
+        # silent notifications/initialized (0 bytes emitted before next response)
+        c.send_rpc({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        c.assert_silent()
+
+        # ping with int & string IDs
+        c.send_rpc({"jsonrpc": "2.0", "id": 2, "method": "ping"})
+        assert c.recv_rpc() == {"jsonrpc": "2.0", "id": 2, "result": {}}
+        c.send_rpc({"jsonrpc": "2.0", "id": "str-ping", "method": "ping"})
+        assert c.recv_rpc() == {"jsonrpc": "2.0", "id": "str-ping", "result": {}}
+
+        # resources/list & resources/read
+        c.send_rpc({"jsonrpc": "2.0", "id": 3, "method": "resources/list"})
+        rl = c.recv_rpc()
+        assert any(res["uri"] == "telos://schema/ir-v10" for res in rl["result"]["resources"]), rl
+        c.send_rpc({"jsonrpc": "2.0", "id": 4, "method": "resources/read", "params": {"uri": "telos://schema/ir-v10"}})
+        rr = c.recv_rpc()
+        assert rr["result"]["contents"][0]["uri"] == "telos://schema/ir-v10" and len(rr["result"]["contents"][0]["text"]) > 100
+
+        # tools/list -> exact 11 tools
+        c.send_rpc({"jsonrpc": "2.0", "id": 5, "method": "tools/list"})
+        tl = c.recv_rpc()
+        expected_tools = {
+            "telos_get_schema", "telos_convert_format", "telos_verify", "telos_run_tests",
+            "telos_build_native", "telos_ws_status", "telos_ws_verify", "telos_ws_build",
+            "telos_ws_sync", "telos_ws_lock", "telos_explain_contracts",
+        }
+        got_tools = {t["name"] for t in tl["result"]["tools"]}
+        assert len(tl["result"]["tools"]) == 11 and got_tools == expected_tools, f"got {got_tools}"
+
+        # Tool 1: telos_get_schema
+        res, pay = c.call_tool(10, "telos_get_schema", {"format": "sexpr"})
+        assert not res["isError"] and pay["ok"] is True and pay["ir_version"] == 10 and len(pay["schema"]) > 100
+
+        # Tool 2: telos_convert_format
+        res, pay = c.call_tool(11, "telos_convert_format", {"source": mod_src, "to": "json"})
+        assert not res["isError"] and pay["ok"] is True and json.loads(pay["output"])["module_name"] == "mcp_mod"
+
+        # Tool 3: telos_verify
+        res, pay = c.call_tool(12, "telos_verify", {"source": mod_src})
+        assert not res["isError"] and pay["ok"] is True and pay["vc_checks_passed"] >= 1
+
+        # Tool 4: telos_run_tests (ZERO stdout pollution verified by clean JSON-RPC frame + captured PASS output!)
+        res, pay = c.call_tool(13, "telos_run_tests", {"source": mod_src})
+        assert not res["isError"] and pay["ok"] is True and pay["exit_code"] == 0 and pay["tests_count"] == 1
+        assert "PASS" in pay["output"] and "1/1 passed" in pay["output"], f"unexpected test output: {pay['output']!r}"
+
+        # Tool 5: telos_build_native (.ll, .o, .h)
+        bn_ll = os.path.join(base_dir, "bn.ll")
+        bn_o  = os.path.join(base_dir, "bn.o")
+        bn_h  = os.path.join(base_dir, "bn.h")
+        res, pay = c.call_tool(14, "telos_build_native", {
+            "source": mod_src, "opt_level": "O2", "emit_ir": bn_ll, "emit_obj": bn_o, "emit_header": bn_h
+        })
+        assert not res["isError"] and pay["ok"] is True
+        for fp in (bn_ll, bn_o, bn_h):
+            assert os.path.isfile(fp) and os.path.getsize(fp) > 0, f"missing artifact {fp}"
+
+        # Tool 6: telos_ws_status
+        res, pay = c.call_tool(15, "telos_ws_status", {"dir": ws_dir})
+        assert not res["isError"] and pay["ok"] is True and pay["workspace_name"] == "c3b_mcp_ws"
+
+        # Tool 7: telos_ws_verify
+        res, pay = c.call_tool(16, "telos_ws_verify", {"dir": ws_dir})
+        assert not res["isError"] and pay["ok"] is True and pay["ordered_module_names"] == ["mcp_mod"]
+
+        # Tool 8: telos_ws_build (.o, .h)
+        wb_o = os.path.join(base_dir, "wb.o")
+        wb_h = os.path.join(base_dir, "wb.h")
+        res, pay = c.call_tool(17, "telos_ws_build", {"dir": ws_dir, "opt_level": "O2", "emit_obj": wb_o, "emit_header": wb_h})
+        assert not res["isError"] and pay["ok"] is True
+        assert os.path.getsize(wb_o) > 0 and os.path.getsize(wb_h) > 0
+
+        # Tool 9: telos_ws_sync
+        res, pay = c.call_tool(18, "telos_ws_sync", {"dir": ws_dir, "rebuild": False})
+        assert not res["isError"] and pay["ok"] is True
+
+        # Tool 10: telos_ws_lock (write + check ok)
+        res, pay = c.call_tool(19, "telos_ws_lock", {"dir": ws_dir, "check": False})
+        assert not res["isError"] and pay["ok"] is True
+        res, pay = c.call_tool(20, "telos_ws_lock", {"dir": ws_dir, "check": True})
+        assert not res["isError"] and pay["ok"] is True and pay["in_sync"] is True
+
+        # Tool 11: telos_explain_contracts (real Z3 witnesses)
+        res, pay = c.call_tool(21, "telos_explain_contracts", {"dir": ws_dir})
+        assert not res["isError"] and pay["ok"] is True and len(pay["functions"]) == 1
+        assert pay["functions"][0]["strength"] == "strong" and len(pay["functions"][0]["valid_examples"]) >= 2
+
+        # --- Fail-closed protocol & security errors ---
+        # Malformed JSON -> -32700
+        c.send_raw(b"{bad json\n")
+        e = c.recv_rpc()
+        assert e["error"]["code"] == -32700 and e["id"] is None, e
+
+        # Invalid Request (missing jsonrpc 2.0) -> -32600 (echoing request id 30)
+        c.send_rpc({"jsonrpc": "1.0", "id": 30, "method": "ping"})
+        e = c.recv_rpc()
+        assert e["error"]["code"] == -32600 and e["id"] == 30, e
+
+        # Depth 65 -> -32700
+        c.send_raw((("[" * 65) + "0" + ("]" * 65) + "\n").encode("utf-8"))
+        e = c.recv_rpc()
+        assert e["error"]["code"] == -32700 and e["id"] is None, e
+
+        # Oversize >4 MiB line -> -32600 AND server stays alive for subsequent ping
+        c.send_raw(b'{"jsonrpc":"2.0","id":31,"method":"ping","x":"' + (b"A" * (4 * 1024 * 1024 + 128)) + b'"}\n')
+        e = c.recv_rpc()
+        assert e["error"]["code"] == -32600 and e["id"] is None, e
+        c.send_rpc({"jsonrpc": "2.0", "id": 32, "method": "ping"})
+        assert c.recv_rpc() == {"jsonrpc": "2.0", "id": 32, "result": {}}
+
+        # Unknown method -> -32601
+        c.send_rpc({"jsonrpc": "2.0", "id": 33, "method": "no/such/method"})
+        e = c.recv_rpc()
+        assert e["error"]["code"] == -32601 and e["id"] == 33, e
+
+        # Unknown tool -> -32602
+        c.send_rpc({"jsonrpc": "2.0", "id": 34, "method": "tools/call", "params": {"name": "no_such_tool", "arguments": {}}})
+        e = c.recv_rpc()
+        assert e["error"]["code"] == -32602 and e["id"] == 34, e
+
+        # Primitive params -> -32602
+        c.send_rpc({"jsonrpc": "2.0", "id": 35, "method": "tools/call", "params": 42})
+        e = c.recv_rpc()
+        assert e["error"]["code"] == -32602 and e["id"] == 35, e
+
+        # Bad VC in telos_verify & telos_build_native (no artifact emitted!)
+        res, pay = c.call_tool(36, "telos_verify", {"source": bad_vc_src})
+        assert res["isError"] is True and pay["ok"] is False and pay["report"]["vc_checks_failed"] >= 1, pay
+        bad_ll = os.path.join(base_dir, "must_not_exist.ll")
+        res, pay = c.call_tool(37, "telos_build_native", {"source": bad_vc_src, "emit_ir": bad_ll})
+        assert res["isError"] is True and pay["ok"] is False and pay["report"]["vc_checks_failed"] >= 1 and not os.path.exists(bad_ll), pay
+
+        # Path & argument security rejections (assert exact validator error messages!)
+        res, pay = c.call_tool(38, "telos_build_native", {"source": mod_src, "emit_exe": os.path.join(base_dir, "x\u0000-wrapper")})
+        assert res["isError"] is True and pay["ok"] is False and "invalid path for 'emit_exe'" in pay.get("error", ""), pay
+        res, pay = c.call_tool(39, "telos_build_native", {"source": mod_src, "emit_exe": "-"})
+        assert res["isError"] is True and pay["ok"] is False and "invalid path for 'emit_exe'" in pay.get("error", ""), pay
+        res, pay = c.call_tool(40, "telos_ws_status", {"dir": ""})
+        assert res["isError"] is True and pay["ok"] is False and "invalid 'dir' path" in pay.get("error", ""), pay
+        res, pay = c.call_tool(41, "telos_build_native", {"source": mod_src, "opt_level": "O1", "emit_ir": bad_ll})
+        assert res["isError"] is True and pay["ok"] is False and "invalid opt_level" in pay.get("error", "") and not os.path.exists(bad_ll), pay
+
+        # Lockfile drift on telos_ws_lock (check: true)
+        with open(mod_path, "a", encoding="utf-8") as mf:
+            mf.write("\n;; mcp drift check\n")
+        res, pay = c.call_tool(42, "telos_ws_lock", {"dir": ws_dir, "check": True})
+        assert res["isError"] is True and pay["ok"] is False and pay["in_sync"] is False, pay
+
+        c.finish_and_assert_clean()
+        print("OK: MCP stdio server (mcp --stdio & --stdio) verified across all 11 tools + protocol & security error gates")
+    finally:
+        c.close()
 finally:
-    if p_alias.poll() is None:
-        p_alias.kill()
-
-# 2. Full 11-tool + protocol/security harness on `mcp --stdio`
-p = run_session([stage2, "mcp", "--stdio"])
-try:
-    # initialize
-    send_rpc(p, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}})
-    r = recv_rpc(p)
-    assert r["id"] == 1 and r["result"]["protocolVersion"] == "2024-11-05" and r["result"]["serverInfo"]["name"] == "telos"
-
-    # silent notifications/initialized (0 bytes emitted before next response)
-    send_rpc(p, {"jsonrpc": "2.0", "method": "notifications/initialized"})
-    r_ready, _, _ = select.select([p.stdout], [], [], 0.15)
-    assert not r_ready, "notifications/initialized unexpectedly emitted stdout bytes!"
-
-    # ping with int & string IDs
-    send_rpc(p, {"jsonrpc": "2.0", "id": 2, "method": "ping"})
-    assert recv_rpc(p) == {"jsonrpc": "2.0", "id": 2, "result": {}}
-    send_rpc(p, {"jsonrpc": "2.0", "id": "str-ping", "method": "ping"})
-    assert recv_rpc(p) == {"jsonrpc": "2.0", "id": "str-ping", "result": {}}
-
-    # resources/list & resources/read
-    send_rpc(p, {"jsonrpc": "2.0", "id": 3, "method": "resources/list"})
-    rl = recv_rpc(p)
-    assert any(res["uri"] == "telos://schema/ir-v10" for res in rl["result"]["resources"]), rl
-    send_rpc(p, {"jsonrpc": "2.0", "id": 4, "method": "resources/read", "params": {"uri": "telos://schema/ir-v10"}})
-    rr = recv_rpc(p)
-    assert rr["result"]["contents"][0]["uri"] == "telos://schema/ir-v10" and len(rr["result"]["contents"][0]["text"]) > 100
-
-    # tools/list -> exact 11 tools
-    send_rpc(p, {"jsonrpc": "2.0", "id": 5, "method": "tools/list"})
-    tl = recv_rpc(p)
-    expected_tools = {
-        "telos_get_schema", "telos_convert_format", "telos_verify", "telos_run_tests",
-        "telos_build_native", "telos_ws_status", "telos_ws_verify", "telos_ws_build",
-        "telos_ws_sync", "telos_ws_lock", "telos_explain_contracts",
-    }
-    got_tools = {t["name"] for t in tl["result"]["tools"]}
-    assert len(tl["result"]["tools"]) == 11 and got_tools == expected_tools, f"got {got_tools}"
-
-    # Tool 1: telos_get_schema
-    res, pay = call_tool(p, 10, "telos_get_schema", {"format": "sexpr"})
-    assert not res["isError"] and pay["ok"] is True and pay["ir_version"] == 10 and len(pay["schema"]) > 100
-
-    # Tool 2: telos_convert_format
-    res, pay = call_tool(p, 11, "telos_convert_format", {"source": mod_src, "to": "json"})
-    assert not res["isError"] and pay["ok"] is True and json.loads(pay["output"])["module_name"] == "mcp_mod"
-
-    # Tool 3: telos_verify
-    res, pay = call_tool(p, 12, "telos_verify", {"source": mod_src})
-    assert not res["isError"] and pay["ok"] is True and pay["vc_checks_passed"] >= 1
-
-    # Tool 4: telos_run_tests (ZERO stdout pollution verified by clean JSON-RPC frame!)
-    res, pay = call_tool(p, 13, "telos_run_tests", {"source": mod_src})
-    assert not res["isError"] and pay["ok"] is True and pay["exit_code"] == 0 and pay["tests_count"] == 1
-
-    # Tool 5: telos_build_native (.ll, .o, .h)
-    bn_ll = os.path.join(base_dir, "bn.ll")
-    bn_o  = os.path.join(base_dir, "bn.o")
-    bn_h  = os.path.join(base_dir, "bn.h")
-    res, pay = call_tool(p, 14, "telos_build_native", {
-        "source": mod_src, "opt_level": "O2", "emit_ir": bn_ll, "emit_obj": bn_o, "emit_header": bn_h
-    })
-    assert not res["isError"] and pay["ok"] is True
-    for fp in (bn_ll, bn_o, bn_h):
-        assert os.path.isfile(fp) and os.path.getsize(fp) > 0, f"missing artifact {fp}"
-
-    # Tool 6: telos_ws_status
-    res, pay = call_tool(p, 15, "telos_ws_status", {"dir": ws_dir})
-    assert not res["isError"] and pay["ok"] is True and pay["workspace_name"] == "c3b_mcp_ws"
-
-    # Tool 7: telos_ws_verify
-    res, pay = call_tool(p, 16, "telos_ws_verify", {"dir": ws_dir})
-    assert not res["isError"] and pay["ok"] is True and pay["ordered_module_names"] == ["mcp_mod"]
-
-    # Tool 8: telos_ws_build (.o, .h)
-    wb_o = os.path.join(base_dir, "wb.o")
-    wb_h = os.path.join(base_dir, "wb.h")
-    res, pay = call_tool(p, 17, "telos_ws_build", {"dir": ws_dir, "opt_level": "O2", "emit_obj": wb_o, "emit_header": wb_h})
-    assert not res["isError"] and pay["ok"] is True
-    assert os.path.getsize(wb_o) > 0 and os.path.getsize(wb_h) > 0
-
-    # Tool 9: telos_ws_sync
-    res, pay = call_tool(p, 18, "telos_ws_sync", {"dir": ws_dir, "rebuild": False})
-    assert not res["isError"] and pay["ok"] is True
-
-    # Tool 10: telos_ws_lock (write + check ok)
-    res, pay = call_tool(p, 19, "telos_ws_lock", {"dir": ws_dir, "check": False})
-    assert not res["isError"] and pay["ok"] is True
-    res, pay = call_tool(p, 20, "telos_ws_lock", {"dir": ws_dir, "check": True})
-    assert not res["isError"] and pay["ok"] is True and pay["in_sync"] is True
-
-    # Tool 11: telos_explain_contracts (real Z3 witnesses)
-    res, pay = call_tool(p, 21, "telos_explain_contracts", {"dir": ws_dir})
-    assert not res["isError"] and pay["ok"] is True and len(pay["functions"]) == 1
-    assert pay["functions"][0]["strength"] == "strong" and len(pay["functions"][0]["valid_examples"]) >= 2
-
-    # --- Fail-closed protocol & security errors ---
-    # Malformed JSON -> -32700
-    send_raw(p, b"{bad json\n")
-    e = recv_rpc(p)
-    assert e["error"]["code"] == -32700 and e["id"] is None, e
-
-    # Invalid Request (missing jsonrpc 2.0) -> -32600
-    send_rpc(p, {"jsonrpc": "1.0", "id": 30, "method": "ping"})
-    e = recv_rpc(p)
-    assert e["error"]["code"] == -32600, e
-
-    # Depth 65 -> -32700
-    send_raw(p, (("[" * 65) + "0" + ("]" * 65) + "\n").encode("utf-8"))
-    e = recv_rpc(p)
-    assert e["error"]["code"] == -32700 and e["id"] is None, e
-
-    # Oversize >4 MiB line -> -32600 AND server stays alive for subsequent ping
-    send_raw(p, b'{"jsonrpc":"2.0","id":31,"method":"ping","x":"' + (b"A" * (4 * 1024 * 1024 + 128)) + b'"}\n')
-    e = recv_rpc(p)
-    assert e["error"]["code"] == -32600 and e["id"] is None, e
-    send_rpc(p, {"jsonrpc": "2.0", "id": 32, "method": "ping"})
-    assert recv_rpc(p) == {"jsonrpc": "2.0", "id": 32, "result": {}}
-
-    # Unknown method -> -32601
-    send_rpc(p, {"jsonrpc": "2.0", "id": 33, "method": "no/such/method"})
-    e = recv_rpc(p)
-    assert e["error"]["code"] == -32601 and e["id"] == 33, e
-
-    # Unknown tool -> -32602
-    send_rpc(p, {"jsonrpc": "2.0", "id": 34, "method": "tools/call", "params": {"name": "no_such_tool", "arguments": {}}})
-    e = recv_rpc(p)
-    assert e["error"]["code"] == -32602 and e["id"] == 34, e
-
-    # Primitive params -> -32602
-    send_rpc(p, {"jsonrpc": "2.0", "id": 35, "method": "tools/call", "params": 42})
-    e = recv_rpc(p)
-    assert e["error"]["code"] == -32602 and e["id"] == 35, e
-
-    # Bad VC in telos_verify & telos_build_native (no artifact emitted!)
-    res, pay = call_tool(p, 36, "telos_verify", {"source": bad_vc_src})
-    assert res["isError"] is True and pay["ok"] is False and pay["report"]["vc_checks_failed"] >= 1
-    bad_ll = os.path.join(base_dir, "must_not_exist.ll")
-    res, pay = call_tool(p, 37, "telos_build_native", {"source": bad_vc_src, "emit_ir": bad_ll})
-    assert res["isError"] is True and pay["ok"] is False and not os.path.exists(bad_ll)
-
-    # Path & argument security rejections
-    res, pay = call_tool(p, 38, "telos_build_native", {"source": mod_src, "emit_exe": os.path.join(base_dir, "x\u0000-wrapper")})
-    assert res["isError"] is True and pay["ok"] is False
-    res, pay = call_tool(p, 39, "telos_build_native", {"source": mod_src, "emit_exe": "-"})
-    assert res["isError"] is True and pay["ok"] is False
-    res, pay = call_tool(p, 40, "telos_ws_status", {"dir": ""})
-    assert res["isError"] is True and pay["ok"] is False
-    res, pay = call_tool(p, 41, "telos_build_native", {"source": mod_src, "opt_level": "O1", "emit_ir": bad_ll})
-    assert res["isError"] is True and pay["ok"] is False and not os.path.exists(bad_ll)
-
-    # Lockfile drift on telos_ws_lock (check: true)
-    with open(mod_path, "a", encoding="utf-8") as mf:
-        mf.write("\n;; mcp drift check\n")
-    res, pay = call_tool(p, 42, "telos_ws_lock", {"dir": ws_dir, "check": True})
-    assert res["isError"] is True and pay["ok"] is False and pay["in_sync"] is False
-
-    p.stdin.close()
-    assert p.wait(timeout=10) == 0
-    print("OK: MCP stdio server (mcp --stdio & --stdio) verified across all 11 tools + protocol & security error gates")
-finally:
-    if p.poll() is None:
-        p.kill()
+    signal.alarm(0)
 PY
 
 echo "SELF-HOST FIXED POINT VERIFIED: Stage-2 == Stage-3 (IR + ELF .o bit-for-bit identical)"
