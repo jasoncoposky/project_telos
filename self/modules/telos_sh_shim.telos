@@ -84,6 +84,12 @@
     (ret i32)
     (effects ffi io read_mem))
 
+  (extern "ext:telos_sh_run_exe_capture" (c_name "telos_sh_run_exe_capture")
+    (params (path_ptr (handle "RawBuf")) (path_len i64)
+            (out_path_ptr (handle "RawBuf")) (out_path_len i64))
+    (ret i32)
+    (effects ffi io read_mem))
+
   (extern "ext:telos_sh_unlink" (c_name "telos_sh_unlink")
     (params (path_ptr (handle "RawBuf")) (path_len i64))
     (ret i32)
@@ -398,6 +404,18 @@
       (ret (call "ext:telos_sh_run_exe"
         (slice_as_raw_ptr (var path))
         (slice_len (var path))))))
+
+  ;; Execute native binary with stdin=/dev/null and stdout+stderr redirected to out_path
+  (fn "fn:sh_run_exe_capture" (name "sh_run_exe_capture") (export_c false) (vis public)
+    (params (path (slice u8)) (out_path (slice u8)))
+    (ret i32)
+    (effects ffi io read_mem)
+    (body
+      (ret (call "ext:telos_sh_run_exe_capture"
+        (slice_as_raw_ptr (var path))
+        (slice_len (var path))
+        (slice_as_raw_ptr (var out_path))
+        (slice_len (var out_path))))))
 
   ;; Remove file if present; returns 0 on success or ENOENT, -1 on error
   (fn "fn:sh_unlink" (name "sh_unlink") (export_c false) (vis public)

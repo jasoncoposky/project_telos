@@ -422,6 +422,54 @@ int32_t telos_sh_run_exe(const void* path_ptr, int64_t path_len) {
     return -1;
 }
 
+int32_t telos_sh_run_exe_capture(const void* path_ptr, int64_t path_len,
+                                 const void* out_path_ptr, int64_t out_path_len) {
+    char* path = dup_path_cstr(path_ptr, path_len);
+    char* out_path = dup_path_cstr(out_path_ptr, out_path_len);
+    if (path == NULL || out_path == NULL) {
+        free(path);
+        free(out_path);
+        return -1;
+    }
+    char* argv[2] = { path, NULL };
+    pid_t pid = fork();
+    if (pid < 0) {
+        free(path);
+        free(out_path);
+        return -1;
+    }
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_RDONLY);
+        if (devnull >= 0) {
+            (void)dup2(devnull, STDIN_FILENO);
+            if (devnull != STDIN_FILENO) (void)close(devnull);
+        }
+        int outfd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (outfd < 0) {
+            _exit(126);
+        }
+        (void)dup2(outfd, STDOUT_FILENO);
+        (void)dup2(outfd, STDERR_FILENO);
+        if (outfd != STDOUT_FILENO && outfd != STDERR_FILENO) {
+            (void)close(outfd);
+        }
+        execv(path, argv);
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno == EINTR) continue;
+        free(path);
+        free(out_path);
+        return -1;
+    }
+    free(path);
+    free(out_path);
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return -1;
+}
+
 int32_t telos_sh_unlink(const void* path_ptr, int64_t path_len) {
     char* path = dup_path_cstr(path_ptr, path_len);
     if (path == NULL) return -1;

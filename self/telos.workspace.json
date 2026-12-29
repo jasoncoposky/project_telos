@@ -144,6 +144,18 @@
       "path": "modules/telos_sh_explain.telos"
     },
     {
+      "name": "telos_sh_mcp_schema",
+      "path": "modules/telos_sh_mcp_schema.telos"
+    },
+    {
+      "name": "telos_sh_mcp_tools",
+      "path": "modules/telos_sh_mcp_tools.telos"
+    },
+    {
+      "name": "telos_sh_mcp",
+      "path": "modules/telos_sh_mcp.telos"
+    },
+    {
       "name": "telos_sh_main",
       "path": "modules/telos_sh_main.telos"
     }

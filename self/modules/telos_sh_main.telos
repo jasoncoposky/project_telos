@@ -13,11 +13,12 @@
   (import "telos_sh_ws_cli" (as "wscli"))
   (import "telos_sh_fmt_sexpr" (as "fmts"))
   (import "telos_sh_explain" (as "expl"))
+  (import "telos_sh_mcp" (as "mcp"))
 
   ;; ============================================================================
   ;; CLI Options State (cmd: 0=invalid, 1=version, 2=verify, 3=build, 4=help,
   ;;                         5=test, 6=ws init, 7=ws status, 8=ws sync, 9=ws lock,
-  ;;                         10=fmt, 11=explain, 12=ws explain)
+  ;;                         10=fmt, 11=explain, 12=ws explain, 13=mcp --stdio)
   ;; ============================================================================
   (struct "CliOpts" (vis private)
     (field pool (vec u8))
@@ -134,7 +135,7 @@
     (params (to_stderr i32)) (ret void) (effects ffi io read_mem)
     (body
       (expr (call "fn:print_stream" (var to_stderr)
-        (strz_as_slice (str_z "Usage:\n  telos-self --version | -V\n  telos-self fmt --input <file|-> --to json|sexpr [--out <file>]\n  telos-self explain --input <file> [--fn <name|id>] [--include-private] [--max-examples <N>] [--max-rejected <N>] [--json|--markdown]\n  telos-self ws explain [--dir <ws>] [--module <name>] [--fn <name|id>] [--include-private] [--with-mutations] [--max-examples <N>] [--max-rejected <N>] [--max-mutants <N>] [--json|--markdown]\n  telos-self ws init [--dir <ws>] [--name <name>]\n  telos-self ws status [--dir <ws>]\n  telos-self ws sync [--dir <ws>] [--rebuild] [--strict-overflow] [--timeout-ms <N>]\n  telos-self ws lock [--dir <ws>] [--check]\n  telos-self [ws] verify (--dir <ws> | --input <file>) [--strict-overflow] [--no-constant-time] [--no-cache] [--timeout-ms <N>]\n  telos-self [ws] test (--dir <ws> | --input <file>) [-O0|-O1|-O2|-O3] [--no-constant-time] [--no-cache] [--timeout-ms <N>] [--link-obj <p.o>] [-L <dir>] [-l <lib>]\n  telos-self [ws] build (--dir <ws> | --input <file>) [-O0|-O1|-O2|-O3] [--lto] [--cpu <name>] [--strict-overflow] [--no-constant-time] [--no-cache] [--timeout-ms <N>]\n                        [--emit-ir <p.ll>] [--emit-obj <p.o>] [--emit-lib|--emit-archive <p.a>] [--emit-shared <p.so>] [--emit-header <p.h>] [--emit-exe <p>]\n                        [--depfile <p.d>] [--entry-module <m>] [--entry-fn <f>] [--link-obj <p.o>] [-L <dir> | -L<dir>] [-l <lib> | -l<lib>]\n"))))
+        (strz_as_slice (str_z "Usage:\n  telos-self --version | -V\n  telos-self mcp --stdio | --stdio\n  telos-self fmt --input <file|-> --to json|sexpr [--out <file>]\n  telos-self explain --input <file> [--fn <name|id>] [--include-private] [--max-examples <N>] [--max-rejected <N>] [--json|--markdown]\n  telos-self ws explain [--dir <ws>] [--module <name>] [--fn <name|id>] [--include-private] [--with-mutations] [--max-examples <N>] [--max-rejected <N>] [--max-mutants <N>] [--json|--markdown]\n  telos-self ws init [--dir <ws>] [--name <name>]\n  telos-self ws status [--dir <ws>]\n  telos-self ws sync [--dir <ws>] [--rebuild] [--strict-overflow] [--timeout-ms <N>]\n  telos-self ws lock [--dir <ws>] [--check]\n  telos-self [ws] verify (--dir <ws> | --input <file>) [--strict-overflow] [--no-constant-time] [--no-cache] [--timeout-ms <N>]\n  telos-self [ws] test (--dir <ws> | --input <file>) [-O0|-O1|-O2|-O3] [--no-constant-time] [--no-cache] [--timeout-ms <N>] [--link-obj <p.o>] [-L <dir>] [-l <lib>]\n  telos-self [ws] build (--dir <ws> | --input <file>) [-O0|-O1|-O2|-O3] [--lto] [--cpu <name>] [--strict-overflow] [--no-constant-time] [--no-cache] [--timeout-ms <N>]\n                        [--emit-ir <p.ll>] [--emit-obj <p.o>] [--emit-lib|--emit-archive <p.a>] [--emit-shared <p.so>] [--emit-header <p.h>] [--emit-exe <p>]\n                        [--depfile <p.d>] [--entry-module <m>] [--entry-fn <f>] [--link-obj <p.o>] [-L <dir> | -L<dir>] [-l <lib> | -l<lib>]\n"))))
       (ret)))
 
   (fn "fn:push_stage_name" (name "push_stage_name") (export_c false) (vis private)
@@ -464,6 +465,24 @@
       (if (or (slice_eq (vec_as_slice (var a1)) (strz_as_slice (str_z "--help")))
               (slice_eq (vec_as_slice (var a1)) (strz_as_slice (str_z "-h"))))
         (then (field_set opts cmd (i32 4)) (ret (i32 0))))
+      (if (slice_eq (vec_as_slice (var a1)) (strz_as_slice (str_z "--stdio")))
+        (then
+          (if (neq (var argc) (i64 2))
+            (then (expr (call "fn:print_err" (strz_as_slice (str_z "unexpected extra argument after --stdio")))) (ret (i32 1))))
+          (field_set opts cmd (i32 13))
+          (ret (i32 0))))
+      (if (slice_eq (vec_as_slice (var a1)) (strz_as_slice (str_z "mcp")))
+        (then
+          (if (lt (var argc) (i64 3))
+            (then (expr (call "fn:print_err" (strz_as_slice (str_z "mcp requires --stdio")))) (ret (i32 1))))
+          (let ma2 (vec u8) (vec_new u8))
+          (if (neq (call "fn:read_arg" (i64 2) (var argc) (borrow_mut ma2)) (i32 0)) (then (ret (i32 1))))
+          (if (not (slice_eq (vec_as_slice (var ma2)) (strz_as_slice (str_z "--stdio"))))
+            (then (expr (call "fn:print_err" (strz_as_slice (str_z "unknown mcp flag (expected --stdio)")))) (ret (i32 1))))
+          (if (gt (var argc) (i64 3))
+            (then (expr (call "fn:print_err" (strz_as_slice (str_z "unexpected extra argument for mcp --stdio")))) (ret (i32 1))))
+          (field_set opts cmd (i32 13))
+          (ret (i32 0))))
 
       (let idx i64 (i64 2))
       (if (slice_eq (vec_as_slice (var a1)) (strz_as_slice (str_z "verify")))
@@ -1066,5 +1085,6 @@
             (vec_as_slice (var mf)) (vec_as_slice (var ff))
             (field (var opts) include_private) (field (var opts) max_examples)
             (field (var opts) max_rejected) (field (var opts) as_markdown)))))
+      (if (eq (var c) (i32 13)) (then (ret (call "mcp::fn:run_mcp_stdio"))))
       (ret (i32 1))))
 )

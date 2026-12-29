@@ -1,0 +1,294 @@
+(module "telos_sh_mcp"
+  (ir_version 10)
+  (import "telos_sh_shim" (as "shim"))
+  (import "telos_sh_buf" (as "buf"))
+  (import "telos_sh_json" (as "json"))
+  (import "telos_sh_mcp_schema" (as "mcps"))
+  (import "telos_sh_mcp_tools" (as "mcpt"))
+
+  ;; ============================================================================
+  ;; JSON-RPC 2.0 Framing & Serialization Helpers
+  ;; ============================================================================
+
+  (fn "fn:ps" (name "mcp_ps") (export_c false) (vis private)
+    (params (o (mut_ref (vec u8))) (s str_z))
+    (ret void) (effects read_mem write_mem alloc)
+    (body (expr (vec_extend_slice (var o) (strz_as_slice (var s)))) (ret)))
+
+  (fn "fn:pb" (name "mcp_pb") (export_c false) (vis private)
+    (params (o (mut_ref (vec u8))) (c i32))
+    (ret void) (effects read_mem write_mem alloc)
+    (body (expr (vec_push (var o) (cast u8 (var c)))) (ret)))
+
+  (fn "fn:is_blank_line" (name "mcp_is_blank_line") (export_c false) (vis private)
+    (params (s (slice u8)))
+    (ret bool) (effects read_mem)
+    (body
+      (let n i64 (slice_len (var s)))
+      (let i i64 (i64 0))
+      (while (lt (var i) (var n))
+        (invariant (gte (var i) (i64 0)) (lte (var i) (var n)))
+        (decreases (sub (var n) (var i)))
+        (body
+          (let c i32 (cast i32 (slice_index (var s) (var i))))
+          (if (and (neq (var c) (i32 32))
+                   (and (neq (var c) (i32 9))
+                        (and (neq (var c) (i32 10)) (neq (var c) (i32 13)))))
+            (then (ret (bool false))))
+          (set i (add (var i) (i64 1)))))
+      (ret (bool true))))
+
+  (fn "fn:is_valid_rpc_id" (name "mcp_is_valid_rpc_id") (export_c false) (vis private)
+    (params (doc (ref (struct "json::JsonDoc"))) (id_nid i32))
+    (ret bool) (effects read_mem)
+    (body
+      (if (lt (var id_nid) (i32 0)) (then (ret (bool false))))
+      (let k i32 (call "json::fn:json_node_kind" (var doc) (var id_nid)))
+      (ret (or (eq (var k) (call "json::fn:jk_null"))
+               (or (eq (var k) (call "json::fn:jk_int"))
+                   (or (eq (var k) (call "json::fn:jk_float"))
+                       (eq (var k) (call "json::fn:jk_str"))))))))
+
+  (fn "fn:push_rpc_id" (name "mcp_push_rpc_id") (export_c false) (vis private)
+    (params (doc (ref (struct "json::JsonDoc"))) (id_nid i32) (o (mut_ref (vec u8))))
+    (ret void) (effects read_mem write_mem alloc)
+    (body
+      (if (lt (var id_nid) (i32 0))
+        (then (expr (call "fn:ps" (var o) (str_z "null"))) (ret)))
+      (let k i32 (call "json::fn:json_node_kind" (var doc) (var id_nid)))
+      (if (eq (var k) (call "json::fn:jk_int"))
+        (then
+          (let iv i64 (i64 0))
+          (if (neq (call "json::fn:json_get_i64" (var doc) (var id_nid) (borrow_mut iv)) (i32 0))
+            (then (expr (call "json::fn:json_push_i64" (var o) (var iv))) (ret)))))
+      (if (eq (var k) (call "json::fn:jk_str"))
+        (then
+          (let sv (vec u8) (vec_new u8))
+          (if (neq (call "json::fn:json_copy_str" (var doc) (var id_nid) (borrow_mut sv)) (i32 0))
+            (then (expr (call "json::fn:json_push_str" (var o) (vec_as_slice (var sv)))) (ret)))))
+      (if (eq (var k) (call "json::fn:jk_float"))
+        (then
+          (let fv (vec u8) (vec_new u8))
+          (if (neq (call "json::fn:json_copy_str" (var doc) (var id_nid) (borrow_mut fv)) (i32 0))
+            (then (expr (vec_extend_slice (var o) (vec_as_slice (var fv)))) (ret)))))
+      (expr (call "fn:ps" (var o) (str_z "null")))
+      (ret)))
+
+  (fn "fn:send_rpc_result" (name "mcp_send_rpc_result") (export_c false) (vis private)
+    (params (doc (ref (struct "json::JsonDoc"))) (id_nid i32) (res_json (slice u8)))
+    (ret void) (effects ffi io read_mem write_mem alloc)
+    (body
+      (let frame (vec u8) (vec_new u8))
+      (expr (call "fn:ps" (borrow_mut frame) (str_z "{\"jsonrpc\":\"2.0\",\"id\":")))
+      (expr (call "fn:push_rpc_id" (var doc) (var id_nid) (borrow_mut frame)))
+      (expr (call "fn:ps" (borrow_mut frame) (str_z ",\"result\":")))
+      (expr (vec_extend_slice (var frame) (var res_json)))
+      (expr (call "fn:ps" (borrow_mut frame) (str_z "}\n")))
+      (expr (call "shim::fn:sh_stdout_slice" (vec_as_slice (var frame))))
+      (ret)))
+
+  (fn "fn:send_rpc_error" (name "mcp_send_rpc_error") (export_c false) (vis private)
+    (params (doc (ref (struct "json::JsonDoc"))) (id_nid i32) (code i64) (msg str_z))
+    (ret void) (effects ffi io read_mem write_mem alloc)
+    (body
+      (let frame (vec u8) (vec_new u8))
+      (expr (call "fn:ps" (borrow_mut frame) (str_z "{\"jsonrpc\":\"2.0\",\"id\":")))
+      (expr (call "fn:push_rpc_id" (var doc) (var id_nid) (borrow_mut frame)))
+      (expr (call "fn:ps" (borrow_mut frame) (str_z ",\"error\":{\"code\":")))
+      (expr (call "json::fn:json_push_i64" (borrow_mut frame) (var code)))
+      (expr (call "fn:ps" (borrow_mut frame) (str_z ",\"message\":")))
+      (expr (call "json::fn:json_push_str" (borrow_mut frame) (strz_as_slice (var msg))))
+      (expr (call "fn:ps" (borrow_mut frame) (str_z "}}\n")))
+      (expr (call "shim::fn:sh_stdout_slice" (vec_as_slice (var frame))))
+      (ret)))
+
+  (fn "fn:send_parse_error_null" (name "mcp_send_parse_error_null") (export_c false) (vis private)
+    (params)
+    (ret void) (effects ffi io read_mem)
+    (body
+      (expr (call "shim::fn:sh_stdout_slice"
+        (strz_as_slice (str_z "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}\n"))))
+      (ret)))
+
+  ;; ============================================================================
+  ;; Single JSON-RPC 2.0 Request Handler
+  ;; ============================================================================
+
+  (fn "fn:handle_resources_read" (name "mcp_handle_resources_read") (export_c false) (vis private)
+    (params (doc (ref (struct "json::JsonDoc"))) (id_nid i32) (params_nid i32))
+    (ret void) (effects ffi io read_mem write_mem alloc)
+    (body
+      (if (or (lt (var params_nid) (i32 0))
+              (neq (call "json::fn:json_node_kind" (var doc) (var params_nid)) (call "json::fn:jk_obj")))
+        (then
+          (expr (call "fn:send_rpc_error" (var doc) (var id_nid) (i64 -32602) (str_z "Invalid params: 'uri' string is required")))
+          (ret)))
+      (let uri_nid i32 (call "json::fn:json_obj_get" (var doc) (var params_nid) (strz_as_slice (str_z "uri"))))
+      (if (or (lt (var uri_nid) (i32 0))
+              (neq (call "json::fn:json_node_kind" (var doc) (var uri_nid)) (call "json::fn:jk_str")))
+        (then
+          (expr (call "fn:send_rpc_error" (var doc) (var id_nid) (i64 -32602) (str_z "Invalid params: 'uri' string is required")))
+          (ret)))
+      (if (not (call "json::fn:json_str_eq" (var doc) (var uri_nid) (strz_as_slice (str_z "telos://schema/ir-v10"))))
+        (then
+          (expr (call "fn:send_rpc_error" (var doc) (var id_nid) (i64 -32602) (str_z "Invalid params: unknown resource URI")))
+          (ret)))
+      (let txt (vec u8) (vec_new u8))
+      (expr (call "mcps::fn:mcp_push_schema_text" (i32 0) (borrow_mut txt)))
+      (let res (vec u8) (vec_new u8))
+      (expr (call "fn:ps" (borrow_mut res) (str_z "{\"contents\":[{\"uri\":\"telos://schema/ir-v10\",\"mimeType\":\"text/plain\",\"text\":")))
+      (expr (call "json::fn:json_push_str" (borrow_mut res) (vec_as_slice (var txt))))
+      (expr (call "fn:ps" (borrow_mut res) (str_z "}]}")))
+      (expr (call "fn:send_rpc_result" (var doc) (var id_nid) (vec_as_slice (var res))))
+      (ret)))
+
+  (fn "fn:handle_tools_call" (name "mcp_handle_tools_call") (export_c false) (vis private)
+    (params (doc (ref (struct "json::JsonDoc"))) (id_nid i32) (params_nid i32))
+    (ret void) (effects ffi io read_mem write_mem alloc)
+    (body
+      (if (or (lt (var params_nid) (i32 0))
+              (neq (call "json::fn:json_node_kind" (var doc) (var params_nid)) (call "json::fn:jk_obj")))
+        (then
+          (expr (call "fn:send_rpc_error" (var doc) (var id_nid) (i64 -32602) (str_z "Invalid params: params object is required")))
+          (ret)))
+      (let name_nid i32 (call "json::fn:json_obj_get" (var doc) (var params_nid) (strz_as_slice (str_z "name"))))
+      (if (or (lt (var name_nid) (i32 0))
+              (neq (call "json::fn:json_node_kind" (var doc) (var name_nid)) (call "json::fn:jk_str")))
+        (then
+          (expr (call "fn:send_rpc_error" (var doc) (var id_nid) (i64 -32602) (str_z "Invalid params: tool 'name' string is required")))
+          (ret)))
+      (let args_nid i32 (call "json::fn:json_obj_get" (var doc) (var params_nid) (strz_as_slice (str_z "arguments"))))
+      (if (and (gte (var args_nid) (i32 0))
+               (neq (call "json::fn:json_node_kind" (var doc) (var args_nid)) (call "json::fn:jk_obj")))
+        (then
+          (expr (call "fn:send_rpc_error" (var doc) (var id_nid) (i64 -32602) (str_z "Invalid params: tool 'arguments' must be an object")))
+          (ret)))
+
+      (let payload (vec u8) (vec_new u8))
+      (let is_err i32 (i32 0))
+      (let drc i32 (call "mcpt::fn:mcp_dispatch_tool" (var doc) (var name_nid) (var args_nid) (borrow_mut payload) (borrow_mut is_err)))
+      (if (lt (var drc) (i32 0))
+        (then
+          (expr (call "fn:send_rpc_error" (var doc) (var id_nid) (i64 -32602) (str_z "Invalid params: unknown tool")))
+          (ret)))
+
+      (let env (vec u8) (vec_new u8))
+      (expr (call "fn:ps" (borrow_mut env) (str_z "{\"content\":[{\"type\":\"text\",\"text\":")))
+      (expr (call "json::fn:json_push_str" (borrow_mut env) (vec_as_slice (var payload))))
+      (expr (call "fn:ps" (borrow_mut env) (str_z "}],\"isError\":")))
+      (expr (call "json::fn:json_push_bool" (borrow_mut env) (neq (var is_err) (i32 0))))
+      (expr (call "fn:pb" (borrow_mut env) (i32 125)))
+      (expr (call "fn:send_rpc_result" (var doc) (var id_nid) (vec_as_slice (var env))))
+      (ret)))
+
+  (fn "fn:handle_mcp_line" (name "mcp_handle_mcp_line") (export_c false) (vis private)
+    (params (line (slice u8)))
+    (ret void) (effects ffi io read_mem write_mem alloc)
+    (body
+      (if (call "fn:is_blank_line" (var line)) (then (ret)))
+      (let doc (struct "json::JsonDoc") (call "json::fn:json_doc_new"))
+      (let root i32 (call "json::fn:json_parse_with_depth" (var line) (borrow_mut doc) (i64 512)))
+      (if (lt (var root) (i32 0))
+        (then
+          (expr (call "fn:send_parse_error_null"))
+          (ret)))
+      (if (neq (call "json::fn:json_node_kind" (borrow doc) (var root)) (call "json::fn:jk_obj"))
+        (then
+          (expr (call "fn:send_rpc_error" (borrow doc) (i32 -1) (i64 -32600) (str_z "Invalid Request")))
+          (ret)))
+
+      (let id_nid i32 (call "json::fn:json_obj_get" (borrow doc) (var root) (strz_as_slice (str_z "id"))))
+      (let has_id bool (gte (var id_nid) (i32 0)))
+      (let err_id i32 (i32 -1))
+      (if (var has_id)
+        (then
+          (if (not (call "fn:is_valid_rpc_id" (borrow doc) (var id_nid)))
+            (then
+              (expr (call "fn:send_rpc_error" (borrow doc) (i32 -1) (i64 -32600) (str_z "Invalid Request")))
+              (ret)))
+          (set err_id (var id_nid))))
+
+      (let jrpc_nid i32 (call "json::fn:json_obj_get" (borrow doc) (var root) (strz_as_slice (str_z "jsonrpc"))))
+      (let meth_nid i32 (call "json::fn:json_obj_get" (borrow doc) (var root) (strz_as_slice (str_z "method"))))
+      (if (or (lt (var jrpc_nid) (i32 0))
+              (or (not (call "json::fn:json_str_eq" (borrow doc) (var jrpc_nid) (strz_as_slice (str_z "2.0"))))
+                  (or (lt (var meth_nid) (i32 0))
+                      (neq (call "json::fn:json_node_kind" (borrow doc) (var meth_nid)) (call "json::fn:jk_str")))))
+        (then
+          (expr (call "fn:send_rpc_error" (borrow doc) (var err_id) (i64 -32600) (str_z "Invalid Request")))
+          (ret)))
+
+      ;; JSON-RPC 2.0 notifications carry no "id" and MUST emit ZERO bytes to stdout
+      (if (not (var has_id)) (then (ret)))
+
+      (let params_nid i32 (call "json::fn:json_obj_get" (borrow doc) (var root) (strz_as_slice (str_z "params"))))
+      (let out (vec u8) (vec_new u8))
+
+      (if (call "json::fn:json_str_eq" (borrow doc) (var meth_nid) (strz_as_slice (str_z "initialize")))
+        (then
+          (expr (call "mcps::fn:mcp_emit_initialize_result" (borrow_mut out)))
+          (expr (call "fn:send_rpc_result" (borrow doc) (var id_nid) (vec_as_slice (var out))))
+          (ret)))
+
+      (if (or (call "json::fn:json_str_eq" (borrow doc) (var meth_nid) (strz_as_slice (str_z "ping")))
+              (call "json::fn:json_str_eq" (borrow doc) (var meth_nid) (strz_as_slice (str_z "notifications/initialized"))))
+        (then
+          (expr (call "fn:send_rpc_result" (borrow doc) (var id_nid) (strz_as_slice (str_z "{}"))))
+          (ret)))
+
+      (if (call "json::fn:json_str_eq" (borrow doc) (var meth_nid) (strz_as_slice (str_z "resources/list")))
+        (then
+          (expr (call "mcps::fn:mcp_emit_resources_list" (borrow_mut out)))
+          (expr (call "fn:send_rpc_result" (borrow doc) (var id_nid) (vec_as_slice (var out))))
+          (ret)))
+
+      (if (call "json::fn:json_str_eq" (borrow doc) (var meth_nid) (strz_as_slice (str_z "resources/read")))
+        (then
+          (expr (call "fn:handle_resources_read" (borrow doc) (var id_nid) (var params_nid)))
+          (ret)))
+
+      (if (call "json::fn:json_str_eq" (borrow doc) (var meth_nid) (strz_as_slice (str_z "tools/list")))
+        (then
+          (expr (call "mcps::fn:mcp_emit_tools_list" (borrow_mut out)))
+          (expr (call "fn:send_rpc_result" (borrow doc) (var id_nid) (vec_as_slice (var out))))
+          (ret)))
+
+      (if (call "json::fn:json_str_eq" (borrow doc) (var meth_nid) (strz_as_slice (str_z "tools/call")))
+        (then
+          (expr (call "fn:handle_tools_call" (borrow doc) (var id_nid) (var params_nid)))
+          (ret)))
+
+      (expr (call "fn:send_rpc_error" (borrow doc) (var id_nid) (i64 -32601) (str_z "Method not found")))
+      (ret)))
+
+  ;; ============================================================================
+  ;; Public Stdio Server Loop (`telos mcp --stdio` / `telos --stdio`)
+  ;; ============================================================================
+
+  (fn "fn:run_mcp_stdio" (name "run_mcp_stdio") (export_c false) (vis public)
+    (params)
+    (ret i32) (effects ffi io read_mem write_mem alloc)
+    (body
+      (let line (vec u8) (vec_new u8))
+      (let consec_err i64 (i64 0))
+      (let iter i64 (i64 0))
+      (let max_iter i64 (i64 1000000000))
+      (while (lt (var iter) (var max_iter))
+        (invariant (gte (var iter) (i64 0)) (lte (var iter) (var max_iter))
+                   (gte (var consec_err) (i64 0)) (lte (var consec_err) (i64 64)))
+        (decreases (sub (var max_iter) (var iter)))
+        (body
+          (vec_clear (var line))
+          (let rc i32 (call "shim::fn:sh_read_line_stdin_vec" (borrow_mut line) (i64 4194304)))
+          (if (eq (var rc) (i32 0)) (then (ret (i32 0))))
+          (if (lt (var rc) (i32 0))
+            (then
+              (expr (call "fn:send_parse_error_null"))
+              (set consec_err (add (var consec_err) (i64 1)))
+              (if (gte (var consec_err) (i64 64)) (then (ret (i32 1)))))
+            (else
+              (set consec_err (i64 0))
+              (expr (call "fn:handle_mcp_line" (vec_as_slice (var line))))))
+          (set iter (add (var iter) (i64 1)))))
+      (ret (i32 0))))
+)
