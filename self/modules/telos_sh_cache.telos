@@ -614,7 +614,7 @@
           (let raw (vec u8) (vec_new u8))
           (let rc i32 (call "shim::fn:sh_read_file_vec" (vec_as_slice (field (var c) wal_path)) (borrow_mut raw)))
           (if (lt (var rc) (i32 0))
-            (then (field_set c corrupt_tail (i32 1)))
+            (then (field_set c enabled (i32 0)))
             (else
               (field_set c wal_bytes (vec_len (var raw)))
               (expr (call "fn:wal_replay_bytes" (borrow_mut c) (vec_as_slice (var raw))))))))
@@ -779,7 +779,7 @@
       (if (lt (call "shim::fn:sh_append_file_slice"
                 (vec_as_slice (field (deref (var c)) wal_path))
                 (vec_as_slice (field (deref (var c)) pending))) (i32 0))
-        (then (ret (i32 -1))))
+        (then (field_set c corrupt_tail (i32 1)) (ret (i32 -1))))
       (field_set c wal_bytes (var proj))
       (vec_clear (field (var c) pending))
       (ret (i32 0))))
@@ -866,6 +866,28 @@
       (expr (call "hash::fn:sha256_2_hex" (vec_as_slice (var pfx)) (var ll_bytes) (var out_hex)))
       (ret)))
 
+  ;; Ensure parent directory of path exists (if path contains '/'); returns 0 on success, <0 on error
+  (fn "fn:ensure_parent_dir" (name "cache_ensure_parent_dir") (export_c false) (vis private)
+    (params (path (slice u8)))
+    (ret i32)
+    (effects ffi io read_mem)
+    (body
+      (let n i64 (slice_len (var path)))
+      (let last_slash i64 (i64 -1))
+      (let i i64 (i64 0))
+      (while (lt (var i) (var n))
+        (invariant (gte (var i) (i64 0)) (lte (var i) (var n))
+                   (gte (var last_slash) (i64 -1)) (lt (var last_slash) (var n)))
+        (decreases (sub (var n) (var i)))
+        (body
+          (if (eq (cast i32 (slice_index (var path) (var i))) (i32 47))
+            (then (set last_slash (var i))))
+          (set i (add (var i) (i64 1)))))
+      (if (lt (var last_slash) (i64 0)) (then (ret (i32 0))))
+      (if (eq (var last_slash) (i64 0))
+        (then (ret (call "shim::fn:sh_mkdir_p" (strz_as_slice (str_z "/"))))))
+      (ret (call "shim::fn:sh_mkdir_p" (subslice (var path) (i64 0) (var last_slash))))))
+
   ;; Attempt verified copy from object cache to dst_obj_path; returns 1 on verified hit, 0 on miss/corruption
   (fn "fn:obj_cache_try_copy" (name "obj_cache_try_copy") (export_c false) (vis public)
     (params (c (ref (struct "WalCache"))) (key_hex (slice u8)) (dst_obj_path (slice u8)))
@@ -896,6 +918,7 @@
         (then (ret (i32 0))))
       (if (neq (vec_len (var obj_buf)) (var exp_sz)) (then (ret (i32 0))))
       (if (neq (call "hash::fn:crc32_ieee" (vec_as_slice (var obj_buf))) (var exp_crc)) (then (ret (i32 0))))
+      (if (lt (call "fn:ensure_parent_dir" (var dst_obj_path)) (i32 0)) (then (ret (i32 0))))
       (let tmp_dst (vec u8) (vec_new u8))
       (expr (call "fn:make_tmp_path" (var dst_obj_path) (borrow_mut tmp_dst)))
       (if (lt (call "shim::fn:sh_write_file_slice" (vec_as_slice (var tmp_dst)) (vec_as_slice (var obj_buf))) (i32 0))
