@@ -132,6 +132,18 @@
       "path": "modules/telos_sh_fmt_sexpr.telos"
     },
     {
+      "name": "telos_sh_explain_render",
+      "path": "modules/telos_sh_explain_render.telos"
+    },
+    {
+      "name": "telos_sh_explain_z3",
+      "path": "modules/telos_sh_explain_z3.telos"
+    },
+    {
+      "name": "telos_sh_explain",
+      "path": "modules/telos_sh_explain.telos"
+    },
+    {
       "name": "telos_sh_main",
       "path": "modules/telos_sh_main.telos"
     }
