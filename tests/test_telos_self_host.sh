@@ -1342,4 +1342,494 @@ for OPT_FLAG in -O0 -O2; do
     fi
 done
 
+echo "=== [C3A-1/3] Persistent Z3 Proof Cache, Bit-for-Bit .o Object Cache, --no-cache, --cpu native Guard, Torn-WAL & Fail-Closed SAT Non-Caching ==="
+C3A_CACHE_WS="$OUT_DIR/c3a_cache_ws"
+rm -rf "$C3A_CACHE_WS"
+mkdir -p "$C3A_CACHE_WS/modules"
+
+cat > "$C3A_CACHE_WS/telos.workspace.json" <<'EOF'
+{
+  "schema_version": 1,
+  "workspace_name": "c3a_cache_ws",
+  "default_format": "sexpr",
+  "modules": [
+    { "name": "mod_a", "path": "modules/mod_a.telos" },
+    { "name": "mod_b", "path": "modules/mod_b.telos" }
+  ]
+}
+EOF
+
+cat > "$C3A_CACHE_WS/modules/mod_a.telos" <<'EOF'
+(module "mod_a"
+  (ir_version 10)
+  (fn "fn:sum_u8" (name "sum_u8") (export_c false) (vis public)
+    (params (s (slice u8)))
+    (ret i64)
+    (effects read_mem)
+    (requires (lte (slice_len (var s)) (i64 512)))
+    (ensures (gte (var result) (i64 0)) (lte (var result) (i64 130560)))
+    (body
+      (let n i64 (slice_len (var s)))
+      (let i i64 (i64 0))
+      (let acc i64 (i64 0))
+      (while (lt (var i) (var n))
+        (invariant (gte (var i) (i64 0))
+                   (lte (var i) (var n))
+                   (gte (var acc) (i64 0))
+                   (lte (var acc) (mul (var i) (i64 255))))
+        (decreases (sub (var n) (var i)))
+        (body
+          (let b i64 (cast i64 (slice_index (var s) (var i))))
+          (set acc (add (var acc) (var b)))
+          (set i (add (var i) (i64 1)))))
+      (ret (var acc))))
+)
+EOF
+
+cat > "$C3A_CACHE_WS/modules/mod_b.telos" <<'EOF'
+(module "mod_b"
+  (ir_version 10)
+  (import "mod_a" (as "a"))
+  (fn "fn:weighted_sum" (name "weighted_sum") (export_c true) (vis public)
+    (params (s (slice u8)) (bias i64))
+    (ret i64)
+    (effects read_mem)
+    (requires (lte (slice_len (var s)) (i64 512))
+              (gte (var bias) (i64 0))
+              (lte (var bias) (i64 1000)))
+    (ensures (gte (var result) (var bias)))
+    (body
+      (let base i64 (call "a::fn:sum_u8" (var s)))
+      (let n i64 (slice_len (var s)))
+      (let bonus i64 (i64 0))
+      (let i i64 (i64 0))
+      (while (lt (var i) (var n))
+        (invariant (gte (var i) (i64 0))
+                   (lte (var i) (var n))
+                   (gte (var bonus) (i64 0))
+                   (lte (var bonus) (var i)))
+        (decreases (sub (var n) (var i)))
+        (body
+          (let b u8 (slice_index (var s) (var i)))
+          (if (gt (var b) (cast u8 (i32 0)))
+            (then (set bonus (add (var bonus) (i64 1)))))
+          (set i (add (var i) (i64 1)))))
+      (ret (add (add (var base) (var bonus)) (var bias)))))
+)
+EOF
+
+c3a_assert_json() {
+    local label="$1"
+    local json_str="$2"
+    local expr="$3"
+    python3 - "$label" "$json_str" "$expr" <<'PY'
+import json, sys
+label, raw, expr = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    d = json.loads(raw)
+except Exception as e:
+    sys.stderr.write(f"FAIL [{label}]: invalid JSON ({e}): {raw!r}\n")
+    sys.exit(1)
+if not eval(expr, {"__builtins__": {}}, {"d": d}):
+    sys.stderr.write(f"FAIL [{label}]: assertion failed ({expr}) on {d!r}\n")
+    sys.exit(1)
+PY
+}
+
+# 1. Cold ws build
+rm -f "$OUT_DIR/c3a_cold.o" "$OUT_DIR/c3a_warm.o" "$OUT_DIR/c3a_nocache.o" \
+      "$OUT_DIR/c3a_native.o" "$OUT_DIR/c3a_healed.o" "$OUT_DIR/c3a_healed2.o"
+C3A_COLD_JSON="$("$OUT_DIR/telos_stage2" ws build --dir "$C3A_CACHE_WS" -O2 --emit-obj "$OUT_DIR/c3a_cold.o")"
+echo "C3A cold build: $C3A_COLD_JSON"
+c3a_assert_json "cold build" "$C3A_COLD_JSON" \
+    "d['ok'] is True and d['proof_cache_misses'] > 0 and d['obj_cache_hit'] is False"
+if [ ! -s "$C3A_CACHE_WS/.telos_ws/cache.wal" ]; then
+    echo "FAIL: cold build did not create non-empty .telos_ws/cache.wal" >&2
+    exit 1
+fi
+C3A_OBJ_FILES=( "$C3A_CACHE_WS/.telos_ws/obj/"*.o )
+if [ "${#C3A_OBJ_FILES[@]}" -ne 1 ] || [ ! -s "${C3A_OBJ_FILES[0]}" ]; then
+    echo "FAIL: expected exactly 1 cached .o in .telos_ws/obj/, found ${#C3A_OBJ_FILES[@]}" >&2
+    exit 1
+fi
+SHA_C3A_COLD="$(sha256sum "$OUT_DIR/c3a_cold.o" | awk '{print $1}')"
+
+# 2. Warm ws build (100% proof hits + obj cache hit + bit-for-bit identical .o)
+C3A_WARM_JSON="$("$OUT_DIR/telos_stage2" ws build --dir "$C3A_CACHE_WS" -O2 --emit-obj "$OUT_DIR/c3a_warm.o")"
+echo "C3A warm build: $C3A_WARM_JSON"
+c3a_assert_json "warm build" "$C3A_WARM_JSON" \
+    "d['ok'] is True and d['proof_cache_misses'] == 0 and d['proof_cache_hits'] > 0 and d['obj_cache_hit'] is True"
+SHA_C3A_WARM="$(sha256sum "$OUT_DIR/c3a_warm.o" | awk '{print $1}')"
+if [ "$SHA_C3A_COLD" != "$SHA_C3A_WARM" ] || ! cmp -s "$OUT_DIR/c3a_cold.o" "$OUT_DIR/c3a_warm.o"; then
+    echo "FAIL: warm cached .o differs from cold .o ($SHA_C3A_COLD vs $SHA_C3A_WARM)" >&2
+    exit 1
+fi
+echo "OK: cold == warm .o bit-for-bit ($SHA_C3A_COLD)"
+
+# 3. --no-cache bypass (0 proof hits, misses > 0, obj_cache_hit == false, identical .o)
+C3A_NC_JSON="$("$OUT_DIR/telos_stage2" ws build --dir "$C3A_CACHE_WS" --no-cache -O2 --emit-obj "$OUT_DIR/c3a_nocache.o")"
+echo "C3A --no-cache build: $C3A_NC_JSON"
+c3a_assert_json "--no-cache build" "$C3A_NC_JSON" \
+    "d['ok'] is True and d['proof_cache_hits'] == 0 and d['proof_cache_misses'] > 0 and d['obj_cache_hit'] is False"
+SHA_C3A_NC="$(sha256sum "$OUT_DIR/c3a_nocache.o" | awk '{print $1}')"
+if [ "$SHA_C3A_COLD" != "$SHA_C3A_NC" ] || ! cmp -s "$OUT_DIR/c3a_cold.o" "$OUT_DIR/c3a_nocache.o"; then
+    echo "FAIL: --no-cache .o differs from cold .o ($SHA_C3A_COLD vs $SHA_C3A_NC)" >&2
+    exit 1
+fi
+
+# 4. --cpu native fail-closed obj-cache bypass (both runs obj_cache_hit == false, proof_cache_misses == 0)
+C3A_NAT1_JSON="$("$OUT_DIR/telos_stage2" ws build --dir "$C3A_CACHE_WS" -O2 --cpu native --emit-obj "$OUT_DIR/c3a_native.o")"
+C3A_NAT2_JSON="$("$OUT_DIR/telos_stage2" ws build --dir "$C3A_CACHE_WS" -O2 --cpu native --emit-obj "$OUT_DIR/c3a_native.o")"
+echo "C3A --cpu native run 1: $C3A_NAT1_JSON"
+echo "C3A --cpu native run 2: $C3A_NAT2_JSON"
+c3a_assert_json "--cpu native run 1" "$C3A_NAT1_JSON" \
+    "d['ok'] is True and d['obj_cache_hit'] is False and d['proof_cache_misses'] == 0 and d['proof_cache_hits'] > 0"
+c3a_assert_json "--cpu native run 2" "$C3A_NAT2_JSON" \
+    "d['ok'] is True and d['obj_cache_hit'] is False and d['proof_cache_misses'] == 0 and d['proof_cache_hits'] > 0"
+
+# 5. Corrupt .telos_ws/obj/*.o self-healing
+C3A_CACHED_OBJ="${C3A_OBJ_FILES[0]}"
+python3 - "$C3A_CACHED_OBJ" <<'PY'
+import sys
+p = sys.argv[1]
+with open(p, "r+b") as f:
+    b = f.read(1)
+    assert len(b) == 1
+    f.seek(0)
+    f.write(bytes([b[0] ^ 0xFF]))
+PY
+C3A_HEAL1_JSON="$("$OUT_DIR/telos_stage2" ws build --dir "$C3A_CACHE_WS" -O2 --emit-obj "$OUT_DIR/c3a_healed.o")"
+echo "C3A corrupt-obj heal run 1: $C3A_HEAL1_JSON"
+c3a_assert_json "corrupt-obj heal run 1" "$C3A_HEAL1_JSON" \
+    "d['ok'] is True and d['obj_cache_hit'] is False and d['proof_cache_misses'] == 0"
+SHA_C3A_HEAL1="$(sha256sum "$OUT_DIR/c3a_healed.o" | awk '{print $1}')"
+if [ "$SHA_C3A_COLD" != "$SHA_C3A_HEAL1" ] || ! cmp -s "$OUT_DIR/c3a_cold.o" "$OUT_DIR/c3a_healed.o"; then
+    echo "FAIL: healed .o differs from cold .o ($SHA_C3A_COLD vs $SHA_C3A_HEAL1)" >&2
+    exit 1
+fi
+C3A_HEAL2_JSON="$("$OUT_DIR/telos_stage2" ws build --dir "$C3A_CACHE_WS" -O2 --emit-obj "$OUT_DIR/c3a_healed2.o")"
+echo "C3A corrupt-obj heal run 2: $C3A_HEAL2_JSON"
+c3a_assert_json "corrupt-obj heal run 2" "$C3A_HEAL2_JSON" \
+    "d['ok'] is True and d['obj_cache_hit'] is True and d['proof_cache_misses'] == 0"
+if ! cmp -s "$OUT_DIR/c3a_cold.o" "$OUT_DIR/c3a_healed2.o"; then
+    echo "FAIL: post-heal warm .o differs from cold .o" >&2
+    exit 1
+fi
+echo "OK: corrupt .o detected fail-safe, re-emitted identically, and healed cache"
+
+# 6. Torn-WAL crash recovery
+C3A_WAL="$C3A_CACHE_WS/.telos_ws/cache.wal"
+printf 'TORN_GARBAGE!' >> "$C3A_WAL"
+WAL_TORN_SIZE="$(stat -c %s "$C3A_WAL")"
+C3A_TORN_JSON="$("$OUT_DIR/telos_stage2" ws verify --dir "$C3A_CACHE_WS")"
+echo "C3A torn-WAL verify: $C3A_TORN_JSON"
+c3a_assert_json "torn-WAL verify" "$C3A_TORN_JSON" \
+    "d['ok'] is True and d['proof_cache_misses'] == 0 and d['proof_cache_hits'] > 0"
+WAL_RECOV_SIZE="$(stat -c %s "$C3A_WAL")"
+if [ "$WAL_RECOV_SIZE" -ge "$WAL_TORN_SIZE" ]; then
+    echo "FAIL: expected compacted WAL size ($WAL_RECOV_SIZE) < torn size ($WAL_TORN_SIZE)" >&2
+    exit 1
+fi
+python3 - "$C3A_WAL" <<'PY'
+import struct, sys, zlib
+data = open(sys.argv[1], "rb").read()
+assert b"TORN_GARBAGE!" not in data, "torn tail garbage still present in WAL!"
+pos = 0
+recs = 0
+while pos < len(data):
+    assert len(data) - pos >= 16, f"truncated WAL header at {pos}/{len(data)}"
+    crc, op, klen, vlen = struct.unpack_from("<IIII", data, pos)
+    assert op in (1, 2), f"invalid WAL op {op} at {pos}"
+    end = pos + 16 + klen + vlen
+    assert end <= len(data), f"truncated WAL payload at {pos}: end={end} > {len(data)}"
+    calc = zlib.crc32(data[pos + 4 : pos + 8] + data[pos + 16 : end]) & 0xFFFFFFFF
+    assert calc == crc, f"CRC mismatch at {pos}: {calc:#x} != {crc:#x}"
+    pos = end
+    recs += 1
+assert pos == len(data) and recs > 0
+print(f"OK: WAL recovered and compacted cleanly ({recs} valid CRC32 records, {len(data)} bytes)")
+PY
+
+# 7. Fail-closed SAT non-caching
+C3A_BAD_WS="$OUT_DIR/c3a_bad_ws"
+rm -rf "$C3A_BAD_WS"
+mkdir -p "$C3A_BAD_WS/modules"
+
+cat > "$C3A_BAD_WS/telos.workspace.json" <<'EOF'
+{
+  "schema_version": 1,
+  "workspace_name": "c3a_bad_ws",
+  "default_format": "sexpr",
+  "modules": [
+    { "name": "bad_mod", "path": "modules/bad_mod.telos" }
+  ]
+}
+EOF
+
+cat > "$C3A_BAD_WS/modules/bad_mod.telos" <<'EOF'
+(module "bad_mod"
+  (ir_version 10)
+  (fn "fn:good_inc" (name "good_inc") (export_c false) (vis public)
+    (params (x i64))
+    (ret i64)
+    (effects)
+    (requires (gte (var x) (i64 0)) (lte (var x) (i64 1000)))
+    (ensures (gt (var result) (var x)))
+    (body (ret (add (var x) (i64 1)))))
+  (fn "fn:bad_oob" (name "bad_oob") (export_c false) (vis public)
+    (params (s (slice u8)))
+    (ret u8)
+    (effects read_mem)
+    (body (ret (slice_index (var s) (slice_len (var s))))))
+)
+EOF
+
+set +e
+BAD_OUT_1="$("$OUT_DIR/telos_stage2" ws verify --dir "$C3A_BAD_WS" 2>&1)"
+BAD_RC_1=$?
+set -e
+if [ "$BAD_RC_1" -ne 2 ] || [[ "$BAD_OUT_1" != *"[vc=slice_oob]"* ]]; then
+    echo "FAIL: SAT run 1 expected rc=2 and [vc=slice_oob], got rc=$BAD_RC_1: $BAD_OUT_1" >&2
+    exit 1
+fi
+if [ ! -s "$C3A_BAD_WS/.telos_ws/cache.wal" ]; then
+    echo "FAIL: SAT run 1 did not persist valid fn proof to cache.wal" >&2
+    exit 1
+fi
+BAD_WAL_SZ_1="$(stat -c %s "$C3A_BAD_WS/.telos_ws/cache.wal")"
+
+set +e
+BAD_OUT_2="$("$OUT_DIR/telos_stage2" ws verify --dir "$C3A_BAD_WS" 2>&1)"
+BAD_RC_2=$?
+set -e
+if [ "$BAD_RC_2" -ne 2 ] || [[ "$BAD_OUT_2" != *"[vc=slice_oob]"* ]]; then
+    echo "FAIL: SAT run 2 expected rc=2 and [vc=slice_oob], got rc=$BAD_RC_2: $BAD_OUT_2" >&2
+    exit 1
+fi
+BAD_WAL_SZ_2="$(stat -c %s "$C3A_BAD_WS/.telos_ws/cache.wal")"
+if [ "$BAD_WAL_SZ_1" -ne "$BAD_WAL_SZ_2" ]; then
+    echo "FAIL: SAT run 2 mutated cache.wal size ($BAD_WAL_SZ_1 -> $BAD_WAL_SZ_2)" >&2
+    exit 1
+fi
+echo "OK: fail-closed SAT non-caching verified (rc=2 both runs, valid proof persisted at $BAD_WAL_SZ_1 bytes)"
+
+echo "=== [C3A-2/3] Pure-Telos SHA-256 / CRC32-IEEE Unit Verification ==="
+C3A_CRYPTO_WS="$OUT_DIR/c3a_crypto_ws"
+rm -rf "$C3A_CRYPTO_WS"
+mkdir -p "$C3A_CRYPTO_WS/modules"
+cp "$SELF_DIR/modules/telos_sh_buf.telos" "$C3A_CRYPTO_WS/modules/"
+cp "$SELF_DIR/modules/telos_sh_hash.telos" "$C3A_CRYPTO_WS/modules/"
+
+cat > "$C3A_CRYPTO_WS/telos.workspace.json" <<'EOF'
+{
+  "schema_version": 1,
+  "workspace_name": "c3a_crypto_ws",
+  "default_format": "sexpr",
+  "modules": [
+    { "name": "telos_sh_buf", "path": "modules/telos_sh_buf.telos" },
+    { "name": "telos_sh_hash", "path": "modules/telos_sh_hash.telos" },
+    { "name": "c3a_hash_test", "path": "modules/c3a_hash_test.telos" }
+  ]
+}
+EOF
+
+cat > "$C3A_CRYPTO_WS/modules/c3a_hash_test.telos" <<'EOF'
+(module "c3a_hash_test"
+  (ir_version 10)
+  (import "telos_sh_buf" (as "buf"))
+  (import "telos_sh_hash" (as "hash"))
+
+  (fn "fn:test_sha256_empty" (name "test_sha256_empty") (export_c false) (vis public)
+    (params) (ret i64) (effects read_mem write_mem alloc)
+    (body
+      (let emp (vec u8) (vec_new u8))
+      (let out (vec u8) (vec_new u8))
+      (expr (call "hash::fn:sha256_hex" (vec_as_slice (var emp)) (borrow_mut out)))
+      (if (slice_eq (vec_as_slice (var out))
+            (strz_as_slice (str_z "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")))
+        (then (ret (i64 1)))
+        (else (ret (i64 0))))))
+
+  (fn "fn:test_sha256_abc" (name "test_sha256_abc") (export_c false) (vis public)
+    (params) (ret i64) (effects read_mem write_mem alloc)
+    (body
+      (let out (vec u8) (vec_new u8))
+      (expr (call "hash::fn:sha256_hex" (strz_as_slice (str_z "abc")) (borrow_mut out)))
+      (if (slice_eq (vec_as_slice (var out))
+            (strz_as_slice (str_z "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")))
+        (then (ret (i64 1)))
+        (else (ret (i64 0))))))
+
+  (fn "fn:test_sha256_448bit" (name "test_sha256_448bit") (export_c false) (vis public)
+    (params) (ret i64) (effects read_mem write_mem alloc)
+    (body
+      (let out (vec u8) (vec_new u8))
+      (expr (call "hash::fn:sha256_hex"
+        (strz_as_slice (str_z "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"))
+        (borrow_mut out)))
+      (if (slice_eq (vec_as_slice (var out))
+            (strz_as_slice (str_z "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")))
+        (then (ret (i64 1)))
+        (else (ret (i64 0))))))
+
+  (fn "fn:test_sha256_2_hex" (name "test_sha256_2_hex") (export_c false) (vis public)
+    (params) (ret i64) (effects read_mem write_mem alloc)
+    (body
+      (let out1 (vec u8) (vec_new u8))
+      (expr (call "hash::fn:sha256_2_hex"
+        (strz_as_slice (str_z "abcdbcdecdefdefgefghfghighijhijk"))
+        (strz_as_slice (str_z "ijkljklmklmnlmnomnopnopq"))
+        (borrow_mut out1)))
+      (let out2 (vec u8) (vec_new u8))
+      (expr (call "hash::fn:sha256_2_hex"
+        (strz_as_slice (str_z "ab"))
+        (strz_as_slice (str_z "c"))
+        (borrow_mut out2)))
+      (if (and (slice_eq (vec_as_slice (var out1))
+                 (strz_as_slice (str_z "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")))
+               (slice_eq (vec_as_slice (var out2))
+                 (strz_as_slice (str_z "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))))
+        (then (ret (i64 1)))
+        (else (ret (i64 0))))))
+
+  (fn "fn:test_crc32_ieee" (name "test_crc32_ieee") (export_c false) (vis public)
+    (params) (ret u32) (effects read_mem)
+    (body
+      (ret (call "hash::fn:crc32_ieee" (strz_as_slice (str_z "123456789"))))))
+
+  (fn "fn:test_wal_record_crc32" (name "test_wal_record_crc32") (export_c false) (vis public)
+    (params) (ret u32) (effects read_mem)
+    (body
+      (ret (call "hash::fn:wal_record_crc32" (u32 1) (strz_as_slice (str_z "k")) (strz_as_slice (str_z "v"))))))
+
+  (test "c3a_sha256_empty"     (target "fn:test_sha256_empty")     (args) (expect (i64 1)))
+  (test "c3a_sha256_abc"       (target "fn:test_sha256_abc")       (args) (expect (i64 1)))
+  (test "c3a_sha256_448bit"    (target "fn:test_sha256_448bit")    (args) (expect (i64 1)))
+  (test "c3a_sha256_2_hex"     (target "fn:test_sha256_2_hex")     (args) (expect (i64 1)))
+  (test "c3a_crc32_ieee"       (target "fn:test_crc32_ieee")       (args) (expect (u32 3421780262)))
+  (test "c3a_wal_record_crc32" (target "fn:test_wal_record_crc32") (args) (expect (u32 1173427299)))
+)
+EOF
+
+C3A_CRYPTO_OUT="$("$OUT_DIR/telos_stage2" ws test --dir "$C3A_CRYPTO_WS")"
+printf '%s\n' "$C3A_CRYPTO_OUT"
+if [[ "$C3A_CRYPTO_OUT" != *"ws test: 6/6 passed"* ]]; then
+    echo "FAIL: expected 'ws test: 6/6 passed' in C3A crypto ws test output" >&2
+    exit 1
+fi
+
+echo "=== [C3A-3/3] Workspace CLI Lifecycle (ws init, ws status, ws sync [--rebuild], ws lock [--check]) ==="
+C3A_CLI_ROOT="$OUT_DIR/c3a_cli_ws"
+C3A_CLI_DIR="$C3A_CLI_ROOT/demo"
+rm -rf "$C3A_CLI_ROOT"
+
+# 1. ws init
+C3A_INIT_JSON="$("$OUT_DIR/telos_stage2" ws init --dir "$C3A_CLI_DIR" --name demo_ws)"
+echo "C3A ws init: $C3A_INIT_JSON"
+c3a_assert_json "ws init" "$C3A_INIT_JSON" \
+    "d['ok'] is True and d['command'] == 'ws init' and d['workspace_name'] == 'demo_ws'"
+
+# 2. Duplicate ws init -> rejected (rc=1)
+set +e
+"$OUT_DIR/telos_stage2" ws init --dir "$C3A_CLI_DIR" --name demo_ws >/dev/null 2>&1
+DUP_INIT_RC=$?
+set -e
+if [ "$DUP_INIT_RC" -ne 1 ]; then
+    echo "FAIL: duplicate ws init expected rc=1, got rc=$DUP_INIT_RC" >&2
+    exit 1
+fi
+echo "OK: duplicate ws init rejected (rc=1)"
+
+# 3. ws status before any verify/test -> unindexed, .telos_ws NOT created
+C3A_ST1_JSON="$("$OUT_DIR/telos_stage2" ws status --dir "$C3A_CLI_DIR")"
+echo "C3A ws status (initial): $C3A_ST1_JSON"
+c3a_assert_json "ws status initial" "$C3A_ST1_JSON" \
+    "d['ok'] is True and d['dirty_modules'] == 1 and d['modules'][0]['status'] == 'unindexed'"
+if [ -e "$C3A_CLI_DIR/.telos_ws" ]; then
+    echo "FAIL: read-only ws status erroneously created .telos_ws/" >&2
+    exit 1
+fi
+
+# 4. ws test -> 1/1 passed; ws status -> clean, proof_cache_entries > 0
+C3A_DEMO_TEST="$("$OUT_DIR/telos_stage2" ws test --dir "$C3A_CLI_DIR")"
+printf '%s\n' "$C3A_DEMO_TEST"
+if [[ "$C3A_DEMO_TEST" != *"ws test: 1/1 passed"* ]]; then
+    echo "FAIL: expected 'ws test: 1/1 passed' on ws init starter workspace" >&2
+    exit 1
+fi
+C3A_ST2_JSON="$("$OUT_DIR/telos_stage2" ws status --dir "$C3A_CLI_DIR")"
+echo "C3A ws status (after ws test): $C3A_ST2_JSON"
+c3a_assert_json "ws status clean" "$C3A_ST2_JSON" \
+    "d['ok'] is True and d['dirty_modules'] == 0 and d['modules'][0]['status'] == 'clean' and d['proof_cache_entries'] > 0"
+
+# 5. ws lock -> telos.lock.json; ws lock --check -> in_sync:true
+C3A_LK1_JSON="$("$OUT_DIR/telos_stage2" ws lock --dir "$C3A_CLI_DIR")"
+echo "C3A ws lock: $C3A_LK1_JSON"
+c3a_assert_json "ws lock" "$C3A_LK1_JSON" "d['ok'] is True and d['modules'] == 1"
+if [ ! -s "$C3A_CLI_DIR/telos.lock.json" ]; then
+    echo "FAIL: ws lock did not create telos.lock.json" >&2
+    exit 1
+fi
+C3A_LKC1_JSON="$("$OUT_DIR/telos_stage2" ws lock --dir "$C3A_CLI_DIR" --check)"
+echo "C3A ws lock --check (in sync): $C3A_LKC1_JSON"
+c3a_assert_json "ws lock --check ok" "$C3A_LKC1_JSON" "d['ok'] is True and d['in_sync'] is True"
+
+# 6. Mutate modules/demo_ws.telos -> ws status dirty, ws lock --check rejected (rc=1, in_sync:false)
+printf '\n;; mutated for C3A drift test\n' >> "$C3A_CLI_DIR/modules/demo_ws.telos"
+cp "$C3A_CLI_DIR/modules/demo_ws.telos" "$C3A_CLI_ROOT/demo_ws.valid.telos"
+C3A_ST3_JSON="$("$OUT_DIR/telos_stage2" ws status --dir "$C3A_CLI_DIR")"
+echo "C3A ws status (mutated): $C3A_ST3_JSON"
+c3a_assert_json "ws status dirty" "$C3A_ST3_JSON" \
+    "d['ok'] is True and d['dirty_modules'] == 1 and d['modules'][0]['status'] == 'dirty'"
+set +e
+C3A_LKC2_JSON="$("$OUT_DIR/telos_stage2" ws lock --dir "$C3A_CLI_DIR" --check)"
+C3A_LKC2_RC=$?
+set -e
+echo "C3A ws lock --check (drifted rc=$C3A_LKC2_RC): $C3A_LKC2_JSON"
+if [ "$C3A_LKC2_RC" -ne 1 ]; then
+    echo "FAIL: drifted ws lock --check expected rc=1, got rc=$C3A_LKC2_RC" >&2
+    exit 1
+fi
+c3a_assert_json "ws lock --check drift" "$C3A_LKC2_JSON" "d['ok'] is False and d['in_sync'] is False"
+
+# 7. Break VC temporarily -> ws sync --rebuild MUST fail AND leave existing cache.wal SHA-256 bit-for-bit untouched
+WAL_PRE_REBUILD_SHA="$(sha256sum "$C3A_CLI_DIR/.telos_ws/cache.wal" | awk '{print $1}')"
+cat > "$C3A_CLI_DIR/modules/demo_ws.telos" <<'EOF'
+(module "demo_ws"
+  (ir_version 10)
+  (fn "fn:broken_oob" (name "broken_oob") (export_c false) (vis public)
+    (params (s (slice u8))) (ret u8) (effects read_mem)
+    (body (ret (slice_index (var s) (slice_len (var s))))))
+)
+EOF
+set +e
+"$OUT_DIR/telos_stage2" ws sync --dir "$C3A_CLI_DIR" --rebuild >/dev/null 2>&1
+BROKEN_SYNC_RC=$?
+set -e
+if [ "$BROKEN_SYNC_RC" -eq 0 ]; then
+    echo "FAIL: ws sync --rebuild unexpectedly succeeded on broken VC module!" >&2
+    exit 1
+fi
+WAL_POST_BROKEN_SHA="$(sha256sum "$C3A_CLI_DIR/.telos_ws/cache.wal" | awk '{print $1}')"
+if [ "$WAL_PRE_REBUILD_SHA" != "$WAL_POST_BROKEN_SHA" ]; then
+    echo "FAIL: failed ws sync --rebuild mutated existing cache.wal ($WAL_PRE_REBUILD_SHA -> $WAL_POST_BROKEN_SHA)" >&2
+    exit 1
+fi
+echo "OK: failed ws sync --rebuild (rc=$BROKEN_SYNC_RC) left existing cache.wal untouched ($WAL_PRE_REBUILD_SHA)"
+
+# 8. Restore valid edit -> ws sync --rebuild succeeds, clean status, ws lock + ws lock --check pass
+cp "$C3A_CLI_ROOT/demo_ws.valid.telos" "$C3A_CLI_DIR/modules/demo_ws.telos"
+C3A_SYNC_JSON="$("$OUT_DIR/telos_stage2" ws sync --dir "$C3A_CLI_DIR" --rebuild)"
+echo "C3A ws sync --rebuild: $C3A_SYNC_JSON"
+c3a_assert_json "ws sync --rebuild" "$C3A_SYNC_JSON" \
+    "d['ok'] is True and d['rebuilt'] is True and d['proof_cache_hits'] == 0 and d['proof_cache_misses'] == 3"
+C3A_ST4_JSON="$("$OUT_DIR/telos_stage2" ws status --dir "$C3A_CLI_DIR")"
+echo "C3A ws status (post rebuild): $C3A_ST4_JSON"
+c3a_assert_json "ws status post-rebuild" "$C3A_ST4_JSON" \
+    "d['ok'] is True and d['dirty_modules'] == 0 and d['modules'][0]['status'] == 'clean'"
+"$OUT_DIR/telos_stage2" ws lock --dir "$C3A_CLI_DIR" >/dev/null
+C3A_LKC3_JSON="$("$OUT_DIR/telos_stage2" ws lock --dir "$C3A_CLI_DIR" --check)"
+echo "C3A ws lock --check (post rebuild): $C3A_LKC3_JSON"
+c3a_assert_json "ws lock --check post-rebuild" "$C3A_LKC3_JSON" "d['ok'] is True and d['in_sync'] is True"
+
 echo "SELF-HOST FIXED POINT VERIFIED: Stage-2 == Stage-3 (IR + ELF .o bit-for-bit identical)"
