@@ -269,23 +269,24 @@
       (let sig (vec u8) (vec_new u8))
       (expr (call "er::fn:render_fn_signature" (var ws) (var fn_idx) (borrow_mut sig)))
 
-      ;; Effective strength and strength_reason incorporating mutation audit
+      ;; Effective strength and strength_reason incorporating mutation audit (audited == 1 only; 2 = baseline failed)
       (let eff_s i32 (field (deref (var audit)) strength))
       (let eff_reason (vec u8) (vec_new u8))
       (expr (call "ez3::fn:audit_push_sp" (borrow_mut eff_reason) (var audit) (field (deref (var audit)) strength_reason)))
-      (if (neq (field (deref (var ma)) audited) (i32 0))
+      (if (eq (field (deref (var ma)) audited) (i32 1))
         (then
           (let nq_s i64 (vec_len (field (deref (var ma)) questions)))
           (if (gt (var nq_s) (i64 0))
             (then
-              (if (and (neq (var eff_s) (i32 3)) (neq (var eff_s) (i32 4)))
+              (if (or (eq (var eff_s) (i32 0)) (eq (var eff_s) (i32 1)))
                 (then
                   (set eff_s (i32 1))
                   (vec_clear (var eff_reason))
                   (expr (call "buf::fn:buf_push_i64_dec" (borrow_mut eff_reason) (var nq_s)))
                   (expr (call "fn:ps" (borrow_mut eff_reason) (str_z " surviving SpecAmbiguity mutant(s) not yet pinned by contracts or tests"))))))
             (else
-              (if (or (eq (var eff_s) (i32 0)) (eq (var eff_s) (i32 1)))
+              (if (and (gt (field (deref (var ma)) total) (i32 0))
+                       (or (eq (var eff_s) (i32 0)) (eq (var eff_s) (i32 1))))
                 (then
                   (set eff_s (i32 0))
                   (vec_clear (var eff_reason))
@@ -613,7 +614,9 @@
                   (field_set ma audited (i32 1))
                   (let base_ok i32 (call "emut::fn:verify_fn_vc" (borrow_mut ws) (var midx) (var fidx) (i32 2000)))
                   (if (eq (var base_ok) (i32 0))
-                    (then (expr (call "emut::fn:record_baseline_fail" (borrow_mut ma) (var fn_line))))
+                    (then
+                      (field_set ma audited (i32 2))
+                      (expr (call "emut::fn:record_baseline_fail" (borrow_mut ma) (var fn_line))))
                     (else
                       (let cands (vec (struct "emut::MutCand")) (call "emut::fn:collect_fn_mutants" (borrow ws) (var fidx) (var max_mutants)))
                       (let nc i64 (vec_len (var cands)))
@@ -622,6 +625,7 @@
                           (let eligible bool (call "eval::fn:fn_is_eval_eligible" (borrow ws) (var fidx)))
                           (let tsuite (struct "emut::MutTestSuite") (call "emut::fn:build_test_suite" (borrow ws) (var midx) (var fidx)))
                           (let probes (struct "emut::MutProbeSet") (call "emut::fn:build_probe_set" (borrow ws) (var midx) (var fidx) (borrow audit)))
+                          (let base_has_eval bool (gt (vec_len (field (var probes) orig_outs)) (i64 0)))
                           (let active_total i32 (i32 0))
                           (if (lte (var nc) (i64 2147483647)) (then (set active_total (cast i32 (var nc)))))
                           (let killed_c i32 (i32 0))
@@ -666,18 +670,24 @@
                                           (expr (call "emut::fn:ws_restore_expr" (borrow_mut ws) (var eid) (var orig_ex)))
                                           (if (eq (var hit) (i32 0))
                                             (then
+                                              (let has_orig_eval bool (var base_has_eval))
                                               (let z3_ps (struct "emut::MutProbeSet")
                                                 (call "emut::fn:synth_z3_diff_inputs" (borrow_mut ws) (var fidx) (var c) (i32 500)))
                                               (if (gt (vec_len (field (var z3_ps) orig_outs)) (i64 0))
                                                 (then
                                                   (expr (call "emut::fn:eval_probe_origs" (borrow ws) (var midx) (var fidx) (borrow_mut z3_ps)))
+                                                  (if (call "emut::fn:probe_set_has_ok" (borrow z3_ps))
+                                                    (then (set has_orig_eval (bool true))))
                                                   (let orig_ex2 (struct "ir::IrExpr") (call "emut::fn:ws_swap_cand" (borrow_mut ws) (var c)))
                                                   (set hit (call "emut::fn:try_probes_and_record" (borrow ws) (var midx) (var fidx) (var ci) (var c)
                                                     (borrow z3_ps) (vec_as_slice (var orig_sexpr)) (vec_as_slice (var mut_sexpr)) (borrow_mut ma)))
                                                   (expr (call "emut::fn:ws_restore_expr" (borrow_mut ws) (var eid) (var orig_ex2)))))
                                               (if (eq (var hit) (i32 0))
                                                 (then
-                                                  (if (gt (var active_total) (i32 0)) (then (set active_total (sub (var active_total) (i32 1)))))))))))))))
+                                                  (if (var has_orig_eval)
+                                                    (then (if (gt (var active_total) (i32 0)) (then (set active_total (sub (var active_total) (i32 1))))))
+                                                    (else (expr (call "emut::fn:push_nonscalar_question" (borrow_mut ma) (var fidx) (var ci) (var c)
+                                                      (vec_as_slice (var orig_sexpr)) (vec_as_slice (var mut_sexpr))))))))))))))))
                               (set ci (add (var ci) (i64 1)))))
                           (field_set ma total (var active_total))
                           (field_set ma killed_contract (var killed_c))

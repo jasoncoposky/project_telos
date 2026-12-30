@@ -767,93 +767,19 @@
           (set i (add (var i) (i64 1)))))
       (ret)))
 
+  (fn "fn:probe_set_has_ok" (name "mut_probe_set_has_ok") (export_c false) (vis public)
+    (params (ps (ref (struct "MutProbeSet")))) (ret bool) (effects read_mem)
+    (body
+      (let n i64 (vec_len (field (deref (var ps)) orig_outs))) (let i i64 (i64 0))
+      (while (lt (var i) (var n)) (invariant (gte (var i) (i64 0)) (lte (var i) (var n))) (decreases (sub (var n) (var i)))
+        (body
+          (if (neq (field (deref (vec_borrow (field (deref (var ps)) orig_outs) (var i))) ok) (i32 0)) (then (ret (bool true))))
+          (set i (add (var i) (i64 1)))))
+      (ret (bool false))))
+
   ;; ============================================================================
   ;; Step C (Phase 3): Z3 Subexpression Difference Probe
   ;; ============================================================================
-
-  (fn "fn:z3_hex_nib" (name "mut_z3_hex_nib") (export_c false) (vis private)
-    (params (c i32)) (ret i32) (effects)
-    (body
-      (if (and (gte (var c) (i32 48)) (lte (var c) (i32 57))) (then (ret (sub (var c) (i32 48)))))
-      (if (and (gte (var c) (i32 65)) (lte (var c) (i32 70))) (then (ret (sub (var c) (i32 55)))))
-      (if (and (gte (var c) (i32 97)) (lte (var c) (i32 102))) (then (ret (sub (var c) (i32 87)))))
-      (ret (i32 -1))))
-
-  (fn "fn:z3_starts" (name "mut_z3_starts") (export_c false) (vis private)
-    (params (m (slice u8)) (p i64) (pat (slice u8))) (ret bool) (effects read_mem)
-    (requires (gte (var p) (i64 0)) (lte (var p) (slice_len (var m))))
-    (body
-      (let k i64 (slice_len (var pat)))
-      (if (or (lte (var k) (i64 0)) (gt (var k) (sub (slice_len (var m)) (var p)))) (then (ret (bool false))))
-      (ret (slice_eq (subslice (var m) (var p) (var k)) (var pat)))))
-
-  (fn "fn:z3_parse_val" (name "mut_z3_parse_val") (export_c false) (vis private)
-    (params (m (slice u8)) (pos i64) (val_out (mut_ref u64))) (ret i32) (effects read_mem write_mem)
-    (body
-      (let n i64 (slice_len (var m))) (let p i64 (var pos))
-      (if (or (lt (var p) (i64 0)) (gte (var p) (var n))) (then (ret (i32 0))))
-      (while (and (lt (var p) (var n)) (or (eq (cast i32 (slice_index (var m) (var p))) (i32 32)) (eq (cast i32 (slice_index (var m) (var p))) (i32 9))))
-        (invariant (gte (var p) (i64 0)) (lte (var p) (var n))) (decreases (sub (var n) (var p)))
-        (body (set p (add (var p) (i64 1)))))
-      (if (gte (var p) (var n)) (then (ret (i32 0))))
-      (if (call "fn:z3_starts" (var m) (var p) (strz_as_slice (str_z "true"))) (then (deref_set val_out (u64 1)) (ret (i32 1))))
-      (if (call "fn:z3_starts" (var m) (var p) (strz_as_slice (str_z "false"))) (then (deref_set val_out (u64 0)) (ret (i32 1))))
-      (if (and (lte (i64 2) (sub (var n) (var p))) (call "fn:z3_starts" (var m) (var p) (strz_as_slice (str_z "#x"))))
-        (then
-          (set p (add (var p) (i64 2))) (let acc u64 (u64 0)) (let hd bool (bool false))
-          (while (lt (var p) (var n)) (invariant (gte (var p) (i64 0)) (lte (var p) (var n))) (decreases (sub (var n) (var p)))
-            (body
-              (let nb i32 (call "fn:z3_hex_nib" (cast i32 (slice_index (var m) (var p)))))
-              (if (lt (var nb) (i32 0)) (then (set p (var n)))
-                (else (set acc (| (<< (var acc) (u64 4)) (cast u64 (var nb)))) (set hd (bool true)) (set p (add (var p) (i64 1)))))))
-          (if (var hd) (then (deref_set val_out (var acc)) (ret (i32 1)))) (ret (i32 0))))
-      (if (and (lte (i64 2) (sub (var n) (var p))) (call "fn:z3_starts" (var m) (var p) (strz_as_slice (str_z "#b"))))
-        (then
-          (set p (add (var p) (i64 2))) (let acc u64 (u64 0)) (let hd bool (bool false))
-          (while (lt (var p) (var n)) (invariant (gte (var p) (i64 0)) (lte (var p) (var n))) (decreases (sub (var n) (var p)))
-            (body
-              (let ch i32 (cast i32 (slice_index (var m) (var p))))
-              (if (and (neq (var ch) (i32 48)) (neq (var ch) (i32 49))) (then (set p (var n)))
-                (else (set acc (| (<< (var acc) (u64 1)) (cast u64 (sub (var ch) (i32 48))))) (set hd (bool true)) (set p (add (var p) (i64 1)))))))
-          (if (var hd) (then (deref_set val_out (var acc)) (ret (i32 1)))) (ret (i32 0))))
-      (if (and (lte (i64 5) (sub (var n) (var p))) (call "fn:z3_starts" (var m) (var p) (strz_as_slice (str_z "(_ bv"))))
-        (then
-          (set p (add (var p) (i64 5))) (let acc u64 (u64 0)) (let hd bool (bool false))
-          (while (lt (var p) (var n)) (invariant (gte (var p) (i64 0)) (lte (var p) (var n))) (decreases (sub (var n) (var p)))
-            (body
-              (let ch i32 (cast i32 (slice_index (var m) (var p))))
-              (if (or (lt (var ch) (i32 48)) (gt (var ch) (i32 57))) (then (set p (var n)))
-                (else (set acc (add (mul (var acc) (u64 10)) (cast u64 (sub (var ch) (i32 48))))) (set hd (bool true)) (set p (add (var p) (i64 1)))))))
-          (if (var hd) (then (deref_set val_out (var acc)) (ret (i32 1))))))
-      (ret (i32 0))))
-
-  (fn "fn:z3_parse_tv" (name "mut_z3_parse_tv") (export_c false) (vis private)
-    (params (m (slice u8)) (sym_id i32) (val_out (mut_ref u64))) (ret i32) (effects read_mem write_mem alloc)
-    (body
-      (deref_set val_out (u64 0))
-      (let tgt (vec u8) (vec_new u8)) (expr (call "fn:ps" (borrow_mut tgt) (str_z "tv_")))
-      (if (gte (var sym_id) (i32 0)) (then (expr (call "buf::fn:buf_push_u64_dec" (borrow_mut tgt) (cast u64 (var sym_id))))))
-      (let tl i64 (vec_len (var tgt))) (let n i64 (slice_len (var m)))
-      (if (or (lte (var tl) (i64 0)) (lte (var n) (var tl))) (then (ret (i32 0))))
-      (let p i64 (i64 0)) (let bol bool (bool true))
-      (while (lt (var p) (var n)) (invariant (gte (var p) (i64 0)) (lte (var p) (var n))) (decreases (sub (var n) (var p)))
-        (body
-          (let ch i32 (cast i32 (slice_index (var m) (var p))))
-          (if (or (eq (var ch) (i32 10)) (eq (var ch) (i32 13))) (then (set bol (bool true)))
-            (else
-              (if (and (var bol) (and (neq (var ch) (i32 32)) (neq (var ch) (i32 9))))
-                (then
-                  (if (and (lte (var tl) (sub (var n) (var p))) (call "fn:z3_starts" (var m) (var p) (vec_as_slice (var tgt))))
-                    (then
-                      (let q i64 (add (var p) (var tl)))
-                      (while (and (lt (var q) (var n)) (or (eq (cast i32 (slice_index (var m) (var q))) (i32 32)) (eq (cast i32 (slice_index (var m) (var q))) (i32 9))))
-                        (invariant (gte (var q) (i64 0)) (lte (var q) (var n))) (decreases (sub (var n) (var q)))
-                        (body (set q (add (var q) (i64 1)))))
-                      (if (and (lte (i64 2) (sub (var n) (var q))) (call "fn:z3_starts" (var m) (var q) (strz_as_slice (str_z "->"))))
-                        (then (if (neq (call "fn:z3_parse_val" (var m) (add (var q) (i64 2)) (var val_out)) (i32 0)) (then (ret (i32 1))))))))
-                  (set bol (bool false))))))
-          (set p (add (var p) (i64 1)))))
-      (ret (i32 0))))
 
   (fn "fn:z3_u64_to_eval" (name "mut_z3_u64_to_eval") (export_c false) (vis private)
     (params (k i32) (uv u64)) (ret (struct "eval::EvalVal")) (effects)
@@ -867,28 +793,42 @@
       (if (eq (var k) (call "ir::fn:ty_i32")) (then (ret (struct_init "eval::EvalVal" (i32 1) (var k) (cast i64 (cast i32 (& (var uv) (u64 4294967295))))))))
       (ret (struct_init "eval::EvalVal" (i32 1) (var k) (cast i64 (var uv))))))
 
-  (fn "fn:z3_push_lit" (name "mut_z3_push_lit") (export_c false) (vis private)
-    (params (out (mut_ref (vec u8))) (k i32) (uv u64)) (ret void) (effects read_mem write_mem alloc)
-    (body
-      (if (eq (var k) (call "ir::fn:ty_bool"))
-        (then (if (neq (var uv) (u64 0)) (then (expr (call "fn:ps" (var out) (str_z "true")))) (else (expr (call "fn:ps" (var out) (str_z "false"))))) (ret)))
-      (expr (call "fn:ps" (var out) (str_z "#x")))
-      (let w i32 (call "smt::fn:kind_width" (var k)))
-      (if (eq (var w) (i32 8)) (then (expr (call "buf::fn:buf_push_u8_hex2" (var out) (cast u8 (var uv)))) (ret)))
-      (if (eq (var w) (i32 16))
-        (then (expr (call "buf::fn:buf_push_u8_hex2" (var out) (cast u8 (>> (var uv) (u64 8)))))
-              (expr (call "buf::fn:buf_push_u8_hex2" (var out) (cast u8 (var uv)))) (ret)))
-      (if (eq (var w) (i32 32)) (then (expr (call "buf::fn:buf_push_u32_hex8" (var out) (cast u32 (var uv)))) (ret)))
-      (expr (call "buf::fn:buf_push_u64_hex16" (var out) (var uv))) (ret)))
-
-  (fn "fn:push_env_sp" (name "mut_push_env_sp") (export_c false) (vis private)
-    (params (dst (mut_ref (vec u8))) (env (mut_ref (struct "smt::VcEnv"))) (sp (struct "buf::StrSpan")))
+  (fn "fn:z3_push_small_range" (name "mut_z3_push_small_range") (export_c false) (vis private)
+    (params (out (mut_ref (vec u8))) (syms (ref (vec (struct "Z3DiffSym")))))
     (ret void) (effects read_mem write_mem alloc)
     (body
-      (let el i64 (vec_len (field (deref (var env)) expr_buf)))
-      (let o i64 (cast i64 (field (var sp) off))) (let l i64 (cast i64 (field (var sp) len)))
-      (if (and (gte (var o) (i64 0)) (and (gt (var l) (i64 0)) (lte (add (var o) (var l)) (var el))))
-        (then (expr (vec_extend_slice (var dst) (subslice (vec_as_slice (field (deref (var env)) expr_buf)) (var o) (var l))))))
+      (let n i64 (vec_len (deref (var syms)))) (let i i64 (i64 0))
+      (while (lt (var i) (var n)) (invariant (gte (var i) (i64 0)) (lte (var i) (var n))) (decreases (sub (var n) (var i)))
+        (body
+          (let ds (struct "Z3DiffSym") (deref (vec_borrow (deref (var syms)) (var i))))
+          (let k i32 (field (var ds) kind)) (let sid i32 (field (var ds) sym_id))
+          (if (and (neq (var k) (call "ir::fn:ty_bool")) (gte (var sid) (i32 0)))
+            (then
+              (let w i32 (call "smt::fn:kind_width" (var k)))
+              (if (gt (var w) (i32 0))
+                (then
+                  (if (or (eq (var k) (call "ir::fn:ty_i32")) (eq (var k) (call "ir::fn:ty_i64")))
+                    (then
+                      (expr (call "fn:ps" (var out) (str_z "(assert (and (bvsge tv_")))
+                      (expr (call "buf::fn:buf_push_u64_dec" (var out) (cast u64 (var sid))))
+                      (expr (call "buf::fn:buf_push_u8" (var out) (cast u8 (i32 32))))
+                      (expr (call "ez3::fn:push_bv_hex" (var out) (var w) (cast u64 (i64 -50))))
+                      (expr (call "fn:ps" (var out) (str_z ") (bvsle tv_")))
+                      (expr (call "buf::fn:buf_push_u64_dec" (var out) (cast u64 (var sid))))
+                      (expr (call "buf::fn:buf_push_u8" (var out) (cast u8 (i32 32))))
+                      (expr (call "ez3::fn:push_bv_hex" (var out) (var w) (u64 50)))
+                      (expr (call "fn:ps" (var out) (str_z ")))\n"))))
+                    (else
+                      (expr (call "fn:ps" (var out) (str_z "(assert (and (bvuge tv_")))
+                      (expr (call "buf::fn:buf_push_u64_dec" (var out) (cast u64 (var sid))))
+                      (expr (call "buf::fn:buf_push_u8" (var out) (cast u8 (i32 32))))
+                      (expr (call "ez3::fn:push_bv_hex" (var out) (var w) (u64 0)))
+                      (expr (call "fn:ps" (var out) (str_z ") (bvule tv_")))
+                      (expr (call "buf::fn:buf_push_u64_dec" (var out) (cast u64 (var sid))))
+                      (expr (call "buf::fn:buf_push_u8" (var out) (cast u8 (i32 32))))
+                      (expr (call "ez3::fn:push_bv_hex" (var out) (var w) (u64 50)))
+                      (expr (call "fn:ps" (var out) (str_z ")))\n")))))))))
+          (set i (add (var i) (i64 1)))))
       (ret)))
 
   (fn "fn:synth_z3_diff_inputs" (name "mut_synth_z3_diff_inputs") (export_c false) (vis public)
@@ -952,28 +892,42 @@
             (then
               (let psp (struct "buf::StrSpan") (deref (vec_borrow (field (var env) pc_spans) (var pci))))
               (if (gt (field (var psp) len) (i32 0))
-                (then (expr (call "fn:ps" (borrow_mut smt_q) (str_z "(assert "))) (expr (call "fn:push_env_sp" (borrow_mut smt_q) (borrow_mut env) (var psp)))
+                (then (expr (call "fn:ps" (borrow_mut smt_q) (str_z "(assert "))) (expr (call "ez3::fn:push_env_ebuf" (borrow_mut smt_q) (borrow_mut env) (var psp)))
                       (expr (call "fn:ps" (borrow_mut smt_q) (str_z ")\n")))))))
           (set pci (add (var pci) (i64 1)))))
       (let nr i64 (vec_len (var req_sps))) (let rj i64 (i64 0))
       (while (lt (var rj) (var nr)) (invariant (gte (var rj) (i64 0)) (lte (var rj) (var nr))) (decreases (sub (var nr) (var rj)))
         (body
           (expr (call "fn:ps" (borrow_mut smt_q) (str_z "(assert ")))
-          (expr (call "fn:push_env_sp" (borrow_mut smt_q) (borrow_mut env) (deref (vec_borrow (var req_sps) (var rj)))))
+          (expr (call "ez3::fn:push_env_ebuf" (borrow_mut smt_q) (borrow_mut env) (deref (vec_borrow (var req_sps) (var rj)))))
           (expr (call "fn:ps" (borrow_mut smt_q) (str_z ")\n"))) (set rj (add (var rj) (i64 1)))))
       (expr (call "fn:ps" (borrow_mut smt_q) (str_z "(assert (not (= ")))
-      (expr (call "fn:push_env_sp" (borrow_mut smt_q) (borrow_mut env) (field (var oer) val_sp)))
+      (expr (call "ez3::fn:push_env_ebuf" (borrow_mut smt_q) (borrow_mut env) (field (var oer) val_sp)))
       (expr (call "buf::fn:buf_push_u8" (borrow_mut smt_q) (cast u8 (i32 32))))
-      (expr (call "fn:push_env_sp" (borrow_mut smt_q) (borrow_mut env) (field (var mer) val_sp)))
+      (expr (call "ez3::fn:push_env_ebuf" (borrow_mut smt_q) (borrow_mut env) (field (var mer) val_sp)))
       (expr (call "fn:ps" (borrow_mut smt_q) (str_z ")))\n")))
+      (let small_q (vec u8) (vec_new u8))
+      (expr (call "fn:z3_push_small_range" (borrow_mut small_q) (borrow syms)))
+      (let trial_q (vec u8) (vec_new u8))
       (let model (vec u8) (vec_new u8))
       (let cargs (vec (struct "eval::EvalVal")) (vec_new (struct "eval::EvalVal")))
       (let fail_v (struct "eval::EvalVal") (struct_init "eval::EvalVal" (i32 0) (i32 0) (i64 0)))
       (let att i64 (i64 0))
       (while (lt (var att) (i64 3)) (invariant (gte (var att) (i64 0)) (lte (var att) (i64 3))) (decreases (sub (i64 3) (var att)))
         (body
-          (vec_clear (var model))
-          (if (neq (call "shim::fn:sh_z3_check" (vec_as_slice (var smt_q)) (var timeout_ms) (borrow_mut model)) (i32 1))
+          (let rc i32 (i32 0))
+          (if (and (eq (var att) (i64 0)) (gt (vec_len (var small_q)) (i64 0)))
+            (then
+              (vec_clear (var trial_q))
+              (expr (vec_extend_slice (var trial_q) (vec_as_slice (var smt_q))))
+              (expr (vec_extend_slice (var trial_q) (vec_as_slice (var small_q))))
+              (vec_clear (var model))
+              (set rc (call "shim::fn:sh_z3_check" (vec_as_slice (var trial_q)) (var timeout_ms) (borrow_mut model)))))
+          (if (neq (var rc) (i32 1))
+            (then
+              (vec_clear (var model))
+              (set rc (call "shim::fn:sh_z3_check" (vec_as_slice (var smt_q)) (var timeout_ms) (borrow_mut model)))))
+          (if (neq (var rc) (i32 1))
             (then (set att (i64 3)))
             (else
               (vec_clear (var cargs))
@@ -983,13 +937,13 @@
               (while (lt (var si) (var plen)) (invariant (gte (var si) (i64 0)) (lte (var si) (var plen))) (decreases (sub (var plen) (var si)))
                 (body
                   (let ds (struct "Z3DiffSym") (deref (vec_borrow (var syms) (var si)))) (let uv u64 (u64 0))
-                  (expr (call "fn:z3_parse_tv" (vec_as_slice (var model)) (field (var ds) sym_id) (borrow_mut uv)))
+                  (expr (call "ez3::fn:parse_model_sym" (vec_as_slice (var model)) (i32 0) (field (var ds) sym_id) (borrow_mut uv)))
                   (expr (vec_push (var cargs) (call "fn:z3_u64_to_eval" (field (var ds) kind) (var uv))))
                   (if (gt (var plen) (i64 1)) (then (expr (call "buf::fn:buf_push_u8" (borrow_mut smt_q) (cast u8 (i32 32))))))
                   (expr (call "fn:ps" (borrow_mut smt_q) (str_z "(= tv_")))
                   (if (gte (field (var ds) sym_id) (i32 0)) (then (expr (call "buf::fn:buf_push_u64_dec" (borrow_mut smt_q) (cast u64 (field (var ds) sym_id))))))
                   (expr (call "buf::fn:buf_push_u8" (borrow_mut smt_q) (cast u8 (i32 32))))
-                  (expr (call "fn:z3_push_lit" (borrow_mut smt_q) (field (var ds) kind) (var uv)))
+                  (expr (call "ez3::fn:push_smt_lit" (borrow_mut smt_q) (field (var ds) kind) (i32 0) (var uv)))
                   (expr (call "buf::fn:buf_push_u8" (borrow_mut smt_q) (cast u8 (i32 41))))
                   (set si (add (var si) (i64 1)))))
               (if (eq (var plen) (i64 1)) (then (expr (call "fn:ps" (borrow_mut smt_q) (str_z "))\n"))))
@@ -1005,7 +959,7 @@
   (fn "fn:push_distinguishing_question" (name "mut_push_dist_q") (export_c false) (vis private)
     (params (ws (ref (struct "ir::WorkspaceIr"))) (fn_idx i32) (ci i64) (c (struct "MutCand"))
             (args (ref (vec (struct "eval::EvalVal"))))
-            (orig_out (struct "eval::EvalVal")) (mut_out (struct "eval::EvalVal"))
+            (orig_out (struct "eval::EvalVal")) (mut_out (struct "eval::EvalVal")) (is_fault i32)
             (orig_sexpr (slice u8)) (mut_sexpr (slice u8)) (ma (mut_ref (struct "MutAudit"))))
     (ret void) (effects read_mem write_mem alloc)
     (body
@@ -1021,7 +975,10 @@
       (let op_sp (struct "buf::StrSpan") (call "fn:mut_intern" (var ma) (vec_as_slice (var b))))
       (let cur_b (vec u8) (vec_new u8)) (expr (call "eval::fn:format_eval_val" (var orig_out) (borrow_mut cur_b)))
       (let cur_sp (struct "buf::StrSpan") (call "fn:mut_intern" (var ma) (vec_as_slice (var cur_b))))
-      (let mut_b (vec u8) (vec_new u8)) (expr (call "eval::fn:format_eval_val" (var mut_out) (borrow_mut mut_b)))
+      (let mut_b (vec u8) (vec_new u8))
+      (if (neq (var is_fault) (i32 0))
+        (then (expr (call "fn:ps" (borrow_mut mut_b) (str_z "fault/overflow"))))
+        (else (expr (call "eval::fn:format_eval_val" (var mut_out) (borrow_mut mut_b)))))
       (let mut_sp (struct "buf::StrSpan") (call "fn:mut_intern" (var ma) (vec_as_slice (var mut_b))))
       ;; question_text
       (vec_clear (var b)) (let alen i64 (vec_len (deref (var args))))
@@ -1081,6 +1038,7 @@
     (body
       (let np i64 (vec_len (field (deref (var probes)) orig_outs)))
       (let args (vec (struct "eval::EvalVal")) (vec_new (struct "eval::EvalVal")))
+      (let fault_pi i64 (i64 -1))
       (let pi i64 (i64 0))
       (while (lt (var pi) (var np)) (invariant (gte (var pi) (i64 0)) (lte (var pi) (var np))) (decreases (sub (var np) (var pi)))
         (body
@@ -1093,12 +1051,30 @@
               (if (call "fn:load_ev_slice" (vec_as_slice (field (deref (var probes)) args_pool)) (var aoff) (var alen) (borrow_mut args))
                 (then
                   (let mo (struct "eval::EvalVal") (call "eval::fn:eval_fn_scalar" (var ws) (var mod_idx) (var fn_idx) (borrow args)))
-                  (if (and (neq (field (var mo) ok) (i32 0)) (neq (field (var mo) val) (field (var oo) val)))
+                  (if (neq (field (var mo) ok) (i32 0))
                     (then
-                      (expr (call "fn:push_distinguishing_question" (var ws) (var fn_idx) (var ci) (var c)
-                        (borrow args) (var oo) (var mo) (var orig_sexpr) (var mut_sexpr) (var ma)))
-                      (ret (i32 1))))))))
+                      (if (neq (field (var mo) val) (field (var oo) val))
+                        (then
+                          (expr (call "fn:push_distinguishing_question" (var ws) (var fn_idx) (var ci) (var c)
+                            (borrow args) (var oo) (var mo) (i32 0) (var orig_sexpr) (var mut_sexpr) (var ma)))
+                          (ret (i32 1)))))
+                    (else
+                      (if (lt (var fault_pi) (i64 0)) (then (set fault_pi (var pi))))))))))
           (set pi (add (var pi) (i64 1)))))
+      (if (and (gte (var fault_pi) (i64 0))
+               (and (lt (var fault_pi) (var np))
+                    (and (lt (var fault_pi) (vec_len (field (deref (var probes)) args_offs)))
+                         (lt (var fault_pi) (vec_len (field (deref (var probes)) args_lens))))))
+        (then
+          (let foo (struct "eval::EvalVal") (deref (vec_borrow (field (deref (var probes)) orig_outs) (var fault_pi))))
+          (let faoff i32 (deref (vec_borrow (field (deref (var probes)) args_offs) (var fault_pi))))
+          (let falen i32 (deref (vec_borrow (field (deref (var probes)) args_lens) (var fault_pi))))
+          (if (call "fn:load_ev_slice" (vec_as_slice (field (deref (var probes)) args_pool)) (var faoff) (var falen) (borrow_mut args))
+            (then
+              (let fmo (struct "eval::EvalVal") (struct_init "eval::EvalVal" (i32 0) (i32 0) (i64 0)))
+              (expr (call "fn:push_distinguishing_question" (var ws) (var fn_idx) (var ci) (var c)
+                (borrow args) (var foo) (var fmo) (i32 1) (var orig_sexpr) (var mut_sexpr) (var ma)))
+              (ret (i32 1))))))
       (ret (i32 0))))
 
   (fn "fn:push_nonscalar_question" (name "mut_push_nonscalar_q") (export_c false) (vis public)
