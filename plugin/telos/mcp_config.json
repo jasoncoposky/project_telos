@@ -2,7 +2,7 @@
   "mcpServers": {
     "telos": {
       "command": "telos",
-      "args": ["mcp", "--stdio", "--allow-unkeyed"]
+      "args": ["mcp", "--stdio"]
     }
   }
 }

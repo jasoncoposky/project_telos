@@ -40,6 +40,10 @@
       "path": "modules/telos_sh_ir.telos"
     },
     {
+      "name": "telos_sh_cdc",
+      "path": "modules/telos_sh_cdc.telos"
+    },
+    {
       "name": "telos_sh_lexer",
       "path": "modules/telos_sh_lexer.telos"
     },

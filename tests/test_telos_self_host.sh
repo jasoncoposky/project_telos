@@ -2855,4 +2855,124 @@ assert "call void @__telos_drop_vec(" in f8, f8
 print(f"OK: Milestone D1 red-team soundness regression suite ({len(neg_probes)} negative + 4 IR lowering checks passed)")
 PY
 
+echo "=== [D2] MCP --allow-unkeyed, Fail-Closed CLI Flags & Live ZMQ CDC Regression ==="
+python3 - "$OUT_DIR/telos_stage2" <<'PY'
+import ctypes, json, os, subprocess, sys, tempfile
+
+TELOS = sys.argv[1]
+
+# 1. MCP --stdio --allow-unkeyed compatibility (both flag orders) & extra-arg rejection
+for cmd in [
+    [TELOS, "mcp", "--stdio", "--allow-unkeyed"],
+    [TELOS, "mcp", "--allow-unkeyed", "--stdio"],
+    [TELOS, "--stdio", "--allow-unkeyed"],
+    [TELOS, "--allow-unkeyed", "--stdio"],
+    [TELOS, "mcp", "--stdio"],
+]:
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        req = (
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}) + "\n" +
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}) + "\n"
+        )
+        out, err = p.communicate(req, timeout=10)
+    except Exception:
+        p.kill()
+        p.wait()
+        raise
+    assert p.returncode == 0, f"{cmd} rc={p.returncode} err={err}"
+    lines = [json.loads(l) for l in out.strip().splitlines()]
+    assert len(lines) == 2 and len(lines[1]["result"]["tools"]) == 11, lines
+
+# 2. Fail-closed CLI flag checks
+with tempfile.TemporaryDirectory(dir="/tmp", prefix="t_d2_") as d:
+    os.makedirs(os.path.join(d, "modules"))
+    with open(os.path.join(d, "telos.workspace.json"), "w") as f:
+        json.dump({"schema_version": 1, "workspace_name": "d2ws", "default_format": "sexpr", "modules": [{"name": "m", "path": "modules/m.telos"}]}, f)
+    with open(os.path.join(d, "modules/m.telos"), "w") as f:
+        f.write('(module "m" (ir_version 10) (fn "fn:id" (name "id") (vis public) (params (x i64)) (ret i64) (effects) (body (ret (var x)))))')
+
+    for bad_cmd, expect in [
+        ([TELOS, "mcp", "--stdio", "--bogus"], "unexpected extra argument"),
+        ([TELOS, "mcp", "--stdio", "--stdio"], "duplicate --stdio"),
+        ([TELOS, "--stdio", "--bogus"], "unexpected extra argument"),
+        ([TELOS, "ws", "verify", "--dir", d, "--allow-unkeyed"], "--allow-unkeyed"),
+        ([TELOS, "ws", "explain", "--dir", d, "--with-mutations"], "not yet implemented"),
+        ([TELOS, "ws", "explain", "--dir", d, "--max-mutants", "4"], "not yet implemented"),
+        ([TELOS, "ws", "verify", "--dir", d, "--lto"], "--lto is only valid for build"),
+        ([TELOS, "ws", "verify", "--dir", d, "--no-strict-dead-branches"], "--no-strict-dead-branches"),
+    ]:
+        r = subprocess.run(bad_cmd, capture_output=True, text=True, timeout=10)
+        assert r.returncode != 0 and expect in r.stderr, f"{bad_cmd}: rc={r.returncode} err={r.stderr}"
+
+    # 3. Live TELOS_CDC_PUB_ENDPOINT ZMQ PUB/SUB round-trip (when libzmq.so.5 is installed)
+    zmq = None
+    for libname in ("libzmq.so.5", "libzmq.so"):
+        try:
+            zmq = ctypes.CDLL(libname)
+            break
+        except OSError:
+            pass
+    if zmq is not None:
+        zmq.zmq_ctx_new.restype = ctypes.c_void_p
+        zmq.zmq_socket.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        zmq.zmq_socket.restype = ctypes.c_void_p
+        zmq.zmq_setsockopt.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t]
+        zmq.zmq_bind.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        zmq.zmq_recv.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+        zmq.zmq_close.argtypes = [ctypes.c_void_p]
+        zmq.zmq_ctx_term.argtypes = [ctypes.c_void_p]
+
+        ctx = zmq.zmq_ctx_new()
+        sub = zmq.zmq_socket(ctx, 2)  # ZMQ_SUB
+        proc = None
+        try:
+            linger0 = ctypes.c_int(0)
+            zmq.zmq_setsockopt(sub, 17, ctypes.byref(linger0), 4)  # ZMQ_LINGER = 0
+            zmq.zmq_setsockopt(sub, 6, b"graph.", 6)  # ZMQ_SUBSCRIBE
+            rcvto = ctypes.c_int(5000)
+            zmq.zmq_setsockopt(sub, 27, ctypes.byref(rcvto), 4)  # ZMQ_RCVTIMEO
+            ep = f"ipc://{d}/cdc.sock".encode()
+            assert zmq.zmq_bind(sub, ep) == 0, "zmq_bind failed"
+
+            env = dict(os.environ)
+            env["TELOS_CDC_PUB_ENDPOINT"] = "connect:" + ep.decode()
+            proc = subprocess.Popen([TELOS, "ws", "verify", "--dir", d, "--no-cache"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+            frames = []
+            buf = ctypes.create_string_buffer(4096)
+            for _ in range(12):
+                n1 = zmq.zmq_recv(sub, buf, 4096, 0)
+                if n1 < 0:
+                    break
+                assert 0 < n1 <= 4096, f"truncated topic n1={n1}"
+                topic = buf.raw[:n1].decode("utf-8", "replace")
+                n2 = zmq.zmq_recv(sub, buf, 4096, 0)
+                assert 0 < n2 <= 4096, f"bad payload n2={n2}"
+                ev = json.loads(buf.raw[:n2].decode("utf-8"))
+                frames.append((topic, ev))
+                if len(frames) >= 3:
+                    break
+            _, perr = proc.communicate(timeout=30)
+            assert proc.returncode == 0, perr
+            proc = None
+        finally:
+            if proc is not None:
+                proc.kill()
+                proc.wait()
+            if sub:
+                zmq.zmq_close(sub)
+            if ctx:
+                zmq.zmq_ctx_term(ctx)
+
+        keys = [ev.get("key") for _, ev in frames]
+        assert "telos:ws:session" in keys, keys
+        assert "telos:z3:proving:m" in keys, keys
+        assert "telos:z3:result:m" in keys, keys
+        assert frames[0][1]["hlc"]["wall"] > 1577836800000, f"expected Unix epoch ms, got {frames[0][1]['hlc']}"
+        print(f"OK: Milestone D2 MCP/CLI/CDC regression passed ({len(frames)} live ZMQ CDC events verified)")
+    else:
+        print("OK: Milestone D2 MCP/CLI regression passed (libzmq absent; ZMQ CDC test skipped)")
+PY
+
 echo "SELF-HOST FIXED POINT VERIFIED: Stage-2 == Stage-3 (IR + ELF .o bit-for-bit identical)"

@@ -1,29 +1,25 @@
 ---
 name: telos-repair-loop
-description: Structured repair workflow for Telos RepairDiagnostic JSONPaths, Z3 counterexample witnesses, borrow/Send/Sync errors, IFDS taint, IDE typestate, and Stage 3c DeadlockCycle diagnostics.
+description: Structured repair workflow for pure-Telos diagnostics across parse, type/effect, affine borrow/Send/Sync/linear-handle, constant-time, Z3 SMT counterexample witnesses, and LLVM codegen stages.
 ---
 
 # Telos Structured Repair Loop
 
-Use this skill whenever `telos_ws_verify`, `telos_ws_patch`, `telos_ws_refactor`, or `telos_verify` returns `ok: false` with `RepairDiagnostic` entries.
+Use this skill whenever `telos_ws_verify`, `telos_verify`, `telos_run_tests`, or `telos_ws_build` returns `ok: false` with diagnostics.
 
 ## Core Loop
-1. **Read every diagnostic structurally** — inspect `code`, `json_path`, `message`, `expected`, `actual`, `candidates`, and `witness_json`.
-2. **Fix the root cause** (never disable strictness flags to hide a defect).
-3. **Re-apply via `telos_ws_patch`** and confirm `ok: true` with `diagnostics: []`.
+1. **Read every diagnostic structurally** — inspect `stage`, `code`, `module`, `line`, `col`, `message`, and any Z3 counterexample witness values.
+2. **Fix the root cause** (never weaken contracts or disable constant-time checking to hide a defect).
+3. **Re-run `telos_ws_verify`** (and `telos_run_tests`) and confirm `ok: true` with `diagnostics: []`.
 
 ## Diagnostic Triage Guide
 
-| Diagnostic Code | Root Cause | Actionable Fix |
+| Stage / Code | Root Cause | Actionable Fix |
 |---|---|---|
-| `UnknownSymbol` / `UnknownImportedSymbol` / `UnknownImportModule` | Misspelled ID, missing `(import ...)`, or missing `"alias::"` prefix | Check `candidates`; add `(import "mod" (as "a"))` or qualify as `"a::fn:..."` / `"a::Struct"`. |
-| `VisibilityViolation` | Cross-module reference to a `Private` symbol | Promote the symbol to `(vis public)` in the defining module if it belongs in the public API, or expose a `Public` wrapper. |
-| `CircularModuleImport` | Import cycle between modules | Inspect the cycle path in `message`; extract shared types/helpers into a lower leaf module using `telos_ws_refactor` (`move_symbol`). |
-| `SignedOverflow` / `DivByZero` / `ShiftOutOfRange` / `FloatCastOutOfRange` / `SliceOutOfBounds` | Z3 found a concrete violating input in `witness_json` | Read `witness_json`: either strengthen `requires` (caller contract), tighten loop `invariant`, add an explicit range guard `if`, or widen to `i64`/`u64`. |
-| `PreconditionNotMet` / `PostconditionNotMet` / `LoopInvariantInit` / `LoopInvariantPreserved` / `LoopTermination` / `MissingLoopInvariant` / `MissingLoopDecreases` | Z3 disproved contract, call precondition, or loop induction | Plug `witness_json` values into the body/loop step; strengthen the loop invariant to carry facts needed by `ensures`, add missing `invariant`/`decreases`, or fix the off-by-one bug. |
-| `TautologicalPostcondition` | Postcondition holds trivially regardless of implementation | Replace with a behavioral postcondition relating `result` to inputs/state. |
-| `UseAfterMove` / `UseAfterMoveInLoop` / `BorrowConflict` / `MoveOutOfBorrow` / `EscapingBorrow` / `UnjoinedThread` / `SpawnedBorrowConflict` / `CannotMoveGlobal` | Lexical affine ownership or scoped-thread violation | Shorten borrow scopes, pass `ref<T>`/`slice<T>` instead of moving, `join` every `thread_handle` before scope exit, or synchronize shared state with `mutex<T>`/`atomic<T>`. |
-| `TaintViolation` | Unsanitized flow from `(taint source)` to `(taint sink)` | Pass the value through a `(taint sanitizer)` function before reaching the sink. |
-| `TypestateViolation` (`RESOURCE_LEAK`, `USE_AFTER_CLOSE`, `DOUBLE_CLOSE`) | Handle lifecycle broken on at least one CFG path | Ensure every path (including early returns and `if`/`match` arms) transitions `open -> use* -> close` exactly once. |
-| `ConcurrencyViolation` (`DeadlockCycle`, `DoubleLock`, `DataRaceHazard`) | Lock-order inversion (AB/BA), re-entrant lock, or unsynchronized mutable alias across `spawn` | Enforce a single canonical lock acquisition order across all modules, avoid calling a helper that re-locks the same mutex inside `with_lock`, and never pass `mut_ref`/`mut_slice` across `spawn`. |
-| `DeadBranch` / `DeadCode` | Unreachable branch or dead private code | Remove the redundant condition/code or run `telos_ws_refactor` (`dead_code_elimination`). |
+| `parse` / `parse_err` | Syntax or IR v10 schema error | Fetch `telos_get_schema` (`format: "sexpr"` or `"json"`) and fix the declaration at `line:col`. |
+| `parse` / `import_cycle` | Circular `(import ...)` cycle between modules | Extract shared types/helpers into a lower leaf module so the workspace import graph is a strict DAG. |
+| `type` / `undef_sym`, `visibility`, `type_mismatch`, `effect`, `missing_ret` | Missing symbol/import, cross-module access to `private` item, type/effect mismatch, or missing return | Add `(import "mod" (as "a"))`, qualify as `"a::fn:..."` / `"a::Struct"`, promote to `(vis public)` if public API, or declare the required effect. |
+| `borrow` / `use_after_move`, `use_after_move_loop`, `borrow_conflict`, `move_out_borrow`, `escaping_borrow`, `linear_leak` | Affine ownership, aliasing, re-entrant `with_lock`, unjoined `thread_handle`, or unconsumed linear handle | Shorten borrow scopes, pass `ref`/`slice` instead of moving, `join` every `thread_handle`, consume linear handles on every path, and avoid re-locking the same mutex. |
+| `ct` / `ct_violation` | Secret-dependent branch, index, slice length, or non-CT operation | Use branchless arithmetic/masks (`select` / bitwise ops) and ensure slice lengths and indices do not depend on `(secret true)` values. |
+| `vc` / `signed_overflow`, `div_by_zero`, `slice_oob` | Z3 found a concrete violating input (overflow, `INT_MIN / -1`, out-of-range shift, or out-of-bounds index) | Strengthen `requires`, tighten loop `invariant`, add an explicit range guard `if`, or widen to `i64`/`u64`. |
+| `vc` / `contract`, `loop_inv`, `loop_term`, `vc_timeout` | Z3 disproved `requires`/`ensures`, vacuous precondition, tautological `ensures`, `fn_addr` on a `requires` function, loop invariant, or recursion/loop `decreases` | Plug the Z3 counterexample into the body/loop step; add missing `(invariant ...)` / `(decreases ...)`, make `fn_addr` targets total, or simplify the VC. |
