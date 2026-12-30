@@ -74,7 +74,7 @@
       (if (or (eq (var k) (call "ir::fn:ty_i64")) (eq (var k) (call "ir::fn:ty_u64"))) (then (ret (i64 64))))
       (ret (i64 0))))
 
-  (fn "fn:mask_val" (name "eval_mask_val") (export_c false) (vis public)
+  (fn "fn:mask_val" (name "eval_mask_val") (export_c false) (vis private)
     (params (k i32) (raw i64))
     (ret i64)
     (effects)
@@ -823,6 +823,7 @@
     (ret void)
     (effects read_mem write_mem alloc)
     (body
+      (if (eq (field (var v) ok) (i32 0)) (then (ret)))
       (let k i32 (field (var v) ty_kind))
       (let mv i64 (call "fn:mask_val" (var k) (field (var v) val)))
       (if (eq (var k) (call "ir::fn:ty_bool"))
@@ -849,10 +850,16 @@
     (ret void)
     (effects read_mem write_mem alloc)
     (body
+      (if (eq (field (var v) ok) (i32 0)) (then (ret)))
       (let k i32 (field (var v) ty_kind))
       (if (not (call "fn:is_eval_scalar_kind" (var k))) (then (ret)))
+      (if (eq (var k) (call "ir::fn:ty_u8"))
+        (then
+          (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "(cast u8 (i32 "))))
+          (expr (call "fn:format_eval_val" (var v) (var out)))
+          (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "))"))))
+          (ret)))
       (if (eq (var k) (call "ir::fn:ty_bool")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "(bool "))))))
-      (if (eq (var k) (call "ir::fn:ty_u8")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "(u8 "))))))
       (if (eq (var k) (call "ir::fn:ty_u16")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "(u16 "))))))
       (if (eq (var k) (call "ir::fn:ty_i32")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "(i32 "))))))
       (if (eq (var k) (call "ir::fn:ty_i64")) (then (expr (call "buf::fn:buf_push_slice" (var out) (strz_as_slice (str_z "(i64 "))))))
@@ -950,7 +957,7 @@
 
       (vec_clear (var b))
       (expr (call "fn:format_eval_val_sexpr" (call "fn:eval_ok" (call "ir::fn:ty_u8") (i64 7)) (borrow_mut b)))
-      (if (not (slice_eq (vec_as_slice (var b)) (strz_as_slice (str_z "(u8 7)")))) (then (ret (i64 20))))
+      (if (not (slice_eq (vec_as_slice (var b)) (strz_as_slice (str_z "(cast u8 (i32 7))")))) (then (ret (i64 20))))
 
       (vec_clear (var b))
       (expr (call "fn:format_eval_val_sexpr" (call "fn:eval_ok" (call "ir::fn:ty_u16") (i64 10)) (borrow_mut b)))
@@ -967,6 +974,11 @@
       (vec_clear (var b))
       (expr (call "fn:format_eval_val_sexpr" (call "fn:eval_ok" (call "ir::fn:ty_u64") (i64 1)) (borrow_mut b)))
       (if (not (slice_eq (vec_as_slice (var b)) (strz_as_slice (str_z "(u64 1)")))) (then (ret (i64 24))))
+
+      (vec_clear (var b))
+      (expr (call "fn:format_eval_val" (call "fn:eval_fail") (borrow_mut b)))
+      (expr (call "fn:format_eval_val_sexpr" (call "fn:eval_fail") (borrow_mut b)))
+      (if (neq (vec_len (var b)) (i64 0)) (then (ret (i64 25))))
       (ret (i64 0))))
 
   (fn "fn:test_eval_binop_and_unop" (name "test_eval_binop_and_unop") (export_c false) (vis private)
