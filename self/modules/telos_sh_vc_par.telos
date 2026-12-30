@@ -1,0 +1,488 @@
+(module "telos_sh_vc_par"
+  (ir_version 10)
+  (import "telos_sh_posix" (as "posix"))
+  (import "telos_sh_z3_ffi" (as "z3"))
+  (import "telos_sh_buf" (as "buf"))
+
+  ;; ============================================================================
+  ;; Pure-Telos Multi-Process Parallel Z3 Verification Condition Solver
+  ;; Uses copy-on-write fork() worker processes + Linux RAM-only memfd_create
+  ;; result channels + per-worker reusable Z3Session (Z3_solver_reset).
+  ;;
+  ;; Why processes instead of in-process threads:
+  ;;   libz3 4.8.12 serializes in-process threads behind a global memory lock
+  ;;   (~1.03x scaling on 24 threads), whereas fork() gives each worker an
+  ;;   isolated libz3 address space with zero lock contention (~14x-18x scaling)
+  ;;   and zero copy overhead on read-only CoW SMT-LIB2 batch buffers.
+  ;;   Parent collects all memfd streams in deterministic job-index order.
+  ;; ============================================================================
+
+  (extern "ext:c_getenv" (c_name "getenv")
+    (params (name (handle "RawBuf"))) (ret u64) (effects ffi read_mem))
+  (extern "ext:c_fork" (c_name "fork") (params) (ret i32) (effects ffi io))
+  (extern "ext:c_waitpid" (c_name "waitpid")
+    (params (pid i32) (wstatus (handle "RawBuf")) (options i32)) (ret i32) (effects ffi io write_mem))
+  (extern "ext:c_exit" (c_name "_exit") (params (status i32)) (ret void) (effects ffi io))
+  (extern "ext:c_syscall_fd" (c_name "syscall")
+    (params (num i64) (a1 i64) (a2 (handle "RawBuf")) (a3 i64) (a4 i64)) (ret i64) (effects ffi io read_mem write_mem))
+  (extern "ext:c_errno_loc" (c_name "__errno_location")
+    (params) (ret (handle "RawBuf")) (effects ffi read_mem))
+
+  ;; Metadata for one deferred Z3 cache-miss VC query
+  ;; kind: 0 = check_vc (expect UNSAT rc==0), 1 = check_pc_sat (expect SAT rc==1)
+  (struct "PendingVc" (vis public)
+    (field smt_off i32)
+    (field smt_len i32)
+    (field pkey_off i32)
+    (field pkey_len i32)
+    (field kind i32)
+    (field mod_idx i32)
+    (field fn_idx i32)
+    (field loop_id i32)
+    (field code i32)
+    (field is_b i32)
+    (field line i32)
+    (field col i32))
+
+  (fn "fn:par_errno" (name "vc_par_errno") (export_c false) (vis private)
+    (params) (ret i32) (effects ffi read_mem)
+    (body (ret (cast i32 (slice_load_u32_le (raw_ptr_as_slice (call "ext:c_errno_loc") (i64 4)) (i64 0))))))
+
+  (fn "fn:fd_close" (name "vc_par_fd_close") (export_c false) (vis private)
+    (params (fd i32)) (ret void) (effects ffi io read_mem write_mem)
+    (body
+      (if (gte (var fd) (i32 0))
+        (then (expr (call "ext:c_syscall_fd" (i64 3) (cast i64 (var fd)) (handle_null "RawBuf") (i64 0) (i64 0)))))
+      (ret)))
+
+  ;; Linux x86-64 SYS_memfd_create = 319, MFD_CLOEXEC = 1
+  (fn "fn:memfd_open" (name "vc_par_memfd_open") (export_c false) (vis private)
+    (params) (ret i32) (effects ffi io read_mem write_mem)
+    (body
+      (let name_i64 i64 (cast i64 (call "posix::fn:slice_ptr_u64" (strz_as_slice (str_z "telos_vc")))))
+      (let r i64 (call "ext:c_syscall_fd" (i64 319) (var name_i64) (call "posix::fn:u64_to_raw" (u64 1)) (i64 0) (i64 0)))
+      (if (or (lt (var r) (i64 0)) (gt (var r) (i64 2147483647))) (then (ret (i32 -1))))
+      (ret (cast i32 (var r)))))
+
+  ;; Linux x86-64 SYS_lseek = 8 (SEEK_SET = 0)
+  (fn "fn:fd_rewind" (name "vc_par_fd_rewind") (export_c false) (vis private)
+    (params (fd i32)) (ret i32) (effects ffi io read_mem write_mem)
+    (body
+      (let r i64 (call "ext:c_syscall_fd" (i64 8) (cast i64 (var fd)) (handle_null "RawBuf") (i64 0) (i64 0)))
+      (if (lt (var r) (i64 0)) (then (ret (i32 -1))))
+      (ret (i32 0))))
+
+  ;; Write entire slice to fd via SYS_write = 1 with EINTR retry
+  (fn "fn:fd_write_all" (name "vc_par_fd_write_all") (export_c false) (vis private)
+    (params (fd i32) (data (slice u8))) (ret i32) (effects ffi io read_mem write_mem)
+    (body
+      (let n i64 (slice_len (var data)))
+      (let pos i64 (i64 0))
+      (let tries i64 (i64 65536))
+      (while (and (lt (var pos) (var n)) (gt (var tries) (i64 0)))
+        (invariant (gte (var pos) (i64 0)) (lte (var pos) (var n)) (gte (var tries) (i64 0)))
+        (decreases (var tries))
+        (body
+          (let rem i64 (sub (var n) (var pos)))
+          (let w i64 (call "ext:c_syscall_fd" (i64 1) (cast i64 (var fd))
+            (slice_as_raw_ptr (subslice (var data) (var pos) (var rem))) (var rem) (i64 0)))
+          (if (gt (var w) (i64 0))
+            (then
+              (if (lte (var w) (var rem))
+                (then (set pos (add (var pos) (var w))))
+                (else (ret (i32 -1)))))
+            (else
+              (if (or (eq (var w) (i64 0)) (neq (call "fn:par_errno") (i32 4)))
+                (then (ret (i32 -1))))))
+          (set tries (sub (var tries) (i64 1)))))
+      (if (eq (var pos) (var n)) (then (ret (i32 0))))
+      (ret (i32 -1))))
+
+  ;; Read entire memfd into vec via SYS_read = 0 with EINTR retry
+  (fn "fn:fd_read_all" (name "vc_par_fd_read_all") (export_c false) (vis private)
+    (params (fd i32) (out (mut_ref (vec u8)))) (ret i32) (effects ffi io read_mem write_mem alloc)
+    (body
+      (vec_clear (var out))
+      (let chunk (stack_buf u8 8192) (stack_buf_zero u8 8192))
+      (let tries i64 (i64 131072))
+      (let done bool (bool false))
+      (while (and (not (var done)) (gt (var tries) (i64 0)))
+        (invariant (gte (var tries) (i64 0)))
+        (decreases (var tries))
+        (body
+          (let r i64 (call "ext:c_syscall_fd" (i64 0) (cast i64 (var fd))
+            (slice_as_raw_ptr (buf_as_mut_slice chunk)) (i64 8192) (i64 0)))
+          (if (gt (var r) (i64 0))
+            (then
+              (if (lte (var r) (i64 8192))
+                (then (expr (vec_extend_slice (var out) (subslice (buf_as_slice chunk) (i64 0) (var r)))))
+                (else (ret (i32 -1)))))
+            (else
+              (if (eq (var r) (i64 0))
+                (then (set done (bool true)))
+                (else
+                  (if (neq (call "fn:par_errno") (i32 4)) (then (ret (i32 -1))))))))
+          (set tries (sub (var tries) (i64 1)))))
+      (if (var done) (then (ret (i32 0))))
+      (ret (i32 -1))))
+
+  ;; Determine worker process count: TELOS_Z3_JOBS env override (1..32), else
+  ;; clamp(cpu_count(), 1, 24), further clamped to n_jobs.
+  (fn "fn:resolve_worker_count" (name "vc_par_resolve_worker_count") (export_c false) (vis public)
+    (params (n_jobs i64)) (ret i64)
+    (effects ffi io read_mem write_mem alloc)
+    (ensures (gte (var result) (i64 1)) (lte (var result) (i64 32)))
+    (body
+      (if (lte (var n_jobs) (i64 1)) (then (ret (i64 1))))
+      (let want i64 (i64 0))
+      (let env_addr u64 (call "ext:c_getenv" (slice_as_raw_ptr (strz_as_slice (str_z "TELOS_Z3_JOBS")))))
+      (if (neq (var env_addr) (u64 0))
+        (then
+          (let ev (vec u8) (vec_new u8))
+          (expr (call "posix::fn:copy_cstr_u64_to_vec" (var env_addr) (i64 32) (borrow_mut ev)))
+          (if (gt (vec_len (var ev)) (i64 0))
+            (then
+              (let ok_p i32 (i32 0))
+              (let parsed i64 (call "buf::fn:parse_i64_slice" (vec_as_slice (var ev)) (borrow_mut ok_p)))
+              (if (and (neq (var ok_p) (i32 0)) (gt (var parsed) (i64 0)))
+                (then (set want (var parsed))))))))
+      (if (lte (var want) (i64 0))
+        (then
+          (set want (cast i64 (cpu_count)))
+          (if (gt (var want) (i64 24)) (then (set want (i64 24))))))
+      (if (lt (var want) (i64 1)) (then (set want (i64 1))))
+      (if (gt (var want) (i64 32)) (then (set want (i64 32))))
+      (if (gt (var want) (var n_jobs)) (then (set want (var n_jobs))))
+      (ret (var want))))
+
+  ;; Sequential solver using a single reusable Z3Session (used for 1 worker or fallback)
+  (fn "fn:solve_seq" (name "vc_par_solve_seq") (export_c false) (vis private)
+    (params (smt_slice (slice u8)) (offs (slice i32)) (lens (slice i32)) (kinds (slice i32))
+            (timeout_ms i32)
+            (out_rcs (mut_ref (vec i32))) (out_models (mut_ref (vec u8)))
+            (out_moffs (mut_ref (vec i32))) (out_mlens (mut_ref (vec i32))))
+    (ret void)
+    (effects ffi read_mem write_mem alloc)
+    (body
+      (let n i64 (slice_len (var offs)))
+      (let slen i64 (slice_len (var smt_slice)))
+      (let sess (struct "z3::Z3Session") (call "z3::fn:z3_session_open" (var timeout_ms)))
+      (let model (vec u8) (vec_new u8))
+      (let i i64 (i64 0))
+      (while (lt (var i) (var n))
+        (invariant (gte (var i) (i64 0)) (lte (var i) (var n)))
+        (decreases (sub (var n) (var i)))
+        (body
+          (let rc i32 (i32 -1))
+          (let kind i32 (i32 0))
+          (vec_clear (var model))
+          (if (and (lt (var i) (slice_len (var lens))) (lt (var i) (slice_len (var kinds))))
+            (then
+              (let off i64 (cast i64 (slice_index (var offs) (var i))))
+              (let ln i64 (cast i64 (slice_index (var lens) (var i))))
+              (set kind (slice_index (var kinds) (var i)))
+              (if (and (gte (var off) (i64 0)) (and (gt (var ln) (i64 0)) (lte (add (var off) (var ln)) (var slen))))
+                (then
+                  (set rc (call "z3::fn:z3_session_check" (borrow_mut sess)
+                    (subslice (var smt_slice) (var off) (var ln))
+                    (borrow_mut model)))))))
+          (expr (vec_push (var out_rcs) (var rc)))
+          (let mo i32 (i32 0))
+          (let ml i32 (i32 0))
+          (if (and (eq (var kind) (i32 0)) (and (eq (var rc) (i32 1)) (gt (vec_len (var model)) (i64 0))))
+            (then
+              (let moff i64 (vec_len (var out_models)))
+              (let mln i64 (vec_len (var model)))
+              (if (and (gte (var moff) (i64 0))
+                       (and (lte (var moff) (i64 2147483647))
+                            (lte (var mln) (sub (i64 2147483647) (var moff)))))
+                (then
+                  (expr (vec_extend_slice (var out_models) (vec_as_slice (var model))))
+                  (set mo (cast i32 (var moff)))
+                  (set ml (cast i32 (var mln)))))))
+          (expr (vec_push (var out_moffs) (var mo)))
+          (expr (vec_push (var out_mlens) (var ml)))
+          (set i (add (var i) (i64 1)))))
+      (expr (call "z3::fn:z3_session_close" (borrow_mut sess)))
+      (ret)))
+
+  ;; Forked child worker body: solves strided indices (w, w+stride, ...), writes
+  ;; records [idx:u32_le, rc:u32_le, mlen:u32_le, model[mlen]] to out_fd, exits.
+  (fn "fn:run_child_worker" (name "vc_par_run_child_worker") (export_c false) (vis private)
+    (params (w i64) (stride i64) (out_fd i32)
+            (smt_slice (slice u8)) (offs (slice i32)) (lens (slice i32)) (kinds (slice i32))
+            (timeout_ms i32))
+    (ret i32)
+    (effects ffi io read_mem write_mem alloc)
+    (requires (gte (var w) (i64 0)) (gt (var stride) (i64 0)))
+    (body
+      (let n i64 (slice_len (var offs)))
+      (let slen i64 (slice_len (var smt_slice)))
+      (let sess (struct "z3::Z3Session") (call "z3::fn:z3_session_open" (var timeout_ms)))
+      (let model (vec u8) (vec_new u8))
+      (let rec (vec u8) (vec_new u8))
+      (let hdr (stack_buf u8 12) (stack_buf_zero u8 12))
+      (let idx i64 (var w))
+      (while (lt (var idx) (var n))
+        (invariant (gte (var idx) (i64 0)))
+        (decreases (sub (var n) (var idx)))
+        (body
+          (let rc i32 (i32 -1))
+          (let kind i32 (i32 0))
+          (vec_clear (var model))
+          (if (and (lt (var idx) (slice_len (var lens))) (lt (var idx) (slice_len (var kinds))))
+            (then
+              (let off i64 (cast i64 (slice_index (var offs) (var idx))))
+              (let ln i64 (cast i64 (slice_index (var lens) (var idx))))
+              (set kind (slice_index (var kinds) (var idx)))
+              (if (and (gte (var off) (i64 0)) (and (gt (var ln) (i64 0)) (lte (add (var off) (var ln)) (var slen))))
+                (then
+                  (set rc (call "z3::fn:z3_session_check" (borrow_mut sess)
+                    (subslice (var smt_slice) (var off) (var ln))
+                    (borrow_mut model)))))))
+          (let mlen i64 (i64 0))
+          (if (and (eq (var kind) (i32 0)) (and (eq (var rc) (i32 1)) (gt (vec_len (var model)) (i64 0))))
+            (then
+              (set mlen (vec_len (var model)))
+              (if (gt (var mlen) (i64 4096)) (then (set mlen (i64 4096))))))
+          (let idx32 u32 (u32 0))
+          (if (lte (var idx) (i64 2147483647)) (then (set idx32 (cast u32 (var idx)))))
+          (slice_store_u32_le hdr (i64 0) (var idx32))
+          (slice_store_u32_le hdr (i64 4) (cast u32 (var rc)))
+          (slice_store_u32_le hdr (i64 8) (cast u32 (var mlen)))
+          (expr (vec_extend_slice (var rec) (buf_as_slice hdr)))
+          (if (and (gt (var mlen) (i64 0)) (lte (var mlen) (vec_len (var model))))
+            (then (expr (vec_extend_slice (var rec) (subslice (vec_as_slice (var model)) (i64 0) (var mlen))))))
+          ;; Flush periodically in 32KB chunks to keep child RAM small
+          (if (gte (vec_len (var rec)) (i64 32768))
+            (then
+              (if (neq (call "fn:fd_write_all" (var out_fd) (vec_as_slice (var rec))) (i32 0))
+                (then (expr (call "z3::fn:z3_session_close" (borrow_mut sess))) (ret (i32 1))))
+              (vec_clear (var rec))))
+          (if (lte (var stride) (sub (var n) (var idx)))
+            (then (set idx (add (var idx) (var stride))))
+            (else (set idx (var n))))))
+      (if (gt (vec_len (var rec)) (i64 0))
+        (then
+          (if (neq (call "fn:fd_write_all" (var out_fd) (vec_as_slice (var rec))) (i32 0))
+            (then (expr (call "z3::fn:z3_session_close" (borrow_mut sess))) (ret (i32 1))))))
+      (expr (call "z3::fn:z3_session_close" (borrow_mut sess)))
+      (ret (i32 0))))
+
+  ;; Decode one worker's memfd result stream into out_rcs/out_models/out_moffs/out_mlens
+  (fn "fn:decode_worker_buf" (name "vc_par_decode_worker_buf") (export_c false) (vis private)
+    (params (raw (slice u8)) (n i64)
+            (out_rcs (mut_ref (vec i32))) (out_models (mut_ref (vec u8)))
+            (out_moffs (mut_ref (vec i32))) (out_mlens (mut_ref (vec i32))))
+    (ret void)
+    (effects read_mem write_mem alloc)
+    (body
+      (let rlen i64 (slice_len (var raw)))
+      (let pos i64 (i64 0))
+      (while (lte (i64 12) (sub (var rlen) (var pos)))
+        (invariant (gte (var pos) (i64 0)) (lte (var pos) (var rlen)))
+        (decreases (sub (var rlen) (var pos)))
+        (body
+          (let idx i64 (cast i64 (slice_load_u32_le (var raw) (var pos))))
+          (let rc i32 (cast i32 (slice_load_u32_le (var raw) (add (var pos) (i64 4)))))
+          (let mlen i64 (cast i64 (slice_load_u32_le (var raw) (add (var pos) (i64 8)))))
+          (set pos (add (var pos) (i64 12)))
+          (if (or (lt (var mlen) (i64 0)) (gt (var mlen) (sub (var rlen) (var pos))))
+            (then (set pos (var rlen)))
+            (else
+              (if (and (gte (var idx) (i64 0)) (and (lt (var idx) (var n)) (lt (var idx) (vec_len (var out_rcs)))))
+                (then
+                  (vec_set (var out_rcs) (var idx) (var rc))
+                  (if (gt (var mlen) (i64 0))
+                    (then
+                      (let moff i64 (vec_len (var out_models)))
+                      (if (and (gte (var moff) (i64 0))
+                               (and (lte (var moff) (i64 2147483647))
+                                    (lte (var mlen) (sub (i64 2147483647) (var moff)))))
+                        (then
+                          (expr (vec_extend_slice (var out_models) (subslice (var raw) (var pos) (var mlen))))
+                          (if (and (lt (var idx) (vec_len (var out_moffs))) (lt (var idx) (vec_len (var out_mlens))))
+                            (then
+                              (vec_set (var out_moffs) (var idx) (cast i32 (var moff)))
+                              (vec_set (var out_mlens) (var idx) (cast i32 (var mlen)))))))))))
+              (set pos (add (var pos) (var mlen)))))))
+      (ret)))
+
+  ;; Public entry: solve a batch of independent SMT-LIB2 VC queries across N forked
+  ;; worker processes. Populates out_rcs[i], out_models, out_moffs[i], out_mlens[i]
+  ;; in exact original index order.
+  (fn "fn:par_solve_batch" (name "vc_par_solve_batch") (export_c false) (vis public)
+    (params (smt_slice (slice u8)) (offs (slice i32)) (lens (slice i32)) (kinds (slice i32))
+            (timeout_ms i32)
+            (out_rcs (mut_ref (vec i32))) (out_models (mut_ref (vec u8)))
+            (out_moffs (mut_ref (vec i32))) (out_mlens (mut_ref (vec i32))))
+    (ret void)
+    (effects ffi io read_mem write_mem alloc)
+    (body
+      (vec_clear (var out_rcs))
+      (vec_clear (var out_models))
+      (vec_clear (var out_moffs))
+      (vec_clear (var out_mlens))
+      (let n i64 (slice_len (var offs)))
+      (if (lte (var n) (i64 0)) (then (ret)))
+
+      (let workers i64 (call "fn:resolve_worker_count" (var n)))
+      ;; For very small batches (< 4 VCs), sequential Z3Session avoids fork overhead
+      (if (or (lte (var workers) (i64 1)) (lt (var n) (i64 4)))
+        (then
+          (expr (call "fn:solve_seq" (var smt_slice) (var offs) (var lens) (var kinds) (var timeout_ms)
+                  (var out_rcs) (var out_models) (var out_moffs) (var out_mlens)))
+          (ret)))
+
+      ;; Allocate one RAM-only memfd per worker
+      (let fds (vec i32) (vec_new i32))
+      (let fds_ok bool (bool true))
+      (let fi i64 (i64 0))
+      (while (lt (var fi) (var workers))
+        (invariant (gte (var fi) (i64 0)) (lte (var fi) (var workers)))
+        (decreases (sub (var workers) (var fi)))
+        (body
+          (let fd i32 (call "fn:memfd_open"))
+          (if (lt (var fd) (i32 0)) (then (set fds_ok (bool false))))
+          (expr (vec_push (var fds) (var fd)))
+          (set fi (add (var fi) (i64 1)))))
+
+      (if (not (var fds_ok))
+        (then
+          (let ci i64 (i64 0))
+          (let nf i64 (vec_len (var fds)))
+          (while (lt (var ci) (var nf))
+            (invariant (gte (var ci) (i64 0)) (lte (var ci) (var nf)))
+            (decreases (sub (var nf) (var ci)))
+            (body (expr (call "fn:fd_close" (deref (vec_borrow (var fds) (var ci))))) (set ci (add (var ci) (i64 1)))))
+          (expr (call "fn:solve_seq" (var smt_slice) (var offs) (var lens) (var kinds) (var timeout_ms)
+                  (var out_rcs) (var out_models) (var out_moffs) (var out_mlens)))
+          (ret)))
+
+      ;; Pre-size output vectors with fail-closed sentinel (-1)
+      (let zi i64 (i64 0))
+      (while (lt (var zi) (var n))
+        (invariant (gte (var zi) (i64 0)) (lte (var zi) (var n)))
+        (decreases (sub (var n) (var zi)))
+        (body
+          (expr (vec_push (var out_rcs) (i32 -1)))
+          (expr (vec_push (var out_moffs) (i32 0)))
+          (expr (vec_push (var out_mlens) (i32 0)))
+          (set zi (add (var zi) (i64 1)))))
+
+      ;; Fork workers 0..workers-1
+      (let pids (vec i32) (vec_new i32))
+      (let w i64 (i64 0))
+      (while (lt (var w) (var workers))
+        (invariant (gte (var w) (i64 0)) (lte (var w) (var workers)))
+        (decreases (sub (var workers) (var w)))
+        (body
+          (let pid i32 (call "ext:c_fork"))
+          (if (eq (var pid) (i32 0))
+            (then
+              ;; Child: close sibling fds, solve strided subset, write to own memfd, _exit
+              (let my_fd i32 (i32 -1))
+              (if (lt (var w) (vec_len (var fds)))
+                (then (set my_fd (deref (vec_borrow (var fds) (var w))))))
+              (let cj i64 (i64 0))
+              (let nfc i64 (vec_len (var fds)))
+              (while (lt (var cj) (var nfc))
+                (invariant (gte (var cj) (i64 0)) (lte (var cj) (var nfc)))
+                (decreases (sub (var nfc) (var cj)))
+                (body
+                  (if (neq (var cj) (var w))
+                    (then (expr (call "fn:fd_close" (deref (vec_borrow (var fds) (var cj)))))))
+                  (set cj (add (var cj) (i64 1)))))
+              (let crc i32 (call "fn:run_child_worker" (var w) (var workers) (var my_fd)
+                (var smt_slice) (var offs) (var lens) (var kinds) (var timeout_ms)))
+              (expr (call "fn:fd_close" (var my_fd)))
+              (expr (call "ext:c_exit" (var crc)))))
+          (expr (vec_push (var pids) (var pid)))
+          (set w (add (var w) (i64 1)))))
+
+      ;; Parent: reap all children (with EINTR retry) and decode each memfd in order.
+      ;; If fork() failed (< 0) for any worker w, solve only that worker's strided jobs
+      ;; sequentially in the parent; crashed children (pid > 0, !child_ok) stay fail-closed (-1).
+      (let raw (vec u8) (vec_new u8))
+      (let st_buf (stack_buf i32 1) (stack_buf_zero i32 1))
+      (let seq_sess (struct "z3::Z3Session") (struct_init "z3::Z3Session" (u64 0) (u64 0) (var timeout_ms) (i32 0)))
+      (let seq_model (vec u8) (vec_new u8))
+      (let slen_p i64 (slice_len (var smt_slice)))
+      (let r i64 (i64 0))
+      (let np i64 (vec_len (var pids)))
+      (while (lt (var r) (var np))
+        (invariant (gte (var r) (i64 0)) (lte (var r) (var np)))
+        (decreases (sub (var np) (var r)))
+        (body
+          (let cpid i32 (deref (vec_borrow (var pids) (var r))))
+          (let child_ok bool (bool false))
+          (if (gt (var cpid) (i32 0))
+            (then
+              (let wt i64 (i64 1048576))
+              (let wdone bool (bool false))
+              (while (and (not (var wdone)) (gt (var wt) (i64 0)))
+                (invariant (gte (var wt) (i64 0)))
+                (decreases (var wt))
+                (body
+                  (let wr i32 (call "ext:c_waitpid" (var cpid) (slice_as_raw_ptr (buf_as_mut_slice st_buf)) (i32 0)))
+                  (if (eq (var wr) (var cpid))
+                    (then
+                      (set wdone (bool true))
+                      (let wst u32 (cast u32 (slice_index (buf_as_slice st_buf) (i64 0))))
+                      ;; WIFEXITED(wst): (wst & 0x7f) == 0 && WEXITSTATUS(wst): ((wst >> 8) & 0xff) == 0
+                      (if (and (eq (& (var wst) (u32 127)) (u32 0))
+                               (eq (& (>> (var wst) (u32 8)) (u32 255)) (u32 0)))
+                        (then (set child_ok (bool true)))))
+                    (else
+                      (if (neq (call "fn:par_errno") (i32 4)) (then (set wdone (bool true))))))
+                  (set wt (sub (var wt) (i64 1))))))
+            (else
+              ;; fork() returned < 0 for worker r: solve worker r's strided jobs sequentially
+              (let sidx i64 (var r))
+              (while (lt (var sidx) (var n))
+                (invariant (gte (var sidx) (i64 0)))
+                (decreases (sub (var n) (var sidx)))
+                (body
+                  (let src i32 (i32 -1))
+                  (let skind i32 (i32 0))
+                  (vec_clear (var seq_model))
+                  (if (and (lt (var sidx) (slice_len (var lens))) (lt (var sidx) (slice_len (var kinds))))
+                    (then
+                      (let soff i64 (cast i64 (slice_index (var offs) (var sidx))))
+                      (let sln i64 (cast i64 (slice_index (var lens) (var sidx))))
+                      (set skind (slice_index (var kinds) (var sidx)))
+                      (if (and (gte (var soff) (i64 0)) (and (gt (var sln) (i64 0)) (lte (add (var soff) (var sln)) (var slen_p))))
+                        (then (set src (call "z3::fn:z3_session_check" (borrow_mut seq_sess)
+                                (subslice (var smt_slice) (var soff) (var sln)) (borrow_mut seq_model)))))))
+                  (if (lt (var sidx) (vec_len (var out_rcs)))
+                    (then (vec_set (var out_rcs) (var sidx) (var src))))
+                  (if (and (eq (var skind) (i32 0)) (and (eq (var src) (i32 1)) (gt (vec_len (var seq_model)) (i64 0))))
+                    (then
+                      (let smoff i64 (vec_len (var out_models)))
+                      (let smln i64 (vec_len (var seq_model)))
+                      (if (and (gte (var smoff) (i64 0))
+                               (and (lte (var smoff) (i64 2147483647))
+                                    (lte (var smln) (sub (i64 2147483647) (var smoff)))))
+                        (then
+                          (expr (vec_extend_slice (var out_models) (vec_as_slice (var seq_model))))
+                          (if (and (lt (var sidx) (vec_len (var out_moffs))) (lt (var sidx) (vec_len (var out_mlens))))
+                            (then
+                              (vec_set (var out_moffs) (var sidx) (cast i32 (var smoff)))
+                              (vec_set (var out_mlens) (var sidx) (cast i32 (var smln)))))))))
+                  (if (lte (var workers) (sub (var n) (var sidx)))
+                    (then (set sidx (add (var sidx) (var workers))))
+                    (else (set sidx (var n))))))))
+          (if (lt (var r) (vec_len (var fds)))
+            (then
+              (let rfd i32 (deref (vec_borrow (var fds) (var r))))
+              (if (var child_ok)
+                (then
+                  (if (and (eq (call "fn:fd_rewind" (var rfd)) (i32 0))
+                           (eq (call "fn:fd_read_all" (var rfd) (borrow_mut raw)) (i32 0)))
+                    (then (expr (call "fn:decode_worker_buf" (vec_as_slice (var raw)) (var n)
+                            (var out_rcs) (var out_models) (var out_moffs) (var out_mlens)))))))
+              (expr (call "fn:fd_close" (var rfd)))))
+          (set r (add (var r) (i64 1)))))
+      (expr (call "z3::fn:z3_session_close" (borrow_mut seq_sess)))
+      (ret)))
+)

@@ -5,6 +5,7 @@
   (import "telos_sh_parser" (as "parse"))
   (import "telos_sh_typecheck" (as "tc"))
   (import "telos_sh_borrow_conc" (as "bc2"))
+  (import "telos_sh_static_gates" (as "sg"))
 
   ;; Public drop classifier forwarded from telos_sh_borrow_conc
   (fn "fn:type_needs_drop" (name "type_needs_drop") (export_c false) (vis public)
@@ -932,6 +933,7 @@
 
       (if (or (gt (vec_len (field (deref (var ws)) diags)) (var diag_before))
               (gt (field (var ctx) err_count) (i32 0))) (then (ret (i32 -1))))
+      (if (neq (call "sg::fn:check_workspace_static_gates" (var ws)) (i32 0)) (then (ret (i32 -1))))
       (ret (i32 0))))
 
   ;; ============================================================================

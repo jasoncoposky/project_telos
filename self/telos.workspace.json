@@ -76,8 +76,16 @@
       "path": "modules/telos_sh_borrow_conc.telos"
     },
     {
+      "name": "telos_sh_static_gates",
+      "path": "modules/telos_sh_static_gates.telos"
+    },
+    {
       "name": "telos_sh_borrow",
       "path": "modules/telos_sh_borrow.telos"
+    },
+    {
+      "name": "telos_sh_vc_par",
+      "path": "modules/telos_sh_vc_par.telos"
     },
     {
       "name": "telos_sh_vc_smt",
@@ -154,6 +162,10 @@
     {
       "name": "telos_sh_explain_z3",
       "path": "modules/telos_sh_explain_z3.telos"
+    },
+    {
+      "name": "telos_sh_explain_mut",
+      "path": "modules/telos_sh_explain_mut.telos"
     },
     {
       "name": "telos_sh_explain",

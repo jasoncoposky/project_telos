@@ -2897,8 +2897,8 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="t_d2_") as d:
         ([TELOS, "mcp", "--stdio", "--stdio"], "duplicate --stdio"),
         ([TELOS, "--stdio", "--bogus"], "unexpected extra argument"),
         ([TELOS, "ws", "verify", "--dir", d, "--allow-unkeyed"], "--allow-unkeyed"),
-        ([TELOS, "ws", "explain", "--dir", d, "--with-mutations"], "not yet implemented"),
-        ([TELOS, "ws", "explain", "--dir", d, "--max-mutants", "4"], "not yet implemented"),
+        ([TELOS, "ws", "verify", "--dir", d, "--with-mutations"], "only valid for"),
+        ([TELOS, "ws", "explain", "--dir", d, "--max-mutants", "0"], "invalid --max-mutants"),
         ([TELOS, "ws", "verify", "--dir", d, "--lto"], "--lto is only valid for build"),
         ([TELOS, "ws", "verify", "--dir", d, "--no-strict-dead-branches"], "--no-strict-dead-branches"),
     ]:
@@ -2973,6 +2973,127 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="t_d2_") as d:
         print(f"OK: Milestone D2 MCP/CLI/CDC regression passed ({len(frames)} live ZMQ CDC events verified)")
     else:
         print("OK: Milestone D2 MCP/CLI regression passed (libzmq absent; ZMQ CDC test skipped)")
+PY
+
+echo "=== [D3] Parallel Z3 Determinism, Lock-Order Deadlock Cycle, Dead-Code & Mutation Auditing ==="
+python3 - "${OUT_DIR}/telos_stage2" "${ROOT_DIR}/stdlib" <<'PY'
+import hashlib, json, os, subprocess, sys, tempfile
+
+TELOS, STDLIB = sys.argv[1], sys.argv[2]
+
+# 1. Parallel Z3 determinism: TELOS_Z3_JOBS=1 vs TELOS_Z3_JOBS=4 must emit bit-for-bit identical LLVM IR
+with tempfile.TemporaryDirectory(dir="/tmp", prefix="t_d3_det_") as d:
+    ir1, ir4 = os.path.join(d, "s1.ll"), os.path.join(d, "s4.ll")
+    for jobs, out_p in [("1", ir1), ("4", ir4)]:
+        env = dict(os.environ)
+        env["TELOS_Z3_JOBS"] = jobs
+        r = subprocess.run([TELOS, "ws", "build", "--dir", STDLIB, "--no-cache", "-O2", "--emit-ir", out_p],
+                           env=env, capture_output=True, text=True, timeout=60)
+        assert r.returncode == 0, f"jobs={jobs} failed: {r.stderr}"
+    h1 = hashlib.sha256(open(ir1, "rb").read()).hexdigest()
+    h4 = hashlib.sha256(open(ir4, "rb").read()).hexdigest()
+    assert h1 == h4, f"Parallel Z3 non-determinism: {h1} != {h4}"
+
+def verify_src(src):
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="t_d3_sg_") as d:
+        os.makedirs(os.path.join(d, "modules"))
+        open(os.path.join(d, "telos.workspace.json"), "w").write(json.dumps({
+            "schema_version": 1, "workspace_name": "sg", "default_format": "sexpr",
+            "modules": [{"name": "m", "path": "modules/m.telos"}]
+        }))
+        open(os.path.join(d, "modules/m.telos"), "w").write(src)
+        return subprocess.run([TELOS, "ws", "verify", "--dir", d, "--no-cache"], capture_output=True, text=True, timeout=30)
+
+# 2. Interprocedural AB-BA lock-order deadlock cycle
+r_ab = verify_src("""(module "m" (ir_version 10)
+  (struct "S" (vis public) (field a (mutex i64)) (field b (mutex i64)))
+  (fn "fn:lock_b" (name "lock_b") (vis private) (params (s (arc (struct "S")))) (ret i64) (effects read_mem write_mem lock)
+    (body (with_lock (field (arc_deref (var s)) b) gb (ret (i64 1)))))
+  (fn "fn:lock_a" (name "lock_a") (vis private) (params (s (arc (struct "S")))) (ret i64) (effects read_mem write_mem lock)
+    (body (with_lock (field (arc_deref (var s)) a) ga (ret (i64 2)))))
+  (fn "fn:f1" (name "f1") (vis public) (params (s (arc (struct "S")))) (ret i64) (effects read_mem write_mem lock)
+    (body (let c (arc (struct "S")) (arc_clone (var s)))
+          (with_lock (field (arc_deref (var s)) a) ga (ret (call "fn:lock_b" (var c))))))
+  (fn "fn:f2" (name "f2") (vis public) (params (s (arc (struct "S")))) (ret i64) (effects read_mem write_mem lock)
+    (body (let c (arc (struct "S")) (arc_clone (var s)))
+          (with_lock (field (arc_deref (var s)) b) gb (ret (call "fn:lock_a" (var c)))))))""")
+assert r_ab.returncode != 0 and "lock-order deadlock cycle" in r_ab.stderr, f"AB-BA missed: {r_ab.stderr}"
+
+# 3. Consistent lock order passes
+r_ok = verify_src("""(module "m" (ir_version 10)
+  (struct "S" (vis public) (field a (mutex i64)) (field b (mutex i64)))
+  (fn "fn:lb" (name "lb") (vis private) (params (s (arc (struct "S")))) (ret i64) (effects read_mem write_mem lock)
+    (body (with_lock (field (arc_deref (var s)) b) gb (ret (i64 1)))))
+  (fn "fn:f1" (name "f1") (vis public) (params (s (arc (struct "S")))) (ret i64) (effects read_mem write_mem lock)
+    (body (let c (arc (struct "S")) (arc_clone (var s))) (with_lock (field (arc_deref (var s)) a) ga (ret (call "fn:lb" (var c)))))))""")
+assert r_ok.returncode == 0, f"consistent lock order rejected: {r_ok.stderr}"
+
+# 4. Unreachable code after return & constant-condition dead branch
+r_ur = verify_src('(module "m" (ir_version 10) (fn "fn:d" (name "d") (vis public) (params (x i64)) (ret i64) (effects) (body (ret (var x)) (let y i64 (i64 1)))))')
+assert r_ur.returncode != 0 and "unreachable code after return" in r_ur.stderr, f"unreachable missed: {r_ur.stderr}"
+r_db = verify_src('(module "m" (ir_version 10) (fn "fn:d" (name "d") (vis public) (params (x i64)) (ret i64) (effects) (body (if (bool false) (then (ret (i64 0)))) (ret (var x)))))')
+assert r_db.returncode != 0 and "constant-condition dead branch" in r_db.stderr, f"dead branch missed: {r_db.stderr}"
+
+# 5. Z3 mutation auditing via ws explain --with-mutations
+with tempfile.TemporaryDirectory(dir="/tmp", prefix="t_d3_mut_") as d:
+    os.makedirs(os.path.join(d, "modules"))
+    open(os.path.join(d, "telos.workspace.json"), "w").write(json.dumps({
+        "schema_version": 1, "workspace_name": "mutws", "default_format": "sexpr",
+        "modules": [{"name": "m", "path": "modules/m.telos"}]
+    }))
+    open(os.path.join(d, "modules/m.telos"), "w").write("""(module "m" (ir_version 10)
+      (fn "fn:strong_inc" (name "strong_inc") (vis public) (params (x i64)) (ret i64)
+        (requires (gte (var x) (i64 0)) (lte (var x) (i64 100)))
+        (ensures (eq (var result) (add (var x) (i64 1))))
+        (effects) (body (ret (add (var x) (i64 1)))))
+      (fn "fn:weak_inc" (name "weak_inc") (vis public) (params (x i64)) (ret i64)
+        (requires (gte (var x) (i64 10)) (lte (var x) (i64 100)))
+        (ensures (gte (var result) (i64 0)))
+        (effects) (body (ret (add (var x) (i64 1))))))""")
+    rm = subprocess.run([TELOS, "ws", "explain", "--dir", d, "--with-mutations", "--max-mutants", "8", "--json"],
+                        capture_output=True, text=True, timeout=30)
+    assert rm.returncode == 0, f"explain --with-mutations failed: {rm.stderr}"
+    doc = json.loads(rm.stdout)
+    fns = {f["fn_name"]: f for f in doc["functions"]}
+    st, wk = fns["strong_inc"], fns["weak_inc"]
+    assert st["mutations_audited"] is True and st["total_mutants"] >= 2 and st["killed_by_contract"] == st["total_mutants"] and not st["ambiguity_questions"]
+    assert wk["mutations_audited"] is True and wk["total_mutants"] >= 2 and wk["killed_by_contract"] < wk["total_mutants"] and len(wk["ambiguity_questions"]) >= 1
+
+    # Single-file explain accepts both --with-mutations and --max-mutants
+    rm_single = subprocess.run([TELOS, "explain", "--input", os.path.join(d, "modules/m.telos"), "--with-mutations", "--max-mutants", "4", "--json"],
+                               capture_output=True, text=True, timeout=30)
+    assert rm_single.returncode == 0, f"single-file explain --with-mutations --max-mutants failed: {rm_single.stderr}"
+
+    # Baseline-failing function skips mutation audit instead of falsely claiming 100% kill rate
+    bad_p = os.path.join(d, "bad.telos")
+    open(bad_p, "w").write("""(module "bad" (ir_version 10)
+      (fn "fn:broken" (name "broken") (vis public) (params (x i64)) (ret i64)
+        (requires (gte (var x) (i64 0)) (lte (var x) (i64 10)))
+        (ensures (eq (var result) (add (var x) (i64 99))))
+        (effects) (body (ret (add (var x) (i64 1))))))""")
+    rm_bad = subprocess.run([TELOS, "explain", "--input", bad_p, "--with-mutations", "--max-mutants", "4", "--json"],
+                            capture_output=True, text=True, timeout=30)
+    assert rm_bad.returncode == 0, f"baseline-fail explain rc={rm_bad.returncode} err={rm_bad.stderr}"
+    bf = json.loads(rm_bad.stdout)["functions"][0]
+    assert bf["mutations_audited"] is True and bf["total_mutants"] == 0 and bf["killed_by_contract"] == 0
+    assert any("Baseline function failed Z3" in q for q in bf["ambiguity_questions"]), bf
+
+# 6. No spurious cycle diagnostic for acyclic lock c -> a when a <-> b has a cycle
+r_gray = verify_src("""(module "m" (ir_version 10)
+  (struct "S" (vis public) (field a (mutex i64)) (field b (mutex i64)) (field c (mutex i64)))
+  (fn "fn:la" (name "la") (vis private) (params (s (arc (struct "S")))) (ret i64) (effects read_mem write_mem lock)
+    (body (with_lock (field (arc_deref (var s)) a) g (ret (i64 1)))))
+  (fn "fn:lb" (name "lb") (vis private) (params (s (arc (struct "S")))) (ret i64) (effects read_mem write_mem lock)
+    (body (with_lock (field (arc_deref (var s)) b) g (ret (i64 1)))))
+  (fn "fn:f1" (name "f1") (vis public) (params (s (arc (struct "S")))) (ret i64) (effects read_mem write_mem lock)
+    (body (let x (arc (struct "S")) (arc_clone (var s))) (with_lock (field (arc_deref (var s)) a) g (ret (call "fn:lb" (var x))))))
+  (fn "fn:f2" (name "f2") (vis public) (params (s (arc (struct "S")))) (ret i64) (effects read_mem write_mem lock)
+    (body (let x (arc (struct "S")) (arc_clone (var s))) (with_lock (field (arc_deref (var s)) b) g (ret (call "fn:la" (var x))))))
+  (fn "fn:f3" (name "f3") (vis public) (params (s (arc (struct "S")))) (ret i64) (effects read_mem write_mem lock)
+    (body (let x (arc (struct "S")) (arc_clone (var s))) (with_lock (field (arc_deref (var s)) c) g (ret (call "fn:la" (var x)))))))""")
+assert r_gray.returncode != 0 and "lock-order deadlock cycle" in r_gray.stderr
+assert "S.c -> " not in r_gray.stderr, f"spurious gray-node cycle reported: {r_gray.stderr}"
+print("OK: Milestone D3 parallel Z3 determinism, static gates & Z3 mutation auditing passed")
 PY
 
 echo "SELF-HOST FIXED POINT VERIFIED: Stage-2 == Stage-3 (IR + ELF .o bit-for-bit identical)"

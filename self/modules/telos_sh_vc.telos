@@ -3,6 +3,7 @@
   (import "telos_sh_buf" (as "buf"))
   (import "telos_sh_cache" (as "cache"))
   (import "telos_sh_ir" (as "ir"))
+  (import "telos_sh_vc_par" (as "par"))
   (import "telos_sh_vc_smt" (as "smt"))
   (import "telos_sh_vc_expr" (as "vce"))
   (import "telos_sh_parser" (as "parse"))
@@ -380,7 +381,7 @@
               (let sr (struct "smt::ExprRes") (call "vce::fn:eval_expr" (var ws) (var env) (var wc) (var e_src) (i32 1) (i64 128)))
               (let sor (struct "smt::ExprRes") (call "vce::fn:eval_expr" (var ws) (var env) (var wc) (var e_soff) (i32 1) (i64 128)))
               (let lr (struct "smt::ExprRes") (call "vce::fn:eval_expr" (var ws) (var env) (var wc) (var e_len) (i32 1) (i64 128)))
-              (expr (call "smt::fn:check_slice_copy_oob" (var ws) (var env) (var wc)
+              (expr (call "vce::fn:check_slice_copy_oob" (var ws) (var env) (var wc)
                       (field (var dr) len_sp) (var dor) (field (var sr) len_sp) (var sor) (var lr) (var line) (var col)))))
           (ret (i32 0))))
 
@@ -570,6 +571,17 @@
                       (if (neq (var miss) (i32 0)) (then (expr (call "fn:havoc_marked" (var ws) (var env) (borrow mv) (borrow ml))))
                         (else
                           (let d0 i64 (vec_len (field (deref (var ws)) diags)))
+                          (let prev_lid i32 (field (deref (var env)) cur_loop_id))
+                          (let my_lid i32 (i32 -1))
+                          (if (neq (field (deref (var env)) batch_mode) (i32 0))
+                            (then
+                              (let nl_i i64 (vec_len (field (deref (var env)) loop_failed)))
+                              (if (and (gte (var nl_i) (i64 0)) (lte (var nl_i) (i64 2147483647)))
+                                (then
+                                  (set my_lid (cast i32 (var nl_i)))
+                                  (expr (vec_push (field (var env) loop_failed) (i32 0)))
+                                  (expr (vec_push (field (var env) loop_parent) (var prev_lid)))
+                                  (field_set env cur_loop_id (var my_lid))))))
                           (expr (call "fn:run_expr_range" (var ws) (var env) (var wc) (field (var s) inv_off) (field (var s) inv_len) (i32 1) (call "ir::fn:diag_loop_inv") (var line) (var col)))
                           (let pv (vec (struct "smt::SsaVar")) (call "smt::fn:snap_vars" (var env) (var ov)))
                           (let pf (vec (struct "smt::FieldSym")) (call "smt::fn:snap_fsyms" (var env)))
@@ -596,8 +608,14 @@
                           (if (lte (var dm) (vec_len (field (deref (var env)) decls_buf))) (then (vec_truncate (field (var env) decls_buf) (var dm))))
                           (if (lte (var em) (vec_len (field (deref (var env)) expr_buf))) (then (vec_truncate (field (var env) expr_buf) (var em))))
                           (expr (call "smt::fn:restore_vars" (var env) (borrow pv))) (expr (call "smt::fn:restore_fsyms" (var env) (borrow pf)))
-                          (if (eq (vec_len (field (deref (var ws)) diags)) (var d0))
-                            (then (let lp i64 (field (deref (var env)) loops_proved)) (if (lt (var lp) (i64 9223372036854775807)) (then (field_set env loops_proved (add (var lp) (i64 1)))))))
+                          (if (neq (field (deref (var env)) batch_mode) (i32 0))
+                            (then
+                              (if (and (gt (vec_len (field (deref (var ws)) diags)) (var d0)) (gte (var my_lid) (i32 0)))
+                                (then (expr (call "fn:mark_loop_chain_failed" (var env) (var my_lid)))))
+                              (field_set env cur_loop_id (var prev_lid)))
+                            (else
+                              (if (eq (vec_len (field (deref (var ws)) diags)) (var d0))
+                                (then (let lp i64 (field (deref (var env)) loops_proved)) (if (lt (var lp) (i64 9223372036854775807)) (then (field_set env loops_proved (add (var lp) (i64 1)))))))))
                           (expr (call "fn:havoc_marked" (var ws) (var env) (borrow mv) (borrow ml)))
                           (expr (call "fn:run_expr_range" (var ws) (var env) (var wc) (field (var s) inv_off) (field (var s) inv_len) (i32 0) (i32 0) (var line) (var col)))
                           (let ec (struct "smt::ExprRes") (call "vce::fn:eval_expr" (var ws) (var env) (var wc) (field (var s) a) (i32 0) (i64 128)))
@@ -627,8 +645,126 @@
       (ret (i32 0))))
 
   ;; ============================================================================
-  ;; Function & Workspace VC Verification Drivers
+  ;; Parallel Batch Commit & Function / Workspace VC Verification Drivers
   ;; ============================================================================
+  (fn "fn:mark_loop_chain_failed" (name "vc_mark_loop_chain_failed") (export_c false) (vis private)
+    (params (env (mut_ref (struct "smt::VcEnv"))) (lid i32)) (ret void) (effects read_mem write_mem)
+    (body
+      (let cur i32 (var lid))
+      (let steps i64 (i64 64))
+      (while (and (gte (var cur) (i32 0)) (gt (var steps) (i64 0)))
+        (invariant (gte (var steps) (i64 0)) (lte (var steps) (i64 64)))
+        (decreases (var steps))
+        (body
+          (let c64 i64 (cast i64 (var cur)))
+          (if (and (lt (var c64) (vec_len (field (deref (var env)) loop_failed)))
+                   (lt (var c64) (vec_len (field (deref (var env)) loop_parent))))
+            (then
+              (vec_set (field (var env) loop_failed) (var c64) (i32 1))
+              (set cur (deref (vec_borrow (field (deref (var env)) loop_parent) (var c64)))))
+            (else (set cur (i32 -1))))
+          (set steps (sub (var steps) (i64 1)))))
+      (ret)))
+
+  (fn "fn:flush_vc_batch" (name "vc_flush_batch") (export_c false) (vis private)
+    (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (env (mut_ref (struct "smt::VcEnv")))
+            (wc (mut_ref (struct "cache::WalCache"))))
+    (ret void) (effects ffi io read_mem write_mem alloc)
+    (body
+      (let n i64 (vec_len (field (deref (var env)) batch_jobs)))
+      (if (lte (var n) (i64 0)) (then (ret)))
+      (let rcs (vec i32) (vec_new i32))
+      (let models (vec u8) (vec_new u8))
+      (let moffs (vec i32) (vec_new i32))
+      (let mlens (vec i32) (vec_new i32))
+      (expr (call "par::fn:par_solve_batch"
+        (vec_as_slice (field (deref (var env)) batch_smt))
+        (vec_as_slice (field (deref (var env)) batch_offs))
+        (vec_as_slice (field (deref (var env)) batch_lens))
+        (vec_as_slice (field (deref (var env)) batch_kinds))
+        (field (deref (var env)) timeout_ms)
+        (borrow_mut rcs) (borrow_mut models) (borrow_mut moffs) (borrow_mut mlens)))
+      (let cache_on i32 (field (deref (var wc)) enabled))
+      (let mlen_tot i64 (vec_len (var models)))
+      (if (neq (vec_len (var rcs)) (var n))
+        (then
+          (expr (call "smt::fn:emit_vc_diag" (var ws) (var env) (call "ir::fn:diag_vc_timeout") (i32 0) (i32 0)
+                  (strz_as_slice (str_z "parallel vc batch result count mismatch"))))
+          (vec_clear (field (var env) batch_smt))
+          (vec_clear (field (var env) batch_pkeys))
+          (vec_clear (field (var env) batch_offs))
+          (vec_clear (field (var env) batch_lens))
+          (vec_clear (field (var env) batch_kinds))
+          (vec_clear (field (var env) batch_jobs))
+          (ret)))
+      (let i i64 (i64 0))
+      (while (lt (var i) (var n))
+        (invariant (gte (var i) (i64 0)) (lte (var i) (var n)))
+        (decreases (sub (var n) (var i)))
+        (body
+          (if (and (lt (var i) (vec_len (field (deref (var env)) batch_jobs))) (lt (var i) (vec_len (var rcs))))
+            (then
+              (let job (struct "par::PendingVc") (deref (vec_borrow (field (deref (var env)) batch_jobs) (var i))))
+              (let rc i32 (deref (vec_borrow (var rcs) (var i))))
+              (field_set env mod_idx (field (var job) mod_idx))
+              (field_set env fn_idx (field (var job) fn_idx))
+              (let po i64 (cast i64 (field (var job) pkey_off)))
+              (let pl i64 (cast i64 (field (var job) pkey_len)))
+              (if (eq (field (var job) kind) (i32 0))
+                (then
+                  (let pm i64 (field (deref (var env)) proof_misses))
+                  (if (lt (var pm) (i64 9223372036854775807)) (then (field_set env proof_misses (add (var pm) (i64 1)))))
+                  (if (eq (var rc) (i32 0))
+                    (then
+                      (if (and (neq (var cache_on) (i32 0)) (and (gte (var po) (i64 0)) (and (gt (var pl) (i64 0)) (lte (add (var po) (var pl)) (vec_len (field (deref (var env)) batch_pkeys))))))
+                        (then (expr (call "cache::fn:wal_put" (var wc)
+                                (subslice (vec_as_slice (field (deref (var env)) batch_pkeys)) (var po) (var pl))
+                                (strz_as_slice (str_z "U1"))))))
+                      (expr (call "smt::fn:inc_pass" (var env) (field (var job) is_b))))
+                    (else
+                      (if (gte (field (var job) loop_id) (i32 0))
+                        (then (expr (call "fn:mark_loop_chain_failed" (var env) (field (var job) loop_id)))))
+                      (if (eq (var rc) (i32 1))
+                        (then
+                          (let mo i64 (i64 0)) (let ml i64 (i64 0))
+                          (if (and (lt (var i) (vec_len (var moffs))) (lt (var i) (vec_len (var mlens))))
+                            (then (set mo (cast i64 (deref (vec_borrow (var moffs) (var i)))))
+                                  (set ml (cast i64 (deref (vec_borrow (var mlens) (var i)))))))
+                          (if (and (gte (var mo) (i64 0)) (and (gt (var ml) (i64 0)) (lte (add (var mo) (var ml)) (var mlen_tot))))
+                            (then (expr (call "smt::fn:emit_vc_diag" (var ws) (var env) (field (var job) code)
+                                    (field (var job) line) (field (var job) col)
+                                    (subslice (vec_as_slice (var models)) (var mo) (var ml)))))
+                            (else (expr (call "smt::fn:emit_vc_diag" (var ws) (var env) (field (var job) code)
+                                    (field (var job) line) (field (var job) col)
+                                    (strz_as_slice (str_z "counterexample: falsified")))))))
+                        (else
+                          (expr (call "smt::fn:emit_vc_diag" (var ws) (var env) (call "ir::fn:diag_vc_timeout")
+                            (field (var job) line) (field (var job) col) (strz_as_slice (str_z "z3 timeout")))))))))
+                (else
+                  ;; kind == 1: check_pc_sat (expect SAT rc == 1)
+                  (if (eq (var rc) (i32 1))
+                    (then
+                      (if (and (neq (var cache_on) (i32 0)) (and (gte (var po) (i64 0)) (and (gt (var pl) (i64 0)) (lte (add (var po) (var pl)) (vec_len (field (deref (var env)) batch_pkeys))))))
+                        (then (expr (call "cache::fn:wal_put" (var wc)
+                                (subslice (vec_as_slice (field (deref (var env)) batch_pkeys)) (var po) (var pl))
+                                (strz_as_slice (str_z "S1")))))))
+                    (else
+                      (if (eq (var rc) (i32 0))
+                        (then (expr (call "smt::fn:emit_vc_diag" (var ws) (var env) (call "ir::fn:diag_contract")
+                                (field (var job) line) (field (var job) col)
+                                (strz_as_slice (str_z "vacuous/unsatisfiable requires clause")))))
+                        (else (expr (call "smt::fn:emit_vc_diag" (var ws) (var env) (call "ir::fn:diag_vc_timeout")
+                                (field (var job) line) (field (var job) col)
+                                (strz_as_slice (str_z "z3 timeout checking requires satisfiability"))))))))))))
+          (set i (add (var i) (i64 1)))))
+      (vec_clear (field (var env) batch_smt))
+      (vec_clear (field (var env) batch_pkeys))
+      (vec_clear (field (var env) batch_offs))
+      (vec_clear (field (var env) batch_lens))
+      (vec_clear (field (var env) batch_kinds))
+      (vec_clear (field (var env) batch_jobs))
+      (ret)))
+
   (fn "fn:verify_fn" (name "verify_fn") (export_c false) (vis private)
     (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (env (mut_ref (struct "smt::VcEnv")))
             (wc (mut_ref (struct "cache::WalCache"))) (mid i32) (fidx i64))
@@ -688,6 +824,11 @@
       (expr (call "fn:check_block" (var ws) (var env) (var wc) (var f) (field (var f) body_off) (field (var f) body_len) (i64 128)))
       (let ok_o i32 (i32 0))
       (if (and (eq (field (deref (var env)) fn_overflow_failed) (i32 0)) (or (neq (var chk_o) (i32 0)) (eq (field (deref (var env)) fn_has_signed_arith) (i32 0)))) (then (set ok_o (i32 1))))
+      (if (neq (field (deref (var env)) batch_mode) (i32 0))
+        (then
+          (if (lt (var fidx) (vec_len (field (deref (var env)) fn_chk_o)))
+            (then (vec_set (field (var env) fn_chk_o) (var fidx) (var ok_o))))
+          (ret (var ok_o))))
       (if (lt (var fidx) (vec_len (field (deref (var ws)) fns)))
         (then (vec_set (field (var ws) fns) (var fidx)
                 (struct_init "ir::IrFn" (field (var f) id_span) (field (var f) name) (field (var f) export_c) (field (var f) is_public) (field (var f) is_constant_time)
@@ -700,13 +841,24 @@
   (fn "fn:verify_workspace_vcs_cached" (name "verify_workspace_vcs_cached") (export_c false) (vis public)
     (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (timeout_ms i32) (strict_overflow i32) (check_ct i32)
             (wc (mut_ref (struct "cache::WalCache"))))
-    (ret (struct "ir::VerifiedToken")) (effects ffi read_mem write_mem alloc)
+    (ret (struct "ir::VerifiedToken")) (effects ffi io read_mem write_mem alloc)
     (body
       (let d0 i64 (vec_len (field (deref (var ws)) diags)))
       (if (neq (var check_ct) (i32 0))
         (then (if (neq (call "ct::fn:check_workspace_constant_time" (var ws)) (i32 0)) (then (ret (call "ir::fn:verified_token_fail"))))))
       (let rsp (struct "buf::StrSpan") (call "ir::fn:ws_intern_pool" (var ws) (strz_as_slice (str_z "result"))))
       (let env (struct "smt::VcEnv") (call "smt::fn:vc_env_new" (var timeout_ms) (var strict_overflow) (var rsp)))
+      (field_set env batch_mode (i32 1))
+      (field_set env cur_loop_id (i32 -1))
+      (let nfns_tot i64 (vec_len (field (deref (var ws)) fns)))
+      (let fi_init i64 (i64 0))
+      (while (lt (var fi_init) (var nfns_tot))
+        (invariant (gte (var fi_init) (i64 0)) (lte (var fi_init) (var nfns_tot)))
+        (decreases (sub (var nfns_tot) (var fi_init)))
+        (body
+          (expr (vec_push (field (var env) fn_ovf_failed) (i32 0)))
+          (expr (vec_push (field (var env) fn_chk_o) (i32 0)))
+          (set fi_init (add (var fi_init) (i64 1)))))
       (expr (call "vce::fn:compute_rec_sccs" (var ws) (borrow_mut env)))
       (let order (vec i32) (vec_new i32)) (let tlen i64 (vec_len (field (deref (var ws)) topo_order)))
       (if (gt (var tlen) (i64 0))
@@ -716,7 +868,7 @@
         (else (let mlen i64 (vec_len (field (deref (var ws)) modules))) (let mi i64 (i64 0))
               (while (lt (var mi) (var mlen)) (invariant (gte (var mi) (i64 0)) (lte (var mi) (var mlen))) (decreases (sub (var mlen) (var mi)))
                 (body (if (lte (var mi) (i64 2147483647)) (then (expr (vec_push (var order) (cast i32 (var mi)))))) (set mi (add (var mi) (i64 1)))))))
-      (let all_o i32 (i32 1)) (let olen i64 (vec_len (var order))) (let oi i64 (i64 0))
+      (let olen i64 (vec_len (var order))) (let oi i64 (i64 0))
       (while (lt (var oi) (var olen)) (invariant (gte (var oi) (i64 0)) (lte (var oi) (var olen))) (decreases (sub (var olen) (var oi)))
         (body
           (let mid i32 (deref (vec_borrow (var order) (var oi)))) (let m64 i64 (cast i64 (var mid)))
@@ -726,9 +878,53 @@
                   (if (and (gte (var foff) (i64 0)) (gt (var flen) (i64 0)))
                     (then (let fi i64 (i64 0))
                           (while (lt (var fi) (var flen)) (invariant (gte (var fi) (i64 0)) (lte (var fi) (var flen))) (decreases (sub (var flen) (var fi)))
-                            (body (if (eq (call "fn:verify_fn" (var ws) (borrow_mut env) (var wc) (var mid) (add (var foff) (var fi))) (i32 0)) (then (set all_o (i32 0))))
-                                  (set fi (add (var fi) (i64 1)))))))))
+                            (body
+                              (expr (call "fn:verify_fn" (var ws) (borrow_mut env) (var wc) (var mid) (add (var foff) (var fi))))
+                              (if (or (gte (vec_len (field (var env) batch_jobs)) (i64 16384))
+                                      (gte (vec_len (field (var env) batch_smt)) (i64 33554432)))
+                                (then (expr (call "fn:flush_vc_batch" (var ws) (borrow_mut env) (var wc)))))
+                              (set fi (add (var fi) (i64 1)))))))))
           (set oi (add (var oi) (i64 1)))))
+      (expr (call "fn:flush_vc_batch" (var ws) (borrow_mut env) (var wc)))
+      ;; Finalize loops_proved from loop_failed table
+      (let nloops i64 (vec_len (field (var env) loop_failed)))
+      (let li i64 (i64 0))
+      (while (lt (var li) (var nloops))
+        (invariant (gte (var li) (i64 0)) (lte (var li) (var nloops)))
+        (decreases (sub (var nloops) (var li)))
+        (body
+          (if (lt (var li) (vec_len (field (var env) loop_failed)))
+            (then
+              (if (eq (deref (vec_borrow (field (var env) loop_failed) (var li))) (i32 0))
+                (then
+                  (let lp i64 (field (var env) loops_proved))
+                  (if (lt (var lp) (i64 9223372036854775807)) (then (field_set env loops_proved (add (var lp) (i64 1)))))))))
+          (set li (add (var li) (i64 1)))))
+      ;; Finalize per-function overflow_proved flags in exact workspace order
+      (let all_o i32 (i32 1))
+      (let fj i64 (i64 0))
+      (while (lt (var fj) (var nfns_tot))
+        (invariant (gte (var fj) (i64 0)) (lte (var fj) (var nfns_tot)))
+        (decreases (sub (var nfns_tot) (var fj)))
+        (body
+          (let ok_f i32 (i32 0))
+          (if (and (lt (var fj) (vec_len (field (var env) fn_chk_o)))
+                   (lt (var fj) (vec_len (field (var env) fn_ovf_failed))))
+            (then
+              (if (and (neq (deref (vec_borrow (field (var env) fn_chk_o) (var fj))) (i32 0))
+                       (eq (deref (vec_borrow (field (var env) fn_ovf_failed) (var fj))) (i32 0)))
+                (then (set ok_f (i32 1))))))
+          (if (eq (var ok_f) (i32 0)) (then (set all_o (i32 0))))
+          (if (lt (var fj) (vec_len (field (deref (var ws)) fns)))
+            (then
+              (let f (struct "ir::IrFn") (deref (vec_borrow (field (deref (var ws)) fns) (var fj))))
+              (vec_set (field (var ws) fns) (var fj)
+                (struct_init "ir::IrFn" (field (var f) id_span) (field (var f) name) (field (var f) export_c) (field (var f) is_public) (field (var f) is_constant_time)
+                  (field (var f) params_off) (field (var f) params_len) (field (var f) ret_tid) (field (var f) effects)
+                  (field (var f) req_off) (field (var f) req_len) (field (var f) ens_off) (field (var f) ens_len)
+                  (field (var f) dec_expr) (field (var f) body_off) (field (var f) body_len) (var ok_f)
+                  (field (var f) drops_off) (field (var f) drops_len) (field (var f) line)))))
+          (set fj (add (var fj) (i64 1)))))
       (if (or (neq (field (var env) failed) (i32 0)) (gt (vec_len (field (deref (var ws)) diags)) (var d0)))
         (then (ret (call "ir::fn:verified_token_fail"))))
       (ret (call "ir::fn:verified_token_ok_cached" (field (var env) vc_passed) (field (var env) loops_proved) (field (var env) bounds_proved) (var all_o)
@@ -736,26 +932,55 @@
 
   (fn "fn:verify_workspace_vcs_ex" (name "verify_workspace_vcs_ex") (export_c false) (vis public)
     (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (timeout_ms i32) (strict_overflow i32) (check_ct i32))
-    (ret (struct "ir::VerifiedToken")) (effects ffi read_mem write_mem alloc)
+    (ret (struct "ir::VerifiedToken")) (effects ffi io read_mem write_mem alloc)
     (body
       (let wc (struct "cache::WalCache") (call "cache::fn:wal_disabled"))
       (ret (call "fn:verify_workspace_vcs_cached" (var ws) (var timeout_ms) (var strict_overflow) (var check_ct) (borrow_mut wc)))))
 
   (fn "fn:verify_workspace_vcs_opts" (name "verify_workspace_vcs_opts") (export_c false) (vis public)
     (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (timeout_ms i32) (strict_overflow i32))
-    (ret (struct "ir::VerifiedToken")) (effects ffi read_mem write_mem alloc)
+    (ret (struct "ir::VerifiedToken")) (effects ffi io read_mem write_mem alloc)
     (body (ret (call "fn:verify_workspace_vcs_ex" (var ws) (var timeout_ms) (var strict_overflow) (i32 1)))))
 
   (fn "fn:verify_workspace_vcs" (name "verify_workspace_vcs") (export_c false) (vis public)
     (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (timeout_ms i32))
-    (ret (struct "ir::VerifiedToken")) (effects ffi read_mem write_mem alloc)
+    (ret (struct "ir::VerifiedToken")) (effects ffi io read_mem write_mem alloc)
     (body (ret (call "fn:verify_workspace_vcs_opts" (var ws) (var timeout_ms) (i32 0)))))
+
+  ;; Single-function isolated VC verifier for Z3 contract mutation auditing.
+  ;; Runs synchronously (batch_mode=0, cache disabled), restores ws.diags and
+  ;; ws.fns[fidx] before returning 1 (all VCs passed) or 0 (at least one VC failed).
+  (fn "fn:verify_fn_isolated" (name "vc_verify_fn_isolated") (export_c false) (vis public)
+    (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (mid i32) (fidx i64) (timeout_ms i32))
+    (ret i32) (effects ffi read_mem write_mem alloc)
+    (body
+      (if (or (lt (var fidx) (i64 0)) (gte (var fidx) (vec_len (field (deref (var ws)) fns)))) (then (ret (i32 0))))
+      (let orig_fn (struct "ir::IrFn") (deref (vec_borrow (field (deref (var ws)) fns) (var fidx))))
+      (let d0 i64 (vec_len (field (deref (var ws)) diags)))
+      (let rsp (struct "buf::StrSpan") (call "ir::fn:ws_intern_pool" (var ws) (strz_as_slice (str_z "result"))))
+      (let env (struct "smt::VcEnv") (call "smt::fn:vc_env_new" (var timeout_ms) (i32 0) (var rsp)))
+      ;; Compute SCCs for recursive call checks, then clear any diagnostics emitted for
+      ;; unrelated workspace functions so only target fidx determines isolated pass/fail.
+      (expr (call "vce::fn:compute_rec_sccs" (var ws) (borrow_mut env)))
+      (if (lte (var d0) (vec_len (field (deref (var ws)) diags)))
+        (then (vec_truncate (field (var ws) diags) (var d0))))
+      (field_set env failed (i32 0))
+      (let wc (struct "cache::WalCache") (call "cache::fn:wal_disabled"))
+      (expr (call "fn:verify_fn" (var ws) (borrow_mut env) (borrow_mut wc) (var mid) (var fidx)))
+      (let passed i32 (i32 1))
+      (if (or (neq (field (var env) failed) (i32 0)) (gt (vec_len (field (deref (var ws)) diags)) (var d0)))
+        (then (set passed (i32 0))))
+      (if (lte (var d0) (vec_len (field (deref (var ws)) diags)))
+        (then (vec_truncate (field (var ws) diags) (var d0))))
+      (if (lt (var fidx) (vec_len (field (deref (var ws)) fns)))
+        (then (vec_set (field (var ws) fns) (var fidx) (var orig_fn))))
+      (ret (var passed))))
 
   ;; ============================================================================
   ;; Self-Test Helpers & Suites
   ;; ============================================================================
   (fn "fn:expect_vc_fail" (name "expect_vc_fail") (export_c false) (vis private)
-    (params (src (slice u8)) (strict_ovf i32) (want_code i32)) (ret bool) (effects ffi read_mem write_mem alloc)
+    (params (src (slice u8)) (strict_ovf i32) (want_code i32)) (ret bool) (effects ffi io read_mem write_mem alloc)
     (body
       (let w (struct "ir::WorkspaceIr") (call "ir::fn:ws_new"))
       (if (lt (call "parse::fn:parse_module_bytes" (borrow_mut w) (var src)) (i32 0)) (then (ret (bool false))))
@@ -773,7 +998,7 @@
       (ret (bool false))))
 
   (fn "fn:test_sh_vc_all" (name "test_sh_vc_all") (export_c true) (vis public)
-    (params) (ret i64) (effects ffi read_mem write_mem alloc)
+    (params) (ret i64) (effects ffi io read_mem write_mem alloc)
     (body
       ;; 1. Positive test: requires + ensures + inductive while loop + slice_index
       (let wp (struct "ir::WorkspaceIr") (call "ir::fn:ws_new"))

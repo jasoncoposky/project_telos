@@ -1,0 +1,594 @@
+(module "telos_sh_static_gates"
+  (ir_version 10)
+  (import "telos_sh_buf" (as "buf"))
+  (import "telos_sh_ir" (as "ir"))
+
+  ;; ============================================================================
+  ;; Pure-Telos Native Static Gates (Milestone D3.2)
+  ;;   1. Interprocedural Lock-Order Deadlock Cycle Detector (AB-BA & global
+  ;;      cross-function self-deadlock across struct-field and global mutexes)
+  ;;   2. Unreachable Code After Return & Constant-Condition Dead-Branch Gate
+  ;; ============================================================================
+
+  (struct "LockEdge" (vis private)
+    (field src i32)
+    (field dst i32)
+    (field mod_idx i32)
+    (field line i32)
+    (field col i32))
+
+  (struct "CallUnderLock" (vis private)
+    (field held_lock i32)
+    (field callee_fn i32)
+    (field mod_idx i32)
+    (field line i32)
+    (field col i32))
+
+  (struct "FnLockPair" (vis private)
+    (field fn_idx i32)
+    (field lock_id i32))
+
+  (struct "CallEdge" (vis private)
+    (field caller i32)
+    (field callee i32))
+
+  (struct "LockGraph" (vis private)
+    (field pool (vec u8))
+    (field lock_names (vec (struct "buf::StrSpan")))
+    (field lock_is_global (vec i32))
+    (field edges (vec (struct "LockEdge")))
+    (field fn_locks (vec (struct "FnLockPair")))
+    (field calls (vec (struct "CallEdge")))
+    (field call_locks (vec (struct "CallUnderLock"))))
+
+  (fn "fn:lg_new" (name "sg_lg_new") (export_c false) (vis private)
+    (params) (ret (struct "LockGraph")) (effects)
+    (body
+      (ret (struct_init "LockGraph"
+        (vec_new u8) (vec_new (struct "buf::StrSpan")) (vec_new i32)
+        (vec_new (struct "LockEdge")) (vec_new (struct "FnLockPair"))
+        (vec_new (struct "CallEdge")) (vec_new (struct "CallUnderLock"))))))
+
+  (fn "fn:push_ws_span" (name "sg_push_ws_span") (export_c false) (vis private)
+    (params (out (mut_ref (vec u8))) (ws (mut_ref (struct "ir::WorkspaceIr"))) (sp (struct "buf::StrSpan")))
+    (ret void) (effects read_mem write_mem alloc)
+    (body
+      (let plen i64 (vec_len (field (deref (var ws)) pool)))
+      (let off i64 (cast i64 (field (var sp) off)))
+      (let ln i64 (cast i64 (field (var sp) len)))
+      (if (and (gte (var off) (i64 0)) (and (gt (var ln) (i64 0)) (lte (add (var off) (var ln)) (var plen))))
+        (then (expr (vec_extend_slice (var out) (subslice (vec_as_slice (field (deref (var ws)) pool)) (var off) (var ln))))))
+      (ret)))
+
+  (fn "fn:lg_intern_lock" (name "sg_lg_intern_lock") (export_c false) (vis private)
+    (params (lg (mut_ref (struct "LockGraph"))) (key (slice u8)) (is_glob i32))
+    (ret i32) (effects read_mem write_mem alloc)
+    (body
+      (if (lte (slice_len (var key)) (i64 0)) (then (ret (i32 -1))))
+      (let n i64 (vec_len (field (deref (var lg)) lock_names)))
+      (let plen i64 (vec_len (field (deref (var lg)) pool)))
+      (let i i64 (i64 0))
+      (while (lt (var i) (var n))
+        (invariant (gte (var i) (i64 0)) (lte (var i) (var n)))
+        (decreases (sub (var n) (var i)))
+        (body
+          (let sp (struct "buf::StrSpan") (deref (vec_borrow (field (deref (var lg)) lock_names) (var i))))
+          (let off i64 (cast i64 (field (var sp) off)))
+          (let ln i64 (cast i64 (field (var sp) len)))
+          (if (and (gte (var off) (i64 0)) (and (gte (var ln) (i64 0)) (lte (add (var off) (var ln)) (var plen))))
+            (then
+              (if (slice_eq (subslice (vec_as_slice (field (deref (var lg)) pool)) (var off) (var ln)) (var key))
+                (then
+                  (if (lte (var i) (i64 2147483647)) (then (ret (cast i32 (var i)))))))))
+          (set i (add (var i) (i64 1)))))
+      (if (or (gt (var plen) (i64 2147483647)) (or (gt (slice_len (var key)) (sub (i64 2147483647) (var plen))) (gte (var n) (i64 4096))))
+        (then (ret (i32 -1))))
+      (expr (vec_extend_slice (field (var lg) pool) (var key)))
+      (expr (vec_push (field (var lg) lock_names) (struct_init "buf::StrSpan" (cast i32 (var plen)) (cast i32 (slice_len (var key))))))
+      (expr (vec_push (field (var lg) lock_is_global) (var is_glob)))
+      (ret (cast i32 (var n)))))
+
+  (fn "fn:lg_add_edge" (name "sg_lg_add_edge") (export_c false) (vis private)
+    (params (lg (mut_ref (struct "LockGraph"))) (src i32) (dst i32) (mid i32) (line i32) (col i32))
+    (ret void) (effects read_mem write_mem alloc)
+    (body
+      (if (or (lt (var src) (i32 0)) (lt (var dst) (i32 0))) (then (ret)))
+      (let n i64 (vec_len (field (deref (var lg)) edges)))
+      (let i i64 (i64 0))
+      (while (lt (var i) (var n))
+        (invariant (gte (var i) (i64 0)) (lte (var i) (var n)))
+        (decreases (sub (var n) (var i)))
+        (body
+          (let e (struct "LockEdge") (deref (vec_borrow (field (deref (var lg)) edges) (var i))))
+          (if (and (eq (field (var e) src) (var src)) (eq (field (var e) dst) (var dst))) (then (ret)))
+          (set i (add (var i) (i64 1)))))
+      (if (lt (var n) (i64 65536))
+        (then (expr (vec_push (field (var lg) edges) (struct_init "LockEdge" (var src) (var dst) (var mid) (var line) (var col))))))
+      (ret)))
+
+  (fn "fn:lg_has_fn_lock" (name "sg_lg_has_fn_lock") (export_c false) (vis private)
+    (params (lg (mut_ref (struct "LockGraph"))) (fidx i32) (lid i32))
+    (ret bool) (effects read_mem)
+    (body
+      (let n i64 (vec_len (field (deref (var lg)) fn_locks)))
+      (let i i64 (i64 0))
+      (while (lt (var i) (var n))
+        (invariant (gte (var i) (i64 0)) (lte (var i) (var n)))
+        (decreases (sub (var n) (var i)))
+        (body
+          (let p (struct "FnLockPair") (deref (vec_borrow (field (deref (var lg)) fn_locks) (var i))))
+          (if (and (eq (field (var p) fn_idx) (var fidx)) (eq (field (var p) lock_id) (var lid)))
+            (then (ret (bool true))))
+          (set i (add (var i) (i64 1)))))
+      (ret (bool false))))
+
+  (fn "fn:lg_add_fn_lock" (name "sg_lg_add_fn_lock") (export_c false) (vis private)
+    (params (lg (mut_ref (struct "LockGraph"))) (fidx i32) (lid i32))
+    (ret i32) (effects read_mem write_mem alloc)
+    (body
+      (if (or (lt (var fidx) (i32 0)) (lt (var lid) (i32 0))) (then (ret (i32 0))))
+      (if (call "fn:lg_has_fn_lock" (var lg) (var fidx) (var lid)) (then (ret (i32 0))))
+      (if (lt (vec_len (field (deref (var lg)) fn_locks)) (i64 65536))
+        (then (expr (vec_push (field (var lg) fn_locks) (struct_init "FnLockPair" (var fidx) (var lid)))) (ret (i32 1))))
+      (ret (i32 0))))
+
+  (fn "fn:lg_add_call" (name "sg_lg_add_call") (export_c false) (vis private)
+    (params (lg (mut_ref (struct "LockGraph"))) (caller i32) (callee i32))
+    (ret void) (effects read_mem write_mem alloc)
+    (body
+      (if (or (lt (var caller) (i32 0)) (lt (var callee) (i32 0))) (then (ret)))
+      (let n i64 (vec_len (field (deref (var lg)) calls)))
+      (let i i64 (i64 0))
+      (while (lt (var i) (var n))
+        (invariant (gte (var i) (i64 0)) (lte (var i) (var n)))
+        (decreases (sub (var n) (var i)))
+        (body
+          (let ce (struct "CallEdge") (deref (vec_borrow (field (deref (var lg)) calls) (var i))))
+          (if (and (eq (field (var ce) caller) (var caller)) (eq (field (var ce) callee) (var callee))) (then (ret)))
+          (set i (add (var i) (i64 1)))))
+      (if (lt (var n) (i64 65536))
+        (then (expr (vec_push (field (var lg) calls) (struct_init "CallEdge" (var caller) (var callee))))))
+      (ret)))
+
+  ;; Unwrap ref/mut_ref/arc to find underlying struct_idx (-1 if not a struct)
+  (fn "fn:unwrap_struct_idx" (name "sg_unwrap_struct_idx") (export_c false) (vis private)
+    (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (tid i32))
+    (ret i32) (effects read_mem)
+    (body
+      (let cur i32 (var tid))
+      (let steps i64 (i64 8))
+      (while (and (gte (var cur) (i32 0)) (gt (var steps) (i64 0)))
+        (invariant (gte (var steps) (i64 0)) (lte (var steps) (i64 8)))
+        (decreases (var steps))
+        (body
+          (let t64 i64 (cast i64 (var cur)))
+          (if (gte (var t64) (vec_len (field (deref (var ws)) types))) (then (ret (i32 -1))))
+          (let t (struct "ir::IrType") (deref (vec_borrow (field (deref (var ws)) types) (var t64))))
+          (let k i32 (field (var t) kind))
+          (if (eq (var k) (call "ir::fn:ty_struct")) (then (ret (field (var t) struct_idx))))
+          (if (or (eq (var k) (call "ir::fn:ty_ref"))
+                  (or (eq (var k) (call "ir::fn:ty_mut_ref")) (eq (var k) (call "ir::fn:ty_arc"))))
+            (then (set cur (field (var t) elem_tid)))
+            (else (ret (i32 -1))))
+          (set steps (sub (var steps) (i64 1)))))
+      (ret (i32 -1))))
+
+  ;; Canonicalize a with_lock target expression into a LockGraph node ID (-1 if anonymous local).
+  ;; Unwraps only expression-bearing wrappers (deref, arc_deref, arc_borrow_raw);
+  ;; ex_ref/ex_mut_ref are leaf identifier nodes with a == -1 and resolved global metadata.
+  (fn "fn:resolve_lock_id" (name "sg_resolve_lock_id") (export_c false) (vis private)
+    (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (lg (mut_ref (struct "LockGraph"))) (eid i32))
+    (ret i32) (effects read_mem write_mem alloc)
+    (body
+      (let cur i32 (var eid))
+      (let steps i64 (i64 8))
+      (while (and (gte (var cur) (i32 0)) (gt (var steps) (i64 0)))
+        (invariant (gte (var steps) (i64 0)) (lte (var steps) (i64 8)))
+        (decreases (var steps))
+        (body
+          (let e64 i64 (cast i64 (var cur)))
+          (if (gte (var e64) (vec_len (field (deref (var ws)) exprs))) (then (ret (i32 -1))))
+          (let e (struct "ir::IrExpr") (deref (vec_borrow (field (deref (var ws)) exprs) (var e64))))
+          (let k i32 (field (var e) kind))
+          (if (or (eq (var k) (call "ir::fn:ex_deref"))
+                  (or (eq (var k) (call "ir::fn:ex_arc_deref")) (eq (var k) (call "ir::fn:ex_arc_borrow_raw"))))
+            (then (set cur (field (var e) a)))
+            (else (set steps (i64 1))))
+          (set steps (sub (var steps) (i64 1)))))
+      (let f64 i64 (cast i64 (var cur)))
+      (if (or (lt (var f64) (i64 0)) (gte (var f64) (vec_len (field (deref (var ws)) exprs)))) (then (ret (i32 -1))))
+      (let fe (struct "ir::IrExpr") (deref (vec_borrow (field (deref (var ws)) exprs) (var f64))))
+      (if (eq (field (var fe) kind) (call "ir::fn:ex_field"))
+        (then
+          (let b64 i64 (cast i64 (field (var fe) a)))
+          (if (and (gte (var b64) (i64 0)) (lt (var b64) (vec_len (field (deref (var ws)) exprs))))
+            (then
+              (let btid i32 (field (deref (vec_borrow (field (deref (var ws)) exprs) (var b64))) type_id))
+              (let sidx i32 (call "fn:unwrap_struct_idx" (var ws) (var btid)))
+              (let s64 i64 (cast i64 (var sidx)))
+              (if (and (gte (var s64) (i64 0)) (lt (var s64) (vec_len (field (deref (var ws)) structs))))
+                (then
+                  (let st (struct "ir::IrStruct") (deref (vec_borrow (field (deref (var ws)) structs) (var s64))))
+                  (let key (vec u8) (vec_new u8))
+                  (expr (call "buf::fn:buf_push_slice" (borrow_mut key) (strz_as_slice (str_z "field#"))))
+                  (expr (call "buf::fn:buf_push_i64_dec" (borrow_mut key) (var s64)))
+                  (expr (call "buf::fn:buf_push_u8" (borrow_mut key) (cast u8 (i32 58))))
+                  (expr (call "fn:push_ws_span" (borrow_mut key) (var ws) (field (var st) name)))
+                  (expr (call "buf::fn:buf_push_u8" (borrow_mut key) (cast u8 (i32 46))))
+                  (expr (call "fn:push_ws_span" (borrow_mut key) (var ws) (field (var fe) span)))
+                  (ret (call "fn:lg_intern_lock" (var lg) (vec_as_slice (var key)) (i32 0)))))))))
+      ;; Resolved global mutex (callee_is_extern == 2, canonical callee_idx into ws.globals)
+      (if (eq (field (var fe) callee_is_extern) (i32 2))
+        (then
+          (let g64 i64 (cast i64 (field (var fe) callee_idx)))
+          (if (and (gte (var g64) (i64 0)) (lt (var g64) (vec_len (field (deref (var ws)) globals))))
+            (then
+              (let g (struct "ir::IrGlobal") (deref (vec_borrow (field (deref (var ws)) globals) (var g64))))
+              (let key (vec u8) (vec_new u8))
+              (expr (call "buf::fn:buf_push_slice" (borrow_mut key) (strz_as_slice (str_z "global#"))))
+              (expr (call "buf::fn:buf_push_i64_dec" (borrow_mut key) (var g64)))
+              (expr (call "buf::fn:buf_push_u8" (borrow_mut key) (cast u8 (i32 58))))
+              (expr (call "fn:push_ws_span" (borrow_mut key) (var ws) (field (var g) name)))
+              (ret (call "fn:lg_intern_lock" (var lg) (vec_as_slice (var key)) (i32 1)))))))
+      (ret (i32 -1))))
+
+  ;; Walk expressions to collect direct call edges and calls made under held locks
+  (fn "fn:scan_expr_calls" (name "sg_scan_expr_calls") (export_c false) (vis private)
+    (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (lg (mut_ref (struct "LockGraph")))
+            (held (mut_ref (vec i32))) (mid i32) (caller_fn i32) (eid i32) (depth_rem i64))
+    (ret void) (effects read_mem write_mem alloc)
+    (requires (gte (var depth_rem) (i64 0))) (decreases (var depth_rem))
+    (body
+      (if (lte (var depth_rem) (i64 0)) (then (ret)))
+      (let e64 i64 (cast i64 (var eid)))
+      (if (or (lt (var e64) (i64 0)) (gte (var e64) (vec_len (field (deref (var ws)) exprs)))) (then (ret)))
+      (let e (struct "ir::IrExpr") (deref (vec_borrow (field (deref (var ws)) exprs) (var e64))))
+      (let k i32 (field (var e) kind))
+      (let nd i64 (sub (var depth_rem) (i64 1)))
+      (if (and (eq (var k) (call "ir::fn:ex_call")) (eq (field (var e) callee_is_extern) (i32 0)))
+        (then
+          (let callee i32 (field (var e) callee_idx))
+          (if (gte (var callee) (i32 0))
+            (then
+              (expr (call "fn:lg_add_call" (var lg) (var caller_fn) (var callee)))
+              (let nh i64 (vec_len (deref (var held))))
+              (let hi i64 (i64 0))
+              (while (lt (var hi) (var nh))
+                (invariant (gte (var hi) (i64 0)) (lte (var hi) (var nh)))
+                (decreases (sub (var nh) (var hi)))
+                (body
+                  (let hl i32 (deref (vec_borrow (deref (var held)) (var hi))))
+                  (if (and (gte (var hl) (i32 0)) (lt (vec_len (field (deref (var lg)) call_locks)) (i64 65536)))
+                    (then (expr (vec_push (field (var lg) call_locks)
+                            (struct_init "CallUnderLock" (var hl) (var callee) (var mid) (field (var e) line) (field (var e) col))))))
+                  (set hi (add (var hi) (i64 1)))))))))
+      (if (or (eq (var k) (call "ir::fn:ex_call"))
+              (or (eq (var k) (call "ir::fn:ex_spawn"))
+                  (or (eq (var k) (call "ir::fn:ex_call_indirect")) (eq (var k) (call "ir::fn:ex_struct_init")))))
+        (then
+          (if (and (eq (var k) (call "ir::fn:ex_call_indirect")) (gte (field (var e) a) (i32 0)))
+            (then (expr (call "fn:scan_expr_calls" (var ws) (var lg) (var held) (var mid) (var caller_fn) (field (var e) a) (var nd)))))
+          (let lo i64 (cast i64 (field (var e) list_off)))
+          (let ll i64 (cast i64 (field (var e) list_len)))
+          (if (and (gte (var lo) (i64 0)) (gt (var ll) (i64 0)))
+            (then
+              (let i i64 (i64 0))
+              (while (lt (var i) (var ll))
+                (invariant (gte (var i) (i64 0)) (lte (var i) (var ll)))
+                (decreases (sub (var ll) (var i)))
+                (body
+                  (let ae i32 (call "ir::fn:ws_idx_at_mut" (var ws) (add (var lo) (var i))))
+                  (if (gte (var ae) (i32 0))
+                    (then (expr (call "fn:scan_expr_calls" (var ws) (var lg) (var held) (var mid) (var caller_fn) (var ae) (var nd)))))
+                  (set i (add (var i) (i64 1)))))))
+          (ret)))
+      (if (gte (field (var e) a) (i32 0)) (then (expr (call "fn:scan_expr_calls" (var ws) (var lg) (var held) (var mid) (var caller_fn) (field (var e) a) (var nd)))))
+      (if (gte (field (var e) b) (i32 0)) (then (expr (call "fn:scan_expr_calls" (var ws) (var lg) (var held) (var mid) (var caller_fn) (field (var e) b) (var nd)))))
+      (if (gte (field (var e) c) (i32 0)) (then (expr (call "fn:scan_expr_calls" (var ws) (var lg) (var held) (var mid) (var caller_fn) (field (var e) c) (var nd)))))
+      (ret)))
+
+  ;; Walk statements to collect lock-order edges, dead branches, and unreachable code
+  ;; Returns 1 if block unconditionally returns, else 0.
+  (fn "fn:scan_block_gates" (name "sg_scan_block_gates") (export_c false) (vis private)
+    (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (lg (mut_ref (struct "LockGraph")))
+            (held (mut_ref (vec i32))) (mid i32) (fidx i32) (off i32) (len i32) (depth_rem i64))
+    (ret i32) (effects read_mem write_mem alloc)
+    (requires (gte (var depth_rem) (i64 0))) (decreases (var depth_rem))
+    (body
+      (if (lte (var depth_rem) (i64 0)) (then (ret (i32 0))))
+      (let o64 i64 (cast i64 (var off)))
+      (let l64 i64 (cast i64 (var len)))
+      (if (or (lt (var o64) (i64 0)) (lte (var l64) (i64 0))) (then (ret (i32 0))))
+      (let nd i64 (sub (var depth_rem) (i64 1)))
+      (let did_ret i32 (i32 0))
+      (let reported_unreach bool (bool false))
+      (let i i64 (i64 0))
+      (while (lt (var i) (var l64))
+        (invariant (gte (var i) (i64 0)) (lte (var i) (var l64)))
+        (decreases (sub (var l64) (var i)))
+        (body
+          (let sid i64 (cast i64 (call "ir::fn:ws_idx_at_mut" (var ws) (add (var o64) (var i)))))
+          (if (and (gte (var sid) (i64 0)) (lt (var sid) (vec_len (field (deref (var ws)) stmts))))
+            (then
+              (let s (struct "ir::IrStmt") (deref (vec_borrow (field (deref (var ws)) stmts) (var sid))))
+              (let k i32 (field (var s) kind))
+              (if (and (neq (var did_ret) (i32 0)) (not (var reported_unreach)))
+                (then
+                  (set reported_unreach (bool true))
+                  (expr (call "ir::fn:ws_add_diag" (var ws) (call "ir::fn:diag_stage_borrow")
+                          (call "ir::fn:diag_borrow_conflict") (var mid) (field (var s) line) (field (var s) col)
+                          (strz_as_slice (str_z "unreachable code after return"))
+                          (strz_as_slice (str_z "statement can never execute"))))))
+              (if (gte (field (var s) a) (i32 0)) (then (expr (call "fn:scan_expr_calls" (var ws) (var lg) (var held) (var mid) (var fidx) (field (var s) a) (i64 64)))))
+              (if (gte (field (var s) b) (i32 0)) (then (expr (call "fn:scan_expr_calls" (var ws) (var lg) (var held) (var mid) (var fidx) (field (var s) b) (i64 64)))))
+              (if (and (gte (field (var s) c) (i32 0))
+                       (and (neq (var k) (call "ir::fn:st_slice_store"))
+                            (and (neq (var k) (call "ir::fn:st_atomic_store"))
+                                 (neq (var k) (call "ir::fn:st_condvar_notify")))))
+                (then (expr (call "fn:scan_expr_calls" (var ws) (var lg) (var held) (var mid) (var fidx) (field (var s) c) (i64 64)))))
+              (if (eq (var k) (call "ir::fn:st_slice_copy"))
+                (then
+                  (let sco i64 (cast i64 (field (var s) list_off)))
+                  (let scl i64 (cast i64 (field (var s) list_len)))
+                  (if (and (gte (var sco) (i64 0)) (gt (var scl) (i64 0)))
+                    (then
+                      (let scj i64 (i64 0))
+                      (while (lt (var scj) (var scl))
+                        (invariant (gte (var scj) (i64 0)) (lte (var scj) (var scl)))
+                        (decreases (sub (var scl) (var scj)))
+                        (body
+                          (let sce i32 (call "ir::fn:ws_idx_at_mut" (var ws) (add (var sco) (var scj))))
+                          (if (gte (var sce) (i32 0))
+                            (then (expr (call "fn:scan_expr_calls" (var ws) (var lg) (var held) (var mid) (var fidx) (var sce) (i64 64)))))
+                          (set scj (add (var scj) (i64 1)))))))))
+              (if (eq (var k) (call "ir::fn:st_ret"))
+                (then (set did_ret (i32 1)))
+                (else
+                  (if (eq (var k) (call "ir::fn:st_if"))
+                    (then
+                      ;; Constant-condition dead-branch check
+                      (let c64 i64 (cast i64 (field (var s) a)))
+                      (if (and (gte (var c64) (i64 0)) (lt (var c64) (vec_len (field (deref (var ws)) exprs))))
+                        (then
+                          (let ce (struct "ir::IrExpr") (deref (vec_borrow (field (deref (var ws)) exprs) (var c64))))
+                          (if (eq (field (var ce) kind) (call "ir::fn:ex_bool"))
+                            (then
+                              (if (and (eq (field (var ce) i64_val) (i64 0)) (gt (field (var s) list_len) (i32 0)))
+                                (then (expr (call "ir::fn:ws_add_diag" (var ws) (call "ir::fn:diag_stage_borrow")
+                                        (call "ir::fn:diag_borrow_conflict") (var mid) (field (var s) line) (field (var s) col)
+                                        (strz_as_slice (str_z "constant-condition dead branch"))
+                                        (strz_as_slice (str_z "then-branch of (if (bool false) ...) is dead"))))))
+                              (if (and (neq (field (var ce) i64_val) (i64 0)) (gt (field (var s) else_len) (i32 0)))
+                                (then (expr (call "ir::fn:ws_add_diag" (var ws) (call "ir::fn:diag_stage_borrow")
+                                        (call "ir::fn:diag_borrow_conflict") (var mid) (field (var s) line) (field (var s) col)
+                                        (strz_as_slice (str_z "constant-condition dead branch"))
+                                        (strz_as_slice (str_z "else-branch of (if (bool true) ...) is dead"))))))))))
+                      (let rt i32 (call "fn:scan_block_gates" (var ws) (var lg) (var held) (var mid) (var fidx) (field (var s) list_off) (field (var s) list_len) (var nd)))
+                      (let re i32 (call "fn:scan_block_gates" (var ws) (var lg) (var held) (var mid) (var fidx) (field (var s) else_off) (field (var s) else_len) (var nd)))
+                      (if (and (neq (var rt) (i32 0)) (neq (var re) (i32 0))) (then (set did_ret (i32 1)))))
+                    (else
+                      (if (eq (var k) (call "ir::fn:st_match_result"))
+                        (then
+                          (let ro i32 (call "fn:scan_block_gates" (var ws) (var lg) (var held) (var mid) (var fidx) (field (var s) list_off) (field (var s) list_len) (var nd)))
+                          (let rr i32 (call "fn:scan_block_gates" (var ws) (var lg) (var held) (var mid) (var fidx) (field (var s) else_off) (field (var s) else_len) (var nd)))
+                          (if (and (neq (var ro) (i32 0)) (neq (var rr) (i32 0))) (then (set did_ret (i32 1)))))
+                        (else
+                          (if (eq (var k) (call "ir::fn:st_while"))
+                            (then
+                              (expr (call "fn:scan_block_gates" (var ws) (var lg) (var held) (var mid) (var fidx) (field (var s) list_off) (field (var s) list_len) (var nd))))
+                            (else
+                              (if (eq (var k) (call "ir::fn:st_with_lock"))
+                                (then
+                                  (let lid i32 (call "fn:resolve_lock_id" (var ws) (var lg) (field (var s) a)))
+                                  (let saved_h i64 (vec_len (var held)))
+                                  (if (gte (var lid) (i32 0))
+                                    (then
+                                      (expr (call "fn:lg_add_fn_lock" (var lg) (var fidx) (var lid)))
+                                      (let hi i64 (i64 0))
+                                      (while (lt (var hi) (var saved_h))
+                                        (invariant (gte (var hi) (i64 0)) (lte (var hi) (var saved_h)))
+                                        (decreases (sub (var saved_h) (var hi)))
+                                        (body
+                                          (if (lt (var hi) (vec_len (var held)))
+                                            (then
+                                              (let hl i32 (deref (vec_borrow (deref (var held)) (var hi))))
+                                              (if (neq (var hl) (var lid))
+                                                (then (expr (call "fn:lg_add_edge" (var lg) (var hl) (var lid) (var mid) (field (var s) line) (field (var s) col)))))))
+                                          (set hi (add (var hi) (i64 1)))))
+                                      (expr (vec_push (var held) (var lid)))))
+                                  (let rlk i32 (call "fn:scan_block_gates" (var ws) (var lg) (var held) (var mid) (var fidx) (field (var s) list_off) (field (var s) list_len) (var nd)))
+                                  (if (lte (var saved_h) (vec_len (var held))) (then (vec_truncate (var held) (var saved_h))))
+                                  (if (neq (var rlk) (i32 0)) (then (set did_ret (i32 1))))))))))))))))
+          (set i (add (var i) (i64 1)))))
+      (ret (var did_ret))))
+
+  ;; Bounded DFS cycle detection on LockGraph edges (returns 1 if cycle found from u)
+  (fn "fn:dfs_cycle" (name "sg_dfs_cycle") (export_c false) (vis private)
+    (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (lg (mut_ref (struct "LockGraph")))
+            (color (mut_ref (vec i32))) (u i32) (depth_rem i64))
+    (ret i32) (effects read_mem write_mem alloc)
+    (requires (gte (var depth_rem) (i64 0))) (decreases (var depth_rem))
+    (body
+      (if (lte (var depth_rem) (i64 0)) (then (ret (i32 0))))
+      (let u64 i64 (cast i64 (var u)))
+      (if (or (lt (var u64) (i64 0)) (gte (var u64) (vec_len (var color)))) (then (ret (i32 0))))
+      (vec_set (var color) (var u64) (i32 1))
+      (let ne i64 (vec_len (field (deref (var lg)) edges)))
+      (let nd i64 (sub (var depth_rem) (i64 1)))
+      (let i i64 (i64 0))
+      (while (lt (var i) (var ne))
+        (invariant (gte (var i) (i64 0)) (lte (var i) (var ne)))
+        (decreases (sub (var ne) (var i)))
+        (body
+          (if (lt (var i) (vec_len (field (deref (var lg)) edges)))
+            (then
+              (let e (struct "LockEdge") (deref (vec_borrow (field (deref (var lg)) edges) (var i))))
+              (if (eq (field (var e) src) (var u))
+                (then
+                  (let v i32 (field (var e) dst))
+                  (let v64 i64 (cast i64 (var v)))
+                  (if (and (gte (var v64) (i64 0)) (lt (var v64) (vec_len (var color))))
+                    (then
+                      (let vc i32 (deref (vec_borrow (deref (var color)) (var v64))))
+                      (if (eq (var vc) (i32 1))
+                        (then
+                          (let det (vec u8) (vec_new u8))
+                          (let plen i64 (vec_len (field (deref (var lg)) pool)))
+                          (if (lt (var u64) (vec_len (field (deref (var lg)) lock_names)))
+                            (then
+                              (let su (struct "buf::StrSpan") (deref (vec_borrow (field (deref (var lg)) lock_names) (var u64))))
+                              (let uo i64 (cast i64 (field (var su) off))) (let ul i64 (cast i64 (field (var su) len)))
+                              (if (and (gte (var uo) (i64 0)) (and (gt (var ul) (i64 0)) (lte (add (var uo) (var ul)) (var plen))))
+                                (then (expr (vec_extend_slice (var det) (subslice (vec_as_slice (field (deref (var lg)) pool)) (var uo) (var ul))))))))
+                          (expr (call "buf::fn:buf_push_slice" (borrow_mut det) (strz_as_slice (str_z " -> "))))
+                          (if (lt (var v64) (vec_len (field (deref (var lg)) lock_names)))
+                            (then
+                              (let sv (struct "buf::StrSpan") (deref (vec_borrow (field (deref (var lg)) lock_names) (var v64))))
+                              (let vo i64 (cast i64 (field (var sv) off))) (let vl i64 (cast i64 (field (var sv) len)))
+                              (if (and (gte (var vo) (i64 0)) (and (gt (var vl) (i64 0)) (lte (add (var vo) (var vl)) (var plen))))
+                                (then (expr (vec_extend_slice (var det) (subslice (vec_as_slice (field (deref (var lg)) pool)) (var vo) (var vl))))))))
+                          (expr (call "ir::fn:ws_add_diag" (var ws) (call "ir::fn:diag_stage_borrow")
+                                  (call "ir::fn:diag_borrow_conflict") (field (var e) mod_idx) (field (var e) line) (field (var e) col)
+                                  (strz_as_slice (str_z "lock-order deadlock cycle")) (vec_as_slice (var det))))
+                          (if (lt (var u64) (vec_len (var color))) (then (vec_set (var color) (var u64) (i32 2))))
+                          (ret (i32 1))))
+                      (if (eq (var vc) (i32 0))
+                        (then
+                          (if (neq (call "fn:dfs_cycle" (var ws) (var lg) (var color) (var v) (var nd)) (i32 0))
+                            (then
+                              (if (lt (var u64) (vec_len (var color))) (then (vec_set (var color) (var u64) (i32 2))))
+                              (ret (i32 1))))))))))))
+          (set i (add (var i) (i64 1)))))
+      (if (lt (var u64) (vec_len (var color))) (then (vec_set (var color) (var u64) (i32 2))))
+      (ret (i32 0))))
+
+  ;; Public entry point called from borrowcheck_workspace
+  (fn "fn:check_workspace_static_gates" (name "check_workspace_static_gates") (export_c false) (vis public)
+    (params (ws (mut_ref (struct "ir::WorkspaceIr"))))
+    (ret i32) (effects read_mem write_mem alloc)
+    (body
+      (let d0 i64 (vec_len (field (deref (var ws)) diags)))
+      (let lg (struct "LockGraph") (call "fn:lg_new"))
+      (let held (vec i32) (vec_new i32))
+
+      ;; 1. Scan all modules and functions
+      (let nmods i64 (vec_len (field (deref (var ws)) modules)))
+      (let mi i64 (i64 0))
+      (while (lt (var mi) (var nmods))
+        (invariant (gte (var mi) (i64 0)) (lte (var mi) (var nmods)))
+        (decreases (sub (var nmods) (var mi)))
+        (body
+          (if (and (lt (var mi) (vec_len (field (deref (var ws)) modules))) (lte (var mi) (i64 2147483647)))
+            (then
+              (let m (struct "ir::IrModule") (deref (vec_borrow (field (deref (var ws)) modules) (var mi))))
+              (let foff i64 (cast i64 (field (var m) fns_off)))
+              (let flen i64 (cast i64 (field (var m) fns_len)))
+              (if (and (gte (var foff) (i64 0)) (gt (var flen) (i64 0)))
+                (then
+                  (let fi i64 (i64 0))
+                  (while (lt (var fi) (var flen))
+                    (invariant (gte (var fi) (i64 0)) (lte (var fi) (var flen)))
+                    (decreases (sub (var flen) (var fi)))
+                    (body
+                      (let fidx i64 (add (var foff) (var fi)))
+                      (if (and (lt (var fidx) (vec_len (field (deref (var ws)) fns))) (lte (var fidx) (i64 2147483647)))
+                        (then
+                          (let f (struct "ir::IrFn") (deref (vec_borrow (field (deref (var ws)) fns) (var fidx))))
+                          (vec_clear (var held))
+                          (expr (call "fn:scan_block_gates" (var ws) (borrow_mut lg) (borrow_mut held)
+                                  (cast i32 (var mi)) (cast i32 (var fidx))
+                                  (field (var f) body_off) (field (var f) body_len) (i64 128)))))
+                      (set fi (add (var fi) (i64 1)))))))))
+          (set mi (add (var mi) (i64 1)))))
+
+      ;; 2. Fixed-point transitive closure of fn_locks over direct call graph
+      (if (gt (vec_len (field (var lg) lock_names)) (i64 0))
+        (then
+          (let it i64 (i64 0))
+          (let changed i32 (i32 1))
+          (while (and (neq (var changed) (i32 0)) (lt (var it) (i64 64)))
+            (invariant (gte (var it) (i64 0)) (lte (var it) (i64 64)))
+            (decreases (sub (i64 64) (var it)))
+            (body
+              (set changed (i32 0))
+              (let nc i64 (vec_len (field (var lg) calls)))
+              (let ci i64 (i64 0))
+              (while (lt (var ci) (var nc))
+                (invariant (gte (var ci) (i64 0)) (lte (var ci) (var nc)))
+                (decreases (sub (var nc) (var ci)))
+                (body
+                  (if (lt (var ci) (vec_len (field (var lg) calls)))
+                    (then
+                      (let ce (struct "CallEdge") (deref (vec_borrow (field (var lg) calls) (var ci))))
+                      (let nfl i64 (vec_len (field (var lg) fn_locks)))
+                      (let fli i64 (i64 0))
+                      (while (lt (var fli) (var nfl))
+                        (invariant (gte (var fli) (i64 0)) (lte (var fli) (var nfl)))
+                        (decreases (sub (var nfl) (var fli)))
+                        (body
+                          (if (lt (var fli) (vec_len (field (var lg) fn_locks)))
+                            (then
+                              (let fl (struct "FnLockPair") (deref (vec_borrow (field (var lg) fn_locks) (var fli))))
+                              (if (eq (field (var fl) fn_idx) (field (var ce) callee))
+                                (then
+                                  (if (neq (call "fn:lg_add_fn_lock" (borrow_mut lg) (field (var ce) caller) (field (var fl) lock_id)) (i32 0))
+                                    (then (set changed (i32 1))))))))
+                          (set fli (add (var fli) (i64 1)))))))
+                  (set ci (add (var ci) (i64 1)))))
+              (set it (add (var it) (i64 1)))))
+
+          ;; 3. Expand interprocedural call-under-lock edges
+          (let ncl i64 (vec_len (field (var lg) call_locks)))
+          (let cli i64 (i64 0))
+          (while (lt (var cli) (var ncl))
+            (invariant (gte (var cli) (i64 0)) (lte (var cli) (var ncl)))
+            (decreases (sub (var ncl) (var cli)))
+            (body
+              (if (lt (var cli) (vec_len (field (var lg) call_locks)))
+                (then
+                  (let cl (struct "CallUnderLock") (deref (vec_borrow (field (var lg) call_locks) (var cli))))
+                  (let hl i32 (field (var cl) held_lock))
+                  (let h64 i64 (cast i64 (var hl)))
+                  (let h_glob i32 (i32 0))
+                  (if (and (gte (var h64) (i64 0)) (lt (var h64) (vec_len (field (var lg) lock_is_global))))
+                    (then (set h_glob (deref (vec_borrow (field (var lg) lock_is_global) (var h64))))))
+                  (let nfl2 i64 (vec_len (field (var lg) fn_locks)))
+                  (let flj i64 (i64 0))
+                  (while (lt (var flj) (var nfl2))
+                    (invariant (gte (var flj) (i64 0)) (lte (var flj) (var nfl2)))
+                    (decreases (sub (var nfl2) (var flj)))
+                    (body
+                      (if (lt (var flj) (vec_len (field (var lg) fn_locks)))
+                        (then
+                          (let fl2 (struct "FnLockPair") (deref (vec_borrow (field (var lg) fn_locks) (var flj))))
+                          (if (eq (field (var fl2) fn_idx) (field (var cl) callee_fn))
+                            (then
+                              (let dl i32 (field (var fl2) lock_id))
+                              (if (or (neq (var hl) (var dl)) (neq (var h_glob) (i32 0)))
+                                (then (expr (call "fn:lg_add_edge" (borrow_mut lg) (var hl) (var dl)
+                                        (field (var cl) mod_idx) (field (var cl) line) (field (var cl) col)))))))))
+                      (set flj (add (var flj) (i64 1)))))))
+              (set cli (add (var cli) (i64 1)))))
+
+          ;; 4. DFS cycle detection across all canonical locks
+          (let nl i64 (vec_len (field (var lg) lock_names)))
+          (let color (vec i32) (vec_new i32))
+          (let ki i64 (i64 0))
+          (while (lt (var ki) (var nl))
+            (invariant (gte (var ki) (i64 0)) (lte (var ki) (var nl)))
+            (decreases (sub (var nl) (var ki)))
+            (body (expr (vec_push (var color) (i32 0))) (set ki (add (var ki) (i64 1)))))
+          (let u i64 (i64 0))
+          (while (lt (var u) (var nl))
+            (invariant (gte (var u) (i64 0)) (lte (var u) (var nl)))
+            (decreases (sub (var nl) (var u)))
+            (body
+              (if (and (lt (var u) (vec_len (var color))) (lte (var u) (i64 2147483647)))
+                (then
+                  (if (eq (deref (vec_borrow (var color) (var u))) (i32 0))
+                    (then (expr (call "fn:dfs_cycle" (var ws) (borrow_mut lg) (borrow_mut color) (cast i32 (var u)) (i64 128)))))))
+              (set u (add (var u) (i64 1)))))))
+
+      (if (gt (vec_len (field (deref (var ws)) diags)) (var d0)) (then (ret (i32 -1))))
+      (ret (i32 0))))
+)
