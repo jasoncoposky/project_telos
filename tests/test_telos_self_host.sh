@@ -2386,7 +2386,7 @@ PY
 
 # Fail-closed explain CLI rejections (with exact diagnostic assertions)
 expect_reject_diag "explain --json --markdown conflict" "cannot specify both --json and --markdown"      "$OUT_DIR/telos_stage2" ws explain --dir "$C3B_EXP_WS" --json --markdown
-expect_reject_diag "explain --with-mutations rejected"  "--with-mutations is only valid for ws explain"  "$OUT_DIR/telos_stage2" explain --input "$C3B_EXP_WS/modules/exp_mod.telos" --with-mutations
+expect_reject_diag "ws verify --with-mutations rejected" "flag is only valid for explain"                "$OUT_DIR/telos_stage2" ws verify --dir "$C3B_EXP_WS" --with-mutations
 expect_reject_diag "explain unknown --module rejected"  "Module 'no_such_mod' not found in workspace"    "$OUT_DIR/telos_stage2" ws explain --dir "$C3B_EXP_WS" --module no_such_mod --json
 
 # Enriched Prisma-compatible ws verify JSON (passing + failing VC)
@@ -2976,7 +2976,7 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="t_d2_") as d:
 PY
 
 echo "=== [D3] Parallel Z3 Determinism, Lock-Order Deadlock Cycle, Dead-Code & Mutation Auditing ==="
-python3 - "${OUT_DIR}/telos_stage2" "${ROOT_DIR}/stdlib" <<'PY'
+python3 - "${OUT_DIR}/telos_stage2" "$(dirname "${SELF_DIR}")/stdlib" <<'PY'
 import hashlib, json, os, subprocess, sys, tempfile
 
 TELOS, STDLIB = sys.argv[1], sys.argv[2]
