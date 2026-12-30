@@ -917,8 +917,10 @@ cat > "$C2_WS/modules/c2_suite.telos" <<'EOF'
 
   (fn "fn:add_ten" (name "add_ten") (export_c false) (vis private)
     (params (x i64)) (ret i64) (effects)
-    (requires (gte (var x) (i64 0)) (lte (var x) (i64 1000)))
-    (body (ret (add (var x) (i64 10)))))
+    (body
+      (if (and (gte (var x) (i64 0)) (lte (var x) (i64 1000)))
+        (then (ret (add (var x) (i64 10))))
+        (else (ret (i64 0))))))
 
   (fn "fn:on_drop_box" (name "on_drop_box") (export_c false) (vis private)
     (params (p (mut_ref (struct "DropBox")))) (ret void) (effects read_mem write_mem lock)
