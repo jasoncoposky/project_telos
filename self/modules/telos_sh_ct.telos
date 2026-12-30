@@ -9,7 +9,9 @@
   (struct "CtVar" (vis private)
     (field name (struct "buf::StrSpan"))
     (field decl_sid i32)
-    (field is_sec i32))
+    (field is_sec i32)
+    (field alias_slot i32)
+    (field tid i32))
 
   (struct "CtCtx" (vis private)
     (field in_ct i32)
@@ -84,7 +86,7 @@
       (ret (slice_eq (subslice (vec_as_slice (field (deref (var ws)) pool)) (var a_off) (var a_len))
                      (subslice (vec_as_slice (field (deref (var ws)) pool)) (var b_off) (var b_len))))))
 
-  (fn "fn:ct_var_is_sec" (name "ct_var_is_sec") (export_c false) (vis private)
+  (fn "fn:ct_var_lookup_slot" (name "ct_var_lookup_slot") (export_c false) (vis private)
     (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (vars (mut_ref (vec (struct "CtVar")))) (name (struct "buf::StrSpan")))
     (ret i32) (effects read_mem)
     (body
@@ -99,44 +101,116 @@
             (then
               (let v (struct "CtVar") (deref (vec_borrow (deref (var vars)) (var idx))))
               (if (call "fn:ct_span_eq" (var ws) (field (var v) name) (var name))
-                (then (ret (field (var v) is_sec))))))
+                (then (if (lte (var idx) (i64 2147483647)) (then (ret (cast i32 (var idx)))))))))
           (set rem (sub (var rem) (i64 1)))))
+      (ret (i32 -1))))
+
+  (fn "fn:ct_slot_is_sec" (name "ct_slot_is_sec") (export_c false) (vis private)
+    (params (vars (mut_ref (vec (struct "CtVar")))) (slot i32))
+    (ret i32) (effects read_mem)
+    (body
+      (let cur i32 (var slot))
+      (let steps i64 (i64 0))
+      (while (lt (var steps) (i64 16))
+        (invariant (gte (var steps) (i64 0)) (lte (var steps) (i64 16)))
+        (decreases (sub (i64 16) (var steps)))
+        (body
+          (let c64 i64 (cast i64 (var cur)))
+          (if (or (lt (var c64) (i64 0)) (gte (var c64) (vec_len (deref (var vars))))) (then (ret (i32 0))))
+          (let v (struct "CtVar") (deref (vec_borrow (deref (var vars)) (var c64))))
+          (if (neq (field (var v) is_sec) (i32 0)) (then (ret (i32 1))))
+          (let nxt i32 (field (var v) alias_slot))
+          (if (or (lt (var nxt) (i32 0)) (eq (var nxt) (var cur))) (then (ret (i32 0))))
+          (set cur (var nxt))
+          (set steps (add (var steps) (i64 1)))))
       (ret (i32 0))))
+
+  (fn "fn:ct_var_is_sec" (name "ct_var_is_sec") (export_c false) (vis private)
+    (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (vars (mut_ref (vec (struct "CtVar")))) (name (struct "buf::StrSpan")))
+    (ret i32) (effects read_mem)
+    (body
+      (let sl i32 (call "fn:ct_var_lookup_slot" (var ws) (var vars) (var name)))
+      (ret (call "fn:ct_slot_is_sec" (var vars) (var sl)))))
+
+  (fn "fn:ct_slot_mark_sec" (name "ct_slot_mark_sec") (export_c false) (vis private)
+    (params (ctx (mut_ref (struct "CtCtx"))) (vars (mut_ref (vec (struct "CtVar")))) (slot i32) (follow_alias i32))
+    (ret void) (effects read_mem write_mem alloc)
+    (body
+      (let cur i32 (var slot))
+      (let steps i64 (i64 0))
+      (while (lt (var steps) (i64 16))
+        (invariant (gte (var steps) (i64 0)) (lte (var steps) (i64 16)))
+        (decreases (sub (i64 16) (var steps)))
+        (body
+          (let c64 i64 (cast i64 (var cur)))
+          (if (or (lt (var c64) (i64 0)) (gte (var c64) (vec_len (deref (var vars))))) (then (ret)))
+          (let v (struct "CtVar") (deref (vec_borrow (deref (var vars)) (var c64))))
+          (if (eq (field (var v) is_sec) (i32 0))
+            (then
+              (vec_set (var vars) (var c64) (struct_init "CtVar" (field (var v) name) (field (var v) decl_sid) (i32 1) (field (var v) alias_slot) (field (var v) tid)))
+              (field_set ctx local_changed (i32 1))))
+          (if (gte (field (var v) decl_sid) (i32 0))
+            (then (expr (call "fn:ct_let_slot" (var ctx) (field (var v) decl_sid) (i32 1))))
+            (else
+              (let lp_idx i64 (sub (i64 -1) (cast i64 (field (var v) decl_sid))))
+              (if (and (gte (var lp_idx) (i64 0)) (lt (var lp_idx) (vec_len (field (deref (var ctx)) local_param_sec))))
+                (then
+                  (if (eq (deref (vec_borrow (field (deref (var ctx)) local_param_sec) (var lp_idx))) (i32 0))
+                    (then
+                      (vec_set (field (var ctx) local_param_sec) (var lp_idx) (i32 1))
+                      (field_set ctx local_changed (i32 1))))))))
+          (if (eq (var follow_alias) (i32 0)) (then (ret)))
+          (let nxt i32 (field (var v) alias_slot))
+          (if (or (lt (var nxt) (i32 0)) (eq (var nxt) (var cur))) (then (ret)))
+          (set cur (var nxt))
+          (set steps (add (var steps) (i64 1)))))
+      (ret)))
 
   (fn "fn:ct_var_mark_sec" (name "ct_var_mark_sec") (export_c false) (vis private)
     (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (ctx (mut_ref (struct "CtCtx")))
             (vars (mut_ref (vec (struct "CtVar")))) (name (struct "buf::StrSpan")))
     (ret void) (effects read_mem write_mem alloc)
     (body
-      (let n i64 (vec_len (deref (var vars))))
-      (let rem i64 (var n))
-      (while (gt (var rem) (i64 0))
-        (invariant (gte (var rem) (i64 0)) (lte (var rem) (var n)))
-        (decreases (var rem))
-        (body
-          (let idx i64 (sub (var rem) (i64 1)))
-          (if (lt (var idx) (vec_len (deref (var vars))))
-            (then
-              (let v (struct "CtVar") (deref (vec_borrow (deref (var vars)) (var idx))))
-              (if (call "fn:ct_span_eq" (var ws) (field (var v) name) (var name))
-                (then
-                  (if (eq (field (var v) is_sec) (i32 0))
-                    (then
-                      (vec_set (var vars) (var idx) (struct_init "CtVar" (field (var v) name) (field (var v) decl_sid) (i32 1)))
-                      (field_set ctx local_changed (i32 1))))
-                  (if (gte (field (var v) decl_sid) (i32 0))
-                    (then (expr (call "fn:ct_let_slot" (var ctx) (field (var v) decl_sid) (i32 1))))
-                    (else
-                      (let lp_idx i64 (sub (i64 -1) (cast i64 (field (var v) decl_sid))))
-                      (if (and (gte (var lp_idx) (i64 0)) (lt (var lp_idx) (vec_len (field (deref (var ctx)) local_param_sec))))
-                        (then
-                          (if (eq (deref (vec_borrow (field (deref (var ctx)) local_param_sec) (var lp_idx))) (i32 0))
-                            (then
-                              (vec_set (field (var ctx) local_param_sec) (var lp_idx) (i32 1))
-                              (field_set ctx local_changed (i32 1))))))))
-                  (ret)))))
-          (set rem (sub (var rem) (i64 1)))))
+      (let sl i32 (call "fn:ct_var_lookup_slot" (var ws) (var vars) (var name)))
+      (expr (call "fn:ct_slot_mark_sec" (var ctx) (var vars) (var sl) (i32 1)))
       (ret)))
+
+  (fn "fn:ct_type_is_borrow" (name "ct_type_is_borrow") (export_c false) (vis private)
+    (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (tid i32)) (ret bool) (effects read_mem)
+    (body
+      (let t64 i64 (cast i64 (var tid)))
+      (if (or (lt (var t64) (i64 0)) (gte (var t64) (vec_len (field (deref (var ws)) types)))) (then (ret (bool false))))
+      (let k i32 (field (deref (vec_borrow (field (deref (var ws)) types) (var t64))) kind))
+      (ret (or (eq (var k) (call "ir::fn:ty_ref"))
+               (or (eq (var k) (call "ir::fn:ty_mut_ref"))
+                   (or (eq (var k) (call "ir::fn:ty_slice")) (eq (var k) (call "ir::fn:ty_mut_slice"))))))))
+
+  (fn "fn:ct_root_alias_slot" (name "ct_root_alias_slot") (export_c false) (vis private)
+    (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (vars (mut_ref (vec (struct "CtVar"))))
+            (eid i32) (depth_rem i64))
+    (ret i32) (effects read_mem)
+    (requires (gte (var depth_rem) (i64 0))) (decreases (var depth_rem))
+    (body
+      (if (lte (var depth_rem) (i64 0)) (then (ret (i32 -1))))
+      (let e64 i64 (cast i64 (var eid)))
+      (if (or (lt (var e64) (i64 0)) (gte (var e64) (vec_len (field (deref (var ws)) exprs)))) (then (ret (i32 -1))))
+      (let e (struct "ir::IrExpr") (deref (vec_borrow (field (deref (var ws)) exprs) (var e64))))
+      (let k i32 (field (var e) kind))
+      (if (or (eq (var k) (call "ir::fn:ex_var"))
+              (or (eq (var k) (call "ir::fn:ex_mut_ref"))
+                  (or (eq (var k) (call "ir::fn:ex_var_addr_mut"))
+                      (or (eq (var k) (call "ir::fn:ex_ref"))
+                          (or (eq (var k) (call "ir::fn:ex_buf_as_slice")) (eq (var k) (call "ir::fn:ex_buf_as_mut_slice")))))))
+        (then (ret (call "fn:ct_var_lookup_slot" (var ws) (var vars) (field (var e) span)))))
+      (if (or (eq (var k) (call "ir::fn:ex_deref"))
+              (or (eq (var k) (call "ir::fn:ex_field"))
+                  (or (eq (var k) (call "ir::fn:ex_arc_deref"))
+                      (or (eq (var k) (call "ir::fn:ex_vec_as_slice"))
+                          (or (eq (var k) (call "ir::fn:ex_vec_as_mut_slice"))
+                              (or (eq (var k) (call "ir::fn:ex_vec_borrow"))
+                                  (or (eq (var k) (call "ir::fn:ex_vec_borrow_mut")) (eq (var k) (call "ir::fn:ex_subslice")))))))))
+        (then (ret (call "fn:ct_root_alias_slot" (var ws) (var vars) (field (var e) a) (sub (var depth_rem) (i64 1))))))
+      (ret (i32 -1))))
 
   (fn "fn:ct_expr_mark_target" (name "ct_expr_mark_target") (export_c false) (vis private)
     (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (ctx (mut_ref (struct "CtCtx")))
@@ -287,6 +361,12 @@
         (then
           (let ps i32 (call "fn:ct_eval_expr_raw" (var ws) (var ctx) (var vars) (field (var e) a) (var nd)))
           (let ls i32 (call "fn:ct_eval_expr_raw" (var ws) (var ctx) (var vars) (field (var e) b) (var nd)))
+          (if (neq (var ls) (i32 0))
+            (then
+              (field_set ctx fn_saw_secret (i32 1))
+              (if (neq (var rec) (i32 0))
+                (then (expr (call "fn:ct_add_diag" (var ws) (var ctx) (field (var e) line) (field (var e) col)
+                        (strz_as_slice (str_z "secret-dependent raw_ptr slice length"))))))))
           (ret (| (var ps) (var ls)))))
 
       (if (eq (var k) (call "ir::fn:ex_arena_alloc"))
@@ -563,12 +643,43 @@
                   (if (eq (var k) (call "ir::fn:st_let"))
                     (then
                       (let vs i32 (i32 0))
+                      (let al_sl i32 (i32 -1))
                       (if (gte (field (var s) a) (i32 0))
-                        (then (set vs (call "fn:ct_eval_expr" (var ws) (var ctx) (var vars) (field (var s) a) (i64 128)))))
+                        (then
+                          (set vs (call "fn:ct_eval_expr" (var ws) (var ctx) (var vars) (field (var s) a) (i64 128)))
+                          (let is_vam bool (bool false))
+                          (let a64_l i64 (cast i64 (field (var s) a)))
+                          (if (and (gte (var a64_l) (i64 0)) (lt (var a64_l) (vec_len (field (deref (var ws)) exprs))))
+                            (then (if (eq (field (deref (vec_borrow (field (deref (var ws)) exprs) (var a64_l))) kind) (call "ir::fn:ex_var_addr_mut"))
+                                    (then (set is_vam (bool true))))))
+                          (if (or (call "fn:ct_type_is_borrow" (var ws) (field (var s) type_id)) (var is_vam))
+                            (then (set al_sl (call "fn:ct_root_alias_slot" (var ws) (var vars) (field (var s) a) (i64 16)))))))
                       (let merged i32 (call "fn:ct_let_slot" (var ctx) (var sid) (var vs)))
-                      (expr (vec_push (var vars) (struct_init "CtVar" (field (var s) span) (var sid) (var merged))))))
+                      (expr (vec_push (var vars) (struct_init "CtVar" (field (var s) span) (var sid) (var merged) (var al_sl) (field (var s) type_id))))))
 
-                  (if (or (eq (var k) (call "ir::fn:st_set")) (eq (var k) (call "ir::fn:st_deref_set")))
+                  (if (eq (var k) (call "ir::fn:st_set"))
+                    (then
+                      (let vs i32 (call "fn:ct_eval_expr" (var ws) (var ctx) (var vars) (field (var s) a) (i64 128)))
+                      (let sl_s i32 (call "fn:ct_var_lookup_slot" (var ws) (var vars) (field (var s) span)))
+                      (let s64_s i64 (cast i64 (var sl_s)))
+                      (if (and (gte (var s64_s) (i64 0)) (lt (var s64_s) (vec_len (deref (var vars)))))
+                        (then
+                          (let cv_s (struct "CtVar") (deref (vec_borrow (deref (var vars)) (var s64_s))))
+                          (let is_vam2 bool (bool false))
+                          (let a64_s i64 (cast i64 (field (var s) a)))
+                          (if (and (gte (var a64_s) (i64 0)) (lt (var a64_s) (vec_len (field (deref (var ws)) exprs))))
+                            (then (if (eq (field (deref (vec_borrow (field (deref (var ws)) exprs) (var a64_s))) kind) (call "ir::fn:ex_var_addr_mut"))
+                                    (then (set is_vam2 (bool true))))))
+                          (if (or (call "fn:ct_type_is_borrow" (var ws) (field (var cv_s) tid)) (var is_vam2))
+                            (then
+                              (let nal_s i32 (call "fn:ct_root_alias_slot" (var ws) (var vars) (field (var s) a) (i64 16)))
+                              (if (and (neq (var nal_s) (var sl_s)) (lt (var s64_s) (vec_len (deref (var vars)))))
+                                (then (vec_set (var vars) (var s64_s)
+                                        (struct_init "CtVar" (field (var cv_s) name) (field (var cv_s) decl_sid) (field (var cv_s) is_sec) (var nal_s) (field (var cv_s) tid)))))))
+                          (if (neq (var vs) (i32 0))
+                            (then (expr (call "fn:ct_slot_mark_sec" (var ctx) (var vars) (var sl_s) (i32 0)))))))))
+
+                  (if (eq (var k) (call "ir::fn:st_deref_set"))
                     (then
                       (let vs i32 (call "fn:ct_eval_expr" (var ws) (var ctx) (var vars) (field (var s) a) (i64 128)))
                       (if (neq (var vs) (i32 0))
@@ -629,7 +740,10 @@
                   (if (eq (var k) (call "ir::fn:st_vec_truncate"))
                     (then
                       (expr (call "fn:ct_eval_expr" (var ws) (var ctx) (var vars) (field (var s) a) (i64 128)))
-                      (expr (call "fn:ct_eval_expr" (var ws) (var ctx) (var vars) (field (var s) b) (i64 128)))))
+                      (let ls i32 (call "fn:ct_eval_expr" (var ws) (var ctx) (var vars) (field (var s) b) (i64 128)))
+                      (if (and (neq (var rec) (i32 0)) (neq (var ls) (i32 0)))
+                        (then (expr (call "fn:ct_add_diag" (var ws) (var ctx) (field (var s) line) (field (var s) col)
+                                (strz_as_slice (str_z "secret-dependent vec_truncate length"))))))))
 
                   (if (eq (var k) (call "ir::fn:st_ret"))
                     (then
@@ -708,7 +822,7 @@
                       (if (gt (field (field (var s) span) len) (i32 0))
                         (then
                           (let gs i32 (call "fn:ct_let_slot" (var ctx) (var sid) (var ms)))
-                          (expr (vec_push (var vars) (struct_init "CtVar" (field (var s) span) (var sid) (var gs))))))
+                          (expr (vec_push (var vars) (struct_init "CtVar" (field (var s) span) (var sid) (var gs) (i32 -1) (field (var s) type_id))))))
                       (expr (call "fn:ct_walk_block" (var ws) (var ctx) (var vars) (field (var s) list_off) (field (var s) list_len) (var nd)))
                       (if (and (gt (field (field (var s) span) len) (i32 0)) (lt (var sv_lk) (vec_len (deref (var vars)))))
                         (then
@@ -726,7 +840,7 @@
                       (if (gt (field (field (var s) span) len) (i32 0))
                         (then
                           (let ok_s i32 (call "fn:ct_let_slot" (var ctx) (var sid) (var ss)))
-                          (expr (vec_push (var vars) (struct_init "CtVar" (field (var s) span) (var sid) (var ok_s))))))
+                          (expr (vec_push (var vars) (struct_init "CtVar" (field (var s) span) (var sid) (var ok_s) (i32 -1) (i32 -1))))))
                       (expr (call "fn:ct_walk_block" (var ws) (var ctx) (var vars) (field (var s) list_off) (field (var s) list_len) (var nd)))
                       (if (lte (var sv_ok) (vec_len (deref (var vars)))) (then (vec_truncate (var vars) (var sv_ok))))
                       (let sv_er i64 (vec_len (deref (var vars))))
@@ -736,7 +850,7 @@
                           (let err_sid i32 (var sid))
                           (if (and (gte (var sid) (i32 0)) (lt (var sid) (i32 1073741824))) (then (set err_sid (add (var sid) (i32 1073741824)))))
                           (let er_s i32 (call "fn:ct_let_slot" (var ctx) (var err_sid) (var ss)))
-                          (expr (vec_push (var vars) (struct_init "CtVar" (var err_sp) (var err_sid) (var er_s))))))
+                          (expr (vec_push (var vars) (struct_init "CtVar" (var err_sp) (var err_sid) (var er_s) (i32 -1) (i32 -1))))))
                       (expr (call "fn:ct_walk_block" (var ws) (var ctx) (var vars) (field (var s) else_off) (field (var s) else_len) (var nd)))
                       (if (lte (var sv_er) (vec_len (deref (var vars)))) (then (vec_truncate (var vars) (var sv_er))))))))))
           (set i (add (var i) (i64 1)))))
@@ -832,7 +946,7 @@
                       (let ps i32 (deref (vec_borrow (field (deref (var ctx)) local_param_sec) (var pi))))
                       (let enc_sid i32 (i32 -1))
                       (if (lt (var pi) (i64 2147483646)) (then (set enc_sid (sub (i32 -1) (cast i32 (var pi))))))
-                      (expr (vec_push (var vars) (struct_init "CtVar" (field (var pr) name) (var enc_sid) (var ps))))))
+                      (expr (vec_push (var vars) (struct_init "CtVar" (field (var pr) name) (var enc_sid) (var ps) (i32 -1) (field (var pr) type_id))))))
                   (set pi (add (var pi) (i64 1)))))))
           (expr (call "fn:ct_walk_block" (var ws) (var ctx) (borrow_mut vars) (field (var f) body_off) (field (var f) body_len) (i64 128)))
           (let saw_sec bool (neq (field (deref (var ctx)) fn_saw_secret) (i32 0)))
@@ -862,6 +976,9 @@
                   (field_set ctx changed (i32 1))))))
           (if (eq (field (deref (var ctx)) local_changed) (i32 0)) (then (set cont (bool false))))
           (set iter (add (var iter) (i64 1)))))
+      (if (and (neq (var final_check) (i32 0)) (neq (field (deref (var ctx)) local_changed) (i32 0)))
+        (then (expr (call "fn:ct_add_diag" (var ws) (var ctx) (field (var f) line) (i32 1)
+                (strz_as_slice (str_z "constant-time intraprocedural analysis did not converge"))))))
 
       (if (neq (var final_check) (i32 0))
         (then
@@ -882,7 +999,7 @@
                       (let ps2 i32 (deref (vec_borrow (field (deref (var ctx)) local_param_sec) (var pi2))))
                       (let enc_sid2 i32 (i32 -1))
                       (if (lt (var pi2) (i64 2147483646)) (then (set enc_sid2 (sub (i32 -1) (cast i32 (var pi2))))))
-                      (expr (vec_push (var vars2) (struct_init "CtVar" (field (var pr2) name) (var enc_sid2) (var ps2))))))
+                      (expr (vec_push (var vars2) (struct_init "CtVar" (field (var pr2) name) (var enc_sid2) (var ps2) (i32 -1) (field (var pr2) type_id))))))
                   (set pi2 (add (var pi2) (i64 1)))))))
           (expr (call "fn:ct_walk_block" (var ws) (var ctx) (borrow_mut vars2) (field (var f) body_off) (field (var f) body_len) (i64 128)))))
       (ret)))
@@ -944,7 +1061,7 @@
                         (then (if (neq (deref (vec_borrow (field (var ctx) param_sec) (var pidx))) (i32 0))
                                 (then (set any_exp (bool true))))))
                       (set j (add (var j) (i64 1)))))))
-              (if (var any_exp) (then (set exp_flag (i32 1))))
+              (if (var any_exp) (then (set exp_flag (i32 1)) (set ct_flag (i32 1))))
               (if (neq (field (var f) is_constant_time) (i32 0))
                 (then
                   (set ct_flag (i32 1))
@@ -1012,6 +1129,11 @@
               (set f1 (add (var f1) (i64 1)))))
           (if (eq (field (var ctx) changed) (i32 0)) (then (set g_cont (bool false))))
           (set g_iter (add (var g_iter) (i64 1)))))
+      (if (neq (field (var ctx) changed) (i32 0))
+        (then
+          (field_set ctx mod_idx (i32 0))
+          (expr (call "fn:ct_add_diag" (var ws) (borrow_mut ctx) (i32 1) (i32 1)
+                  (strz_as_slice (str_z "constant-time interprocedural analysis did not converge"))))))
 
       ;; Phase 2: Final diagnostic pass
       (let f2 i64 (i64 0))

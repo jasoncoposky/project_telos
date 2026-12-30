@@ -2770,4 +2770,87 @@ finally:
     signal.alarm(0)
 PY
 
+echo "=== Milestone D1 Red-Team Soundness, Borrow, Drop & CT Regression Suite ==="
+python3 - "$OUT_DIR/telos_stage2" <<'PY'
+import sys, subprocess, tempfile, os, json
+
+TELOS = sys.argv[1]
+
+neg_probes = [
+    ("P1_INT_MIN_DIV", "signed_overflow", '(module "p" (ir_version 10) (fn "fn:f" (name "f") (vis public) (params (a i64) (b i64)) (ret i64) (effects) (requires (neq (var b) (i64 0))) (body (ret (div (var a) (var b))))))'),
+    ("P1B_INT_MIN_NO_REQ", "signed_overflow", '(module "p" (ir_version 10) (fn "fn:f" (name "f") (vis public) (params (a i64) (b i64)) (ret i64) (effects) (body (if (eq (var b) (i64 0)) (then (ret (i64 0)))) (ret (div (var a) (var b))))))'),
+    ("P2_SHIFT_UB", "signed_overflow", '(module "p" (ir_version 10) (fn "fn:f" (name "f") (vis public) (params (x i64)) (ret i64) (effects) (ensures (eq (var result) (i64 0))) (body (ret (<< (var x) (i64 64))))))'),
+    ("P4_UNCHECKED_REC", "loop_term", '(module "p" (ir_version 10) (fn "fn:f" (name "f") (vis public) (params (x i64)) (ret i64) (effects) (ensures (bool false)) (body (ret (call "fn:f" (var x))))))'),
+    ("P5_MUTUAL_REC", "loop_term", '(module "p" (ir_version 10) (fn "fn:a" (name "a") (vis public) (params (x i64)) (ret i64) (effects) (ensures (bool false)) (body (ret (call "fn:b" (var x))))) (fn "fn:b" (name "b") (vis public) (params (x i64)) (ret i64) (effects) (ensures (bool false)) (body (ret (call "fn:a" (var x))))))'),
+    ("P5B_MUTUAL_REC_BAD_DEC", "loop_term", '(module "p" (ir_version 10) (fn "fn:a" (name "a") (vis public) (params (x i64)) (ret i64) (effects) (requires (gte (var x) (i64 0))) (decreases (var x)) (body (ret (call "fn:b" (var x))))) (fn "fn:b" (name "b") (vis public) (params (x i64)) (ret i64) (effects) (requires (gte (var x) (i64 0))) (decreases (var x)) (body (ret (call "fn:a" (var x))))))'),
+    ("P6_FN_ADDR_REQ", "contract", '(module "p" (ir_version 10) (fn "fn:t" (name "t") (vis public) (params (x i64)) (ret i64) (effects) (requires (gt (var x) (i64 0))) (body (ret (div (i64 10) (var x))))) (fn "fn:c" (name "c") (vis public) (params) (ret i64) (effects) (body (let fp (fn_ptr (params i64) (ret i64) (effects)) (fn_addr "fn:t")) (ret (call_indirect (var fp) (i64 0))))))'),
+    ("P7_MUT_REF_SCOPED", "contract", '(module "p" (ir_version 10) (fn "fn:f" (name "f") (vis public) (params) (ret i64) (effects read_mem write_mem) (ensures (eq (var result) (i64 1))) (body (let x i64 (i64 1)) (if (bool true) (then (let r (mut_ref i64) (mut_ref x)) (deref_set r (i64 99)))) (ret (var x)))))'),
+    ("P8_UNWRAP_ERR_AS_OK", "contract", '(module "p" (ir_version 10) (fn "fn:f" (name "f") (vis public) (params) (ret i64) (effects) (body (let r (result i64 i32) (err i64 i32 (i32 7))) (ret (unwrap_ok (var r))))))'),
+    ("P9_VACUOUS_REQ", "contract", '(module "p" (ir_version 10) (fn "fn:f" (name "f") (vis public) (params (x i64)) (ret i64) (effects) (requires (and (gt (var x) (i64 5)) (lt (var x) (i64 3)))) (ensures (eq (var result) (i64 42))) (body (ret (i64 0)))))'),
+    ("P10_TAUT_ENS", "contract", '(module "p" (ir_version 10) (fn "fn:f" (name "f") (vis public) (params (x i64)) (ret i64) (effects) (ensures (bool true)) (body (ret (var x)))))'),
+    ("E1_AMBIG_VEC_CLEAR", "borrow_conflict", '(module "p" (ir_version 10) (fn "fn:f" (name "f") (vis public) (params (c bool)) (ret i64) (effects read_mem write_mem alloc) (body (let v1 (vec i64) (vec_new i64)) (expr (vec_push (var v1) (i64 1))) (let v2 (vec i64) (vec_new i64)) (if (bool true) (then (let r (mut_ref (vec i64)) (mut_ref v1)) (if (var c) (then (set r (mut_ref v2))) (else)) (vec_clear (var r)))) (ret (vec_get (var v1) (i64 0))))))'),
+    ("E3_IMPURE_ENS_FN_ADDR", "loop_term", '(module "p" (ir_version 10) (fn "fn:f" (name "f") (vis public) (params (x i64)) (ret i64) (effects read_mem) (ensures (bool false)) (body (let fp (fn_ptr (params i64) (ret i64) (effects read_mem)) (fn_addr "fn:f")) (ret (call_indirect (var fp) (var x))))))'),
+    ("B1_ST_SET_ALIAS_MUT_REF", "borrow_conflict", '(module "p" (ir_version 10) (fn "fn:f" (name "f") (vis public) (params) (ret i64) (effects read_mem write_mem) (body (let x i64 (i64 1)) (let y i64 (i64 2)) (let r (mut_ref i64) (mut_ref x)) (set r (mut_ref y)) (let r2 (mut_ref i64) (mut_ref y)) (deref_set r (i64 3)) (deref_set r2 (i64 4)) (ret (i64 0)))))'),
+    ("B2_ST_SET_STACK_UAF", "escaping_borrow", '(module "p" (ir_version 10) (fn "fn:f" (name "f") (vis public) (params) (ret i64) (effects read_mem write_mem) (body (let x i64 (i64 1)) (let r (mut_ref i64) (mut_ref x)) (if (bool true) (then (let y i64 (i64 5)) (set r (mut_ref y)))) (ret (deref (var r))))))'),
+    ("B3_STRUCT_BORROW", "escaping_borrow", '(module "p" (ir_version 10) (struct "S" (vis public) (field p (mut_ref i64))) (fn "fn:f" (name "f") (vis public) (params) (ret i64) (effects read_mem write_mem) (body (let x i64 (i64 1)) (let s (struct "S") (struct_init "S" (mut_ref x))) (ret (var x)))))'),
+    ("B3B_CONTAINER_BORROW_OK", "escaping_borrow", '(module "p" (ir_version 10) (fn "fn:f" (name "f") (vis public) (params) (ret i64) (effects read_mem write_mem) (body (let x i64 (i64 1)) (let r (result (mut_ref i64) i32) (ok (mut_ref i64) i32 (mut_ref x))) (ret (var x)))))'),
+    ("B4_VAR_ADDR_MUT_ALIAS", "borrow_conflict", '(module "p" (ir_version 10) (fn "fn:f" (name "f") (vis public) (params) (ret i64) (effects read_mem write_mem ffi) (body (let x i64 (i64 1)) (let p (handle "RawBuf") (var_addr_mut x)) (let r (mut_ref i64) (mut_ref x)) (deref_set r (i64 2)) (ret (i64 0)))))'),
+    ("B4B_LOCK_GUARD_REBIND", "borrow_conflict", '(module "p" (ir_version 10) (fn "fn:f" (name "f") (vis public) (params) (ret i64) (effects read_mem write_mem lock) (body (let m (mutex i64) (mutex_new i64 (i64 0))) (let y i64 (i64 1)) (with_lock (var m) g (set g (mut_ref y)) (with_lock (var m) g2 (deref_set g2 (i64 2)))) (ret (i64 0)))))'),
+    ("B4C_BRANCH_BORROW_REBIND", "borrow_conflict", '(module "p" (ir_version 10) (fn "fn:f" (name "f") (vis public) (params (c bool)) (ret i64) (effects read_mem write_mem) (body (let x i64 (i64 1)) (let y i64 (i64 2)) (let r (mut_ref i64) (mut_ref x)) (if (var c) (then (set r (mut_ref y)))) (let r2 (mut_ref i64) (mut_ref x)) (deref_set r2 (i64 3)) (ret (deref (var r))))))'),
+    ("B5_ARC_CLONE_LOCK_REENT", "borrow_conflict", '(module "p" (ir_version 10) (fn "fn:f" (name "f") (vis public) (params) (ret i64) (effects read_mem write_mem alloc lock) (body (let ar (result (arc (mutex i64)) i32) (arc_new (mutex i64) (mutex_new i64 (i64 0)))) (match (var ar) (arm "Ok" a (let b (arc (mutex i64)) (arc_clone (var a))) (let c (arc (mutex i64)) (var b)) (with_lock (arc_deref (var a)) g1 (with_lock (arc_deref (var c)) g2 (deref_set g2 (i64 1))))) (arm "Err" _ )) (ret (i64 0)))))'),
+    ("CT1_RAW_PTR_SECRET_LEN", "ct_violation", '(module "p" (ir_version 10) (fn "fn:f" (name "f") (vis public) (constant_time true) (params (h (handle "Raw")) (n i64 (secret true))) (ret i64) (effects read_mem ffi) (requires (gte (var n) (i64 0))) (body (let sl (slice u8) (raw_ptr_as_slice (var h) (var n))) (let k i64 (slice_len (var sl))) (if (eq (var k) (i64 0)) (then (ret (i64 1)))) (ret (i64 0)))))'),
+    ("CT2_VEC_TRUNC_SECRET_LEN", "ct_violation", '(module "p" (ir_version 10) (fn "fn:f" (name "f") (vis public) (constant_time true) (params (n i64 (secret true))) (ret i64) (effects read_mem write_mem alloc) (body (let v (vec u8) (vec_new u8)) (vec_truncate (var v) (var n)) (ret (vec_len (var v))))))'),
+    ("CT3_NON_CT_SECRET_PARAM", "ct_violation", '(module "p" (ir_version 10) (fn "fn:f" (name "f") (vis public) (params (s i64 (secret true))) (ret i64) (effects) (body (if (eq (var s) (i64 0)) (then (ret (i64 1)))) (ret (i64 0)))))'),
+    ("CT4_MUT_REF_TAINT_BACKFLOW", "ct_violation", '(module "p" (ir_version 10) (fn "fn:f" (name "f") (vis public) (constant_time true) (params (s i64 (secret true))) (ret i64) (effects read_mem write_mem) (body (let x i64 (i64 0)) (if (bool true) (then (let r (mut_ref i64) (mut_ref x)) (deref_set r (var s)))) (if (eq (var x) (i64 0)) (then (ret (i64 1)))) (ret (i64 0)))))'),
+    ("CT5_SHADOW_MUT_REF_BACKFLOW", "ct_violation", '(module "p" (ir_version 10) (fn "fn:f" (name "f") (vis public) (constant_time true) (params (s i64 (secret true))) (ret i64) (effects read_mem write_mem) (body (let x i64 (i64 0)) (if (bool true) (then (let x (mut_ref i64) (mut_ref x)) (deref_set x (var s)))) (if (eq (var x) (i64 0)) (then (ret (i64 1)))) (ret (i64 0)))))'),
+    ("CT6_VEC_SLICE_ALIAS_BACKFLOW", "ct_violation", '(module "p" (ir_version 10) (fn "fn:f" (name "f") (vis public) (constant_time true) (params (s u8 (secret true))) (ret i64) (effects read_mem write_mem alloc) (body (let v (vec u8) (vec_new u8)) (expr (vec_push (var v) (cast u8 (i32 0)))) (if (bool true) (then (let sl (mut_slice u8) (vec_as_mut_slice (var v))) (slice_set sl (i64 0) (var s)))) (if (eq (vec_get (var v) (i64 0)) (cast u8 (i32 0))) (then (ret (i64 1)))) (ret (i64 0)))))'),
+    ("CT7_REBIND_MUT_REF_BACKFLOW", "ct_violation", '(module "p" (ir_version 10) (fn "fn:f" (name "f") (vis public) (constant_time true) (params (s i64 (secret true))) (ret i64) (effects read_mem write_mem) (body (let x i64 (i64 0)) (let y i64 (i64 0)) (if (bool true) (then (let r (mut_ref i64) (mut_ref y)) (set r (mut_ref x)) (deref_set r (var s)))) (if (eq (var x) (i64 0)) (then (ret (i64 1)))) (ret (i64 0)))))'),
+]
+
+for name, want_code, src in neg_probes:
+    with tempfile.TemporaryDirectory() as d:
+        os.makedirs(os.path.join(d, "modules"))
+        with open(os.path.join(d, "telos.workspace.json"), "w") as f:
+            json.dump({"schema_version": 1, "workspace_name": "d1", "default_format": "sexpr", "modules": [{"name": "p", "path": "modules/p.telos"}]}, f)
+        with open(os.path.join(d, "modules/p.telos"), "w") as f:
+            f.write(src)
+        p = subprocess.run([TELOS, "ws", "verify", "--dir", d, "--no-cache", "--json"], capture_output=True, text=True)
+        j = json.loads(p.stdout)
+        codes = [x["code"] for x in j["diagnostics"]]
+        assert j["ok"] is False and want_code in codes, f"{name}: expected {want_code}, got ok={j['ok']} codes={codes}"
+
+# Positive IR lowering checks: P3 saturating fptosi, B6 merge_moved_or synthetic else drop, B7 vec_truncate drop loop
+def emit_ir(src):
+    with tempfile.TemporaryDirectory() as d:
+        os.makedirs(os.path.join(d, "modules"))
+        with open(os.path.join(d, "telos.workspace.json"), "w") as f:
+            json.dump({"schema_version": 1, "workspace_name": "d1ir", "default_format": "sexpr", "modules": [{"name": "p", "path": "modules/p.telos"}]}, f)
+        with open(os.path.join(d, "modules/p.telos"), "w") as f:
+            f.write(src)
+        ll = os.path.join(d, "out.ll")
+        p = subprocess.run([TELOS, "ws", "build", "--dir", d, "--no-cache", "--emit-ir", ll], capture_output=True, text=True)
+        assert p.returncode == 0, p.stderr
+        return open(ll).read()
+
+ir_p3 = emit_ir('(module "p" (ir_version 10) (fn "fn:f" (name "f") (export_c true) (vis public) (params (x f64)) (ret i64) (effects) (body (ret (cast i64 (var x))))))')
+assert "@llvm.fptosi.sat.i64.f64" in ir_p3 and " = fptosi " not in ir_p3
+
+ir_b6 = emit_ir('(module "p" (ir_version 10) (fn "fn:sink" (name "sink") (vis public) (params (v (vec u8))) (ret void) (effects read_mem write_mem alloc) (body (ret))) (fn "fn:f" (name "f") (export_c true) (vis public) (params (c bool)) (ret void) (effects read_mem write_mem alloc) (body (let v (vec u8) (vec_new u8)) (if (var c) (then (expr (call "fn:sink" (var v))))) (ret))))')
+s6 = ir_b6.find("define internal void @__telos_m0_f(")
+f6 = ir_b6[s6:ir_b6.find("\n}\n", s6)]
+assert "call void @__telos_drop_vec(" in f6, f6
+
+ir_b7 = emit_ir('(module "p" (ir_version 10) (fn "fn:f" (name "f") (export_c true) (vis public) (params (n i64)) (ret void) (effects read_mem write_mem alloc) (body (let v (vec (vec u8)) (vec_new (vec u8))) (vec_truncate (var v) (var n)) (ret))))')
+s7 = ir_b7.find("define internal void @__telos_m0_f(")
+f7 = ir_b7[s7:ir_b7.find("\n}\n", s7)]
+assert f7.count("call void @__telos_drop_vec(") >= 3, f7
+
+ir_b8 = emit_ir('(module "p" (ir_version 10) (fn "fn:sink" (name "sink") (vis public) (params (v (vec u8))) (ret void) (effects read_mem write_mem alloc) (body (ret))) (fn "fn:f" (name "f") (export_c true) (vis public) (params (r (result i64 i32))) (ret void) (effects read_mem write_mem alloc) (body (let v (vec u8) (vec_new u8)) (match (var r) (arm "Ok" _ (expr (call "fn:sink" (var v)))) (arm "Err" _ )) (ret))))')
+s8 = ir_b8.find("define internal void @__telos_m0_f(")
+f8 = ir_b8[s8:ir_b8.find("\n}\n", s8)]
+assert "call void @__telos_drop_vec(" in f8, f8
+
+print(f"OK: Milestone D1 red-team soundness regression suite ({len(neg_probes)} negative + 4 IR lowering checks passed)")
+PY
+
 echo "SELF-HOST FIXED POINT VERIFIED: Stage-2 == Stage-3 (IR + ELF .o bit-for-bit identical)"
