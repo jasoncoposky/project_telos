@@ -3076,7 +3076,7 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="t_d3_mut_") as d:
     assert rm_bad.returncode == 0, f"baseline-fail explain rc={rm_bad.returncode} err={rm_bad.stderr}"
     bf = json.loads(rm_bad.stdout)["functions"][0]
     assert bf["mutations_audited"] is True and bf["total_mutants"] == 0 and bf["killed_by_contract"] == 0
-    assert any("Baseline function failed Z3" in q for q in bf["ambiguity_questions"]), bf
+    assert any("Baseline function failed Z3" in q["question_text"] for q in bf["ambiguity_questions"]), bf
 
 # 6. No spurious cycle diagnostic for acyclic lock c -> a when a <-> b has a cycle
 r_gray = verify_src("""(module "m" (ir_version 10)
@@ -3094,6 +3094,194 @@ r_gray = verify_src("""(module "m" (ir_version 10)
 assert r_gray.returncode != 0 and "lock-order deadlock cycle" in r_gray.stderr
 assert "S.c -> " not in r_gray.stderr, f"spurious gray-node cycle reported: {r_gray.stderr}"
 print("OK: Milestone D3 parallel Z3 determinism, static gates & Z3 mutation auditing passed")
+PY
+
+echo "=== [E1] Concrete Witness Evaluation, Structured SpecAmbiguity, Test Mutant Killing & Module Size Guard ==="
+python3 - "${OUT_DIR}/telos_stage3" "${SELF_DIR}" <<'PY'
+import glob, json, os, subprocess, sys, tempfile
+
+TELOS, SELF_DIR = sys.argv[1], sys.argv[2]
+
+def make_ws(d, src):
+    os.makedirs(os.path.join(d, "modules"), exist_ok=True)
+    with open(os.path.join(d, "telos.workspace.json"), "w") as f:
+        json.dump({
+            "schema_version": 1, "workspace_name": "e1_test", "default_format": "sexpr",
+            "modules": [{"name": "m", "path": "modules/m.telos"}]
+        }, f)
+    with open(os.path.join(d, "modules/m.telos"), "w") as f:
+        f.write(src)
+
+# E1.1: Concrete witness evaluation (loops & helper calls + negative non-scalar/impure/rejected check)
+with tempfile.TemporaryDirectory(dir="/tmp", prefix="t_e1_1_") as d:
+    src_e11 = """(module "m" (ir_version 10)
+      (fn "fn:step_add" (name "step_add") (vis private) (params (a i64) (b i64)) (ret i64)
+        (requires (gte (var a) (i64 0)) (lte (var a) (i64 1000)) (gte (var b) (i64 0)) (lte (var b) (i64 100)))
+        (ensures (eq (var result) (add (var a) (var b))))
+        (effects)
+        (body (ret (add (var a) (var b)))))
+      (fn "fn:sum_to_n" (name "sum_to_n") (vis public) (params (n i64)) (ret i64)
+        (requires (gte (var n) (i64 1)) (lte (var n) (i64 10)))
+        (ensures (gte (var result) (i64 1)))
+        (effects)
+        (body
+          (let i i64 (i64 1))
+          (let acc i64 (i64 0))
+          (while (lte (var i) (var n))
+            (invariant (gte (var i) (i64 1)) (lte (var i) (add (var n) (i64 1)))
+                       (gte (var acc) (i64 0)) (lte (var acc) (mul (var i) (i64 10)))
+                       (or (eq (var i) (i64 1)) (gte (var acc) (i64 1))))
+            (decreases (sub (add (var n) (i64 1)) (var i)))
+            (body
+              (set acc (call "fn:step_add" (var acc) (var i)))
+              (set i (add (var i) (i64 1)))))
+          (ret (var acc))))
+      (fn "fn:impure_scalar" (name "impure_scalar") (vis public) (params (x i64)) (ret i64)
+        (requires (gte (var x) (i64 0)) (lte (var x) (i64 100)))
+        (ensures (gte (var result) (i64 0)))
+        (effects io)
+        (body (ret (var x))))
+      (fn "fn:slice_first" (name "slice_first") (vis public) (params (s (slice u8))) (ret i64)
+        (requires (gt (slice_len (var s)) (i64 0)))
+        (ensures (gte (var result) (i64 0)))
+        (effects read_mem)
+        (body (ret (cast i64 (slice_index (var s) (i64 0)))))))"""
+    make_ws(d, src_e11)
+    rv = subprocess.run([TELOS, "ws", "verify", "--dir", d, "--no-cache"], capture_output=True, text=True, timeout=30)
+    assert rv.returncode == 0, f"E1.1 verify failed: {rv.stderr}"
+    rj = subprocess.run([TELOS, "ws", "explain", "--dir", d, "--json"], capture_output=True, text=True, timeout=30)
+    assert rj.returncode == 0, f"E1.1 explain json failed: {rj.stderr}"
+    fns = {f["fn_name"]: f for f in json.loads(rj.stdout)["functions"]}
+
+    sf = fns["sum_to_n"]
+    assert len(sf["valid_examples"]) >= 2, sf
+    for ex in sf["valid_examples"]:
+        assert ex["evaluated_jit"] is True, ex
+        n_val = int(ex["args"][0]["value"])
+        want = str(n_val * (n_val + 1) // 2)
+        assert ex["observed_output"] == want, f"n={n_val}: want {want}, got {ex}"
+    assert len(sf["rejected_examples"]) >= 1, sf
+    for rex in sf["rejected_examples"]:
+        assert rex["evaluated_jit"] is False and rex["observed_output"] == "", rex
+
+    for neg_name in ("impure_scalar", "slice_first"):
+        nf = fns[neg_name]
+        assert len(nf["valid_examples"]) >= 1, nf
+        for ex in nf["valid_examples"] + nf["rejected_examples"]:
+            assert ex["evaluated_jit"] is False and ex["observed_output"] == "", f"{neg_name}: {ex}"
+
+    rmd = subprocess.run([TELOS, "ws", "explain", "--dir", d, "--markdown"], capture_output=True, text=True, timeout=30)
+    assert rmd.returncode == 0, f"E1.1 explain md failed: {rmd.stderr}"
+    assert "| Kind | Inputs | Observed Output |" in rmd.stdout, rmd.stdout
+    sample_out = sf["valid_examples"][0]["observed_output"]
+    assert f"| `{sample_out}` |" in rmd.stdout, rmd.stdout
+
+# E1.2: Structured SpecAmbiguity + (test ...) mutant killing + strength promotion (clamp_pos)
+with tempfile.TemporaryDirectory(dir="/tmp", prefix="t_e1_2_") as d:
+    src_e12 = """(module "m" (ir_version 10)
+      (fn "fn:clamp_pos" (name "clamp_pos") (vis public) (params (x i64)) (ret i64)
+        (requires (gte (var x) (i64 -100)) (lte (var x) (i64 100)))
+        (ensures (gte (var result) (i64 0)))
+        (effects)
+        (body
+          (if (lt (var x) (i64 0))
+            (then (ret (i64 0)))
+            (else (ret (var x)))))))"""
+    make_ws(d, src_e12)
+    r1 = subprocess.run([TELOS, "ws", "explain", "--dir", d, "--with-mutations", "--max-mutants", "16", "--json"],
+                        capture_output=True, text=True, timeout=30)
+    assert r1.returncode == 0, f"E1.2 explain before failed: {r1.stderr}"
+    f1 = json.loads(r1.stdout)["functions"][0]
+    assert f1["mutations_audited"] is True, f1
+    assert f1["strength"] == "partial", f1
+    qs = f1["ambiguity_questions"]
+    assert len(qs) >= 1, f1
+    req_q_keys = {
+        "mutant_id", "operator_name", "line", "question_text",
+        "current_output", "mutant_output", "original_sexpr", "mutated_sexpr",
+        "suggested_test_sexpr",
+    }
+    for q in qs:
+        assert set(q.keys()) == req_q_keys, q
+        assert q["mutant_id"] != "" and q["operator_name"] != "", q
+        assert isinstance(q["line"], int) and q["line"] > 0, q
+        assert q["question_text"] != "", q
+        assert q["current_output"] != "" and q["mutant_output"] != "" and q["current_output"] != q["mutant_output"], q
+        assert q["original_sexpr"] != "" and q["mutated_sexpr"] != "", q
+        assert q["suggested_test_sexpr"].startswith("(test "), q
+        assert q["operator_name"] != "lt -> lte", f"equivalent mutant lt -> lte leaked: {q}"
+
+    tests_str = "\n  ".join(q["suggested_test_sexpr"] for q in qs)
+    src_e12_pinned = src_e12.rstrip()[:-1] + "\n  " + tests_str + "\n)"
+    make_ws(d, src_e12_pinned)
+    rv2 = subprocess.run([TELOS, "ws", "verify", "--dir", d, "--no-cache"], capture_output=True, text=True, timeout=30)
+    assert rv2.returncode == 0, f"E1.2 pinned verify failed: {rv2.stderr}"
+    r2 = subprocess.run([TELOS, "ws", "explain", "--dir", d, "--with-mutations", "--max-mutants", "16", "--json"],
+                        capture_output=True, text=True, timeout=30)
+    assert r2.returncode == 0, f"E1.2 explain after failed: {r2.stderr}"
+    f2 = json.loads(r2.stdout)["functions"][0]
+    assert f2["mutations_audited"] is True, f2
+    assert f2["killed_by_test"] >= 1, f2
+    assert f2["ambiguity_questions"] == [], f2
+    assert f2["strength"] == "strong", f2
+
+# E1.3: Edge-case soundness checks
+with tempfile.TemporaryDirectory(dir="/tmp", prefix="t_e1_3_") as d:
+    src_e13 = """(module "m" (ir_version 10)
+      (struct "Pair" (vis private) (field a i64) (field b i64))
+      (fn "fn:uncon_inc" (name "uncon_inc") (vis public) (params (x i64)) (ret i64)
+        (requires (gte (var x) (i64 0)) (lte (var x) (i64 100)))
+        (effects)
+        (body (ret (add (var x) (i64 1)))))
+      (fn "fn:partial_id" (name "partial_id") (vis public) (params (x i64)) (ret i64)
+        (requires (gte (var x) (i64 0)) (lte (var x) (i64 100)))
+        (ensures (gte (var result) (i64 0)))
+        (effects)
+        (body (ret (var x))))
+      (fn "fn:struct_body_fn" (name "struct_body_fn") (vis public) (params (x i64)) (ret i64)
+        (requires (gte (var x) (i64 10)) (lte (var x) (i64 100)))
+        (ensures (gte (var result) (i64 0)))
+        (effects)
+        (body
+          (let p (struct "Pair") (struct_init "Pair" (var x) (i64 1)))
+          (ret (add (field (var p) a) (field (var p) b)))))
+      (fn "fn:baseline_broken" (name "baseline_broken") (vis public) (params (x i64)) (ret i64)
+        (requires (gte (var x) (i64 0)) (lte (var x) (i64 10)))
+        (ensures (eq (var result) (add (var x) (i64 99))))
+        (effects)
+        (body (ret (add (var x) (i64 1))))))"""
+    make_ws(d, src_e13)
+    r3 = subprocess.run([TELOS, "ws", "explain", "--dir", d, "--with-mutations", "--max-mutants", "8", "--json"],
+                        capture_output=True, text=True, timeout=30)
+    assert r3.returncode == 0, f"E1.3 explain failed: {r3.stderr}"
+    fns3 = {f["fn_name"]: f for f in json.loads(r3.stdout)["functions"]}
+
+    u = fns3["uncon_inc"]
+    assert u["mutations_audited"] is True and u["total_mutants"] >= 1 and u["strength"] == "unconstrained", u
+
+    p = fns3["partial_id"]
+    assert p["mutations_audited"] is True and p["total_mutants"] == 0 and p["strength"] == "partial", p
+
+    sb = fns3["struct_body_fn"]
+    assert sb["mutations_audited"] is True and len(sb["ambiguity_questions"]) >= 1, sb
+    assert all(q["mutant_output"] == "survived Z3" for q in sb["ambiguity_questions"]), sb
+
+    bf = fns3["baseline_broken"]
+    assert bf["mutations_audited"] is True and bf["total_mutants"] == 0, bf
+    assert len(bf["ambiguity_questions"]) == 1 and bf["ambiguity_questions"][0]["mutant_id"] == "baseline_fail", bf
+    assert "SpecAmbiguity" not in bf["strength_reason"], bf
+
+# E1.4: Module size guard (< 85,000 bytes per self/modules/*.telos)
+mods = sorted(glob.glob(os.path.join(SELF_DIR, "modules", "*.telos")))
+assert len(mods) > 0, "no self modules found"
+max_sz, max_name = 0, ""
+for mp in mods:
+    sz = os.path.getsize(mp)
+    assert sz < 85000, f"module {os.path.basename(mp)} exceeds 85000 bytes: {sz}"
+    if sz > max_sz:
+        max_sz, max_name = sz, os.path.basename(mp)
+
+print(f"OK: Track E1 witness eval, structured SpecAmbiguity, soundness guards & module size guard ({len(mods)} modules, max {max_name}={max_sz} B)")
 PY
 
 echo "SELF-HOST FIXED POINT VERIFIED: Stage-2 == Stage-3 (IR + ELF .o bit-for-bit identical)"
