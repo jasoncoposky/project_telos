@@ -160,6 +160,10 @@
       "path": "modules/telos_sh_explain_render.telos"
     },
     {
+      "name": "telos_sh_eval",
+      "path": "modules/telos_sh_eval.telos"
+    },
+    {
       "name": "telos_sh_explain_z3",
       "path": "modules/telos_sh_explain_z3.telos"
     },
