@@ -461,7 +461,11 @@
         (then
           (let ctid i32 (call "tcc::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) a) (i64 128)))
           (expr (call "tce::fn:expect_kind" (var ws) (var ctx) (var ctid) (call "ir::fn:ty_bool") (var line) (var col)))
+          (field_set ctx spec_mode (i32 1))
+          (field_set ctx in_old (i32 0))
           (expr (call "fn:check_bool_expr_range" (var ws) (var ctx) (var scope) (field (var s) inv_off) (field (var s) inv_len) (var line)))
+          (field_set ctx spec_mode (i32 0))
+          (field_set ctx in_old (i32 0))
           (if (gte (field (var s) dec_expr) (i32 0))
             (then
               (let dtid i32 (call "tcc::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) dec_expr) (i64 128)))
@@ -591,6 +595,8 @@
       (field_set ctx mod_idx (var mod_idx))
       (field_set ctx fn_ret_tid (field (var f) ret_tid))
       (field_set ctx fn_eff (field (var f) effects))
+      (field_set ctx spec_mode (i32 0))
+      (field_set ctx in_old (i32 0))
 
       (let scope (vec (struct "tce::ScopeVar")) (vec_new (struct "tce::ScopeVar")))
       (let poff i64 (cast i64 (field (var f) params_off)))
@@ -609,7 +615,11 @@
                   (expr (vec_push (var scope) (struct_init "tce::ScopeVar" (field (var pr) name) (field (var pr) type_id) (i32 0) (i32 0))))))
               (set pi (add (var pi) (i64 1)))))))
 
+      (field_set ctx spec_mode (i32 1))
+      (field_set ctx in_old (i32 0))
       (expr (call "fn:check_bool_expr_range" (var ws) (var ctx) (borrow_mut scope) (field (var f) req_off) (field (var f) req_len) (field (var f) line)))
+      (field_set ctx spec_mode (i32 0))
+      (field_set ctx in_old (i32 0))
       (if (gte (field (var f) dec_expr) (i32 0))
         (then
           (let dtid i32 (call "tcc::fn:check_expr" (var ws) (var ctx) (borrow_mut scope) (field (var f) dec_expr) (i64 128)))
@@ -621,7 +631,11 @@
           (let saved_p i64 (vec_len (var scope)))
           (if (neq (call "tce::fn:type_kind" (var ws) (field (var f) ret_tid)) (call "ir::fn:ty_void"))
             (then (expr (vec_push (var scope) (struct_init "tce::ScopeVar" (field (deref (var ctx)) result_sp) (field (var f) ret_tid) (i32 1) (i32 0))))))
+          (field_set ctx spec_mode (i32 2))
+          (field_set ctx in_old (i32 0))
           (expr (call "fn:check_bool_expr_range" (var ws) (var ctx) (borrow_mut scope) (field (var f) ens_off) (field (var f) ens_len) (field (var f) line)))
+          (field_set ctx spec_mode (i32 0))
+          (field_set ctx in_old (i32 0))
           (if (and (gte (var saved_p) (i64 0)) (lte (var saved_p) (vec_len (var scope)))) (then (vec_truncate (var scope) (var saved_p))))))
 
       (let did_ret i32 (i32 0))
@@ -764,6 +778,8 @@
                   (let g (struct "ir::IrGlobal") (deref (vec_borrow (field (deref (var ws)) globals) (var gidx))))
                   (field_set ctx mod_idx (var mod_idx))
                   (field_set ctx fn_eff (i32 0))
+                  (field_set ctx spec_mode (i32 0))
+                  (field_set ctx in_old (i32 0))
                   (if (neq (call "fn:global_type_forbidden" (var ws) (field (var g) type_id) (i64 32)) (i32 0))
                     (then (expr (call "tce::fn:tc_err" (var ws) (var ctx) (call "ir::fn:diag_type_mismatch") (field (var g) line) (i32 1)))))
                   (let gscope (vec (struct "tce::ScopeVar")) (vec_new (struct "tce::ScopeVar")))
@@ -800,6 +816,7 @@
               (let t (struct "ir::IrTest") (deref (vec_borrow (field (deref (var ws)) tests) (var ti))))
               (let cur_mod i32 (field (var t) mod_idx)) (let line i32 (field (var t) line))
               (field_set ctx mod_idx (var cur_mod)) (field_set ctx fn_eff (i32 127))
+              (field_set ctx spec_mode (i32 0)) (field_set ctx in_old (i32 0))
               (let tgt i32 (var cur_mod)) (let sym_sp (struct "buf::StrSpan") (field (var t) target_span))
               (if (eq (call "tce::fn:split_qual_name" (var ws) (var ctx) (var cur_mod) (field (var t) target_span) (var line) (i32 1) (borrow_mut tgt) (borrow_mut sym_sp)) (i32 0))
                 (then
@@ -875,7 +892,7 @@
       (let ctx (struct "tce::TcCtx")
         (struct_init "tce::TcCtx" (i32 0) (var p_void) (i32 0) (i32 0)
           (var p_void) (var p_bool) (var p_u8) (var p_u16) (var p_i32) (var p_i64) (var p_u32) (var p_u64)
-          (var p_f32) (var p_f64) (var p_raw) (var p_rawbuf) (var p_su8) (var p_res) (var res_sp)))
+          (var p_f32) (var p_f64) (var p_raw) (var p_rawbuf) (var p_su8) (var p_res) (var res_sp) (i32 0) (i32 0)))
 
       (let order (vec i32) (vec_new i32))
       (let tlen i64 (vec_len (field (deref (var ws)) topo_order)))
@@ -1014,6 +1031,22 @@
         (strz_as_slice (str_z "(module \"s_lib\" (ir_version 10) (struct \"Secret\" (vis private) (field a i32)))"))
         (strz_as_slice (str_z "(module \"s_app\" (ir_version 10) (import \"s_lib\" (as \"sl\")) (fn \"fn:lk\" (name \"lk\") (vis public) (params (x (struct \"sl::Secret\"))) (ret void) (effects) (body (ret))))"))
         (call "ir::fn:diag_visibility"))) (then (ret (i64 12))))
+
+      ;; 8. Ghost forall/old positive & negative checks
+      (let gw (struct "ir::WorkspaceIr") (call "ir::fn:ws_new"))
+      (if (neq (call "parse::fn:parse_module_bytes" (borrow_mut gw)
+        (strz_as_slice (str_z "(module \"g_ok\" (ir_version 10) (fn \"fn:z\" (name \"z\") (vis public) (params (s (mut_slice u8))) (ret void) (effects write_mem) (requires (forall (i i64) (range (i64 0) (slice_len (var s))) (gte (slice_index (var s) (var i)) (cast u8 (i32 0))))) (ensures (forall (i i64) (range (i64 0) (slice_len (var s))) (eq (slice_index (var s) (var i)) (old (slice_index (var s) (var i)))))) (body (let k i64 (i64 0)) (while (lt (var k) (slice_len (var s))) (invariant (forall (j i64) (range (i64 0) (var k)) (gte (slice_index (var s) (var j)) (cast u8 (i32 0))))) (decreases (sub (slice_len (var s)) (var k))) (body (set k (add (var k) (i64 1))))) (ret))))"))) (i32 0))
+        (then (ret (i64 13))))
+      (if (neq (call "fn:typecheck_workspace" (borrow_mut gw)) (i32 0)) (then (ret (i64 14))))
+      (if (not (call "fn:expect_neg1"
+        (strz_as_slice (str_z "(module \"g_n1\" (ir_version 10) (fn \"fn:f\" (name \"f\") (vis public) (params (n i64)) (ret bool) (effects) (body (ret (forall (i i64) (range (i64 0) (var n)) (gte (var i) (i64 0)))))))"))
+        (call "ir::fn:diag_type_mismatch"))) (then (ret (i64 15))))
+      (if (not (call "fn:expect_neg1"
+        (strz_as_slice (str_z "(module \"g_n2\" (ir_version 10) (fn \"fn:f\" (name \"f\") (vis public) (params (x i64)) (ret i64) (effects) (requires (eq (old (var x)) (i64 0))) (body (ret (var x)))))"))
+        (call "ir::fn:diag_type_mismatch"))) (then (ret (i64 16))))
+      (if (not (call "fn:expect_neg1"
+        (strz_as_slice (str_z "(module \"g_n3\" (ir_version 10) (fn \"fn:f\" (name \"f\") (vis public) (params (x i64)) (ret i64) (effects) (ensures (eq (old (var result)) (var x))) (body (ret (var x)))))"))
+        (call "ir::fn:diag_type_mismatch"))) (then (ret (i64 17))))
 
       (ret (i64 0))))
 

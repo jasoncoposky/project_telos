@@ -31,7 +31,9 @@
     (field prim_rawbuf i32)
     (field prim_slice_u8 i32)
     (field prim_res_i64_i32 i32)
-    (field result_sp (struct "buf::StrSpan")))
+    (field result_sp (struct "buf::StrSpan"))
+    (field spec_mode i32)
+    (field in_old i32))
 
   ;; ============================================================================
   ;; Diagnostics, Effect Checks & Type Arena Helpers
@@ -73,6 +75,7 @@
     (ret void)
     (effects read_mem write_mem alloc)
     (body
+      (if (neq (field (deref (var ctx)) spec_mode) (i32 0)) (then (ret)))
       (if (neq (& (var need_eff) (~ (field (deref (var ctx)) fn_eff))) (i32 0))
         (then (expr (call "fn:tc_err" (var ws) (var ctx) (call "ir::fn:diag_effect") (var line) (var col)))))
       (ret)))
@@ -1282,6 +1285,9 @@
                       (or (eq (var k) (call "ir::fn:ex_var_addr_mut"))
                           (or (eq (var k) (call "ir::fn:ex_buf_as_slice")) (eq (var k) (call "ir::fn:ex_buf_as_mut_slice")))))))
         (then
+          (if (and (neq (field (deref (var ctx)) in_old) (i32 0))
+                   (call "fn:span_eq" (var ws) (field (var e) span) (field (deref (var ctx)) result_sp)))
+            (then (ret (call "fn:err_tm" (var ws) (var ctx) (var line) (var col)))))
           (if (eq (var k) (call "ir::fn:ex_var_addr_mut"))
             (then (expr (call "fn:check_eff" (var ws) (var ctx) (| (call "ir::fn:eff_ffi") (call "ir::fn:eff_write_mem")) (var line) (var col)))))
           (let vtid i32 (call "fn:scope_lookup" (var ws) (var scope) (field (var e) span)))
