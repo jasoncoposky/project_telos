@@ -2340,6 +2340,7 @@ req_fn_keys = {
     "loop_summaries", "security_notes", "valid_examples", "rejected_examples",
     "mutations_audited", "total_mutants", "killed_by_contract", "killed_by_test",
     "ambiguity_questions",
+    "tcb_direct_count", "tcb_transitive_count", "tcb_uncontracted_count", "tcb_assumptions",
 }
 by_name = {fn["fn_name"]: fn for fn in ws_rep["functions"]}
 for name, fn in by_name.items():
@@ -3945,6 +3946,658 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="t_g1_") as d:
     assert_fail_stage(d, "g13_scopy_off_by_one", src_scopy_bad, "vc", code="contract")
 
 print("OK: Track G1 SMT Arrays (QF_ABV/AUFBV), forall/old, soundness guards & HIPAA/Morphe proof showcases passed")
+PY
+
+echo "=== [G2] FFI & Typed Callback Boundary Contracts, Consistency Guard, Behavioral Subtyping & TCB Auditing ==="
+python3 - "${OUT_DIR}/telos_stage3" <<'PY'
+import json, os, subprocess, sys, tempfile
+
+TELOS = sys.argv[1]
+
+def write_mod(d, name, src, ext="telos"):
+    p = os.path.join(d, f"{name}.{ext}")
+    with open(p, "w") as f:
+        f.write(src)
+    return p
+
+def run_verify(d, name, src, timeout=30, ext="telos"):
+    p = write_mod(d, name, src, ext=ext)
+    r = subprocess.run([TELOS, "verify", "--input", p, "--no-cache", "--json"],
+                       capture_output=True, text=True, timeout=timeout)
+    try:
+        data = json.loads(r.stdout) if r.stdout.strip().startswith("{") else {}
+    except json.JSONDecodeError:
+        data = {}
+    return r, data
+
+def assert_ok(d, name, src, timeout=30):
+    r, data = run_verify(d, name, src, timeout=timeout)
+    assert r.returncode == 0 and data.get("ok") is True, (
+        f"[{name}] expected ok=True, rc={r.returncode}\nstdout={r.stdout}\nstderr={r.stderr}"
+    )
+    return data
+
+def assert_fail_stage(d, name, src, stage, code=None, timeout=30, ext="telos"):
+    r, data = run_verify(d, name, src, timeout=timeout, ext=ext)
+    diags = data.get("diagnostics", [])
+    ok_stage = any(
+        dg.get("stage") == stage and (code is None or dg.get("code") == code)
+        for dg in diags
+    )
+    assert r.returncode > 0 and data.get("ok") is False and ok_stage, (
+        f"[{name}] expected fail stage={stage} code={code}, rc={r.returncode}, diags={diags}\n"
+        f"stdout={r.stdout}\nstderr={r.stderr}"
+    )
+    return data
+
+with tempfile.TemporaryDirectory(dir="/tmp", prefix="t_g2_") as d:
+    # =========================================================================
+    # G2.1: Syntax, Lossless S-expr/JSON Round-Trip & Typechecker Rejections
+    # =========================================================================
+    src_g21_rt = """(module "g21_rt" (ir_version 10)
+      (extern "ext:redact_c" (c_name "redact_c")
+        (params (buf (mut_slice u8)) (off i64) (n i64)) (ret void)
+        (requires
+          (gte (var off) (i64 0))
+          (gte (var n) (i64 0))
+          (lte (var off) (slice_len (var buf)))
+          (lte (var n) (sub (slice_len (var buf)) (var off))))
+        (ensures
+          (forall (i i64) (range (var off) (add (var off) (var n)))
+            (eq (slice_index (var buf) (var i)) (cast u8 (i32 0))))
+          (forall (i i64) (range (i64 0) (var off))
+            (eq (slice_index (var buf) (var i)) (old (slice_index (var buf) (var i)))))
+          (forall (i i64) (range (add (var off) (var n)) (slice_len (var buf)))
+            (eq (slice_index (var buf) (var i)) (old (slice_index (var buf) (var i))))))
+        (effects ffi read_mem write_mem))
+
+      (extern "ext:empty_c" (c_name "empty_c")
+        (params (x i64)) (ret i64)
+        (requires)
+        (ensures)
+        (effects ffi))
+
+      (fn "fn:rt_holder" (name "rt_holder") (vis public)
+        (params
+          (cb (fn_ptr
+            (params (buf (mut_slice u8)) (n i64))
+            (ret i64)
+            (effects read_mem write_mem)
+            (requires (gte (var n) (i64 0)) (lte (var n) (slice_len (var buf))))
+            (ensures
+              (eq (var result) (var n))
+              (forall (i i64) (range (i64 0) (var n))
+                (eq (slice_index (var buf) (var i)) (cast u8 (i32 0)))))))
+          (mix (fn_ptr
+            (params (x i64) i64)
+            (ret i64)
+            (effects)
+            (requires (gt (var x) (i64 0)))
+            (ensures (gte (var result) (var x)))))
+          (leg (fn_ptr (params i64 u8) (ret i64) (effects)))
+          (emp (fn_ptr (params (z i64)) (ret i64) (effects) (requires) (ensures))))
+        (ret i64)
+        (effects)
+        (body (ret (i64 0)))))"""
+
+    # 1. 2-pass canonical idempotency: sexpr -> json1 -> sexpr1 -> json2 -> sexpr2
+    p_rt = write_mod(d, "g21_rt", src_g21_rt)
+    r_j1 = subprocess.run([TELOS, "fmt", "--input", p_rt, "--to", "json"], capture_output=True, text=True, timeout=30)
+    assert r_j1.returncode == 0, f"g21 fmt --to json (1) failed: {r_j1.stderr}"
+    try:
+        j1_obj = json.loads(r_j1.stdout)
+    except json.JSONDecodeError as exc:
+        raise AssertionError(f"g21 fmt --to json (1) invalid JSON: {exc}\n{r_j1.stdout}")
+    assert j1_obj.get("module_name") == "g21_rt", j1_obj
+    p_j1 = write_mod(d, "g21_rt_1", r_j1.stdout, ext="json")
+
+    r_sx1 = subprocess.run([TELOS, "fmt", "--input", p_j1, "--to", "sexpr"], capture_output=True, text=True, timeout=30)
+    assert r_sx1.returncode == 0, f"g21 fmt --to sexpr (1) failed: {r_sx1.stderr}"
+    sx1 = r_sx1.stdout
+    assert "(forall (" in sx1 and "(old (slice_index" in sx1, sx1
+    assert "(params (x i64) i64)" in sx1, sx1
+    assert "(params i64 u8)" in sx1, sx1
+    assert "(requires)" not in sx1 and "(ensures)" not in sx1, f"empty requires/ensures not normalized:\n{sx1}"
+    p_sx1 = write_mod(d, "g21_rt_1", sx1)
+
+    r_j2 = subprocess.run([TELOS, "fmt", "--input", p_sx1, "--to", "json"], capture_output=True, text=True, timeout=30)
+    assert r_j2.returncode == 0, f"g21 fmt --to json (2) failed: {r_j2.stderr}"
+    assert r_j1.stdout == r_j2.stdout, "g21 fmt json->sexpr->json canonical mismatch"
+    p_j2 = write_mod(d, "g21_rt_2", r_j2.stdout, ext="json")
+
+    r_sx2 = subprocess.run([TELOS, "fmt", "--input", p_j2, "--to", "sexpr"], capture_output=True, text=True, timeout=30)
+    assert r_sx2.returncode == 0, f"g21 fmt --to sexpr (2) failed: {r_sx2.stderr}"
+    assert sx1 == r_sx2.stdout, "g21 fmt sexpr->json->sexpr canonical mismatch"
+    assert_ok(d, "g21_rt_verify", sx1)
+
+    # 2. Malformed parse rejections (stage="parse", code="parse_err")
+    for bad_name, bad_src in [
+        ("g21_dup_req", """(module "m" (ir_version 10)
+          (fn "fn:f" (name "f") (vis public)
+            (params (cb (fn_ptr (params (x i64)) (ret i64) (effects)
+              (requires (gt (var x) (i64 0)))
+              (requires (lt (var x) (i64 10))))))
+            (ret i64) (effects) (body (ret (i64 0)))))"""),
+        ("g21_dup_params", """(module "m" (ir_version 10)
+          (fn "fn:f" (name "f") (vis public)
+            (params (cb (fn_ptr (params i64) (params i64) (ret i64) (effects))))
+            (ret i64) (effects) (body (ret (i64 0)))))"""),
+    ]:
+        pb = write_mod(d, bad_name, bad_src)
+        rb = subprocess.run([TELOS, "fmt", "--input", pb, "--to", "json"], capture_output=True, text=True, timeout=30)
+        assert rb.returncode > 0 and rb.stderr.strip(), (
+            f"[{bad_name}] expected fmt parse error, rc={rb.returncode}, stderr={rb.stderr!r}"
+        )
+        assert_fail_stage(d, bad_name + "_verify", bad_src, "parse", code="parse_err")
+
+    # JSON "param_names": ["ref"] keyword rejection
+    src_json_seed = """(module "g21_jkw" (ir_version 10)
+      (fn "fn:f" (name "f") (vis public)
+        (params (cb (fn_ptr (params (x i64)) (ret i64) (effects))))
+        (ret i64) (effects) (body (ret (i64 0)))))"""
+    p_jseed = write_mod(d, "g21_jseed", src_json_seed)
+    r_jseed = subprocess.run([TELOS, "fmt", "--input", p_jseed, "--to", "json"], capture_output=True, text=True, timeout=30)
+    assert r_jseed.returncode == 0, r_jseed.stderr
+    assert '"param_names":["x"]' in r_jseed.stdout, r_jseed.stdout
+    bad_json_kw = r_jseed.stdout.replace('"param_names":["x"]', '"param_names":["ref"]', 1)
+    assert bad_json_kw != r_jseed.stdout
+    p_bad_json = write_mod(d, "g21_json_kw_fmt", bad_json_kw, ext="json")
+    r_bjs = subprocess.run([TELOS, "fmt", "--input", p_bad_json, "--to", "sexpr"], capture_output=True, text=True, timeout=30)
+    assert r_bjs.returncode > 0 and r_bjs.stderr.strip(), (
+        f"[g21_json_kw] expected fmt parse error, rc={r_bjs.returncode}, stderr={r_bjs.stderr!r}"
+    )
+    assert_fail_stage(d, "g21_json_kw_verify", bad_json_kw, "parse", code="parse_err", ext="json")
+
+    # 3. 6 negative typechecker rejections
+    g21_tc_cases = [
+        ("g21_tc_ext_res_in_req", "type_mismatch", """(module "m" (ir_version 10)
+          (extern "ext:e" (c_name "e") (params (x i64)) (ret i64)
+            (requires (gt (var result) (i64 0))) (effects ffi)))"""),
+        ("g21_tc_ext_old_in_req", "type_mismatch", """(module "m" (ir_version 10)
+          (extern "ext:e" (c_name "e") (params (x i64)) (ret i64)
+            (requires (eq (old (var x)) (i64 0))) (effects ffi)))"""),
+        ("g21_tc_ext_old_res_in_ens", "type_mismatch", """(module "m" (ir_version 10)
+          (extern "ext:e" (c_name "e") (params (x i64)) (ret i64)
+            (ensures (eq (var result) (old (var result)))) (effects ffi)))"""),
+        ("g21_tc_fp_old_in_req", "type_mismatch", """(module "m" (ir_version 10)
+          (fn "fn:f" (name "f") (vis public)
+            (params (cb (fn_ptr (params (x i64)) (ret i64) (effects)
+              (requires (eq (old (var x)) (i64 0))))))
+            (ret i64) (effects) (body (ret (i64 0)))))"""),
+        ("g21_tc_fp_nonbool_ens", "type_mismatch", """(module "m" (ir_version 10)
+          (fn "fn:f" (name "f") (vis public)
+            (params (cb (fn_ptr (params (x i64)) (ret i64) (effects)
+              (ensures (var x)))))
+            (ret i64) (effects) (body (ret (i64 0)))))"""),
+        ("g21_tc_ext_eff_in_req", "effect", """(module "m" (ir_version 10)
+          (extern "ext:e" (c_name "e") (params (x i64)) (ret i64)
+            (requires (gte (clock_monotonic_ns) (i64 0))) (effects io ffi)))"""),
+    ]
+    for name, exp_code, src in g21_tc_cases:
+        assert_fail_stage(d, name, src, "type", code=exp_code)
+
+    # =========================================================================
+    # G2.2: extern Boundary Contracts & Consistency Guard
+    # =========================================================================
+    src_g22_pos = """(module "g22_hipaa_ffi" (ir_version 10)
+      (extern "ext:redact_c" (c_name "redact_c")
+        (params (buf (mut_slice u8)) (off i64) (n i64)) (ret void)
+        (requires
+          (gte (var off) (i64 0)) (gte (var n) (i64 0))
+          (lte (var off) (slice_len (var buf)))
+          (lte (var n) (sub (slice_len (var buf)) (var off))))
+        (ensures
+          (forall (i i64) (range (var off) (add (var off) (var n)))
+            (eq (slice_index (var buf) (var i)) (cast u8 (i32 0))))
+          (forall (i i64) (range (i64 0) (var off))
+            (eq (slice_index (var buf) (var i)) (old (slice_index (var buf) (var i)))))
+          (forall (i i64) (range (add (var off) (var n)) (slice_len (var buf)))
+            (eq (slice_index (var buf) (var i)) (old (slice_index (var buf) (var i))))))
+        (effects ffi read_mem write_mem))
+
+      (fn "fn:redact_two_ffi" (name "redact_two_ffi") (vis public)
+        (params (buf (mut_slice u8)) (n1 i64) (n2 i64)) (ret void)
+        (requires
+          (gte (var n1) (i64 0)) (gte (var n2) (i64 0))
+          (lte (var n1) (slice_len (var buf)))
+          (lte (var n2) (sub (slice_len (var buf)) (var n1))))
+        (ensures
+          (forall (i i64) (range (i64 0) (add (var n1) (var n2)))
+            (eq (slice_index (var buf) (var i)) (cast u8 (i32 0))))
+          (forall (i i64) (range (add (var n1) (var n2)) (slice_len (var buf)))
+            (eq (slice_index (var buf) (var i)) (old (slice_index (var buf) (var i))))))
+        (effects ffi read_mem write_mem)
+        (body
+          (expr (call "ext:redact_c" (var buf) (i64 0) (var n1)))
+          (expr (call "ext:redact_c" (var buf) (var n1) (var n2)))
+          (ret))))"""
+    assert_ok(d, "g22_hipaa_ffi_ok", src_g22_pos)
+
+    g22_neg_cases = [
+        # 1. Caller violates extern requires
+        ("g22_neg_req_viol", """(module "m" (ir_version 10)
+          (extern "ext:pos_c" (c_name "pos_c") (params (x i64)) (ret i64)
+            (requires (gt (var x) (i64 0)))
+            (ensures (gte (var result) (i64 0)))
+            (effects ffi))
+          (fn "fn:caller" (name "caller") (vis public) (params (x i64)) (ret i64) (effects ffi)
+            (body (ret (call "ext:pos_c" (var x))))))"""),
+
+        # 2. Contradictory extern ensures (never called) rejected by consistency guard
+        ("g22_neg_contradict_ens", """(module "m" (ir_version 10)
+          (extern "ext:bogus" (c_name "bogus") (params (x i64)) (ret i64)
+            (ensures (gt (var result) (i64 10)) (lt (var result) (i64 5)))
+            (effects ffi)))"""),
+
+        # 3. Contradictory extern calling pure Telos helper fn:first_byte(buf) whose ensures uses slice_index
+        ("g22_neg_helper_slice_contradict", """(module "m" (ir_version 10)
+          (fn "fn:first_byte" (name "first_byte") (vis public)
+            (params (buf (slice u8))) (ret u8)
+            (requires (gte (slice_len (var buf)) (i64 1)))
+            (ensures (eq (var result) (slice_index (var buf) (i64 0))))
+            (effects read_mem)
+            (body (ret (slice_index (var buf) (i64 0)))))
+          (extern "ext:bad_hdr" (c_name "bad_hdr")
+            (params (buf (slice u8))) (ret i64)
+            (requires
+              (gte (slice_len (var buf)) (i64 1))
+              (eq (call "fn:first_byte" (var buf)) (cast u8 (i32 1))))
+            (ensures
+              (eq (call "fn:first_byte" (var buf)) (cast u8 (i32 2))))
+            (effects ffi read_mem)))"""),
+
+        # 4. Unsatisfiable requires-only extern rejected
+        ("g22_neg_unsat_req_only", """(module "m" (ir_version 10)
+          (extern "ext:imposs_req" (c_name "imposs_req") (params (x i64)) (ret void)
+            (requires (gt (var x) (i64 10)) (lt (var x) (i64 5)))
+            (effects ffi)))"""),
+    ]
+    for name, src in g22_neg_cases:
+        assert_fail_stage(d, name, src, "vc", code="contract")
+
+    # =========================================================================
+    # G2.3: fn_ptr Callback Contracts, Behavioral Subtyping & Termination Soundness
+    # =========================================================================
+    src_g23_pos = """(module "g23_cb_pos" (ir_version 10)
+      ;; Dendron-style value_op_cb with non-null guard
+      (fn "fn:apply_value_op" (name "apply_value_op") (vis public)
+        (params
+          (cb (fn_ptr
+            (params (v i64)) (ret i64) (effects)
+            (requires (gte (var v) (i64 0)) (lte (var v) (i64 1000)))
+            (ensures (gte (var result) (var v)) (lte (var result) (add (var v) (i64 10))))))
+          (x i64))
+        (ret i64)
+        (requires (not (fn_ptr_is_null (var cb))) (gte (var x) (i64 0)) (lte (var x) (i64 1000)))
+        (ensures (gte (var result) (var x)) (lte (var result) (add (var x) (i64 10))))
+        (effects)
+        (body (ret (call_indirect (var cb) (var x)))))
+
+      ;; Stronger implementation: weaker requires, stronger ensures, different param name
+      (fn "fn:strong_inc" (name "strong_inc") (vis public)
+        (params (input i64)) (ret i64)
+        (requires (gte (var input) (i64 -100)) (lte (var input) (i64 10000)))
+        (ensures (eq (var result) (add (var input) (i64 1))))
+        (effects)
+        (body (ret (add (var input) (i64 1)))))
+
+      (fn "fn:pass_strong" (name "pass_strong") (vis public)
+        (params (x i64)) (ret i64)
+        (requires (gte (var x) (i64 0)) (lte (var x) (i64 1000)))
+        (ensures (gte (var result) (var x)) (lte (var result) (add (var x) (i64 10))))
+        (effects)
+        (body (ret (call "fn:apply_value_op" (fn_addr "fn:strong_inc") (var x)))))
+
+      ;; HIPAA byte-redaction callback with non-null guard proving caller buffer framing
+      (fn "fn:redact_via_cb" (name "redact_via_cb") (vis public)
+        (params
+          (buf (mut_slice u8)) (off i64) (n i64)
+          (redact_cb (fn_ptr
+            (params (b (mut_slice u8)) (s i64) (len i64)) (ret void)
+            (effects read_mem write_mem)
+            (requires
+              (gte (var s) (i64 0)) (gte (var len) (i64 0))
+              (lte (var s) (slice_len (var b)))
+              (lte (var len) (sub (slice_len (var b)) (var s))))
+            (ensures
+              (forall (i i64) (range (var s) (add (var s) (var len)))
+                (eq (slice_index (var b) (var i)) (cast u8 (i32 0))))
+              (forall (i i64) (range (i64 0) (var s))
+                (eq (slice_index (var b) (var i)) (old (slice_index (var b) (var i)))))
+              (forall (i i64) (range (add (var s) (var len)) (slice_len (var b)))
+                (eq (slice_index (var b) (var i)) (old (slice_index (var b) (var i)))))))))
+        (ret void)
+        (requires
+          (not (fn_ptr_is_null (var redact_cb)))
+          (gte (var off) (i64 0)) (gte (var n) (i64 0))
+          (lte (var off) (slice_len (var buf)))
+          (lte (var n) (sub (slice_len (var buf)) (var off))))
+        (ensures
+          (forall (i i64) (range (var off) (add (var off) (var n)))
+            (eq (slice_index (var buf) (var i)) (cast u8 (i32 0))))
+          (forall (i i64) (range (i64 0) (var off))
+            (eq (slice_index (var buf) (var i)) (old (slice_index (var buf) (var i)))))
+          (forall (i i64) (range (add (var off) (var n)) (slice_len (var buf)))
+            (eq (slice_index (var buf) (var i)) (old (slice_index (var buf) (var i))))))
+        (effects read_mem write_mem)
+        (body
+          (expr (call_indirect (var redact_cb) (var buf) (var off) (var n)))
+          (ret))))"""
+    assert_ok(d, "g23_pos_dendron_hipaa", src_g23_pos)
+
+    g23_neg_contract_cases = [
+        # Negative 1: call_indirect violates callback requires
+        ("g23_neg_cb_req", """(module "m" (ir_version 10)
+          (fn "fn:f" (name "f") (vis public)
+            (params
+              (cb (fn_ptr (params (x i64)) (ret i64) (effects)
+                (requires (gt (var x) (i64 0)))
+                (ensures (gte (var result) (i64 0))))))
+            (ret i64)
+            (requires (not (fn_ptr_is_null (var cb))))
+            (effects)
+            (body (ret (call_indirect (var cb) (i64 0))))))"""),
+
+        # Negative 2: call_indirect on contracted fn_ptr_null without non-null proof
+        ("g23_neg_cb_null", """(module "m" (ir_version 10)
+          (fn "fn:f" (name "f") (vis public) (params) (ret i64) (effects)
+            (body
+              (let cb (fn_ptr (params (x i64)) (ret i64) (effects)
+                        (requires (gt (var x) (i64 0)))
+                        (ensures (gte (var result) (i64 0))))
+                (fn_ptr_null (fn_ptr (params (x i64)) (ret i64) (effects)
+                  (requires (gt (var x) (i64 0)))
+                  (ensures (gte (var result) (i64 0))))))
+              (ret (call_indirect (var cb) (i64 1))))))"""),
+
+        # Negative 3: weak (fn_addr "fn:weak_impl") missing ensures fails behavioral subtyping
+        ("g23_neg_weak_ens", """(module "m" (ir_version 10)
+          (fn "fn:use_cb" (name "use_cb") (vis public)
+            (params (cb (fn_ptr (params (x i64)) (ret i64) (effects)
+              (requires (gte (var x) (i64 0)))
+              (ensures (gt (var result) (i64 0))))))
+            (ret i64)
+            (requires (not (fn_ptr_is_null (var cb))))
+            (effects)
+            (body (ret (call_indirect (var cb) (i64 5)))))
+          (fn "fn:weak_impl" (name "weak_impl") (vis public)
+            (params (x i64)) (ret i64) (effects)
+            (body (ret (var x))))
+          (fn "fn:caller" (name "caller") (vis public) (params) (ret i64) (effects)
+            (body (ret (call "fn:use_cb" (fn_addr "fn:weak_impl"))))))"""),
+
+        # Negative 4: strict (fn_addr "fn:strict_req") with stronger requires fails behavioral subtyping
+        ("g23_neg_strict_req", """(module "m" (ir_version 10)
+          (fn "fn:use_cb" (name "use_cb") (vis public)
+            (params (cb (fn_ptr (params (x i64)) (ret i64) (effects)
+              (requires (gte (var x) (i64 0)))
+              (ensures (gte (var result) (i64 0))))))
+            (ret i64)
+            (requires (not (fn_ptr_is_null (var cb))))
+            (effects)
+            (body (ret (call_indirect (var cb) (i64 5)))))
+          (fn "fn:strict_req" (name "strict_req") (vis public)
+            (params (x i64)) (ret i64)
+            (requires (gt (var x) (i64 100)))
+            (ensures (gte (var result) (i64 0)))
+            (effects)
+            (body (ret (var x))))
+          (fn "fn:caller" (name "caller") (vis public) (params) (ret i64) (effects)
+            (body (ret (call "fn:use_cb" (fn_addr "fn:strict_req"))))))"""),
+
+        # Negative 5: uncontracted fn_ptr passed into contracted fn_ptr param fails
+        ("g23_neg_uncontracted_to_contracted", """(module "m" (ir_version 10)
+          (fn "fn:use_cb" (name "use_cb") (vis public)
+            (params (cb (fn_ptr (params (x i64)) (ret i64) (effects)
+              (ensures (gt (var result) (i64 0))))))
+            (ret i64)
+            (requires (not (fn_ptr_is_null (var cb))))
+            (effects)
+            (body (ret (call_indirect (var cb) (i64 5)))))
+          (fn "fn:caller" (name "caller") (vis public)
+            (params (raw (fn_ptr (params i64) (ret i64) (effects))))
+            (ret i64)
+            (requires (not (fn_ptr_is_null (var raw))))
+            (effects)
+            (body (ret (call "fn:use_cb" (var raw))))))"""),
+
+        # Negative 6a: contradictory fn_ptr ensures fails consistency guard
+        ("g23_neg_fp_unsat_ens", """(module "m" (ir_version 10)
+          (fn "fn:f" (name "f") (vis public)
+            (params (cb (fn_ptr (params (x i64)) (ret i64) (effects)
+              (ensures (gt (var result) (i64 10)) (lt (var result) (i64 5))))))
+            (ret i64) (effects) (body (ret (i64 0)))))"""),
+
+        # Negative 6b: unsatisfiable requires-only fn_ptr fails consistency guard
+        ("g23_neg_fp_unsat_req_only", """(module "m" (ir_version 10)
+          (fn "fn:f" (name "f") (vis public)
+            (params (cb (fn_ptr (params (x i64)) (ret i64) (effects)
+              (requires (gt (var x) (i64 10)) (lt (var x) (i64 5))))))
+            (ret i64) (effects) (body (ret (i64 0)))))"""),
+    ]
+    for name, src in g23_neg_contract_cases:
+        assert_fail_stage(d, name, src, "vc", code="contract")
+
+    # Negative 7: Direct AND mutual Landin's knot recursion via (fn_addr ...) + call_indirect with dummy (decreases ...)
+    g23_neg_term_cases = [
+        ("g23_neg_landin_direct", """(module "m" (ir_version 10)
+          (fn "fn:knot" (name "knot") (vis public)
+            (params (n i64)) (ret i64)
+            (requires (gte (var n) (i64 0)))
+            (ensures (eq (var result) (i64 42)))
+            (decreases (var n))
+            (effects)
+            (body
+              (let fp (fn_ptr (params (k i64)) (ret i64) (effects)
+                        (requires (gte (var k) (i64 0)))
+                        (ensures (eq (var result) (i64 42))))
+                (fn_addr "fn:knot"))
+              (ret (call_indirect (var fp) (var n))))))"""),
+
+        ("g23_neg_landin_mutual", """(module "m" (ir_version 10)
+          (fn "fn:ping" (name "ping") (vis public)
+            (params (n i64)) (ret i64)
+            (requires (gte (var n) (i64 0)))
+            (ensures (eq (var result) (i64 42)))
+            (decreases (var n))
+            (effects)
+            (body
+              (let fp (fn_ptr (params (k i64)) (ret i64) (effects)
+                        (requires (gte (var k) (i64 0)))
+                        (ensures (eq (var result) (i64 42))))
+                (fn_addr "fn:pong"))
+              (ret (call_indirect (var fp) (var n)))))
+          (fn "fn:pong" (name "pong") (vis public)
+            (params (n i64)) (ret i64)
+            (requires (gte (var n) (i64 0)))
+            (ensures (eq (var result) (i64 42)))
+            (decreases (var n))
+            (effects)
+            (body
+              (let fp (fn_ptr (params (k i64)) (ret i64) (effects)
+                        (requires (gte (var k) (i64 0)))
+                        (ensures (eq (var result) (i64 42))))
+                (fn_addr "fn:ping"))
+              (ret (call_indirect (var fp) (var n))))))"""),
+    ]
+    for name, src in g23_neg_term_cases:
+        assert_fail_stage(d, name, src, "vc", code="loop_term")
+
+    # =========================================================================
+    # G2.4: Direct & Transitive TCB Assumption Auditing (explain --json & --markdown)
+    # =========================================================================
+    src_g24_tcb = """(module "g24_tcb" (ir_version 10)
+      (struct "ResBox" (vis public) (field fd i64))
+      (struct "CbPair" (vis public)
+        (field op_opaque (fn_ptr (params i64) (ret i64) (effects)))
+        (field op_contracted (fn_ptr (params (v i64)) (ret i64) (effects)
+          (ensures (gte (var result) (i64 0))))))
+
+      (extern "ext:redact_c" (c_name "redact_c")
+        (params (x i64)) (ret i64)
+        (requires (gte (var x) (i64 0)))
+        (ensures (gte (var result) (var x)))
+        (effects ffi))
+
+      (extern "ext:raw_log" (c_name "raw_log")
+        (params (code i64)) (ret void)
+        (effects ffi io))
+
+      (extern "ext:c_close_fd" (c_name "c_close_fd")
+        (params (fd i64)) (ret void)
+        (effects ffi))
+
+      (fn "fn:pure_add" (name "pure_add") (vis public)
+        (params (a i64) (b i64)) (ret i64)
+        (requires (gte (var a) (i64 0)) (lte (var a) (i64 1000))
+                  (gte (var b) (i64 0)) (lte (var b) (i64 1000)))
+        (ensures (eq (var result) (add (var a) (var b))))
+        (effects)
+        (body (ret (add (var a) (var b)))))
+
+      (fn "fn:direct_ext_caller" (name "direct_ext_caller") (vis public)
+        (params (x i64)) (ret i64)
+        (requires (gte (var x) (i64 0)))
+        (ensures (gte (var result) (var x)))
+        (effects ffi)
+        (body (ret (call "ext:redact_c" (var x)))))
+
+      (fn "fn:rec_a" (name "rec_a") (vis private)
+        (params (n i64)
+          (cb (fn_ptr (params (v i64)) (ret i64) (effects)
+            (ensures (gte (var result) (i64 0))))))
+        (ret i64)
+        (requires (gte (var n) (i64 0)) (not (fn_ptr_is_null (var cb))))
+        (decreases (var n))
+        (effects ffi io)
+        (body
+          (expr (call "ext:raw_log" (var n)))
+          (if (lte (var n) (i64 0)) (then (ret (i64 0))))
+          (ret (call "fn:rec_b" (sub (var n) (i64 1)) (var cb)))))
+
+      (fn "fn:rec_b" (name "rec_b") (vis private)
+        (params (n i64)
+          (cb (fn_ptr (params (v i64)) (ret i64) (effects)
+            (ensures (gte (var result) (i64 0))))))
+        (ret i64)
+        (requires (gte (var n) (i64 0)) (not (fn_ptr_is_null (var cb))))
+        (decreases (var n))
+        (effects ffi io)
+        (body
+          (let r i64 (call_indirect (var cb) (var n)))
+          (if (lte (var n) (i64 0)) (then (ret (var r))))
+          (ret (call "fn:rec_a" (sub (var n) (i64 1)) (var cb)))))
+
+      (fn "fn:mixed_indirect" (name "mixed_indirect") (vis private)
+        (params (pair (struct "CbPair"))) (ret i64)
+        (requires
+          (not (fn_ptr_is_null (field (var pair) op_opaque)))
+          (not (fn_ptr_is_null (field (var pair) op_contracted))))
+        (effects)
+        (body
+          (let a i64 (call_indirect (field (var pair) op_opaque) (i64 1)))
+          (let b i64 (call_indirect (field (var pair) op_contracted) (i64 2)))
+          (ret (var b))))
+
+      (fn "fn:drop_res_box" (name "drop_res_box") (vis private)
+        (params (p (mut_ref (struct "ResBox")))) (ret void)
+        (effects ffi read_mem)
+        (body
+          (expr (call "ext:c_close_fd" (field (deref (var p)) fd)))
+          (ret)))
+
+      (fn "fn:arc_drop_user" (name "arc_drop_user") (vis private)
+        (params) (ret i64)
+        (effects alloc read_mem)
+        (body
+          (match (arc_new_with_drop (struct "ResBox") (struct_init "ResBox" (i64 7)) (fn_addr "fn:drop_res_box"))
+            (arm "Ok" a (ret (field (deref (arc_deref (var a))) fd)))
+            (arm "Err" _ (ret (i64 -1))))))
+
+      (fn "fn:transitive_audit" (name "transitive_audit") (vis public)
+        (params
+          (n i64)
+          (cb (fn_ptr (params (v i64)) (ret i64) (effects)
+            (ensures (gte (var result) (i64 0)))))
+          (pair (struct "CbPair")))
+        (ret i64)
+        (requires
+          (gte (var n) (i64 0))
+          (not (fn_ptr_is_null (var cb)))
+          (not (fn_ptr_is_null (field (var pair) op_opaque)))
+          (not (fn_ptr_is_null (field (var pair) op_contracted))))
+        (effects ffi io alloc read_mem)
+        (body
+          (let r1 i64 (call "fn:rec_a" (var n) (var cb)))
+          (let r2 i64 (call "fn:mixed_indirect" (var pair)))
+          (let r3 i64 (call "fn:arc_drop_user"))
+          (ret (var r2)))))"""
+
+    assert_ok(d, "g24_tcb_verify", src_g24_tcb)
+    p_tcb = write_mod(d, "g24_tcb", src_g24_tcb)
+
+    r_ej = subprocess.run([TELOS, "explain", "--input", p_tcb, "--json"], capture_output=True, text=True, timeout=30)
+    assert r_ej.returncode == 0, f"g24 explain --json failed: {r_ej.stderr}"
+    try:
+        ej = json.loads(r_ej.stdout)
+    except json.JSONDecodeError as exc:
+        raise AssertionError(f"g24 explain --json invalid JSON: {exc}\n{r_ej.stdout}")
+    fn_map = {fn_obj["fn_id"]: fn_obj for fn_obj in ej.get("functions", [])}
+
+    # 1. Pure Telos fn
+    f_pure = fn_map["fn:pure_add"]
+    assert f_pure["tcb_direct_count"] == 0, f_pure
+    assert f_pure["tcb_transitive_count"] == 0, f_pure
+    assert f_pure["tcb_uncontracted_count"] == 0, f_pure
+    assert f_pure["tcb_assumptions"] == [], f_pure
+
+    # 2. Direct contracted extern caller
+    f_dir = fn_map["fn:direct_ext_caller"]
+    assert f_dir["tcb_direct_count"] == 1, f_dir
+    assert f_dir["tcb_transitive_count"] == 0, f_dir
+    assert f_dir["tcb_uncontracted_count"] == 0, f_dir
+    assert len(f_dir["tcb_assumptions"]) == 1, f_dir
+    d0 = f_dir["tcb_assumptions"][0]
+    assert d0["kind"] == "extern" and d0["symbol"] == "ext:redact_c" and d0["c_name"] == "redact_c", d0
+    assert d0["is_direct"] is True and d0["has_contract"] is True, d0
+    assert len(d0.get("ensures_english", [])) >= 1 and len(d0.get("ensures_sexpr", [])) >= 1, d0
+
+    # 3. Transitive wrapper: cycle-safe, exact counts, opaque sorted before contracted, via_fn accurate
+    f_tr = fn_map["fn:transitive_audit"]
+    tr_assump = f_tr["tcb_assumptions"]
+    assert f_tr["tcb_direct_count"] == 0, f_tr
+    assert f_tr["tcb_transitive_count"] == 5, f_tr
+    assert f_tr["tcb_uncontracted_count"] == 3, f_tr
+    assert f_tr["tcb_direct_count"] + f_tr["tcb_transitive_count"] == len(tr_assump), f_tr
+    # Opaque (has_contract=False) MUST precede contracted (has_contract=True) within transitive group
+    seen_contracted = False
+    for a in tr_assump:
+        assert a["is_direct"] is False, a
+        if a["has_contract"]:
+            seen_contracted = True
+        else:
+            assert not seen_contracted, f"opaque entry appeared after contracted entry: {tr_assump}"
+    # Verify exact (kind, symbol, via_fn, has_contract) tuples
+    got_tuples = {(a["kind"], a["symbol"], a["via_fn"], a["has_contract"]) for a in tr_assump}
+    exp_tuples = {
+        ("extern", "ext:c_close_fd", "fn:drop_res_box", False),
+        ("extern", "ext:raw_log", "fn:rec_a", False),
+        ("fn_ptr", "indirect_callback", "fn:mixed_indirect", False),
+        ("fn_ptr", "cb", "fn:rec_b", True),
+        ("fn_ptr", "indirect_callback", "fn:mixed_indirect", True),
+    }
+    assert got_tuples == exp_tuples, f"TCB entries mismatch:\ngot={got_tuples}\nexp={exp_tuples}"
+
+    # 4. Markdown output checks
+    r_em = subprocess.run([TELOS, "explain", "--input", p_tcb, "--markdown"], capture_output=True, text=True, timeout=30)
+    assert r_em.returncode == 0, f"g24 explain --markdown failed: {r_em.stderr}"
+    md = r_em.stdout
+    assert "### Trusted Computing Base (Unverified Assumptions)" in md, md
+    assert "_None — 100% pure verified Telos._" in md, md
+    assert "**[OPAQUE / UNCONTRACTED]** `ext:c_close_fd` (extern `c_close_fd`, module `g24_tcb`, via `fn:drop_res_box`)" in md, md
+    assert "**[CONTRACTED ASSUMPTION]** `ext:redact_c` (extern `redact_c`, module `g24_tcb`, direct)" in md, md
+
+print("OK: Track G2 FFI/callback contracts, consistency guard, behavioral subtyping, soundness & TCB auditing passed")
 PY
 
 echo "SELF-HOST FIXED POINT VERIFIED: Stage-2 == Stage-3 (IR + ELF .o bit-for-bit identical)"
