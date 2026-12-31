@@ -98,7 +98,8 @@
       (if (or (lt (var e64) (i64 0)) (gte (var e64) (vec_len (field (deref (var ws)) exprs))))
         (then (ret (i32 0))))
       (let e (struct "ir::IrExpr") (deref (vec_borrow (field (deref (var ws)) exprs) (var e64))))
-      (if (and (eq (field (var e) kind) (call "ir::fn:ex_call")) (eq (field (var e) callee_is_extern) (i32 0)))
+      (if (and (or (eq (field (var e) kind) (call "ir::fn:ex_call")) (eq (field (var e) kind) (call "ir::fn:ex_spawn")))
+               (eq (field (var e) callee_is_extern) (i32 0)))
         (then
           (let c64 i64 (cast i64 (field (var e) callee_idx)))
           (if (and (gte (var c64) (i64 0)) (lt (var c64) (vec_len (field (deref (var ws)) fns))))
@@ -302,16 +303,22 @@
           (ret (call "smt::fn:w2" (var env) (strz_as_slice (str_z "=")) (var sel) (var b1)))))
       (ret (var sel))))
 
-  (fn "fn:arr_propagate_ver" (name "arr_propagate_ver") (export_c false) (vis private)
-    (params (env (mut_ref (struct "smt::VcEnv"))) (slot i32) (rslot i32) (new_id i32) (bits i32))
-    (ret void) (effects read_mem write_mem alloc)
+  (fn "fn:arr_is_ambig_root" (name "arr_is_ambig_root") (export_c false) (vis private)
+    (params (env (mut_ref (struct "smt::VcEnv"))) (rslot i32))
+    (ret i32) (effects read_mem)
     (body
-      (let ambig i32 (i32 0))
       (let r64 i64 (cast i64 (var rslot)))
       (if (and (gte (var r64) (i64 0)) (lt (var r64) (vec_len (field (deref (var env)) vars))))
         (then
           (if (eq (field (deref (vec_borrow (field (deref (var env)) vars) (var r64))) alias_slot) (i32 -2))
-            (then (set ambig (i32 1))))))
+            (then (ret (i32 1))))))
+      (ret (i32 0))))
+
+  (fn "fn:arr_propagate_ver" (name "arr_propagate_ver") (export_c false) (vis private)
+    (params (env (mut_ref (struct "smt::VcEnv"))) (slot i32) (rslot i32) (new_id i32) (bits i32))
+    (ret void) (effects read_mem write_mem alloc)
+    (body
+      (let ambig i32 (call "fn:arr_is_ambig_root" (var env) (var rslot)))
       (let n i64 (vec_len (field (deref (var env)) arr_meta)))
       (let k i64 (i64 0))
       (while (lt (var k) (var n))
@@ -334,20 +341,36 @@
                       (if (and (gte (field (var m) arr_ver) (i32 0)) (gt (field (var m) elem_bits) (i32 0)))
                         (then
                           (let hid i32 (call "fn:arr_decl_const" (var env) (field (var m) elem_bits)))
-                          (if (and (gte (var hid) (i32 0)) (lt (var k) (vec_len (field (deref (var env)) arr_meta))))
+                          (if (lt (var k) (vec_len (field (deref (var env)) arr_meta)))
                             (then
-                              (vec_set (field (var env) arr_meta) (var k)
-                                (struct_init "smt::ArrMeta" (var hid) (field (var m) elem_bits) (field (var m) off_sp))))))))
+                              (if (gte (var hid) (i32 0))
+                                (then (vec_set (field (var env) arr_meta) (var k)
+                                        (struct_init "smt::ArrMeta" (var hid) (field (var m) elem_bits) (field (var m) off_sp))))
+                                (else (vec_set (field (var env) arr_meta) (var k) (call "smt::fn:arr_meta_empty")))))))))
                     (else
                       (let ck i32 (call "smt::fn:canon_slot" (var env) (var ki)))
                       (if (and (gte (var rslot) (i32 0))
-                               (and (or (eq (var ki) (var rslot)) (eq (var ck) (var rslot)))
-                                    (and (gte (field (var m) arr_ver) (i32 0)) (eq (field (var m) elem_bits) (var bits)))))
+                               (or (eq (var ki) (var rslot)) (eq (var ck) (var rslot))))
                         (then
-                          (if (lt (var k) (vec_len (field (deref (var env)) arr_meta)))
+                          (if (and (gte (field (var m) arr_ver) (i32 0))
+                                   (and (eq (field (var m) elem_bits) (var bits))
+                                        (lt (var k) (vec_len (field (deref (var env)) arr_meta)))))
                             (then
                               (vec_set (field (var env) arr_meta) (var k)
-                                (struct_init "smt::ArrMeta" (var new_id) (field (var m) elem_bits) (field (var m) off_sp)))))))))))))
+                                (struct_init "smt::ArrMeta" (var new_id) (field (var m) elem_bits) (field (var m) off_sp))))))
+                        (else
+                          (let k_amb i32 (call "fn:arr_is_ambig_root" (var env) (var ki)))
+                          (if (eq (var k_amb) (i32 0)) (then (set k_amb (call "fn:arr_is_ambig_root" (var env) (var ck)))))
+                          (if (and (neq (var k_amb) (i32 0))
+                                   (and (gte (field (var m) arr_ver) (i32 0)) (gt (field (var m) elem_bits) (i32 0))))
+                            (then
+                              (let hid i32 (call "fn:arr_decl_const" (var env) (field (var m) elem_bits)))
+                              (if (lt (var k) (vec_len (field (deref (var env)) arr_meta)))
+                                (then
+                                  (if (gte (var hid) (i32 0))
+                                    (then (vec_set (field (var env) arr_meta) (var k)
+                                            (struct_init "smt::ArrMeta" (var hid) (field (var m) elem_bits) (field (var m) off_sp))))
+                                    (else (vec_set (field (var env) arr_meta) (var k) (call "smt::fn:arr_meta_empty"))))))))))))))))
           (set k (add (var k) (i64 1)))))
       (ret)))
 
@@ -367,10 +390,12 @@
               (if (and (gte (field (var m) arr_ver) (i32 0)) (gt (field (var m) elem_bits) (i32 0)))
                 (then
                   (let hid i32 (call "fn:arr_decl_const" (var env) (field (var m) elem_bits)))
-                  (if (and (gte (var hid) (i32 0)) (lt (var k) (vec_len (field (deref (var env)) arr_meta))))
+                  (if (lt (var k) (vec_len (field (deref (var env)) arr_meta)))
                     (then
-                      (vec_set (field (var env) arr_meta) (var k)
-                        (struct_init "smt::ArrMeta" (var hid) (field (var m) elem_bits) (field (var m) off_sp)))))))))
+                      (if (gte (var hid) (i32 0))
+                        (then (vec_set (field (var env) arr_meta) (var k)
+                                (struct_init "smt::ArrMeta" (var hid) (field (var m) elem_bits) (field (var m) off_sp))))
+                        (else (vec_set (field (var env) arr_meta) (var k) (call "smt::fn:arr_meta_empty"))))))))))
           (set k (add (var k) (i64 1)))))
       (ret)))
 
@@ -382,11 +407,9 @@
       (if (or (lt (var s64) (i64 0)) (gte (var s64) (vec_len (field (deref (var env)) arr_meta)))) (then (ret)))
       (let sm (struct "smt::ArrMeta") (deref (vec_borrow (field (deref (var env)) arr_meta) (var s64))))
       (let rslot i32 (call "smt::fn:canon_slot" (var env) (var slot)))
+      (if (neq (call "fn:arr_is_ambig_root" (var env) (var rslot)) (i32 0))
+        (then (expr (call "fn:arr_havoc_all" (var env))) (ret)))
       (let r64 i64 (cast i64 (var rslot)))
-      (if (and (gte (var r64) (i64 0)) (lt (var r64) (vec_len (field (deref (var env)) vars))))
-        (then
-          (if (eq (field (deref (vec_borrow (field (deref (var env)) vars) (var r64))) alias_slot) (i32 -2))
-            (then (expr (call "fn:arr_havoc_all" (var env))) (ret)))))
       (let old_id i32 (field (var sm) arr_ver))
       (let bits i32 (field (var sm) elem_bits))
       (if (and (gte (var r64) (i64 0)) (lt (var r64) (vec_len (field (deref (var env)) arr_meta))))
@@ -417,7 +440,11 @@
           (let rm (struct "smt::ArrMeta") (deref (vec_borrow (field (deref (var env)) arr_meta) (var r64))))
           (if (and (gte (field (var rm) arr_ver) (i32 0)) (gt (field (var rm) elem_bits) (i32 0)))
             (then (set old_id (field (var rm) arr_ver)) (set bits (field (var rm) elem_bits))))))
-      (if (or (lt (var old_id) (i32 0)) (lte (var bits) (i32 0))) (then (ret)))
+      (if (or (lt (var old_id) (i32 0)) (lte (var bits) (i32 0)))
+        (then
+          (if (neq (call "fn:arr_is_ambig_root" (var env) (var rslot)) (i32 0))
+            (then (expr (call "fn:arr_havoc_all" (var env)))))
+          (ret)))
       (if (or (lte (field (var idx_sp) len) (i32 0)) (lte (field (var val_sp) len) (i32 0)))
         (then (expr (call "fn:arr_havoc_slot" (var env) (var slot))) (ret)))
       (let vbv (struct "buf::StrSpan") (var val_sp))
@@ -437,10 +464,10 @@
       (expr (call "fn:arr_propagate_ver" (var env) (var slot) (var rslot) (var new_id) (var bits)))
       (ret)))
 
-  (fn "fn:arr_load_le" (name "arr_load_le") (export_c false) (vis public)
+  (fn "fn:arr_load_bytes" (name "arr_load_bytes") (export_c false) (vis public)
     (params (env (mut_ref (struct "smt::VcEnv")))
             (arr_sp (struct "buf::StrSpan")) (off_sp (struct "buf::StrSpan"))
-            (idx_sp (struct "buf::StrSpan")) (width_bytes i64))
+            (idx_sp (struct "buf::StrSpan")) (width_bytes i64) (is_be i32))
     (ret (struct "buf::StrSpan")) (effects read_mem write_mem alloc)
     (body
       (if (or (lte (field (var arr_sp) len) (i32 0)) (lte (field (var idx_sp) len) (i32 0)))
@@ -458,13 +485,22 @@
           (let kbv (struct "buf::StrSpan") (call "smt::fn:bv_lit" (var env) (i32 64) (cast u64 (var k))))
           (let kidx (struct "buf::StrSpan") (call "smt::fn:w2" (var env) (strz_as_slice (str_z "bvadd")) (var eidx) (var kbv)))
           (let bk (struct "buf::StrSpan") (call "smt::fn:w2" (var env) (strz_as_slice (str_z "select")) (var arr_sp) (var kidx)))
-          (set acc (call "smt::fn:w2" (var env) (strz_as_slice (str_z "concat")) (var bk) (var acc)))
+          (if (neq (var is_be) (i32 0))
+            (then (set acc (call "smt::fn:w2" (var env) (strz_as_slice (str_z "concat")) (var acc) (var bk))))
+            (else (set acc (call "smt::fn:w2" (var env) (strz_as_slice (str_z "concat")) (var bk) (var acc)))))
           (set k (add (var k) (i64 1)))))
       (ret (var acc))))
 
-  (fn "fn:arr_store_le" (name "arr_store_le") (export_c false) (vis public)
+  (fn "fn:arr_load_le" (name "arr_load_le") (export_c false) (vis public)
+    (params (env (mut_ref (struct "smt::VcEnv")))
+            (arr_sp (struct "buf::StrSpan")) (off_sp (struct "buf::StrSpan"))
+            (idx_sp (struct "buf::StrSpan")) (width_bytes i64))
+    (ret (struct "buf::StrSpan")) (effects read_mem write_mem alloc)
+    (body (ret (call "fn:arr_load_bytes" (var env) (var arr_sp) (var off_sp) (var idx_sp) (var width_bytes) (i32 0)))))
+
+  (fn "fn:arr_store_bytes" (name "arr_store_bytes") (export_c false) (vis public)
     (params (env (mut_ref (struct "smt::VcEnv"))) (slot i32)
-            (idx_sp (struct "buf::StrSpan")) (val_sp (struct "buf::StrSpan")) (width_bytes i64))
+            (idx_sp (struct "buf::StrSpan")) (val_sp (struct "buf::StrSpan")) (width_bytes i64) (is_be i32))
     (ret void) (effects read_mem write_mem alloc)
     (body
       (let s64 i64 (cast i64 (var slot)))
@@ -479,7 +515,11 @@
           (let rm (struct "smt::ArrMeta") (deref (vec_borrow (field (deref (var env)) arr_meta) (var r64))))
           (if (and (gte (field (var rm) arr_ver) (i32 0)) (gt (field (var rm) elem_bits) (i32 0)))
             (then (set old_id (field (var rm) arr_ver)) (set bits (field (var rm) elem_bits))))))
-      (if (or (lt (var old_id) (i32 0)) (neq (var bits) (i32 8))) (then (ret)))
+      (if (or (lt (var old_id) (i32 0)) (neq (var bits) (i32 8)))
+        (then
+          (if (neq (call "fn:arr_is_ambig_root" (var env) (var rslot)) (i32 0))
+            (then (expr (call "fn:arr_havoc_all" (var env)))))
+          (ret)))
       (if (or (lte (field (var idx_sp) len) (i32 0))
               (or (lte (field (var val_sp) len) (i32 0))
                   (and (neq (var width_bytes) (i64 2))
@@ -497,7 +537,9 @@
             (then
               (let kbv (struct "buf::StrSpan") (call "smt::fn:bv_lit" (var env) (i32 64) (cast u64 (var k))))
               (set kidx (call "smt::fn:w2" (var env) (strz_as_slice (str_z "bvadd")) (var eidx) (var kbv)))))
-          (let lo i64 (mul (i64 8) (var k)))
+          (let bi i64 (var k))
+          (if (neq (var is_be) (i32 0)) (then (set bi (sub (sub (var width_bytes) (i64 1)) (var k)))))
+          (let lo i64 (mul (i64 8) (var bi)))
           (let hi i64 (add (var lo) (i64 7)))
           (let exop (vec u8) (vec_new u8))
           (expr (vec_extend_slice (var exop) (strz_as_slice (str_z "(_ extract "))))
@@ -515,6 +557,12 @@
       (expr (call "smt::fn:pc_push" (var env) (var eq_sp)))
       (expr (call "fn:arr_propagate_ver" (var env) (var slot) (var rslot) (var new_id) (i32 8)))
       (ret)))
+
+  (fn "fn:arr_store_le" (name "arr_store_le") (export_c false) (vis public)
+    (params (env (mut_ref (struct "smt::VcEnv"))) (slot i32)
+            (idx_sp (struct "buf::StrSpan")) (val_sp (struct "buf::StrSpan")) (width_bytes i64))
+    (ret void) (effects read_mem write_mem alloc)
+    (body (expr (call "fn:arr_store_bytes" (var env) (var slot) (var idx_sp) (var val_sp) (var width_bytes) (i32 0))) (ret)))
 
   ;; ============================================================================
   ;; Constant Array Builders (Zero Buffer & String Literal)
@@ -651,7 +699,11 @@
           (let rm (struct "smt::ArrMeta") (deref (vec_borrow (field (deref (var env)) arr_meta) (var r64))))
           (if (and (gte (field (var rm) arr_ver) (i32 0)) (gt (field (var rm) elem_bits) (i32 0)))
             (then (set old_id (field (var rm) arr_ver)) (set bits (field (var rm) elem_bits))))))
-      (if (or (lt (var old_id) (i32 0)) (lte (var bits) (i32 0))) (then (ret)))
+      (if (or (lt (var old_id) (i32 0)) (lte (var bits) (i32 0)))
+        (then
+          (if (neq (call "fn:arr_is_ambig_root" (var env) (var rslot)) (i32 0))
+            (then (expr (call "fn:arr_havoc_all" (var env)))))
+          (ret)))
       (if (or (lte (field (var src_arr_sp) len) (i32 0))
               (or (lte (field (var doff_sp) len) (i32 0))
                   (or (lte (field (var soff_sp) len) (i32 0))
@@ -738,6 +790,7 @@
           (let toff (struct "buf::StrSpan") (field (var tm) off_sp))
           (let eoff (struct "buf::StrSpan") (field (var em) off_sp))
           (let joff (struct "buf::StrSpan") (var toff))
+          (let off_bad i32 (i32 0))
           (if (and (gte (var tv) (i32 0))
                    (and (gte (var ev) (i32 0))
                         (and (gt (var tb) (i32 0))
@@ -751,14 +804,16 @@
                   (let eo2 (struct "buf::StrSpan") (var eoff))
                   (if (lte (field (var to2) len) (i32 0)) (then (set to2 (call "smt::fn:z64" (var env)))))
                   (if (lte (field (var eo2) len) (i32 0)) (then (set eo2 (call "smt::fn:z64" (var env)))))
-                  (set joff (call "smt::fn:ebuf_wrap" (var env) (strz_as_slice (str_z "ite")) (var cond_sp) (var to2) (var eo2) (i32 3))))
-                (else (set joff (call "buf::fn:span_empty"))))))
+                  (set joff (call "smt::fn:ebuf_wrap" (var env) (strz_as_slice (str_z "ite")) (var cond_sp) (var to2) (var eo2) (i32 3)))
+                  (if (lte (field (var joff) len) (i32 0)) (then (set off_bad (i32 1)))))
+                (else (set off_bad (i32 1))))))
           (if (neq (var tv) (var ev))
             (then
-              (if (and (gte (var tv) (i32 0))
-                       (and (gte (var ev) (i32 0))
-                            (and (gt (var tb) (i32 0))
-                                 (and (eq (var tb) (var eb)) (gt (field (var cond_sp) len) (i32 0))))))
+              (if (and (eq (var off_bad) (i32 0))
+                       (and (gte (var tv) (i32 0))
+                            (and (gte (var ev) (i32 0))
+                                 (and (gt (var tb) (i32 0))
+                                      (and (eq (var tb) (var eb)) (gt (field (var cond_sp) len) (i32 0)))))))
                 (then
                   (let jid i32 (call "fn:arr_decl_const" (var env) (var tb)))
                   (if (gte (var jid) (i32 0))
@@ -770,13 +825,19 @@
                       (let eq_sp (struct "buf::StrSpan") (call "smt::fn:w2" (var env) (strz_as_slice (str_z "=")) (var jsp) (var rhs)))
                       (expr (call "smt::fn:pc_push" (var env) (var eq_sp)))
                       (if (lt (var s) (vec_len (field (deref (var env)) arr_meta)))
-                        (then (vec_set (field (var env) arr_meta) (var s) (struct_init "smt::ArrMeta" (var jid) (var tb) (var joff))))))))
+                        (then (vec_set (field (var env) arr_meta) (var s) (struct_init "smt::ArrMeta" (var jid) (var tb) (var joff))))))
+                    (else
+                      (if (lt (var s) (vec_len (field (deref (var env)) arr_meta)))
+                        (then (vec_set (field (var env) arr_meta) (var s) (call "smt::fn:arr_meta_empty")))))))
                 (else
                   (if (lt (var s) (vec_len (field (deref (var env)) arr_meta)))
                     (then (vec_set (field (var env) arr_meta) (var s) (call "smt::fn:arr_meta_empty")))))))
             (else
               (if (lt (var s) (vec_len (field (deref (var env)) arr_meta)))
-                (then (vec_set (field (var env) arr_meta) (var s) (struct_init "smt::ArrMeta" (var tv) (var tb) (var joff)))))))
+                (then
+                  (if (or (neq (var off_bad) (i32 0)) (neq (var tb) (var eb)))
+                    (then (vec_set (field (var env) arr_meta) (var s) (call "smt::fn:arr_meta_empty")))
+                    (else (vec_set (field (var env) arr_meta) (var s) (struct_init "smt::ArrMeta" (var tv) (var tb) (var joff)))))))))
           (set s (add (var s) (i64 1)))))
       (ret)))
 
