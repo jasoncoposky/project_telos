@@ -307,6 +307,39 @@
   ;; JSON Type Parser
   ;; ============================================================================
 
+  (fn "fn:j_parse_expr_arr_rec" (name "j_parse_expr_arr_rec") (export_c false) (vis public)
+    (params (doc (ref (struct "json::JsonDoc"))) (arr_id i32) (ws (mut_ref (struct "ir::WorkspaceIr")))
+            (out_off (mut_ref i32)) (out_len (mut_ref i32)) (depth_rem i64))
+    (ret i32)
+    (effects read_mem write_mem alloc)
+    (requires (gte (var depth_rem) (i64 0)))
+    (decreases (var depth_rem))
+    (body
+      (deref_set out_off (i32 0))
+      (deref_set out_len (i32 0))
+      (if (or (lt (var arr_id) (i32 0)) (eq (call "json::fn:json_node_kind" (var doc) (var arr_id)) (call "json::fn:jk_null")))
+        (then (ret (i32 0))))
+      (if (or (lte (var depth_rem) (i64 0)) (neq (call "json::fn:json_node_kind" (var doc) (var arr_id)) (call "json::fn:jk_arr")))
+        (then (ret (i32 -1))))
+      (let nd i64 (sub (var depth_rem) (i64 1)))
+      (let ev (vec i32) (vec_new i32))
+      (let n i64 (call "json::fn:json_arr_len" (var doc) (var arr_id)))
+      (let i i64 (i64 0))
+      (while (lt (var i) (var n))
+        (invariant (gte (var i) (i64 0)) (lte (var i) (var n)))
+        (decreases (sub (var n) (var i)))
+        (body
+          (let e i32 (call "fn:j_parse_expr" (var doc) (call "json::fn:json_arr_get" (var doc) (var arr_id) (var i)) (var ws) (var nd)))
+          (if (lt (var e) (i32 0)) (then (ret (i32 -1))))
+          (expr (vec_push (var ev) (var e)))
+          (set i (add (var i) (i64 1)))))
+      (let off i32 (call "fn:j_flush_idx" (var ws) (borrow ev)))
+      (let l64 i64 (vec_len (var ev)))
+      (if (or (lt (var off) (i32 0)) (gt (var l64) (i64 2147483647))) (then (ret (i32 -1))))
+      (deref_set out_off (var off))
+      (deref_set out_len (cast i32 (var l64)))
+      (ret (i32 0))))
+
   (fn "fn:j_parse_type" (name "j_parse_type") (export_c false) (vis public)
     (params (doc (ref (struct "json::JsonDoc"))) (nid i32)
             (ws (mut_ref (struct "ir::WorkspaceIr"))) (depth_rem i64))
@@ -416,8 +449,65 @@
           (let fpoff i32 (call "fn:j_flush_idx" (var ws) (borrow ptids)))
           (let fplen64 i64 (vec_len (var ptids)))
           (if (or (lt (var fpoff) (i32 0)) (gt (var fplen64) (i64 2147483647))) (then (ret (i32 -1))))
+          (let pnames (vec (struct "buf::StrSpan")) (vec_new (struct "buf::StrSpan")))
+          (let has_named i32 (i32 0))
+          (let pnid i32 (call "json::fn:json_obj_get" (var doc) (var nid) (strz_as_slice (str_z "param_names"))))
+          (if (and (gte (var pnid) (i32 0)) (neq (call "json::fn:json_node_kind" (var doc) (var pnid)) (call "json::fn:jk_null")))
+            (then
+              (if (or (neq (call "json::fn:json_node_kind" (var doc) (var pnid)) (call "json::fn:jk_arr"))
+                      (neq (call "json::fn:json_arr_len" (var doc) (var pnid)) (var fplen64))) (then (ret (i32 -1))))
+              (let nbuf (vec u8) (vec_new u8))
+              (let ni i64 (i64 0))
+              (while (lt (var ni) (var fplen64))
+                (invariant (gte (var ni) (i64 0)) (lte (var ni) (var fplen64)))
+                (decreases (sub (var fplen64) (var ni)))
+                (body
+                  (let elem_id i32 (call "json::fn:json_arr_get" (var doc) (var pnid) (var ni)))
+                  (if (neq (call "json::fn:json_node_kind" (var doc) (var elem_id)) (call "json::fn:jk_str")) (then (ret (i32 -1))))
+                  (vec_clear (var nbuf))
+                  (if (eq (call "json::fn:json_copy_str" (var doc) (var elem_id) (borrow_mut nbuf)) (i32 0)) (then (ret (i32 -1))))
+                  (if (eq (vec_len (var nbuf)) (i64 0))
+                    (then (expr (vec_push (var pnames) (var emp))))
+                    (else
+                      (if (not (call "fn:j_is_bare_ident" (vec_as_slice (var nbuf)))) (then (ret (i32 -1))))
+                      (expr (vec_push (var pnames) (call "ir::fn:ws_intern_pool" (var ws) (vec_as_slice (var nbuf)))))
+                      (set has_named (i32 1))))
+                  (set ni (add (var ni) (i64 1)))))))
+          (let req_off i32 (i32 0))
+          (let req_len i32 (i32 0))
+          (if (lt (call "fn:j_parse_expr_arr_rec" (var doc) (call "json::fn:json_obj_get" (var doc) (var nid) (strz_as_slice (str_z "requires"))) (var ws) (borrow_mut req_off) (borrow_mut req_len) (var nd)) (i32 0))
+            (then (ret (i32 -1))))
+          (let ens_off i32 (i32 0))
+          (let ens_len i32 (i32 0))
+          (if (lt (call "fn:j_parse_expr_arr_rec" (var doc) (call "json::fn:json_obj_get" (var doc) (var nid) (strz_as_slice (str_z "ensures"))) (var ws) (borrow_mut ens_off) (borrow_mut ens_len) (var nd)) (i32 0))
+            (then (ret (i32 -1))))
+          (let spec_id i64 (i64 0))
+          (if (or (neq (var has_named) (i32 0)) (or (gt (var req_len) (i32 0)) (gt (var ens_len) (i32 0))))
+            (then
+              (let sp_off64 i64 (vec_len (field (deref (var ws)) params)))
+              (let mid64 i64 (vec_len (field (deref (var ws)) modules)))
+              (if (or (lt (var sp_off64) (i64 0)) (or (gt (var sp_off64) (i64 2147483647)) (gt (var mid64) (i64 2147483647)))) (then (ret (i32 -1))))
+              (let si i64 (i64 0))
+              (while (lt (var si) (var fplen64))
+                (invariant (gte (var si) (i64 0)) (lte (var si) (var fplen64)))
+                (decreases (sub (var fplen64) (var si)))
+                (body
+                  (let spn (struct "buf::StrSpan") (var emp))
+                  (if (lt (var si) (vec_len (var pnames))) (then (set spn (deref (vec_borrow (var pnames) (var si))))))
+                  (let spt i32 (deref (vec_borrow (var ptids) (var si))))
+                  (expr (vec_push (field (var ws) params) (struct_init "ir::IrParam" (var spn) (var spt) (i32 0))))
+                  (set si (add (var si) (i64 1)))))
+              (let sidx i32 (call "ir::fn:ws_add_fn_ptr_spec" (var ws)
+                (struct_init "ir::IrFnPtrSpec"
+                  (cast i32 (var sp_off64)) (cast i32 (var fplen64))
+                  (var req_off) (var req_len) (var ens_off) (var ens_len)
+                  (var fp_ret) (var fp_eff)
+                  (i32 -1) (i32 -1) (i32 -1) (i32 -1)
+                  (cast i32 (var mid64)) (i32 1) (i32 0) (var has_named) (i32 0))))
+              (if (lt (var sidx) (i32 0)) (then (ret (i32 -1))))
+              (set spec_id (add (cast i64 (var sidx)) (i64 1)))))
           (ret (call "ir::fn:ws_add_type" (var ws)
-            (struct_init "ir::IrType" (call "ir::fn:ty_fn_ptr") (var fp_ret) (var fp_eff) (var emp) (var fpoff) (cast i32 (var fplen64)) (i64 0))))))
+            (struct_init "ir::IrType" (call "ir::fn:ty_fn_ptr") (var fp_ret) (var fp_eff) (var emp) (var fpoff) (cast i32 (var fplen64)) (var spec_id))))))
 
       (ret (i32 -1))))
 
@@ -451,9 +541,11 @@
   ;; Returns >=0 expr id, -1 error, -2 not a leaf expr
   (fn "fn:j_parse_leaf_expr" (name "j_parse_leaf_expr") (export_c false) (vis private)
     (params (doc (ref (struct "json::JsonDoc"))) (nid i32) (ks (slice u8))
-            (ws (mut_ref (struct "ir::WorkspaceIr"))))
+            (ws (mut_ref (struct "ir::WorkspaceIr"))) (depth_rem i64))
     (ret i32)
     (effects read_mem write_mem alloc)
+    (requires (gte (var depth_rem) (i64 0)))
+    (decreases (var depth_rem))
     (body
       (let emp (struct "buf::StrSpan") (call "buf::fn:span_empty"))
 
@@ -559,19 +651,22 @@
 
       (if (slice_eq (var ks) (strz_as_slice (str_z "fn_ptr_null")))
         (then
-          (let tid i32 (call "fn:j_parse_type" (var doc) (call "json::fn:json_obj_get" (var doc) (var nid) (strz_as_slice (str_z "fn_ptr_type"))) (var ws) (i64 128)))
+          (if (lte (var depth_rem) (i64 0)) (then (ret (i32 -1))))
+          (let tid i32 (call "fn:j_parse_type" (var doc) (call "json::fn:json_obj_get" (var doc) (var nid) (strz_as_slice (str_z "fn_ptr_type"))) (var ws) (sub (var depth_rem) (i64 1))))
           (if (lt (var tid) (i32 0)) (then (ret (i32 -1))))
           (ret (call "fn:j_add_expr" (var ws) (call "ir::fn:ex_fn_ptr_null") (i32 0) (i64 0) (var emp) (var tid) (i32 -1) (i32 -1) (i32 -1) (i32 0) (i32 0)))))
 
       (if (slice_eq (var ks) (strz_as_slice (str_z "vec_new")))
         (then
-          (let tid i32 (call "fn:j_parse_type" (var doc) (call "json::fn:json_obj_get" (var doc) (var nid) (strz_as_slice (str_z "elem_type"))) (var ws) (i64 128)))
+          (if (lte (var depth_rem) (i64 0)) (then (ret (i32 -1))))
+          (let tid i32 (call "fn:j_parse_type" (var doc) (call "json::fn:json_obj_get" (var doc) (var nid) (strz_as_slice (str_z "elem_type"))) (var ws) (sub (var depth_rem) (i64 1))))
           (if (lt (var tid) (i32 0)) (then (ret (i32 -1))))
           (ret (call "fn:j_add_expr" (var ws) (call "ir::fn:ex_vec_new") (i32 0) (i64 0) (var emp) (var tid) (i32 -1) (i32 -1) (i32 -1) (i32 0) (i32 0)))))
 
       (if (slice_eq (var ks) (strz_as_slice (str_z "stack_buf_zero")))
         (then
-          (let tid i32 (call "fn:j_parse_type" (var doc) (call "json::fn:json_obj_get" (var doc) (var nid) (strz_as_slice (str_z "elem_type"))) (var ws) (i64 128)))
+          (if (lte (var depth_rem) (i64 0)) (then (ret (i32 -1))))
+          (let tid i32 (call "fn:j_parse_type" (var doc) (call "json::fn:json_obj_get" (var doc) (var nid) (strz_as_slice (str_z "elem_type"))) (var ws) (sub (var depth_rem) (i64 1))))
           (if (lt (var tid) (i32 0)) (then (ret (i32 -1))))
           (let flen i64 (i64 0))
           (if (or (eq (call "json::fn:json_get_i64" (var doc) (call "json::fn:json_obj_get" (var doc) (var nid) (strz_as_slice (str_z "len"))) (borrow_mut flen)) (i32 0))
@@ -666,11 +761,11 @@
       (let kbuf (vec u8) (vec_new u8))
       (if (eq (call "json::fn:json_copy_str" (var doc) (var kid) (borrow_mut kbuf)) (i32 0)) (then (ret (i32 -1))))
 
-      (let leaf i32 (call "fn:j_parse_leaf_expr" (var doc) (var nid) (vec_as_slice (var kbuf)) (var ws)))
+      (let nd i64 (sub (var depth_rem) (i64 1)))
+      (let leaf i32 (call "fn:j_parse_leaf_expr" (var doc) (var nid) (vec_as_slice (var kbuf)) (var ws) (var nd)))
       (if (neq (var leaf) (i32 -2)) (then (ret (var leaf))))
 
       (let emp (struct "buf::StrSpan") (call "buf::fn:span_empty"))
-      (let nd i64 (sub (var depth_rem) (i64 1)))
 
       ;; unary
       (if (slice_eq (vec_as_slice (var kbuf)) (strz_as_slice (str_z "unary")))
@@ -734,7 +829,7 @@
       (let tek i32 (call "fn:j_classify_type_ex" (vec_as_slice (var kbuf)) (borrow_mut k1) (borrow_mut k2)))
       (if (gt (var tek) (i32 0))
         (then
-          (let tid i32 (call "fn:j_parse_type" (var doc) (call "json::fn:json_obj_get" (var doc) (var nid) (vec_as_slice (var k1))) (var ws) (i64 128)))
+          (let tid i32 (call "fn:j_parse_type" (var doc) (call "json::fn:json_obj_get" (var doc) (var nid) (vec_as_slice (var k1))) (var ws) (var nd)))
           (if (lt (var tid) (i32 0)) (then (ret (i32 -1))))
           (let a i32 (call "fn:j_parse_expr" (var doc) (call "json::fn:json_obj_get" (var doc) (var nid) (vec_as_slice (var k2))) (var ws) (var nd)))
           (if (lt (var a) (i32 0)) (then (ret (i32 -1))))
@@ -814,9 +909,9 @@
       (let is_ok bool (slice_eq (vec_as_slice (var kbuf)) (strz_as_slice (str_z "ok"))))
       (if (or (var is_ok) (slice_eq (vec_as_slice (var kbuf)) (strz_as_slice (str_z "err"))))
         (then
-          (let ok_t i32 (call "fn:j_parse_type" (var doc) (call "json::fn:json_obj_get" (var doc) (var nid) (strz_as_slice (str_z "ok_type"))) (var ws) (i64 128)))
+          (let ok_t i32 (call "fn:j_parse_type" (var doc) (call "json::fn:json_obj_get" (var doc) (var nid) (strz_as_slice (str_z "ok_type"))) (var ws) (var nd)))
           (if (lt (var ok_t) (i32 0)) (then (ret (i32 -1))))
-          (let err_t i32 (call "fn:j_parse_type" (var doc) (call "json::fn:json_obj_get" (var doc) (var nid) (strz_as_slice (str_z "err_type"))) (var ws) (i64 128)))
+          (let err_t i32 (call "fn:j_parse_type" (var doc) (call "json::fn:json_obj_get" (var doc) (var nid) (strz_as_slice (str_z "err_type"))) (var ws) (var nd)))
           (if (lt (var err_t) (i32 0)) (then (ret (i32 -1))))
           (let val i32 (call "fn:j_parse_expr" (var doc) (call "json::fn:json_obj_get" (var doc) (var nid) (strz_as_slice (str_z "value"))) (var ws) (var nd)))
           (if (lt (var val) (i32 0)) (then (ret (i32 -1))))
@@ -872,7 +967,7 @@
         (then
           (let vsp (struct "buf::StrSpan") (var emp))
           (if (lt (call "fn:j_req_ident" (var doc) (var nid) (strz_as_slice (str_z "var_name")) (var ws) (borrow_mut vsp)) (i32 0)) (then (ret (i32 -1))))
-          (let et i32 (call "fn:j_parse_type" (var doc) (call "json::fn:json_obj_get" (var doc) (var nid) (strz_as_slice (str_z "elem_type"))) (var ws) (i64 128)))
+          (let et i32 (call "fn:j_parse_type" (var doc) (call "json::fn:json_obj_get" (var doc) (var nid) (strz_as_slice (str_z "elem_type"))) (var ws) (var nd)))
           (if (lt (var et) (i32 0)) (then (ret (i32 -1))))
           (let le i32 (call "fn:j_parse_expr" (var doc) (call "json::fn:json_obj_get" (var doc) (var nid) (strz_as_slice (str_z "len"))) (var ws) (var nd)))
           (if (lt (var le) (i32 0)) (then (ret (i32 -1))))
@@ -890,7 +985,7 @@
       ;; arc_new_with_drop / arc_into_raw
       (if (slice_eq (vec_as_slice (var kbuf)) (strz_as_slice (str_z "arc_new_with_drop")))
         (then
-          (let et i32 (call "fn:j_parse_type" (var doc) (call "json::fn:json_obj_get" (var doc) (var nid) (strz_as_slice (str_z "elem_type"))) (var ws) (i64 128)))
+          (let et i32 (call "fn:j_parse_type" (var doc) (call "json::fn:json_obj_get" (var doc) (var nid) (strz_as_slice (str_z "elem_type"))) (var ws) (var nd)))
           (let a i32 (call "fn:j_parse_expr" (var doc) (call "json::fn:json_obj_get" (var doc) (var nid) (strz_as_slice (str_z "value"))) (var ws) (var nd)))
           (let b i32 (call "fn:j_parse_expr" (var doc) (call "json::fn:json_obj_get" (var doc) (var nid) (strz_as_slice (str_z "drop_fn"))) (var ws) (var nd)))
           (if (or (lt (var et) (i32 0)) (or (lt (var a) (i32 0)) (lt (var b) (i32 0)))) (then (ret (i32 -1))))
