@@ -68,8 +68,8 @@ No struct layout changes to `IrExpr`:
 ### 3.3 Typechecking Rules (`telos_sh_typecheck.telos` & `telos_sh_typecheck_expr.telos`)
 Add `spec_mode: i32` and `in_old: i32` to `TcCtx`:
 - `spec_mode == 0`: executable function body (default)
-- `spec_mode == 1`: `(requires ...)` or `(invariant ...)`
-- `spec_mode == 2`: `(ensures ...)`
+- `spec_mode == 1`: `(requires ...)`
+- `spec_mode == 2`: `(ensures ...)` or `(invariant ...)` (with `old(...)` restricted strictly to function parameters & enclosing `forall` binders — never body locals or synthetic `result`)
 
 Rules enforced by `check_expr`:
 1. **`ex_forall`:**
@@ -77,9 +77,9 @@ Rules enforced by `check_expr`:
    - Typecheck `lo` and `hi`; both must have kind `ty_i64`.
    - Push a lexical binding `(e.span, ty_i64)` onto the typechecker scope, typecheck `pred`, pop binding; `pred` must have kind `ty_bool`. Result type = `ty_bool`.
 2. **`ex_old`:**
-   - If `spec_mode != 2`: emit `diag_type_mismatch` (`"old(...) is only allowed in ensures"`).
+   - If `spec_mode != 2`: emit `diag_type_mismatch` (`"old(...) is only allowed in invariant or ensures"`).
    - If `in_old != 0`: emit `diag_type_mismatch` (`"nested old(...) is not allowed"`).
-   - Set `in_old = 1`, typecheck inner `e.a` (rejecting any reference to `(var result)` while `in_old != 0` with `"old(...) cannot reference result"`), restore `in_old = 0`. Result type = type of `e.a`.
+   - Set `in_old = 1`, typecheck inner `e.a` (rejecting any body-local variable or synthetic `(var result)` while `in_old != 0`, allowing only function parameters and enclosing `forall` binders), restore `in_old = 0`. Result type = type of `e.a`.
 3. **Ghost Erasure:** `telos_sh_borrow`, `telos_sh_ct`, `telos_sh_static_gates`, and `telos_sh_codegen*` do not traverse `requires`/`ensures`/`invariant` (only executable `body`), and `telos_sh_eval` fails closed (`ok = 0`) if it ever encounters `ex_forall`/`ex_old` (already default).
 
 ---
