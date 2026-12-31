@@ -5,6 +5,7 @@
   (import "telos_sh_ir" (as "ir"))
   (import "telos_sh_vc_par" (as "par"))
   (import "telos_sh_vc_smt" (as "smt"))
+  (import "telos_sh_vc_arr" (as "arr"))
   (import "telos_sh_vc_expr" (as "vce"))
   (import "telos_sh_parser" (as "parse"))
   (import "telos_sh_typecheck" (as "tc"))
@@ -278,7 +279,7 @@
 
       (if (eq (var k) (call "ir::fn:st_let"))
         (then
-          (let ir (struct "smt::ExprRes") (struct_init "smt::ExprRes" (var emp) (var emp) (field (var s) type_id) (i32 0) (i64 0)))
+          (let ir (struct "smt::ExprRes") (call "smt::fn:eres" (var emp) (var emp) (field (var s) type_id) (i32 0) (i64 0)))
           (let src_l i32 (i32 -1))
           (if (gte (field (var s) a) (i32 0))
             (then
@@ -425,7 +426,7 @@
 
       (if (eq (var k) (call "ir::fn:st_ret"))
         (then
-          (let rr (struct "smt::ExprRes") (struct_init "smt::ExprRes" (var emp) (var emp) (field (var f) ret_tid) (i32 0) (i64 0)))
+          (let rr (struct "smt::ExprRes") (call "smt::fn:eres" (var emp) (var emp) (field (var f) ret_tid) (i32 0) (i64 0)))
           (if (gte (field (var s) a) (i32 0)) (then (set rr (call "vce::fn:eval_expr" (var ws) (var env) (var wc) (field (var s) a) (i32 1) (i64 128)))))
           (if (gt (field (var f) ens_len) (i32 0))
             (then
@@ -438,7 +439,7 @@
               (if (and (gte (field (var s) a) (i32 0)) (and (gte (var r64) (i64 0)) (lte (var r64) (i64 2147483647))))
                 (then (expr (call "vce::fn:bind_expr_fields" (var ws) (var env) (cast i32 (var r64)) (field (var s) a) (var src_r)))))
               (expr (call "fn:run_expr_range" (var ws) (var env) (var wc) (field (var f) ens_off) (field (var f) ens_len) (i32 1) (call "ir::fn:diag_contract") (var line) (var col)))
-              (if (lte (var sv_l) (vec_len (field (deref (var env)) vars))) (then (vec_truncate (field (var env) vars) (var sv_l))))
+              (expr (call "arr::fn:arr_trunc_vars" (var env) (var sv_l)))
               (if (lte (var sf_l) (vec_len (field (deref (var env)) fsyms))) (then (vec_truncate (field (var env) fsyms) (var sf_l))))))
           (ret (i32 1))))
       (ret (i32 0))))
@@ -533,7 +534,7 @@
                   (if (and (neq (var r_t) (i32 0)) (neq (var r_e) (i32 0))) (then (ret (i32 1))))
                   (if (neq (var r_t) (i32 0))
                     (then
-                      (if (lte (var sv_l) (vec_len (field (deref (var env)) vars))) (then (vec_truncate (field (var env) vars) (var sv_l))))
+                      (expr (call "arr::fn:arr_trunc_vars" (var env) (var sv_l)))
                       (expr (call "fn:prune_fsyms" (var env) (var sv_l))))
                     (else
                       (if (neq (var r_e) (i32 0))
@@ -637,7 +638,7 @@
                                 (then (expr (vec_push (field (var env) lock_slots) (cast i32 (var g64))))))))
                           (let r_lk i32 (call "fn:check_block" (var ws) (var env) (var wc) (var f) (field (var s) list_off) (field (var s) list_len) (var nd)))
                           (if (lte (var sl_lk) (vec_len (field (deref (var env)) lock_slots))) (then (vec_truncate (field (var env) lock_slots) (var sl_lk))))
-                          (if (lte (var sv_lk) (vec_len (field (deref (var env)) vars))) (then (vec_truncate (field (var env) vars) (var sv_lk))))
+                          (expr (call "arr::fn:arr_trunc_vars" (var env) (var sv_lk)))
                           (expr (call "fn:prune_fsyms" (var env) (var sv_lk)))
                           (if (neq (var r_lk) (i32 0)) (then (ret (i32 1)))))
                         (else (if (neq (call "fn:check_simple_stmt" (var ws) (var env) (var wc) (var f) (var s)) (i32 0)) (then (ret (i32 1))))))))))))
@@ -774,6 +775,7 @@
       (let f (struct "ir::IrFn") (deref (vec_borrow (field (deref (var ws)) fns) (var fidx))))
       (vec_clear (field (var env) decls_buf)) (vec_clear (field (var env) expr_buf))
       (vec_clear (field (var env) pc_spans)) (vec_clear (field (var env) vars)) (vec_clear (field (var env) fsyms))
+      (expr (call "arr::fn:arr_reset_env" (var env)))
       (field_set env last_si_eid (i32 -1)) (vec_clear (field (var env) last_si_vals)) (vec_clear (field (var env) lock_slots))
       (field_set env mod_idx (var mid))
       (if (lte (var fidx) (i64 2147483647)) (then (field_set env fn_idx (cast i32 (var fidx)))) (else (field_set env fn_idx (i32 -1))))

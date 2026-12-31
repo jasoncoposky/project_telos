@@ -751,7 +751,8 @@
                       (expr (call "buf::fn:buf_push_slice" (borrow_mut pnbuf) (strz_as_slice (str_z ".len"))))
                       (let lnsp (struct "buf::StrSpan") (call "fn:audit_intern" (var audit) (vec_as_slice (var pnbuf))))
                       (expr (vec_push (deref (var tracked)) (struct_init "TrackedSym" (i32 1) (call "ir::fn:ty_i64") (var lv) (var lnsp))))))))
-              (expr (vec_push (field (deref (var env)) vars) (struct_init "smt::SsaVar" (field (var pr) name) (var ptid) (var ver) (var lv) (var fl) (i32 -1))))))
+              (expr (vec_push (field (deref (var env)) vars) (struct_init "smt::SsaVar" (field (var pr) name) (var ptid) (var ver) (var lv) (var fl) (i32 -1))))
+              (expr (vec_push (field (deref (var env)) arr_meta) (call "smt::fn:arr_meta_empty")))))
           (set pi (add (var pi) (i64 1)))))
       (ret)))
 
@@ -949,6 +950,7 @@
           (set rlv (call "smt::fn:decl_const" (var env) (i32 1) (call "ir::fn:ty_i64")))
           (expr (call "smt::fn:pc_nonneg" (var env) (var rlv)))))
       (expr (vec_push (field (deref (var env)) vars) (struct_init "smt::SsaVar" (var res_sp) (var rtid) (var rver) (var rlv) (i64 -1) (i32 -1))))
+      (expr (vec_push (field (deref (var env)) arr_meta) (call "smt::fn:arr_meta_empty")))
       (let ens_spans (vec (struct "buf::StrSpan")) (vec_new (struct "buf::StrSpan")))
       (let all_ens_ok i32 (i32 1))
       (let ej i64 (i64 0))

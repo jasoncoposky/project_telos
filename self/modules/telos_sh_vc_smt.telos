@@ -7,9 +7,7 @@
   (import "telos_sh_ir" (as "ir"))
   (import "telos_sh_vc_par" (as "par"))
 
-  ;; ============================================================================
   ;; Public SSA, Field Symbol, & VC Environment Structs
-  ;; ============================================================================
   (struct "SsaVar" (vis public)
     (field name (struct "buf::StrSpan"))
     (field tid i32)
@@ -25,12 +23,19 @@
     (field ver i32)
     (field len_ver i32))
 
+  (struct "ArrMeta" (vis public) (field arr_ver i32) (field elem_bits i32) (field off_sp (struct "buf::StrSpan")))
+
+  (fn "fn:arr_meta_empty" (name "arr_meta_empty") (export_c false) (vis public) (params) (ret (struct "ArrMeta")) (effects)
+    (body (ret (struct_init "ArrMeta" (i32 -1) (i32 0) (call "buf::fn:span_empty")))))
+
   (struct "ExprRes" (vis public)
-    (field val_sp (struct "buf::StrSpan"))
-    (field len_sp (struct "buf::StrSpan"))
-    (field tid i32)
-    (field is_const i32)
-    (field const_val i64))
+    (field val_sp (struct "buf::StrSpan")) (field len_sp (struct "buf::StrSpan"))
+    (field tid i32) (field is_const i32) (field const_val i64)
+    (field arr_sp (struct "buf::StrSpan")) (field arr_bits i32) (field arr_off_sp (struct "buf::StrSpan")))
+
+  (fn "fn:eres" (name "eres") (export_c false) (vis public)
+    (params (v (struct "buf::StrSpan")) (l (struct "buf::StrSpan")) (t i32) (ic i32) (cv i64)) (ret (struct "ExprRes")) (effects)
+    (body (let e (struct "buf::StrSpan") (call "buf::fn:span_empty")) (ret (struct_init "ExprRes" (var v) (var l) (var t) (var ic) (var cv) (var e) (i32 0) (var e)))))
 
   (struct "VcEnv" (vis public)
     (field mod_idx i32)
@@ -68,8 +73,10 @@
     (field batch_jobs (vec (struct "par::PendingVc")))
     (field loop_failed (vec i32))
     (field loop_parent (vec i32))
-    (field fn_ovf_failed (vec i32))
-    (field fn_chk_o (vec i32)))
+    (field fn_ovf_failed (vec i32)) (field fn_chk_o (vec i32))
+    (field arr_meta (vec (struct "ArrMeta"))) (field qvars (vec (struct "SsaVar")))
+    (field entry_vars (vec (struct "SsaVar"))) (field entry_arr_meta (vec (struct "ArrMeta")))
+    (field arr_enabled i32) (field has_arrays i32) (field has_quants i32) (field in_old_eval i32))
 
   (fn "fn:vc_env_new" (name "vc_env_new") (export_c false) (vis public)
     (params (timeout_ms i32) (strict_ovf i32) (res_sp (struct "buf::StrSpan")))
@@ -83,11 +90,12 @@
         (i32 -1) (vec_new (struct "ExprRes")) (vec_new i32) (vec_new i32)
         (i32 0) (i32 -1)
         (vec_new u8) (vec_new u8) (vec_new i32) (vec_new i32) (vec_new i32)
-        (vec_new (struct "par::PendingVc")) (vec_new i32) (vec_new i32) (vec_new i32) (vec_new i32)))))
+        (vec_new (struct "par::PendingVc")) (vec_new i32) (vec_new i32) (vec_new i32) (vec_new i32)
+        (vec_new (struct "ArrMeta")) (vec_new (struct "SsaVar"))
+        (vec_new (struct "SsaVar")) (vec_new (struct "ArrMeta"))
+        (i32 0) (i32 0) (i32 0) (i32 0)))))
 
-  ;; ============================================================================
   ;; IR Arena & Type Classification Helpers
-  ;; ============================================================================
   (fn "fn:get_idx" (name "get_idx") (export_c false) (vis public)
     (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (pos i64))
     (ret i32) (effects read_mem)
@@ -226,9 +234,7 @@
       (ret (slice_eq (subslice (vec_as_slice (field (deref (var ws)) pool)) (var ao) (var al))
                      (subslice (vec_as_slice (field (deref (var ws)) pool)) (var bo) (var bl))))))
 
-  ;; ============================================================================
   ;; SMT-LIB2 Expression Buffer Builders & Path Condition Primitives
-  ;; ============================================================================
   (fn "fn:ebuf_make" (name "ebuf_make") (export_c false) (vis private)
     (params (st i64) (en i64)) (ret (struct "buf::StrSpan")) (effects)
     (body
@@ -298,7 +304,7 @@
   (fn "fn:w2_res" (name "w2_res") (export_c false) (vis public)
     (params (env (mut_ref (struct "VcEnv"))) (op (slice u8)) (a (struct "buf::StrSpan")) (b (struct "buf::StrSpan")) (tid i32))
     (ret (struct "ExprRes")) (effects read_mem write_mem alloc)
-    (body (ret (struct_init "ExprRes" (call "fn:w2" (var env) (var op) (var a) (var b)) (call "buf::fn:span_empty") (var tid) (i32 0) (i64 0)))))
+    (body (ret (call "fn:eres" (call "fn:w2" (var env) (var op) (var a) (var b)) (call "buf::fn:span_empty") (var tid) (i32 0) (i64 0)))))
 
   (fn "fn:bv_lit" (name "bv_lit") (export_c false) (vis public)
     (params (env (mut_ref (struct "VcEnv"))) (w i32) (val u64))
@@ -381,9 +387,7 @@
       (let eqs (struct "buf::StrSpan") (call "fn:w2" (var env) (strz_as_slice (str_z "=")) (var ls) (var rhs)))
       (expr (call "fn:pc_push" (var env) (var eqs))) (ret)))
 
-  ;; ============================================================================
   ;; SSA Variables, Field Symbols, Snapshots, Branch Merge, & Vec Lengths
-  ;; ============================================================================
   (fn "fn:push_bound_var" (name "push_bound_var") (export_c false) (vis public)
     (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (env (mut_ref (struct "VcEnv")))
             (nsp (struct "buf::StrSpan")) (tid i32) (vsp (struct "buf::StrSpan")) (lsp (struct "buf::StrSpan")))
@@ -397,7 +401,8 @@
         (then (set lv (call "fn:decl_const" (var env) (i32 1) (call "ir::fn:ty_i64")))
               (expr (call "fn:pc_nonneg" (var env) (var lv)))
               (expr (call "fn:pc_eq_sym" (var env) (i32 1) (var lv) (var lsp)))))
-      (expr (vec_push (field (var env) vars) (struct_init "SsaVar" (var nsp) (var tid) (var ver) (var lv) (var fl) (i32 -1)))) (ret)))
+      (expr (vec_push (field (var env) vars) (struct_init "SsaVar" (var nsp) (var tid) (var ver) (var lv) (var fl) (i32 -1))))
+      (expr (vec_push (field (var env) arr_meta) (call "fn:arr_meta_empty"))) (ret)))
 
   (fn "fn:var_lookup" (name "var_lookup") (export_c false) (vis public)
     (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (env (mut_ref (struct "VcEnv"))) (sp (struct "buf::StrSpan")))
@@ -703,7 +708,11 @@
     (body
       (vec_clear (field (var env) vars)) (let n i64 (vec_len (deref (var s)))) (let i i64 (i64 0))
       (while (lt (var i) (var n)) (invariant (gte (var i) (i64 0)) (lte (var i) (var n))) (decreases (sub (var n) (var i)))
-        (body (expr (vec_push (field (var env) vars) (deref (vec_borrow (deref (var s)) (var i))))) (set i (add (var i) (i64 1))))) (ret)))
+        (body (expr (vec_push (field (var env) vars) (deref (vec_borrow (deref (var s)) (var i))))) (set i (add (var i) (i64 1)))))
+      (if (lte (var n) (vec_len (field (deref (var env)) arr_meta))) (then (vec_truncate (field (var env) arr_meta) (var n)))
+        (else (let j i64 (vec_len (field (deref (var env)) arr_meta)))
+              (while (lt (var j) (var n)) (invariant (gte (var j) (i64 0)) (lte (var j) (var n))) (decreases (sub (var n) (var j)))
+                (body (expr (vec_push (field (var env) arr_meta) (call "fn:arr_meta_empty"))) (set j (add (var j) (i64 1))))))) (ret)))
 
   (fn "fn:snap_fsyms" (name "snap_fsyms") (export_c false) (vis public)
     (params (env (mut_ref (struct "VcEnv")))) (ret (vec (struct "FieldSym"))) (effects read_mem write_mem alloc)
@@ -809,9 +818,7 @@
                     (then (vec_set (field (var env) fsyms) (var j) (struct_init "FieldSym" (field (var ft) root_slot) (field (var ft) field_name) (field (var ft) tid) (var mv) (var ml)))))))
           (set j (add (var j) (i64 1))))) (ret)))
 
-  ;; ============================================================================
   ;; Deterministic Z3-C Verification Barrier & Safety VC Generators
-  ;; ============================================================================
   (fn "fn:inc_pass" (name "inc_pass") (export_c false) (vis public)
     (params (env (mut_ref (struct "VcEnv"))) (is_b i32)) (ret void) (effects read_mem write_mem)
     (body
@@ -867,6 +874,13 @@
       (if (or (lt (var off) (i64 0)) (or (lte (var ln) (i64 0)) (gt (add (var off) (var ln)) (var el)))) (then (ret)))
       (expr (vec_extend_slice (var dst) (subslice (vec_as_slice (field (deref (var env)) expr_buf)) (var off) (var ln)))) (ret)))
 
+  (fn "fn:push_logic_hdr" (name "push_logic_hdr") (export_c false) (vis private)
+    (params (env (mut_ref (struct "VcEnv"))) (smt (mut_ref (vec u8)))) (ret void) (effects read_mem write_mem alloc)
+    (body
+      (if (neq (field (deref (var env)) has_quants) (i32 0)) (then (expr (vec_extend_slice (var smt) (strz_as_slice (str_z "(set-logic AUFBV)\n")))))
+        (else (if (neq (field (deref (var env)) has_arrays) (i32 0)) (then (expr (vec_extend_slice (var smt) (strz_as_slice (str_z "(set-logic QF_ABV)\n")))))
+                (else (expr (vec_extend_slice (var smt) (strz_as_slice (str_z "(set-logic QF_BV)\n")))))))) (ret)))
+
   (fn "fn:check_vc" (name "check_vc") (export_c false) (vis public)
     (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (env (mut_ref (struct "VcEnv")))
             (wc (mut_ref (struct "cache::WalCache")))
@@ -881,7 +895,7 @@
         (then (if (slice_eq (subslice (vec_as_slice (field (deref (var env)) expr_buf)) (var go) (var gl)) (strz_as_slice (str_z "true")))
                 (then (expr (call "fn:inc_pass" (var env) (var is_b))) (ret (i32 1))))))
       (let smt (vec u8) (vec_new u8))
-      (expr (vec_extend_slice (var smt) (strz_as_slice (str_z "(set-logic QF_BV)\n"))))
+      (expr (call "fn:push_logic_hdr" (var env) (borrow_mut smt)))
       (expr (vec_extend_slice (var smt) (vec_as_slice (field (deref (var env)) decls_buf))))
       (let np i64 (vec_len (field (deref (var env)) pc_spans))) (let i i64 (i64 0))
       (while (lt (var i) (var np)) (invariant (gte (var i) (i64 0)) (lte (var i) (var np))) (decreases (sub (var np) (var i)))
@@ -937,7 +951,7 @@
       (let np i64 (vec_len (field (deref (var env)) pc_spans)))
       (if (lte (var np) (i64 0)) (then (ret (i32 1))))
       (let smt (vec u8) (vec_new u8))
-      (expr (vec_extend_slice (var smt) (strz_as_slice (str_z "(set-logic QF_BV)\n"))))
+      (expr (call "fn:push_logic_hdr" (var env) (borrow_mut smt)))
       (expr (vec_extend_slice (var smt) (vec_as_slice (field (deref (var env)) decls_buf))))
       (let i i64 (i64 0))
       (while (lt (var i) (var np)) (invariant (gte (var i) (i64 0)) (lte (var i) (var np))) (decreases (sub (var np) (var i)))
@@ -1104,7 +1118,7 @@
               (or (eq (var sk) (call "ir::fn:ty_f64"))
                   (or (eq (var dk) (call "ir::fn:ty_f32")) (eq (var dk) (call "ir::fn:ty_f64")))))
         (then (ret (call "fn:fresh_res" (var ws) (var env) (var dtid)))))
-      (if (eq (var sk) (var dk)) (then (ret (struct_init "ExprRes" (field (var ar) val_sp) (var emp) (var dtid) (field (var ar) is_const) (field (var ar) const_val)))))
+      (if (eq (var sk) (var dk)) (then (ret (call "fn:eres" (field (var ar) val_sp) (var emp) (var dtid) (field (var ar) is_const) (field (var ar) const_val)))))
       (let dw i32 (call "fn:kind_width" (var dk))) (let sw i32 (call "fn:kind_width" (var sk)))
       (if (and (neq (field (var ar) is_const) (i32 0)) (and (gt (var sw) (i32 0)) (gt (var dw) (i32 0))))
         (then (let cv i64 (field (var ar) const_val))
@@ -1112,21 +1126,21 @@
               (if (eq (var dk) (call "ir::fn:ty_u16")) (then (set cv (& (var cv) (i64 65535)))))
               (if (eq (var dk) (call "ir::fn:ty_i32")) (then (set cv (cast i64 (cast i32 (var cv))))))
               (if (eq (var dk) (call "ir::fn:ty_u32")) (then (set cv (& (var cv) (i64 4294967295)))))
-              (ret (struct_init "ExprRes" (call "fn:bv_lit" (var env) (var dw) (cast u64 (var cv))) (var emp) (var dtid) (i32 1) (var cv)))))
+              (ret (call "fn:eres" (call "fn:bv_lit" (var env) (var dw) (cast u64 (var cv))) (var emp) (var dtid) (i32 1) (var cv)))))
       (let av (struct "buf::StrSpan") (field (var ar) val_sp))
       (if (eq (var sk) (call "ir::fn:ty_bool"))
         (then
           (let b1 (struct "buf::StrSpan") (call "fn:bv_lit" (var env) (var dw) (u64 1)))
           (let b0 (struct "buf::StrSpan") (call "fn:bv_lit" (var env) (var dw) (u64 0)))
           (let it (struct "buf::StrSpan") (call "fn:ebuf_wrap" (var env) (strz_as_slice (str_z "ite")) (var av) (var b1) (var b0) (i32 3)))
-          (ret (struct_init "ExprRes" (var it) (var emp) (var dtid) (i32 0) (i64 0)))))
+          (ret (call "fn:eres" (var it) (var emp) (var dtid) (i32 0) (i64 0)))))
       (if (eq (var dk) (call "ir::fn:ty_bool"))
         (then
           (let b0 (struct "buf::StrSpan") (call "fn:bv_lit" (var env) (var sw) (u64 0)))
           (let eq0 (struct "buf::StrSpan") (call "fn:w2" (var env) (strz_as_slice (str_z "=")) (var av) (var b0)))
           (let nz (struct "buf::StrSpan") (call "fn:w1" (var env) (strz_as_slice (str_z "not")) (var eq0)))
-          (ret (struct_init "ExprRes" (var nz) (var emp) (var dtid) (i32 0) (i64 0)))))
-      (if (eq (var sw) (var dw)) (then (ret (struct_init "ExprRes" (var av) (var emp) (var dtid) (i32 0) (i64 0)))))
+          (ret (call "fn:eres" (var nz) (var emp) (var dtid) (i32 0) (i64 0)))))
+      (if (eq (var sw) (var dw)) (then (ret (call "fn:eres" (var av) (var emp) (var dtid) (i32 0) (i64 0)))))
       (let op (vec u8) (vec_new u8))
       (if (gt (var dw) (var sw))
         (then (if (or (eq (var sk) (call "ir::fn:ty_i32")) (eq (var sk) (call "ir::fn:ty_i64")))
@@ -1137,7 +1151,7 @@
         (else (expr (vec_extend_slice (var op) (strz_as_slice (str_z "(_ extract "))))
               (expr (call "buf::fn:buf_push_u64_dec" (borrow_mut op) (cast u64 (sub (var dw) (i32 1)))))
               (expr (vec_extend_slice (var op) (strz_as_slice (str_z " 0)"))))))
-      (ret (struct_init "ExprRes" (call "fn:w1" (var env) (vec_as_slice (var op)) (var av)) (var emp) (var dtid) (i32 0) (i64 0)))))
+      (ret (call "fn:eres" (call "fn:w1" (var env) (vec_as_slice (var op)) (var av)) (var emp) (var dtid) (i32 0) (i64 0)))))
 
   (fn "fn:eval_binop" (name "eval_binop") (export_c false) (vis public)
     (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (env (mut_ref (struct "VcEnv")))
@@ -1168,7 +1182,7 @@
       (if (eq (var op) (call "ir::fn:op_neq"))
         (then (let eqs (struct "buf::StrSpan") (call "fn:w2" (var env) (strz_as_slice (str_z "=")) (var a) (var b)))
               (let neqs (struct "buf::StrSpan") (call "fn:w1" (var env) (strz_as_slice (str_z "not")) (var eqs)))
-              (ret (struct_init "ExprRes" (var neqs) (call "buf::fn:span_empty") (var rtid) (i32 0) (i64 0)))))
+              (ret (call "fn:eres" (var neqs) (call "buf::fn:span_empty") (var rtid) (i32 0) (i64 0)))))
       (if (eq (var op) (call "ir::fn:op_lt")) (then (if (var sig) (then (ret (call "fn:w2_res" (var env) (strz_as_slice (str_z "bvslt")) (var a) (var b) (var rtid)))) (else (ret (call "fn:w2_res" (var env) (strz_as_slice (str_z "bvult")) (var a) (var b) (var rtid)))))))
       (if (eq (var op) (call "ir::fn:op_lte")) (then (if (var sig) (then (ret (call "fn:w2_res" (var env) (strz_as_slice (str_z "bvsle")) (var a) (var b) (var rtid)))) (else (ret (call "fn:w2_res" (var env) (strz_as_slice (str_z "bvule")) (var a) (var b) (var rtid)))))))
       (if (eq (var op) (call "ir::fn:op_gt")) (then (if (var sig) (then (ret (call "fn:w2_res" (var env) (strz_as_slice (str_z "bvsgt")) (var a) (var b) (var rtid)))) (else (ret (call "fn:w2_res" (var env) (strz_as_slice (str_z "bvugt")) (var a) (var b) (var rtid)))))))
@@ -1195,5 +1209,5 @@
         (else (if (call "fn:has_sym_len" (var ws) (var tid))
                 (then (let lid i32 (call "fn:decl_const" (var env) (i32 1) (call "ir::fn:ty_i64")))
                       (expr (call "fn:pc_nonneg" (var env) (var lid))) (set lsp (call "fn:sym_sp" (var env) (i32 1) (var lid)))))))
-      (ret (struct_init "ExprRes" (var vsp) (var lsp) (var tid) (i32 0) (i64 0)))))
+      (ret (call "fn:eres" (var vsp) (var lsp) (var tid) (i32 0) (i64 0)))))
 )

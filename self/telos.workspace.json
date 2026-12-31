@@ -96,6 +96,10 @@
       "path": "modules/telos_sh_vc_smt.telos"
     },
     {
+      "name": "telos_sh_vc_arr",
+      "path": "modules/telos_sh_vc_arr.telos"
+    },
+    {
       "name": "telos_sh_vc_expr",
       "path": "modules/telos_sh_vc_expr.telos"
     },
