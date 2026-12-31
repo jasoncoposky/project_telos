@@ -84,17 +84,6 @@
         (else (expr (call "fn:ps" (var out) (str_z "\"\"")))))
       (ret)))
 
-  (fn "fn:tcb_span_eq_slice" (name "tcb_span_eq_slice") (export_c false) (vis private)
-    (params (rep (mut_ref (struct "TcbReport"))) (sp (struct "buf::StrSpan")) (s (slice u8)))
-    (ret bool) (effects read_mem)
-    (body
-      (let pl i64 (vec_len (field (deref (var rep)) pool)))
-      (let o i64 (cast i64 (field (var sp) off)))
-      (let l i64 (cast i64 (field (var sp) len)))
-      (if (or (lt (var o) (i64 0)) (or (lt (var l) (i64 0)) (gt (add (var o) (var l)) (var pl))))
-        (then (set o (i64 0)) (set l (i64 0))))
-      (ret (slice_eq (subslice (vec_as_slice (field (deref (var rep)) pool)) (var o) (var l)) (var s)))))
-
   (fn "fn:tcb_span_cmp" (name "tcb_span_cmp") (export_c false) (vis private)
     (params (rep (mut_ref (struct "TcbReport"))) (a (struct "buf::StrSpan")) (b (struct "buf::StrSpan")))
     (ret i32) (effects read_mem)
@@ -159,8 +148,61 @@
   ;; ============================================================================
   ;; Deduplicated Entry Recording & Clause Rendering
   ;; ============================================================================
+  (fn "fn:cmp_clauses_sexpr" (name "tcb_cmp_clauses_sexpr") (export_c false) (vis private)
+    (params (rep (mut_ref (struct "TcbReport"))) (a (struct "TcbEntry")) (b (struct "TcbEntry")))
+    (ret i32) (effects read_mem)
+    (body
+      (let ao i64 (cast i64 (field (var a) sexp_off)))
+      (let al i64 (cast i64 (field (var a) sexp_len)))
+      (let bo i64 (cast i64 (field (var b) sexp_off)))
+      (let bl i64 (cast i64 (field (var b) sexp_len)))
+      (if (lt (var al) (i64 0)) (then (set al (i64 0))))
+      (if (lt (var bl) (i64 0)) (then (set bl (i64 0))))
+      (let ml i64 (var al))
+      (if (lt (var bl) (var ml)) (then (set ml (var bl))))
+      (let i i64 (i64 0))
+      (while (lt (var i) (var ml))
+        (invariant (gte (var i) (i64 0)) (lte (var i) (var ml)))
+        (decreases (sub (var ml) (var i)))
+        (body
+          (let nc i64 (vec_len (field (deref (var rep)) clauses)))
+          (let ai i64 (add (var ao) (var i)))
+          (let bi i64 (add (var bo) (var i)))
+          (let sa (struct "buf::StrSpan") (call "buf::fn:span_empty"))
+          (let sb (struct "buf::StrSpan") (call "buf::fn:span_empty"))
+          (if (and (gte (var ai) (i64 0)) (lt (var ai) (var nc)))
+            (then (set sa (deref (vec_borrow (field (deref (var rep)) clauses) (var ai))))))
+          (if (and (gte (var bi) (i64 0)) (lt (var bi) (var nc)))
+            (then (set sb (deref (vec_borrow (field (deref (var rep)) clauses) (var bi))))))
+          (let c i32 (call "fn:tcb_span_cmp" (var rep) (var sa) (var sb)))
+          (if (neq (var c) (i32 0)) (then (ret (var c))))
+          (set i (add (var i) (i64 1)))))
+      (if (lt (var al) (var bl)) (then (ret (i32 -1))))
+      (if (gt (var al) (var bl)) (then (ret (i32 1))))
+      (ret (i32 0))))
+
+  (fn "fn:entry_eq" (name "tcb_entry_eq") (export_c false) (vis private)
+    (params (rep (mut_ref (struct "TcbReport"))) (a (struct "TcbEntry")) (b (struct "TcbEntry")))
+    (ret bool) (effects read_mem)
+    (body
+      (if (or (neq (field (var a) kind_id) (field (var b) kind_id))
+              (or (neq (field (var a) is_direct) (field (var b) is_direct))
+                  (neq (field (var a) has_contract) (field (var b) has_contract))))
+        (then (ret (bool false))))
+      (if (neq (call "fn:tcb_span_cmp" (var rep) (field (var a) symbol) (field (var b) symbol)) (i32 0))
+        (then (ret (bool false))))
+      (if (neq (call "fn:tcb_span_cmp" (var rep) (field (var a) c_name) (field (var b) c_name)) (i32 0))
+        (then (ret (bool false))))
+      (if (neq (call "fn:tcb_span_cmp" (var rep) (field (var a) mod_name) (field (var b) mod_name)) (i32 0))
+        (then (ret (bool false))))
+      (if (neq (call "fn:tcb_span_cmp" (var rep) (field (var a) via_fn) (field (var b) via_fn)) (i32 0))
+        (then (ret (bool false))))
+      (if (neq (field (var a) has_contract) (i32 0))
+        (then (ret (eq (call "fn:cmp_clauses_sexpr" (var rep) (var a) (var b)) (i32 0)))))
+      (ret (bool true))))
+
   (fn "fn:has_entry" (name "tcb_has_entry") (export_c false) (vis private)
-    (params (rep (mut_ref (struct "TcbReport"))) (kind_id i32) (sym_s (slice u8)) (via_s (slice u8)) (is_direct i32))
+    (params (rep (mut_ref (struct "TcbReport"))) (cand (struct "TcbEntry")))
     (ret bool) (effects read_mem)
     (body
       (let n i64 (vec_len (field (deref (var rep)) entries)))
@@ -172,12 +214,8 @@
           (if (lt (var i) (vec_len (field (deref (var rep)) entries)))
             (then
               (let en (struct "TcbEntry") (deref (vec_borrow (field (deref (var rep)) entries) (var i))))
-              (if (and (eq (field (var en) kind_id) (var kind_id))
-                       (eq (field (var en) is_direct) (var is_direct)))
-                (then
-                  (if (and (call "fn:tcb_span_eq_slice" (var rep) (field (var en) symbol) (var sym_s))
-                           (call "fn:tcb_span_eq_slice" (var rep) (field (var en) via_fn) (var via_s)))
-                    (then (ret (bool true))))))))
+              (if (call "fn:entry_eq" (var rep) (var en) (var cand))
+                (then (ret (bool true))))))
           (set i (add (var i) (i64 1)))))
       (ret (bool false))))
 
@@ -188,13 +226,12 @@
             (rep (mut_ref (struct "TcbReport"))))
     (ret void) (effects read_mem write_mem alloc)
     (body
-      (if (call "fn:has_entry" (var rep) (var kind_id) (var sym_s) (var via_s) (var is_direct))
-        (then (ret)))
+      (let pool_snap i64 (vec_len (field (deref (var rep)) pool)))
+      (let clauses_snap i64 (vec_len (field (deref (var rep)) clauses)))
       (let sym_sp (struct "buf::StrSpan") (call "fn:tcb_intern" (var rep) (var sym_s)))
       (let cn_sp (struct "buf::StrSpan") (call "fn:tcb_intern" (var rep) (var c_name_s)))
       (let mod_sp (struct "buf::StrSpan") (call "fn:tcb_intern" (var rep) (var mod_s)))
       (let via_sp (struct "buf::StrSpan") (call "fn:tcb_intern" (var rep) (var via_s)))
-      (let hc i32 (i32 0))
       (let eng_off i32 (i32 0))
       (let eng_len i32 (i32 0))
       (let sexp_off i32 (i32 0))
@@ -203,7 +240,6 @@
       (let el64 i64 (cast i64 (var ens_len)))
       (if (and (gte (var eo64) (i64 0)) (gt (var el64) (i64 0)))
         (then
-          (set hc (i32 1))
           (let tmp (vec u8) (vec_new u8))
           (let e0 i64 (vec_len (field (deref (var rep)) clauses)))
           (let i i64 (i64 0))
@@ -245,9 +281,19 @@
             (then
               (set sexp_off (cast i32 (var s0)))
               (set sexp_len (cast i32 (sub (var s1) (var s0))))))))
-      (expr (vec_push (field (var rep) entries)
+      (let hc i32 (i32 0))
+      (if (gt (var sexp_len) (i32 0)) (then (set hc (i32 1))))
+      (let cand (struct "TcbEntry")
         (struct_init "TcbEntry" (var kind_id) (var sym_sp) (var cn_sp) (var mod_sp) (var via_sp)
-          (var is_direct) (var hc) (var eng_off) (var eng_len) (var sexp_off) (var sexp_len))))
+          (var is_direct) (var hc) (var eng_off) (var eng_len) (var sexp_off) (var sexp_len)))
+      (if (call "fn:has_entry" (var rep) (var cand))
+        (then
+          (if (and (gte (var pool_snap) (i64 0)) (lte (var pool_snap) (vec_len (field (deref (var rep)) pool))))
+            (then (vec_truncate (field (var rep) pool) (var pool_snap))))
+          (if (and (gte (var clauses_snap) (i64 0)) (lte (var clauses_snap) (vec_len (field (deref (var rep)) clauses))))
+            (then (vec_truncate (field (var rep) clauses) (var clauses_snap))))
+          (ret)))
+      (expr (vec_push (field (var rep) entries) (var cand)))
       (ret)))
 
   (fn "fn:record_ws_extern" (name "tcb_record_ws_extern") (export_c false) (vis private)
@@ -379,6 +425,33 @@
         (then
           (expr (call "fn:record_ws_fn_ptr" (var ws) (field (var e) a) (var cur_mod) (var cur_via) (var is_direct) (var rep)))))
 
+      ;; Implicit destructor callback in arc_new_with_drop -> enqueue or record TCB entry
+      (if (and (eq (var k) (call "ir::fn:ex_arc_new_with_drop")) (gte (field (var e) b) (i32 0)))
+        (then
+          (let b64 i64 (cast i64 (field (var e) b)))
+          (if (and (gte (var b64) (i64 0)) (lt (var b64) (vec_len (field (deref (var ws)) exprs))))
+            (then
+              (let be (struct "ir::IrExpr") (deref (vec_borrow (field (deref (var ws)) exprs) (var b64))))
+              (if (eq (field (var be) kind) (call "ir::fn:ex_fn_addr"))
+                (then
+                  (if (eq (field (var be) callee_is_extern) (i32 0))
+                    (then
+                      (let dcidx i32 (field (var be) callee_idx))
+                      (let dc64 i64 (cast i64 (var dcidx)))
+                      (if (and (gte (var dc64) (i64 0)) (lt (var dc64) (vec_len (var visited))))
+                        (then
+                          (if (eq (cast i32 (deref (vec_borrow (var visited) (var dc64)))) (i32 0))
+                            (then
+                              (vec_set (var visited) (var dc64) (cast u8 (i32 1)))
+                              (expr (vec_push (var queue) (var dcidx))))))))
+                    (else
+                      (if (eq (field (var be) callee_is_extern) (i32 1))
+                        (then
+                          (expr (call "fn:record_ws_extern" (var ws) (field (var be) callee_idx) (field (var be) callee_mod)
+                            (var cur_via) (var is_direct) (var rep))))))))
+                (else
+                  (expr (call "fn:record_ws_fn_ptr" (var ws) (field (var e) b) (var cur_mod) (var cur_via) (var is_direct) (var rep)))))))))
+
       ;; Recurse into sub-expressions
       (if (gte (field (var e) a) (i32 0))
         (then (expr (call "fn:scan_expr" (var ws) (field (var e) a) (var cur_mod) (var cur_via) (var is_direct) (var visited) (var queue) (var rep) (var nd)))))
@@ -426,14 +499,14 @@
               (let s (struct "ir::IrStmt") (deref (vec_borrow (field (deref (var ws)) stmts) (var s64))))
               (let k i32 (field (var s) kind))
               (if (gte (field (var s) a) (i32 0))
-                (then (expr (call "fn:scan_expr" (var ws) (field (var s) a) (var cur_mod) (var cur_via) (var is_direct) (var visited) (var queue) (var rep) (i64 64)))))
+                (then (expr (call "fn:scan_expr" (var ws) (field (var s) a) (var cur_mod) (var cur_via) (var is_direct) (var visited) (var queue) (var rep) (i64 256)))))
               (if (gte (field (var s) b) (i32 0))
-                (then (expr (call "fn:scan_expr" (var ws) (field (var s) b) (var cur_mod) (var cur_via) (var is_direct) (var visited) (var queue) (var rep) (i64 64)))))
+                (then (expr (call "fn:scan_expr" (var ws) (field (var s) b) (var cur_mod) (var cur_via) (var is_direct) (var visited) (var queue) (var rep) (i64 256)))))
               (if (and (gte (field (var s) c) (i32 0))
                        (and (neq (var k) (call "ir::fn:st_slice_store"))
                             (and (neq (var k) (call "ir::fn:st_atomic_store"))
                                  (neq (var k) (call "ir::fn:st_condvar_notify")))))
-                (then (expr (call "fn:scan_expr" (var ws) (field (var s) c) (var cur_mod) (var cur_via) (var is_direct) (var visited) (var queue) (var rep) (i64 64)))))
+                (then (expr (call "fn:scan_expr" (var ws) (field (var s) c) (var cur_mod) (var cur_via) (var is_direct) (var visited) (var queue) (var rep) (i64 256)))))
               (if (eq (var k) (call "ir::fn:st_slice_copy"))
                 (then
                   (let co i64 (cast i64 (field (var s) list_off)))
@@ -447,7 +520,7 @@
                         (body
                           (let ae i32 (call "ir::fn:ws_idx_at" (var ws) (add (var co) (var j))))
                           (if (gte (var ae) (i32 0))
-                            (then (expr (call "fn:scan_expr" (var ws) (var ae) (var cur_mod) (var cur_via) (var is_direct) (var visited) (var queue) (var rep) (i64 64)))))
+                            (then (expr (call "fn:scan_expr" (var ws) (var ae) (var cur_mod) (var cur_via) (var is_direct) (var visited) (var queue) (var rep) (i64 256)))))
                           (set j (add (var j) (i64 1)))))))))
               (if (or (eq (var k) (call "ir::fn:st_if")) (eq (var k) (call "ir::fn:st_match_result")))
                 (then
@@ -474,7 +547,13 @@
         (then (ret (lt (field (var a) kind_id) (field (var b) kind_id)))))
       (let cs i32 (call "fn:tcb_span_cmp" (var rep) (field (var a) symbol) (field (var b) symbol)))
       (if (neq (var cs) (i32 0)) (then (ret (lt (var cs) (i32 0)))))
-      (ret (lt (call "fn:tcb_span_cmp" (var rep) (field (var a) via_fn) (field (var b) via_fn)) (i32 0)))))
+      (let cv i32 (call "fn:tcb_span_cmp" (var rep) (field (var a) via_fn) (field (var b) via_fn)))
+      (if (neq (var cv) (i32 0)) (then (ret (lt (var cv) (i32 0)))))
+      (let cm i32 (call "fn:tcb_span_cmp" (var rep) (field (var a) mod_name) (field (var b) mod_name)))
+      (if (neq (var cm) (i32 0)) (then (ret (lt (var cm) (i32 0)))))
+      (let cc i32 (call "fn:tcb_span_cmp" (var rep) (field (var a) c_name) (field (var b) c_name)))
+      (if (neq (var cc) (i32 0)) (then (ret (lt (var cc) (i32 0)))))
+      (ret (lt (call "fn:cmp_clauses_sexpr" (var rep) (var a) (var b)) (i32 0)))))
 
   (fn "fn:sort_entries" (name "tcb_sort_entries") (export_c false) (vis private)
     (params (rep (mut_ref (struct "TcbReport"))))
@@ -559,7 +638,7 @@
               (if (eq (var cur_idx) (var root_fn_idx)) (then (set is_dir (i32 1))))
               (expr (call "fn:scan_block" (var ws) (field (var cf) body_off) (field (var cf) body_len)
                 (var cur_mod) (field (var cf) id_span) (var is_dir)
-                (borrow_mut visited) (borrow_mut queue) (borrow_mut rep) (i64 64)))))))
+                (borrow_mut visited) (borrow_mut queue) (borrow_mut rep) (i64 256)))))))
 
       (expr (call "fn:sort_entries" (borrow_mut rep)))
 
