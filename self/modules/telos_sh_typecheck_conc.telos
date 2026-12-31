@@ -411,25 +411,21 @@
           (expr (call "tce::fn:expect_eq" (var ws) (var ctx) (var ta) (var et) (var line) (var col)))
           (if (eq (var k) (call "ir::fn:ex_arc_new_with_drop"))
             (then
-              (let sig_ok bool (bool false))
               (let tb64 i64 (cast i64 (var tb)))
               (if (and (gte (var tb64) (i64 0)) (lt (var tb64) (vec_len (field (deref (var ws)) types))))
                 (then
                   (let fpt (struct "ir::IrType") (deref (vec_borrow (field (deref (var ws)) types) (var tb64))))
-                  (if (and (eq (field (var fpt) kind) (call "ir::fn:ty_fn_ptr"))
-                           (and (eq (field (var fpt) struct_idx) (i32 1))
-                                (eq (call "tce::fn:type_kind" (var ws) (field (var fpt) elem_tid)) (call "ir::fn:ty_void"))))
-                    (then
-                      (let po i64 (cast i64 (field (var fpt) struct_mod)))
-                      (if (and (gte (var po) (i64 0)) (lt (var po) (vec_len (field (deref (var ws)) idx_list))))
+                  (if (neq (field (var fpt) kind) (call "ir::fn:ty_fn_ptr"))
+                    (then (expr (call "tce::fn:err_tm" (var ws) (var ctx) (var line) (var col))))
+                    (else
+                      (let mr_et i32 (call "tce::fn:mk_wrap" (var ws) (call "ir::fn:ty_mut_ref") (var et)))
+                      (let poff_d i32 (call "ir::fn:ws_add_idx" (var ws) (var mr_et)))
+                      (if (gte (var poff_d) (i32 0))
                         (then
-                          (let p0 i32 (deref (vec_borrow (field (deref (var ws)) idx_list) (var po))))
-                          (let p0_el i32 (call "tce::fn:type_elem" (var ws) (var p0)))
-                          (if (and (eq (call "tce::fn:type_kind" (var ws) (var p0)) (call "ir::fn:ty_mut_ref"))
-                                   (call "tce::fn:types_compat" (var ws) (var p0_el) (var et) (i32 0) (i64 32)))
-                            (then (set sig_ok (bool true))))))))))
-              (if (and (gte (var tb) (i32 0)) (not (var sig_ok)))
-                (then (expr (call "tce::fn:err_tm" (var ws) (var ctx) (var line) (var col)))))))
+                          (let want_drop i32 (call "tce::fn:mk_type" (var ws) (call "ir::fn:ty_fn_ptr")
+                            (field (deref (var ctx)) prim_void) (field (var fpt) err_tid)
+                            (var emp) (var poff_d) (i32 1) (i64 0)))
+                          (expr (call "tce::fn:expect_eq" (var ws) (var ctx) (var tb) (var want_drop) (var line) (var col)))))))))))
           (let atid i32 (call "tce::fn:mk_wrap" (var ws) (call "ir::fn:ty_arc") (var et)))
           (ret (call "tce::fn:mk_type" (var ws) (call "ir::fn:ty_result") (var atid) (field (deref (var ctx)) prim_i32) (var emp) (i32 -1) (i32 -1) (i64 0)))))
 

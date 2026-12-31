@@ -714,7 +714,9 @@
                             (var allow_sub) (var line) (var col) (var nd)))))
                   (set pi (add (var pi) (i64 1)))))))
           (ret)))
-      (if (or (eq (var k) (call "ir::fn:ty_ref")) (or (eq (var k) (call "ir::fn:ty_slice")) (eq (var k) (call "ir::fn:ty_arc"))))
+      (if (or (eq (var k) (call "ir::fn:ty_ref"))
+              (or (eq (var k) (call "ir::fn:ty_slice"))
+                  (or (eq (var k) (call "ir::fn:ty_arc")) (eq (var k) (call "ir::fn:ty_thread_handle")))))
         (then (expr (call "fn:record_fn_ptr_coercions" (var ws) (var ctx) (field (var gt) elem_tid) (field (var wt) elem_tid) (var allow_sub) (var line) (var col) (var nd))) (ret)))
       (if (eq (var k) (call "ir::fn:ty_result"))
         (then

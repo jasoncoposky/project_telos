@@ -1131,6 +1131,21 @@
         (strz_as_slice (str_z "(module \"g2_n6\" (ir_version 10) (fn \"fn:f\" (name \"f\") (vis public) (params (cb (fn_ptr (params (x i64)) (ret i64) (effects) (requires (eq (var result) (i64 0)))))) (ret void) (effects) (body (ret))))"))
         (call "ir::fn:diag_type_mismatch"))) (then (ret (i64 37))))
 
+      ;; Coercion recording through thread_handle and arc_new_with_drop
+      (let g2th (struct "ir::WorkspaceIr") (call "ir::fn:ws_new"))
+      (if (neq (call "parse::fn:parse_module_bytes" (borrow_mut g2th)
+        (strz_as_slice (str_z "(module \"g2_th\" (ir_version 10) (fn \"fn:mk_cb\" (name \"mk_cb\") (vis public) (params) (ret (fn_ptr (params i64) (ret i64) (effects))) (effects) (body (ret (fn_ptr_null (fn_ptr (params i64) (ret i64) (effects)))))) (fn \"fn:run_th\" (name \"run_th\") (vis public) (params) (ret void) (effects thread) (body (let h (thread_handle (fn_ptr (params (y i64)) (ret i64) (effects) (ensures (gt (var result) (i64 0))))) (spawn \"fn:mk_cb\")) (expr (join h)) (ret))))"))) (i32 0))
+        (then (ret (i64 42))))
+      (if (neq (call "fn:typecheck_workspace" (borrow_mut g2th)) (i32 0)) (then (ret (i64 43))))
+      (if (neq (vec_len (field (var g2th) fn_ptr_coercions)) (i64 1)) (then (ret (i64 44))))
+
+      (let g2ad (struct "ir::WorkspaceIr") (call "ir::fn:ws_new"))
+      (if (neq (call "parse::fn:parse_module_bytes" (borrow_mut g2ad)
+        (strz_as_slice (str_z "(module \"g2_ad\" (ir_version 10) (struct \"Item\" (vis public) (field v i64)) (fn \"fn:drop_with_req\" (name \"drop_with_req\") (vis public) (params (x (mut_ref (struct \"Item\")))) (ret void) (effects read_mem) (requires (gt (field (deref (var x)) v) (i64 0))) (body (ret))) (fn \"fn:mk_arc\" (name \"mk_arc\") (vis public) (params) (ret i32) (effects alloc) (body (let r (result (arc (struct \"Item\")) i32) (arc_new_with_drop (struct \"Item\") (struct_init \"Item\" (i64 1)) (fn_addr \"fn:drop_with_req\"))) (ret (i32 0)))))"))) (i32 0))
+        (then (ret (i64 45))))
+      (if (neq (call "fn:typecheck_workspace" (borrow_mut g2ad)) (i32 0)) (then (ret (i64 46))))
+      (if (neq (vec_len (field (var g2ad) fn_ptr_coercions)) (i64 1)) (then (ret (i64 47))))
+
       (ret (i64 0))))
 
   ;; Real self-typechecking of the entire project_telos/self workspace (all 6+ modules including itself!)
