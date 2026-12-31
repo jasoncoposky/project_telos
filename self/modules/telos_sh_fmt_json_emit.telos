@@ -471,6 +471,7 @@
    (if (eq (var k) (call "ir::fn:ex_is_ok")) (then (ret (call "fn:pu" (var out) (str_z "is_ok") (str_z "operand")))))
    (if (eq (var k) (call "ir::fn:ex_unwrap_ok")) (then (ret (call "fn:pu" (var out) (str_z "unwrap_ok") (str_z "operand")))))
    (if (eq (var k) (call "ir::fn:ex_unwrap_err")) (then (ret (call "fn:pu" (var out) (str_z "unwrap_err") (str_z "operand")))))
+   (if (eq (var k) (call "ir::fn:ex_old")) (then (ret (call "fn:pu" (var out) (str_z "old") (str_z "expr")))))
    (ret (i32 0))))
 
   ;; Emit binary expr (a, b) with custom key names; returns 1 if matched
@@ -788,6 +789,19 @@
      (expr (call "fn:ps" (var out) (str_z ",\"mutex\":")))
      (if (lt (call "fn:emit_expr_rec" (var ws) (field (var e) b) (var out) (var nd)) (i32 0)) (then (ret (i32 -1))))
      (expr (call "fn:ps" (var out) (str_z ",\"timeout_ns\":")))
+     (if (lt (call "fn:emit_expr_rec" (var ws) (field (var e) c) (var out) (var nd)) (i32 0)) (then (ret (i32 -1))))
+     (expr (call "fn:pb" (var out) (i32 125)))
+     (ret (i32 0))))
+
+   ;; Forall
+   (if (eq (var k) (call "ir::fn:ex_forall"))
+    (then
+     (expr (call "fn:pws" (var ws) (var out) (str_z "{\"kind\":\"forall\",\"var\":") (field (var e) span)))
+     (expr (call "fn:ps" (var out) (str_z ",\"lo\":")))
+     (if (lt (call "fn:emit_expr_rec" (var ws) (field (var e) a) (var out) (var nd)) (i32 0)) (then (ret (i32 -1))))
+     (expr (call "fn:ps" (var out) (str_z ",\"hi\":")))
+     (if (lt (call "fn:emit_expr_rec" (var ws) (field (var e) b) (var out) (var nd)) (i32 0)) (then (ret (i32 -1))))
+     (expr (call "fn:ps" (var out) (str_z ",\"body\":")))
      (if (lt (call "fn:emit_expr_rec" (var ws) (field (var e) c) (var out) (var nd)) (i32 0)) (then (ret (i32 -1))))
      (expr (call "fn:pb" (var out) (i32 125)))
      (ret (i32 0))))

@@ -611,6 +611,7 @@
       (if (slice_eq (var ks) (strz_as_slice (str_z "is_ok"))) (then (expr (call "buf::fn:buf_push_slice" (var key_out) (strz_as_slice (str_z "operand")))) (ret (call "ir::fn:ex_is_ok"))))
       (if (slice_eq (var ks) (strz_as_slice (str_z "unwrap_ok"))) (then (expr (call "buf::fn:buf_push_slice" (var key_out) (strz_as_slice (str_z "operand")))) (ret (call "ir::fn:ex_unwrap_ok"))))
       (if (slice_eq (var ks) (strz_as_slice (str_z "unwrap_err"))) (then (expr (call "buf::fn:buf_push_slice" (var key_out) (strz_as_slice (str_z "operand")))) (ret (call "ir::fn:ex_unwrap_err"))))
+      (if (slice_eq (var ks) (strz_as_slice (str_z "old"))) (then (expr (call "buf::fn:buf_push_slice" (var key_out) (strz_as_slice (str_z "expr")))) (ret (call "ir::fn:ex_old"))))
       (ret (i32 0))))
 
   ;; Classify 2-child exprs; returns ex_* > 0 and sets k1, k2
@@ -940,6 +941,17 @@
           (let c i32 (call "fn:j_parse_expr" (var doc) (call "json::fn:json_obj_get" (var doc) (var nid) (strz_as_slice (str_z "desired"))) (var ws) (var nd)))
           (if (or (lt (var a) (i32 0)) (or (lt (var b) (i32 0)) (lt (var c) (i32 0)))) (then (ret (i32 -1))))
           (ret (call "fn:j_add_expr" (var ws) (call "ir::fn:ex_atomic_cas") (add (mul (var mo1) (i32 8)) (var mo2)) (i64 0) (var emp) (i32 -1) (var a) (var b) (var c) (i32 0) (i32 0)))))
+
+      ;; forall
+      (if (slice_eq (vec_as_slice (var kbuf)) (strz_as_slice (str_z "forall")))
+        (then
+          (let vsp (struct "buf::StrSpan") (var emp))
+          (if (lt (call "fn:j_req_ident" (var doc) (var nid) (strz_as_slice (str_z "var")) (var ws) (borrow_mut vsp)) (i32 0)) (then (ret (i32 -1))))
+          (let lo i32 (call "fn:j_parse_expr" (var doc) (call "json::fn:json_obj_get" (var doc) (var nid) (strz_as_slice (str_z "lo"))) (var ws) (var nd)))
+          (let hi i32 (call "fn:j_parse_expr" (var doc) (call "json::fn:json_obj_get" (var doc) (var nid) (strz_as_slice (str_z "hi"))) (var ws) (var nd)))
+          (let bd i32 (call "fn:j_parse_expr" (var doc) (call "json::fn:json_obj_get" (var doc) (var nid) (strz_as_slice (str_z "body"))) (var ws) (var nd)))
+          (if (or (lt (var lo) (i32 0)) (or (lt (var hi) (i32 0)) (lt (var bd) (i32 0)))) (then (ret (i32 -1))))
+          (ret (call "fn:j_add_expr" (var ws) (call "ir::fn:ex_forall") (i32 0) (i64 0) (var vsp) (i32 -1) (var lo) (var hi) (var bd) (i32 0) (i32 0)))))
 
       (ret (i32 -1))))
 

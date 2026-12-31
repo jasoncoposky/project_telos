@@ -358,6 +358,7 @@
       (if (eq (var k) (call "ir::fn:ex_is_ok")) (then (expr (call "fn:ps" (var out) (str_z "(is_ok "))) (ret (i32 1))))
       (if (eq (var k) (call "ir::fn:ex_unwrap_ok")) (then (expr (call "fn:ps" (var out) (str_z "(unwrap_ok "))) (ret (i32 1))))
       (if (eq (var k) (call "ir::fn:ex_unwrap_err")) (then (expr (call "fn:ps" (var out) (str_z "(unwrap_err "))) (ret (i32 1))))
+      (if (eq (var k) (call "ir::fn:ex_old")) (then (expr (call "fn:ps" (var out) (str_z "(old "))) (ret (i32 1))))
       (ret (i32 0))))
 
   (fn "fn:emit_sexpr_head_2" (name "emit_sexpr_head_2") (export_c false) (vis private)
@@ -604,6 +605,18 @@
           (expr (call "fn:pb" (var out) (i32 32)))
           (if (lt (call "fn:emit_expr_rec" (var ws) (field (var e) b) (var out) (var nd)) (i32 0)) (then (ret (i32 -1))))
           (expr (call "fn:pb" (var out) (i32 32)))
+          (if (lt (call "fn:emit_expr_rec" (var ws) (field (var e) c) (var out) (var nd)) (i32 0)) (then (ret (i32 -1))))
+          (expr (call "fn:pb" (var out) (i32 41))) (ret (i32 0))))
+
+      (if (eq (var k) (call "ir::fn:ex_forall"))
+        (then
+          (expr (call "fn:ps" (var out) (str_z "(forall (")))
+          (expr (call "fn:push_ws_raw" (var ws) (field (var e) span) (var out)))
+          (expr (call "fn:ps" (var out) (str_z " i64) (range ")))
+          (if (lt (call "fn:emit_expr_rec" (var ws) (field (var e) a) (var out) (var nd)) (i32 0)) (then (ret (i32 -1))))
+          (expr (call "fn:pb" (var out) (i32 32)))
+          (if (lt (call "fn:emit_expr_rec" (var ws) (field (var e) b) (var out) (var nd)) (i32 0)) (then (ret (i32 -1))))
+          (expr (call "fn:ps" (var out) (str_z ") ")))
           (if (lt (call "fn:emit_expr_rec" (var ws) (field (var e) c) (var out) (var nd)) (i32 0)) (then (ret (i32 -1))))
           (expr (call "fn:pb" (var out) (i32 41))) (ret (i32 0))))
 

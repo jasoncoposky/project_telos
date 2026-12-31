@@ -126,6 +126,8 @@
   (fn "fn:ex_clock_monotonic_ns" (name "ex_clock_monotonic_ns") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 80))))
   (fn "fn:ex_cpu_count" (name "ex_cpu_count") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 81))))
   (fn "fn:ex_os_errno_get" (name "ex_os_errno_get") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 82))))
+  (fn "fn:ex_forall" (name "ex_forall") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 83))))
+  (fn "fn:ex_old" (name "ex_old") (export_c false) (vis public) (params) (ret i32) (effects) (body (ret (i32 84))))
 
   ;; ============================================================================
   ;; BinOp / UnOp Constants (op_* -> i32)
