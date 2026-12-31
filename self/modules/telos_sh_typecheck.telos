@@ -156,7 +156,7 @@
             (then
               (let itid i32 (call "tcc::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) a) (i64 128)))
               (expr (call "tce::fn:expect_eq" (var ws) (var ctx) (var itid) (var tid) (var line) (var col)))))
-          (expr (vec_push (var scope) (struct_init "tce::ScopeVar" (field (var s) span) (var tid) (var depth) (i32 0))))
+          (expr (vec_push (var scope) (struct_init "tce::ScopeVar" (field (var s) span) (var tid) (var depth) (i32 0) (i32 0))))
           (ret (i32 0))))
 
       (if (eq (var k) (call "ir::fn:st_set"))
@@ -507,7 +507,7 @@
                       (set err_tid (field (var rt) err_tid))))))))
           (let saved1 i64 (vec_len (var scope)))
           (if (gt (field (field (var s) span) len) (i32 0))
-            (then (expr (vec_push (var scope) (struct_init "tce::ScopeVar" (field (var s) span) (var ok_tid) (var next_depth) (i32 0))))))
+            (then (expr (vec_push (var scope) (struct_init "tce::ScopeVar" (field (var s) span) (var ok_tid) (var next_depth) (i32 0) (i32 0))))))
           (let r_ok i32 (i32 0))
           (let ooff i64 (cast i64 (field (var s) list_off)))
           (let olen i64 (cast i64 (field (var s) list_len)))
@@ -529,7 +529,7 @@
           (if (gt (field (var s) inv_len) (i32 0))
             (then
               (let err_sp (struct "buf::StrSpan") (struct_init "buf::StrSpan" (field (var s) inv_off) (field (var s) inv_len)))
-              (expr (vec_push (var scope) (struct_init "tce::ScopeVar" (var err_sp) (var err_tid) (var next_depth) (i32 0))))))
+              (expr (vec_push (var scope) (struct_init "tce::ScopeVar" (var err_sp) (var err_tid) (var next_depth) (i32 0) (i32 0))))))
           (let r_err i32 (i32 0))
           (let eoff i64 (cast i64 (field (var s) else_off)))
           (let elen i64 (cast i64 (field (var s) else_len)))
@@ -563,7 +563,7 @@
                   (field (var s) dec_expr) (var line) (var col)))))
           (let saved_l i64 (vec_len (var scope)))
           (if (and (gte (var g_tid) (i32 0)) (gt (field (field (var s) span) len) (i32 0)))
-            (then (expr (vec_push (var scope) (struct_init "tce::ScopeVar" (field (var s) span) (var g_tid) (var next_depth) (i32 1))))))
+            (then (expr (vec_push (var scope) (struct_init "tce::ScopeVar" (field (var s) span) (var g_tid) (var next_depth) (i32 1) (i32 0))))))
           (let r_lk i32 (i32 0))
           (let loff i64 (cast i64 (field (var s) list_off)))
           (let llen i64 (cast i64 (field (var s) list_len)))
@@ -612,8 +612,9 @@
               (if (lt (var idx) (vec_len (field (deref (var ws)) params)))
                 (then
                   (let pr (struct "ir::IrParam") (deref (vec_borrow (field (deref (var ws)) params) (var idx))))
-                  (expr (vec_push (var scope) (struct_init "tce::ScopeVar" (field (var pr) name) (field (var pr) type_id) (i32 0) (i32 0))))))
+                  (expr (vec_push (var scope) (struct_init "tce::ScopeVar" (field (var pr) name) (field (var pr) type_id) (i32 0) (i32 0) (i32 0))))))
               (set pi (add (var pi) (i64 1)))))))
+      (field_set ctx param_scope_len (vec_len (var scope)))
 
       (field_set ctx spec_mode (i32 1))
       (field_set ctx in_old (i32 0))
@@ -630,7 +631,7 @@
         (then
           (let saved_p i64 (vec_len (var scope)))
           (if (neq (call "tce::fn:type_kind" (var ws) (field (var f) ret_tid)) (call "ir::fn:ty_void"))
-            (then (expr (vec_push (var scope) (struct_init "tce::ScopeVar" (field (deref (var ctx)) result_sp) (field (var f) ret_tid) (i32 1) (i32 0))))))
+            (then (expr (vec_push (var scope) (struct_init "tce::ScopeVar" (field (deref (var ctx)) result_sp) (field (var f) ret_tid) (i32 1) (i32 0) (i32 0))))))
           (field_set ctx spec_mode (i32 2))
           (field_set ctx in_old (i32 0))
           (expr (call "fn:check_bool_expr_range" (var ws) (var ctx) (borrow_mut scope) (field (var f) ens_off) (field (var f) ens_len) (field (var f) line)))
@@ -779,7 +780,7 @@
                   (field_set ctx mod_idx (var mod_idx))
                   (field_set ctx fn_eff (i32 0))
                   (field_set ctx spec_mode (i32 0))
-                  (field_set ctx in_old (i32 0))
+                  (field_set ctx in_old (i32 0)) (field_set ctx param_scope_len (i64 0))
                   (if (neq (call "fn:global_type_forbidden" (var ws) (field (var g) type_id) (i64 32)) (i32 0))
                     (then (expr (call "tce::fn:tc_err" (var ws) (var ctx) (call "ir::fn:diag_type_mismatch") (field (var g) line) (i32 1)))))
                   (let gscope (vec (struct "tce::ScopeVar")) (vec_new (struct "tce::ScopeVar")))
@@ -816,7 +817,7 @@
               (let t (struct "ir::IrTest") (deref (vec_borrow (field (deref (var ws)) tests) (var ti))))
               (let cur_mod i32 (field (var t) mod_idx)) (let line i32 (field (var t) line))
               (field_set ctx mod_idx (var cur_mod)) (field_set ctx fn_eff (i32 127))
-              (field_set ctx spec_mode (i32 0)) (field_set ctx in_old (i32 0))
+              (field_set ctx spec_mode (i32 0)) (field_set ctx in_old (i32 0)) (field_set ctx param_scope_len (i64 0))
               (let tgt i32 (var cur_mod)) (let sym_sp (struct "buf::StrSpan") (field (var t) target_span))
               (if (eq (call "tce::fn:split_qual_name" (var ws) (var ctx) (var cur_mod) (field (var t) target_span) (var line) (i32 1) (borrow_mut tgt) (borrow_mut sym_sp)) (i32 0))
                 (then
@@ -892,7 +893,7 @@
       (let ctx (struct "tce::TcCtx")
         (struct_init "tce::TcCtx" (i32 0) (var p_void) (i32 0) (i32 0)
           (var p_void) (var p_bool) (var p_u8) (var p_u16) (var p_i32) (var p_i64) (var p_u32) (var p_u64)
-          (var p_f32) (var p_f64) (var p_raw) (var p_rawbuf) (var p_su8) (var p_res) (var res_sp) (i32 0) (i32 0)))
+          (var p_f32) (var p_f64) (var p_raw) (var p_rawbuf) (var p_su8) (var p_res) (var res_sp) (i32 0) (i32 0) (i64 0)))
 
       (let order (vec i32) (vec_new i32))
       (let tlen i64 (vec_len (field (deref (var ws)) topo_order)))
@@ -1035,7 +1036,7 @@
       ;; 8. Ghost forall/old positive & negative checks
       (let gw (struct "ir::WorkspaceIr") (call "ir::fn:ws_new"))
       (if (neq (call "parse::fn:parse_module_bytes" (borrow_mut gw)
-        (strz_as_slice (str_z "(module \"g_ok\" (ir_version 10) (fn \"fn:z\" (name \"z\") (vis public) (params (s (mut_slice u8))) (ret void) (effects write_mem) (requires (forall (i i64) (range (i64 0) (slice_len (var s))) (gte (slice_index (var s) (var i)) (cast u8 (i32 0))))) (ensures (forall (i i64) (range (i64 0) (slice_len (var s))) (eq (slice_index (var s) (var i)) (old (slice_index (var s) (var i)))))) (body (let k i64 (i64 0)) (while (lt (var k) (slice_len (var s))) (invariant (forall (j i64) (range (i64 0) (var k)) (gte (slice_index (var s) (var j)) (cast u8 (i32 0))))) (decreases (sub (slice_len (var s)) (var k))) (body (set k (add (var k) (i64 1))))) (ret))) (fn \"fn:vr\" (name \"vr\") (vis public) (params (result (mut_ref i64))) (ret void) (effects write_mem) (ensures (eq (deref (var result)) (old (deref (var result))))) (body (ret))))"))) (i32 0))
+        (strz_as_slice (str_z "(module \"g_ok\" (ir_version 10) (fn \"fn:z\" (name \"z\") (vis public) (params (s (mut_slice u8))) (ret void) (effects write_mem) (requires (forall (i i64) (range (i64 0) (slice_len (var s))) (gte (slice_index (var s) (var i)) (cast u8 (i32 0))))) (ensures (forall (i i64) (range (i64 0) (slice_len (var s))) (eq (slice_index (var s) (var i)) (old (slice_index (var s) (var i)))))) (body (let k i64 (i64 0)) (while (lt (var k) (slice_len (var s))) (invariant (forall (j i64) (range (i64 0) (var k)) (eq (slice_index (var s) (var j)) (old (slice_index (var s) (var j)))))) (decreases (sub (slice_len (var s)) (var k))) (body (set k (add (var k) (i64 1))))) (ret))) (fn \"fn:vr\" (name \"vr\") (vis public) (params (result (mut_ref i64))) (ret void) (effects write_mem) (ensures (eq (deref (var result)) (old (deref (var result))))) (body (ret))))"))) (i32 0))
         (then (ret (i64 13))))
       (if (neq (call "fn:typecheck_workspace" (borrow_mut gw)) (i32 0)) (then (ret (i64 14))))
       (if (not (call "fn:expect_neg1"
@@ -1051,7 +1052,7 @@
         (strz_as_slice (str_z "(module \"g_n4\" (ir_version 10) (fn \"fn:f\" (name \"f\") (vis public) (params (x i64)) (ret i64) (effects) (ensures (eq (old (old (var x))) (var x))) (body (ret (var x)))))"))
         (call "ir::fn:diag_type_mismatch"))) (then (ret (i64 18))))
       (if (not (call "fn:expect_neg1"
-        (strz_as_slice (str_z "(module \"g_n5\" (ir_version 10) (fn \"fn:f\" (name \"f\") (vis public) (params (n i64)) (ret i64) (effects) (body (let k i64 (i64 0)) (while (lt (var k) (var n)) (invariant (eq (old (var n)) (var n))) (decreases (sub (var n) (var k))) (body (set k (add (var k) (i64 1))))) (ret (var k)))))"))
+        (strz_as_slice (str_z "(module \"g_n5\" (ir_version 10) (fn \"fn:f\" (name \"f\") (vis public) (params (n i64)) (ret i64) (effects) (body (let k i64 (i64 0)) (while (lt (var k) (var n)) (invariant (eq (old (var k)) (var k))) (decreases (sub (var n) (var k))) (body (set k (add (var k) (i64 1))))) (ret (var k)))))"))
         (call "ir::fn:diag_type_mismatch"))) (then (ret (i64 19))))
       (if (not (call "fn:expect_neg1"
         (strz_as_slice (str_z "(module \"g_n6\" (ir_version 10) (fn \"fn:f\" (name \"f\") (vis public) (params (n i64)) (ret i64) (effects) (decreases (cast i64 (forall (i i64) (range (i64 0) (var n)) (gte (var i) (i64 0))))) (body (ret (var n)))))"))

@@ -303,7 +303,7 @@
           (ret (call "smt::fn:w2" (var env) (strz_as_slice (str_z "=")) (var sel) (var b1)))))
       (ret (var sel))))
 
-  (fn "fn:arr_is_ambig_root" (name "arr_is_ambig_root") (export_c false) (vis private)
+  (fn "fn:arr_is_ambig_root" (name "arr_is_ambig_root") (export_c false) (vis public)
     (params (env (mut_ref (struct "smt::VcEnv"))) (rslot i32))
     (ret i32) (effects read_mem)
     (body
@@ -314,7 +314,7 @@
             (then (ret (i32 1))))))
       (ret (i32 0))))
 
-  (fn "fn:arr_propagate_ver" (name "arr_propagate_ver") (export_c false) (vis private)
+  (fn "fn:arr_propagate_ver" (name "arr_propagate_ver") (export_c false) (vis public)
     (params (env (mut_ref (struct "smt::VcEnv"))) (slot i32) (rslot i32) (old_id i32) (new_id i32) (bits i32))
     (ret void) (effects read_mem write_mem alloc)
     (body
@@ -374,7 +374,7 @@
           (set k (add (var k) (i64 1)))))
       (ret)))
 
-  (fn "fn:arr_havoc_all" (name "arr_havoc_all") (export_c false) (vis private)
+  (fn "fn:arr_havoc_all" (name "arr_havoc_all") (export_c false) (vis public)
     (params (env (mut_ref (struct "smt::VcEnv"))))
     (ret void) (effects read_mem write_mem alloc)
     (body

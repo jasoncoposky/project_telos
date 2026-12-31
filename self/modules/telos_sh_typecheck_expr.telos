@@ -10,7 +10,8 @@
     (field name (struct "buf::StrSpan"))
     (field tid i32)
     (field depth i32)
-    (field is_lock_guard i32))
+    (field is_lock_guard i32)
+    (field is_ghost_qvar i32))
 
   (struct "TcCtx" (vis public)
     (field mod_idx i32)
@@ -32,9 +33,10 @@
     (field prim_slice_u8 i32)
     (field prim_res_i64_i32 i32)
     (field result_sp (struct "buf::StrSpan"))
-    ;; spec_mode: 0=body, 1=requires/invariant, 2=ensures
+    ;; spec_mode: 0=body, 1=requires, 2=invariant/ensures
     (field spec_mode i32)
-    (field in_old i32))
+    (field in_old i32)
+    (field param_scope_len i64))
 
   ;; ============================================================================
   ;; Diagnostics, Effect Checks & Type Arena Helpers
@@ -638,6 +640,24 @@
   ;; ============================================================================
   ;; Lexical Scope & Non-Recursive Expression Helpers
   ;; ============================================================================
+  (fn "fn:scope_lookup_idx" (name "scope_lookup_idx") (export_c false) (vis public)
+    (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (scope (mut_ref (vec (struct "ScopeVar"))))
+            (name_sp (struct "buf::StrSpan")))
+    (ret i64)
+    (effects read_mem)
+    (body
+      (let n i64 (vec_len (var scope)))
+      (let rem i64 (var n))
+      (while (gt (var rem) (i64 0))
+        (invariant (gte (var rem) (i64 0)) (lte (var rem) (var n)))
+        (decreases (var rem))
+        (body
+          (let idx i64 (sub (var rem) (i64 1)))
+          (let sv (struct "ScopeVar") (deref (vec_borrow (deref (var scope)) (var idx))))
+          (if (call "fn:span_eq" (var ws) (field (var sv) name) (var name_sp)) (then (ret (var idx))))
+          (set rem (var idx))))
+      (ret (i64 -1))))
+
   (fn "fn:scope_lookup" (name "scope_lookup") (export_c false) (vis public)
     (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (scope (mut_ref (vec (struct "ScopeVar"))))
             (name_sp (struct "buf::StrSpan")))
@@ -1288,13 +1308,18 @@
                       (or (eq (var k) (call "ir::fn:ex_var_addr_mut"))
                           (or (eq (var k) (call "ir::fn:ex_buf_as_slice")) (eq (var k) (call "ir::fn:ex_buf_as_mut_slice")))))))
         (then
-          (if (and (neq (field (deref (var ctx)) in_old) (i32 0))
-                   (and (neq (call "fn:type_kind" (var ws) (field (deref (var ctx)) fn_ret_tid)) (call "ir::fn:ty_void"))
-                        (call "fn:span_eq" (var ws) (field (var e) span) (field (deref (var ctx)) result_sp))))
-            (then (ret (call "fn:err_tm" (var ws) (var ctx) (var line) (var col)))))
           (if (eq (var k) (call "ir::fn:ex_var_addr_mut"))
             (then (expr (call "fn:check_eff" (var ws) (var ctx) (| (call "ir::fn:eff_ffi") (call "ir::fn:eff_write_mem")) (var line) (var col)))))
-          (let vtid i32 (call "fn:scope_lookup" (var ws) (var scope) (field (var e) span)))
+          (let sidx i64 (call "fn:scope_lookup_idx" (var ws) (var scope) (field (var e) span)))
+          (let vtid i32 (i32 -1))
+          (if (and (gte (var sidx) (i64 0)) (lt (var sidx) (vec_len (var scope))))
+            (then
+              (let sv (struct "ScopeVar") (deref (vec_borrow (deref (var scope)) (var sidx))))
+              (if (and (neq (field (deref (var ctx)) in_old) (i32 0))
+                       (and (gte (var sidx) (field (deref (var ctx)) param_scope_len))
+                            (eq (field (var sv) is_ghost_qvar) (i32 0))))
+                (then (ret (call "fn:err_tm" (var ws) (var ctx) (var line) (var col)))))
+              (set vtid (field (var sv) tid))))
           (if (lt (var vtid) (i32 0))
             (then
               (let cm i32 (field (deref (var ctx)) mod_idx))

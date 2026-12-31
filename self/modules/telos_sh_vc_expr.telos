@@ -505,9 +505,10 @@
           (let man i64 (vec_len (var mut_aslots))) (let mai i64 (i64 0))
           (while (lt (var mai) (var man)) (invariant (gte (var mai) (i64 0)) (lte (var mai) (var man))) (decreases (sub (var man) (var mai)))
             (body (expr (call "arr::fn:arr_havoc_slot" (var env) (deref (vec_borrow (var mut_aslots) (var mai))))) (set mai (add (var mai) (i64 1)))))
-          ;; 7c. Post-call: assume callee ensures with post-havoc mut_ref bindings (direct calls only)
-          (if (and (and (var is_direct) (eq (var k) (call "ir::fn:ex_call")))
-                   (and (gte (var c64) (i64 0)) (lt (var c64) (vec_len (field (deref (var ws)) fns)))))
+          ;; 7c. Post-call: assume callee ensures with post-havoc mut_ref bindings (direct calls only; skip inside forall qvars)
+          (if (and (eq (vec_len (field (deref (var env)) qvars)) (i64 0))
+                   (and (and (var is_direct) (eq (var k) (call "ir::fn:ex_call")))
+                        (and (gte (var c64) (i64 0)) (lt (var c64) (vec_len (field (deref (var ws)) fns))))))
             (then
               (let cf (struct "ir::IrFn") (deref (vec_borrow (field (deref (var ws)) fns) (var c64))))
               (if (gt (field (var cf) ens_len) (i32 0))

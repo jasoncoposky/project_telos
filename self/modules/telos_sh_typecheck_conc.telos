@@ -615,7 +615,7 @@
           (expr (call "tce::fn:expect_kind" (var ws) (var ctx) (var tlo) (call "ir::fn:ty_i64") (var line) (var col)))
           (expr (call "tce::fn:expect_kind" (var ws) (var ctx) (var thi) (call "ir::fn:ty_i64") (var line) (var col)))
           (let saved_s i64 (vec_len (var scope)))
-          (expr (vec_push (var scope) (struct_init "tce::ScopeVar" (field (var e) span) (field (deref (var ctx)) prim_i64) (i32 0) (i32 0))))
+          (expr (vec_push (var scope) (struct_init "tce::ScopeVar" (field (var e) span) (field (deref (var ctx)) prim_i64) (i32 0) (i32 0) (i32 1))))
           (let tpred i32 (call "fn:check_expr" (var ws) (var ctx) (var scope) (field (var e) c) (var nd)))
           (expr (call "tce::fn:expect_kind" (var ws) (var ctx) (var tpred) (call "ir::fn:ty_bool") (var line) (var col)))
           (if (and (gte (var saved_s) (i64 0)) (lte (var saved_s) (vec_len (var scope)))) (then (vec_truncate (var scope) (var saved_s))))

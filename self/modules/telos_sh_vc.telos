@@ -142,6 +142,7 @@
         (then
           (let vr (struct "smt::ExprRes") (call "vce::fn:eval_expr" (var ws) (var env) (var wc) (field (var s) a) (i32 1) (i64 128)))
           (let sl i32 (call "smt::fn:var_lookup" (var ws) (var env) (field (var s) span)))
+          (let raw_sl i32 (var sl))
           (if (eq (var k) (call "ir::fn:st_set"))
             (then
               (let s0_64 i64 (cast i64 (var sl)))
@@ -165,7 +166,9 @@
                   (let v (struct "smt::SsaVar") (deref (vec_borrow (field (deref (var env)) vars) (var s64))))
                   (expr (call "smt::fn:pc_eq_sym" (var env) (i32 0) (field (var v) ver) (field (var vr) val_sp)))
                   (expr (call "smt::fn:pc_eq_sym" (var env) (i32 1) (field (var v) len_ver) (field (var vr) len_sp)))
-                  (expr (call "aro::fn:arr_bind_from_res" (var ws) (var env) (var sl) (var vr)))))))
+                  (if (eq (var k) (call "ir::fn:st_deref_set"))
+                    (then (expr (call "aro::fn:arr_deref_set_update" (var ws) (var env) (var raw_sl) (var sl) (var vr))))
+                    (else (expr (call "aro::fn:arr_bind_from_res" (var ws) (var env) (var sl) (var vr)))))))))
           (ret (i32 0))))
 
       (if (eq (var k) (call "ir::fn:st_field_set"))
