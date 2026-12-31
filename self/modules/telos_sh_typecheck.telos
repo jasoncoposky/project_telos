@@ -1035,7 +1035,7 @@
       ;; 8. Ghost forall/old positive & negative checks
       (let gw (struct "ir::WorkspaceIr") (call "ir::fn:ws_new"))
       (if (neq (call "parse::fn:parse_module_bytes" (borrow_mut gw)
-        (strz_as_slice (str_z "(module \"g_ok\" (ir_version 10) (fn \"fn:z\" (name \"z\") (vis public) (params (s (mut_slice u8))) (ret void) (effects write_mem) (requires (forall (i i64) (range (i64 0) (slice_len (var s))) (gte (slice_index (var s) (var i)) (cast u8 (i32 0))))) (ensures (forall (i i64) (range (i64 0) (slice_len (var s))) (eq (slice_index (var s) (var i)) (old (slice_index (var s) (var i)))))) (body (let k i64 (i64 0)) (while (lt (var k) (slice_len (var s))) (invariant (forall (j i64) (range (i64 0) (var k)) (gte (slice_index (var s) (var j)) (cast u8 (i32 0))))) (decreases (sub (slice_len (var s)) (var k))) (body (set k (add (var k) (i64 1))))) (ret))))"))) (i32 0))
+        (strz_as_slice (str_z "(module \"g_ok\" (ir_version 10) (fn \"fn:z\" (name \"z\") (vis public) (params (s (mut_slice u8))) (ret void) (effects write_mem) (requires (forall (i i64) (range (i64 0) (slice_len (var s))) (gte (slice_index (var s) (var i)) (cast u8 (i32 0))))) (ensures (forall (i i64) (range (i64 0) (slice_len (var s))) (eq (slice_index (var s) (var i)) (old (slice_index (var s) (var i)))))) (body (let k i64 (i64 0)) (while (lt (var k) (slice_len (var s))) (invariant (forall (j i64) (range (i64 0) (var k)) (gte (slice_index (var s) (var j)) (cast u8 (i32 0))))) (decreases (sub (slice_len (var s)) (var k))) (body (set k (add (var k) (i64 1))))) (ret))) (fn \"fn:vr\" (name \"vr\") (vis public) (params (result (mut_ref i64))) (ret void) (effects write_mem) (ensures (eq (deref (var result)) (old (deref (var result))))) (body (ret))))"))) (i32 0))
         (then (ret (i64 13))))
       (if (neq (call "fn:typecheck_workspace" (borrow_mut gw)) (i32 0)) (then (ret (i64 14))))
       (if (not (call "fn:expect_neg1"
@@ -1047,6 +1047,27 @@
       (if (not (call "fn:expect_neg1"
         (strz_as_slice (str_z "(module \"g_n3\" (ir_version 10) (fn \"fn:f\" (name \"f\") (vis public) (params (x i64)) (ret i64) (effects) (ensures (eq (old (var result)) (var x))) (body (ret (var x)))))"))
         (call "ir::fn:diag_type_mismatch"))) (then (ret (i64 17))))
+      (if (not (call "fn:expect_neg1"
+        (strz_as_slice (str_z "(module \"g_n4\" (ir_version 10) (fn \"fn:f\" (name \"f\") (vis public) (params (x i64)) (ret i64) (effects) (ensures (eq (old (old (var x))) (var x))) (body (ret (var x)))))"))
+        (call "ir::fn:diag_type_mismatch"))) (then (ret (i64 18))))
+      (if (not (call "fn:expect_neg1"
+        (strz_as_slice (str_z "(module \"g_n5\" (ir_version 10) (fn \"fn:f\" (name \"f\") (vis public) (params (n i64)) (ret i64) (effects) (body (let k i64 (i64 0)) (while (lt (var k) (var n)) (invariant (eq (old (var n)) (var n))) (decreases (sub (var n) (var k))) (body (set k (add (var k) (i64 1))))) (ret (var k)))))"))
+        (call "ir::fn:diag_type_mismatch"))) (then (ret (i64 19))))
+      (if (not (call "fn:expect_neg1"
+        (strz_as_slice (str_z "(module \"g_n6\" (ir_version 10) (fn \"fn:f\" (name \"f\") (vis public) (params (n i64)) (ret i64) (effects) (decreases (cast i64 (forall (i i64) (range (i64 0) (var n)) (gte (var i) (i64 0))))) (body (ret (var n)))))"))
+        (call "ir::fn:diag_type_mismatch"))) (then (ret (i64 20))))
+      (if (not (call "fn:expect_neg1"
+        (strz_as_slice (str_z "(module \"g_n7\" (ir_version 10) (fn \"fn:f\" (name \"f\") (vis public) (params (n i64)) (ret i64) (effects) (requires (forall (i i64) (range (i32 0) (var n)) (gte (var i) (i64 0)))) (body (ret (var n)))))"))
+        (call "ir::fn:diag_type_mismatch"))) (then (ret (i64 21))))
+      (if (not (call "fn:expect_neg1"
+        (strz_as_slice (str_z "(module \"g_n8\" (ir_version 10) (fn \"fn:f\" (name \"f\") (vis public) (params (n i64)) (ret i64) (effects) (requires (forall (i i64) (range (i64 0) (var n)) (i64 1))) (body (ret (var n)))))"))
+        (call "ir::fn:diag_type_mismatch"))) (then (ret (i64 22))))
+      (if (not (call "fn:expect_neg1"
+        (strz_as_slice (str_z "(module \"g_n9\" (ir_version 10) (fn \"fn:f\" (name \"f\") (vis public) (params (n i64)) (ret i64) (effects) (requires (forall (i i64) (range (i64 0) (var n)) (gte (var i) (i64 0))) (gte (var i) (i64 0))) (body (ret (var n)))))"))
+        (call "ir::fn:diag_undef_sym"))) (then (ret (i64 23))))
+      (if (not (call "fn:expect_neg1"
+        (strz_as_slice (str_z "(module \"g_n10\" (ir_version 10) (fn \"fn:f\" (name \"f\") (vis public) (params (n i64)) (ret i64) (effects) (requires (gte (clock_monotonic_ns) (i64 0))) (body (ret (var n)))))"))
+        (call "ir::fn:diag_effect"))) (then (ret (i64 24))))
 
       (ret (i64 0))))
 
