@@ -3284,4 +3284,657 @@ for mp in mods:
 print(f"OK: Track E1 witness eval, structured SpecAmbiguity, soundness guards & module size guard ({len(mods)} modules, max {max_name}={max_sz} B)")
 PY
 
+echo "=== [G1] SMT Arrays (QF_ABV/AUFBV), Ghost forall/old, Soundness & HIPAA/Morphe Proof Showcases ==="
+python3 - "${OUT_DIR}/telos_stage3" <<'PY'
+import json, os, subprocess, sys, tempfile
+
+TELOS = sys.argv[1]
+
+def write_mod(d, name, src):
+    p = os.path.join(d, f"{name}.telos")
+    with open(p, "w") as f:
+        f.write(src)
+    return p
+
+def run_verify(d, name, src, timeout=30):
+    p = write_mod(d, name, src)
+    r = subprocess.run([TELOS, "verify", "--input", p, "--no-cache", "--json"],
+                       capture_output=True, text=True, timeout=timeout)
+    data = json.loads(r.stdout) if r.stdout.strip().startswith("{") else {}
+    return r, data
+
+def assert_ok(d, name, src, timeout=30):
+    r, data = run_verify(d, name, src, timeout=timeout)
+    assert r.returncode == 0 and data.get("ok") is True, (
+        f"[{name}] expected ok=True, rc={r.returncode}\nstdout={r.stdout}\nstderr={r.stderr}"
+    )
+    return data
+
+def assert_fail_stage(d, name, src, stage, code=None, timeout=30):
+    r, data = run_verify(d, name, src, timeout=timeout)
+    diags = data.get("diagnostics", [])
+    stages = [dg.get("stage") for dg in diags]
+    codes = [dg.get("code") for dg in diags]
+    ok_stage = stage in stages and (code is None or code in codes)
+    assert r.returncode != 0 and data.get("ok") is False and ok_stage, (
+        f"[{name}] expected fail stage={stage} code={code}, rc={r.returncode}, stages={stages}, codes={codes}\n"
+        f"stdout={r.stdout}\nstderr={r.stderr}"
+    )
+    return data
+
+with tempfile.TemporaryDirectory(dir="/tmp", prefix="t_g1_") as d:
+    # =========================================================================
+    # G1.1: Ghost Syntax, Malformed Parse Rejections, Typechecking & Round-Trip
+    # =========================================================================
+    src_g11_rt = """(module "g11_rt" (ir_version 10)
+      (fn "fn:zero_prefix" (name "zero_prefix") (vis public)
+        (params (buf (mut_slice u8)) (n i64)) (ret void)
+        (requires
+          (gte (var n) (i64 0))
+          (lte (var n) (slice_len (var buf)))
+          (forall (k i64) (range (i64 0) (var n)) (gte (cast i64 (slice_index (var buf) (var k))) (i64 0))))
+        (ensures
+          (forall (i i64) (range (i64 0) (var n)) (eq (slice_index (var buf) (var i)) (cast u8 (i32 0))))
+          (forall (j i64) (range (var n) (slice_len (var buf)))
+            (eq (slice_index (var buf) (var j)) (old (slice_index (var buf) (var j))))))
+        (effects read_mem write_mem)
+        (body
+          (let i i64 (i64 0))
+          (while (lt (var i) (var n))
+            (invariant
+              (gte (var i) (i64 0))
+              (lte (var i) (var n))
+              (forall (k i64) (range (i64 0) (var i)) (eq (slice_index (var buf) (var k)) (cast u8 (i32 0))))
+              (forall (j i64) (range (var i) (slice_len (var buf)))
+                (eq (slice_index (var buf) (var j)) (old (slice_index (var buf) (var j))))))
+            (decreases (sub (var n) (var i)))
+            (body
+              (slice_set buf (var i) (cast u8 (i32 0)))
+              (set i (add (var i) (i64 1)))))
+          (ret))))"""
+
+    # 1. Lossless fmt --to json -> fmt --to sexpr -> fmt --to json byte-for-byte round-trip
+    p_rt = write_mod(d, "g11_rt", src_g11_rt)
+    r_j1 = subprocess.run([TELOS, "fmt", "--input", p_rt, "--to", "json"], capture_output=True, text=True, timeout=30)
+    assert r_j1.returncode == 0, f"fmt --to json (1) failed: {r_j1.stderr}"
+    p_j1 = os.path.join(d, "g11_rt.1.json")
+    with open(p_j1, "w") as f:
+        f.write(r_j1.stdout)
+    r_sx = subprocess.run([TELOS, "fmt", "--input", p_j1, "--to", "sexpr"], capture_output=True, text=True, timeout=30)
+    assert r_sx.returncode == 0, f"fmt --to sexpr failed: {r_sx.stderr}"
+    assert "(forall (" in r_sx.stdout and "(old (slice_index" in r_sx.stdout, r_sx.stdout
+    p_sx = os.path.join(d, "g11_rt.2.telos")
+    with open(p_sx, "w") as f:
+        f.write(r_sx.stdout)
+    r_j2 = subprocess.run([TELOS, "fmt", "--input", p_sx, "--to", "json"], capture_output=True, text=True, timeout=30)
+    assert r_j2.returncode == 0, f"fmt --to json (2) failed: {r_j2.stderr}"
+    assert r_j1.stdout == r_j2.stdout, "fmt json->sexpr->json round-trip mismatch"
+
+    # Also verify round-tripped module (confirms old(param) inside while invariant IS allowed)
+    assert_ok(d, "g11_rt_verify", r_sx.stdout)
+
+    # 2. Malformed parse rejections via fmt
+    for bad_name, bad_src in [
+        ("g11_bad_ty", '(module "m" (ir_version 10) (fn "fn:f" (name "f") (vis public) (params (s (slice u8))) (ret void) (requires (forall (i u8) (range (i64 0) (slice_len (var s))) (bool true))) (effects) (body (ret))))'),
+        ("g11_bad_in", '(module "m" (ir_version 10) (fn "fn:f" (name "f") (vis public) (params (s (slice u8))) (ret void) (requires (forall (i i64) (in (i64 0) (slice_len (var s))) (bool true))) (effects) (body (ret))))'),
+    ]:
+        pb = write_mod(d, bad_name, bad_src)
+        rb = subprocess.run([TELOS, "fmt", "--input", pb, "--to", "json"], capture_output=True, text=True, timeout=30)
+        assert rb.returncode != 0, f"[{bad_name}] expected malformed parse rejection, got rc=0"
+
+    # 3. explain --json renders "for all i in [0, n): ..." and "old(...)" and non-tautological strength
+    src_g11_exp = """(module "g11_exp" (ir_version 10)
+      (fn "fn:keep_frame" (name "keep_frame") (vis public)
+        (params (buf (mut_slice u8)) (n i64)) (ret void)
+        (requires (gte (var n) (i64 0)) (lte (var n) (slice_len (var buf))))
+        (ensures
+          (forall (i i64) (range (i64 0) (var n))
+            (eq (slice_index (var buf) (var i)) (old (slice_index (var buf) (var i))))))
+        (effects read_mem)
+        (body (ret))))"""
+    p_exp = write_mod(d, "g11_exp", src_g11_exp)
+    rexp = subprocess.run([TELOS, "explain", "--input", p_exp, "--json"], capture_output=True, text=True, timeout=30)
+    assert rexp.returncode == 0, f"explain --json failed: {rexp.stderr}"
+    f_exp = json.loads(rexp.stdout)["functions"][0]
+    ens_text = " ".join(f_exp.get("ensures_english", []))
+    assert "for all i in [0, n): buf[i] == old(buf[i])" in ens_text, f"missing forall/old rendering in explain: {f_exp}"
+    assert f_exp.get("strength") != "tautological", f"frame-preserving mut_slice falsely marked tautological: {f_exp}"
+
+    # 4. Negative typechecker rejections (rc != 0, stage == "type", code == "type_mismatch")
+    tc_neg_cases = [
+        ("g11_tc_forall_body", """(module "m" (ir_version 10)
+          (fn "fn:f" (name "f") (vis public) (params (s (slice u8))) (ret bool) (effects read_mem)
+            (body (ret (forall (i i64) (range (i64 0) (slice_len (var s))) (bool true))))))"""),
+        ("g11_tc_old_body", """(module "m" (ir_version 10)
+          (fn "fn:f" (name "f") (vis public) (params (x i64)) (ret i64) (effects)
+            (body (ret (old (var x))))))"""),
+        ("g11_tc_old_req", """(module "m" (ir_version 10)
+          (fn "fn:f" (name "f") (vis public) (params (x i64)) (ret i64)
+            (requires (eq (old (var x)) (i64 0)))
+            (effects)
+            (body (ret (var x)))))"""),
+        ("g11_tc_old_local_inv", """(module "m" (ir_version 10)
+          (fn "fn:f" (name "f") (vis public) (params (n i64)) (ret i64)
+            (requires (gte (var n) (i64 0)))
+            (effects)
+            (body
+              (let loc i64 (i64 0))
+              (while (lt (var loc) (var n))
+                (invariant (gte (var loc) (i64 0)) (lte (var loc) (var n)) (eq (old (var loc)) (i64 0)))
+                (decreases (sub (var n) (var loc)))
+                (body (set loc (add (var loc) (i64 1)))))
+              (ret (var loc)))))"""),
+        ("g11_tc_nested_old", """(module "m" (ir_version 10)
+          (fn "fn:f" (name "f") (vis public) (params (x i64)) (ret i64)
+            (ensures (eq (var result) (old (old (var x)))))
+            (effects)
+            (body (ret (var x)))))"""),
+        ("g11_tc_old_result", """(module "m" (ir_version 10)
+          (fn "fn:f" (name "f") (vis public) (params (x i64)) (ret i64)
+            (ensures (eq (var result) (old (var result))))
+            (effects)
+            (body (ret (var x)))))"""),
+    ]
+    for name, src in tc_neg_cases:
+        assert_fail_stage(d, name, src, "type", code="type_mismatch")
+
+    # =========================================================================
+    # G1.2: Quantifier-Free QF_ABV Array Proofs (Positive & Negative Soundness)
+    # =========================================================================
+    src_g12_pos = """(module "g12_pos" (ir_version 10)
+      ;; 1. slice_set -> slice_index
+      (fn "fn:set_read" (name "set_read") (vis public)
+        (params (s (mut_slice u8))) (ret u8)
+        (requires (gte (slice_len (var s)) (i64 2)))
+        (ensures
+          (eq (slice_index (var s) (i64 1)) (cast u8 (i32 77)))
+          (eq (var result) (cast u8 (i32 77))))
+        (effects read_mem write_mem)
+        (body
+          (slice_set s (i64 1) (cast u8 (i32 77)))
+          (ret (slice_index (var s) (i64 1)))))
+
+      ;; 2. slice_store_u32_le -> slice_load_u32_le and slice_store_u16_be -> slice_load_u16_be
+      (fn "fn:endian_rt" (name "endian_rt") (vis public)
+        (params (s (mut_slice u8)) (v32 u32) (v16 u16)) (ret void)
+        (requires (gte (slice_len (var s)) (i64 6)))
+        (ensures
+          (eq (slice_load_u32_le (var s) (i64 0)) (var v32))
+          (eq (slice_load_u16_be (var s) (i64 4)) (cast u32 (var v16))))
+        (effects read_mem write_mem)
+        (body
+          (slice_store_u32_le s (i64 0) (var v32))
+          (slice_store_u16_be s (i64 4) (var v16))
+          (ret)))
+
+      ;; 3. stack_buf_zero all-zeros + buf_as_mut_slice + subslice offset view
+      (fn "fn:buf_subslice" (name "buf_subslice") (vis public)
+        (params (out (mut_slice u8))) (ret void)
+        (requires (gte (slice_len (var out)) (i64 3)))
+        (ensures
+          (eq (slice_index (var out) (i64 0)) (cast u8 (i32 0)))
+          (eq (slice_index (var out) (i64 1)) (cast u8 (i32 99)))
+          (eq (slice_index (var out) (i64 2)) (cast u8 (i32 0))))
+        (effects read_mem write_mem)
+        (body
+          (let b (stack_buf u8 8) (stack_buf_zero u8 8))
+          (let z0 u8 (slice_index (buf_as_slice b) (i64 7)))
+          (if (bool true)
+            (then
+              (let ms (mut_slice u8) (buf_as_mut_slice b))
+              (slice_set ms (i64 3) (cast u8 (i32 99)))))
+          (let sub (slice u8) (subslice (buf_as_slice b) (i64 2) (i64 4)))
+          (slice_set out (i64 0) (var z0))
+          (slice_set out (i64 1) (slice_index (var sub) (i64 1)))
+          (slice_set out (i64 2) (slice_index (var sub) (i64 0)))
+          (ret)))
+
+      ;; 4. strz_as_slice literal byte equality ("MRPH")
+      (fn "fn:magic_bytes" (name "magic_bytes") (vis public)
+        (params (out (mut_slice u8))) (ret void)
+        (requires (gte (slice_len (var out)) (i64 4)))
+        (ensures
+          (eq (slice_index (var out) (i64 0)) (cast u8 (i32 77)))
+          (eq (slice_index (var out) (i64 1)) (cast u8 (i32 82)))
+          (eq (slice_index (var out) (i64 2)) (cast u8 (i32 80)))
+          (eq (slice_index (var out) (i64 3)) (cast u8 (i32 72))))
+        (effects read_mem write_mem)
+        (body
+          (let m (slice u8) (strz_as_slice (str_z "MRPH")))
+          (slice_set out (i64 0) (slice_index (var m) (i64 0)))
+          (slice_set out (i64 1) (slice_index (var m) (i64 1)))
+          (slice_set out (i64 2) (slice_index (var m) (i64 2)))
+          (slice_set out (i64 3) (slice_index (var m) (i64 3)))
+          (ret)))
+
+      ;; 5. if/else array ite merge + match_result alias preservation
+      (fn "fn:if_match_merge" (name "if_match_merge") (vis public)
+        (params (flag bool) (r (result i64 i32)) (out (mut_slice u8))) (ret void)
+        (requires (gte (slice_len (var out)) (i64 3)))
+        (ensures
+          (or (and (var flag) (eq (slice_index (var out) (i64 0)) (cast u8 (i32 10))))
+              (and (not (var flag)) (eq (slice_index (var out) (i64 0)) (cast u8 (i32 20)))))
+          (eq (slice_index (var out) (i64 1)) (cast u8 (i32 55)))
+          (eq (slice_index (var out) (i64 2)) (cast u8 (i32 0))))
+        (effects read_mem write_mem)
+        (body
+          (let b (stack_buf u8 4) (stack_buf_zero u8 4))
+          (if (var flag)
+            (then (slice_set b (i64 0) (cast u8 (i32 10))))
+            (else (slice_set b (i64 0) (cast u8 (i32 20)))))
+          (let mb (stack_buf u8 4) (stack_buf_zero u8 4))
+          (match (var r)
+            (arm "Ok" v
+              (let ms (mut_slice u8) (buf_as_mut_slice mb))
+              (slice_set ms (i64 1) (cast u8 (i32 55))))
+            (arm "Err" e
+              (let ms2 (mut_slice u8) (buf_as_mut_slice mb))
+              (slice_set ms2 (i64 1) (cast u8 (i32 55)))))
+          (slice_set out (i64 0) (slice_index (buf_as_slice b) (i64 0)))
+          (slice_set out (i64 1) (slice_index (buf_as_slice mb) (i64 1)))
+          (slice_set out (i64 2) (slice_index (buf_as_slice mb) (i64 0)))
+          (ret)))
+
+      ;; 6. By-value stack_buf copy isolation (b1[0] == 0 && b2[0] == 42)
+      (fn "fn:buf_copy_iso" (name "buf_copy_iso") (vis public)
+        (params (out (mut_slice u8))) (ret void)
+        (requires (gte (slice_len (var out)) (i64 2)))
+        (ensures
+          (eq (slice_index (var out) (i64 0)) (cast u8 (i32 0)))
+          (eq (slice_index (var out) (i64 1)) (cast u8 (i32 42))))
+        (effects read_mem write_mem)
+        (body
+          (let b1 (stack_buf u8 4) (stack_buf_zero u8 4))
+          (let b2 (stack_buf u8 4) (var b1))
+          (slice_set b2 (i64 0) (cast u8 (i32 42)))
+          (slice_set out (i64 0) (slice_index (buf_as_slice b1) (i64 0)))
+          (slice_set out (i64 1) (slice_index (buf_as_slice b2) (i64 0)))
+          (ret))))"""
+    assert_ok(d, "g12_pos", src_g12_pos)
+
+    # G1.2 Negative soundness proofs (ALL MUST fail with rc != 0, stage == "vc", code == "contract")
+    g12_neg_cases = [
+        # 1. Wrong byte value after slice_set
+        ("g12_neg_wrong_val", """(module "m" (ir_version 10)
+          (fn "fn:f" (name "f") (vis public) (params (s (mut_slice u8))) (ret void)
+            (requires (gte (slice_len (var s)) (i64 2)))
+            (ensures (eq (slice_index (var s) (i64 0)) (cast u8 (i32 78))))
+            (effects read_mem write_mem)
+            (body (slice_set s (i64 0) (cast u8 (i32 77))) (ret))))"""),
+
+        # 2. Wrong endianness (slice_store_u32_le 0x01020304 -> byte 0 is 0x04, NOT 0x01)
+        ("g12_neg_wrong_endian", """(module "m" (ir_version 10)
+          (fn "fn:f" (name "f") (vis public) (params (s (mut_slice u8))) (ret void)
+            (requires (gte (slice_len (var s)) (i64 4)))
+            (ensures (eq (slice_index (var s) (i64 0)) (cast u8 (i32 1))))
+            (effects read_mem write_mem)
+            (body
+              (slice_store_u32_le s (i64 0) (u32 16909060))
+              (ret))))"""),
+
+        # 3. Post-loop array claim without loop invariant (verifies while-loop slice havoc is sound)
+        ("g12_neg_loop_havoc", """(module "m" (ir_version 10)
+          (fn "fn:f" (name "f") (vis public) (params (s (mut_slice u8)) (n i64)) (ret void)
+            (requires (gte (var n) (i64 0)) (lte (var n) (slice_len (var s))) (gte (slice_len (var s)) (i64 1)))
+            (ensures (eq (slice_index (var s) (i64 0)) (cast u8 (i32 9))))
+            (effects read_mem write_mem)
+            (body
+              (slice_set s (i64 0) (cast u8 (i32 9)))
+              (let i i64 (i64 0))
+              (while (lt (var i) (var n))
+                (invariant (gte (var i) (i64 0)) (lte (var i) (var n)))
+                (decreases (sub (var n) (var i)))
+                (body
+                  (slice_set s (var i) (cast u8 (i32 1)))
+                  (set i (add (var i) (i64 1)))))
+              (ret))))"""),
+
+        # 4. Local (let ms (mut_slice u8) (buf_as_mut_slice b)) (slice_set ms ...) inside while loop cannot prove stale b[0]
+        ("g12_neg_loop_local_alias", """(module "m" (ir_version 10)
+          (fn "fn:f" (name "f") (vis public) (params (n i64) (out (mut_slice u8))) (ret void)
+            (requires (gte (var n) (i64 0)) (lte (var n) (i64 4)) (gte (slice_len (var out)) (i64 1)))
+            (ensures (eq (slice_index (var out) (i64 0)) (cast u8 (i32 0))))
+            (effects read_mem write_mem)
+            (body
+              (let b (stack_buf u8 4) (stack_buf_zero u8 4))
+              (let i i64 (i64 0))
+              (while (lt (var i) (var n))
+                (invariant (gte (var i) (i64 0)) (lte (var i) (var n)))
+                (decreases (sub (var n) (var i)))
+                (body
+                  (let ms (mut_slice u8) (buf_as_mut_slice b))
+                  (slice_set ms (var i) (cast u8 (i32 7)))
+                  (set i (add (var i) (i64 1)))))
+              (slice_set out (i64 0) (slice_index (buf_as_slice b) (i64 0)))
+              (ret))))"""),
+
+        # 5. deref_set into (mut_ref (stack_buf u8 4)) param followed by mutating tmp cannot prove (*r)[0] == 42
+        ("g12_neg_deref_set_copy", """(module "m" (ir_version 10)
+          (fn "fn:f" (name "f") (vis public) (params (r (mut_ref (stack_buf u8 4))) (out (mut_slice u8))) (ret void)
+            (requires (gte (slice_len (var out)) (i64 1)))
+            (ensures (eq (slice_index (var out) (i64 0)) (cast u8 (i32 42))))
+            (effects read_mem write_mem)
+            (body
+              (let tmp (stack_buf u8 4) (stack_buf_zero u8 4))
+              (deref_set r (var tmp))
+              (slice_set tmp (i64 0) (cast u8 (i32 42)))
+              (let cp (stack_buf u8 4) (deref (var r)))
+              (slice_set out (i64 0) (slice_index (buf_as_slice cp) (i64 0)))
+              (ret))))"""),
+
+        # 6. Loop (set s (subslice (var s) 1 ...)) cannot prove s[0] == a[0]
+        ("g12_neg_loop_subslice_rebind", """(module "m" (ir_version 10)
+          (fn "fn:f" (name "f") (vis public) (params (a (slice u8)) (k i64)) (ret u8)
+            (requires (gte (slice_len (var a)) (i64 4)) (gte (var k) (i64 0)) (lte (var k) (i64 2)))
+            (ensures (eq (var result) (slice_index (var a) (i64 0))))
+            (effects read_mem)
+            (body
+              (let s (slice u8) (var a))
+              (let i i64 (i64 0))
+              (while (lt (var i) (var k))
+                (invariant (gte (var i) (i64 0)) (lte (var i) (var k)) (gte (slice_len (var s)) (sub (i64 4) (var i))))
+                (decreases (sub (var k) (var i)))
+                (body
+                  (set s (subslice (var s) (i64 1) (sub (slice_len (var s)) (i64 1))))
+                  (set i (add (var i) (i64 1)))))
+              (ret (slice_index (var s) (i64 0))))))"""),
+
+        # 7. old(field (var c) n) after field_set cannot prove c.n == old(c.n)
+        ("g12_neg_old_field", """(module "m" (ir_version 10)
+          (struct "Cnt" (vis public) (field n i64))
+          (fn "fn:f" (name "f") (vis public) (params (c (mut_ref (struct "Cnt")))) (ret void)
+            (requires (gte (field (deref (var c)) n) (i64 0)) (lte (field (deref (var c)) n) (i64 100)))
+            (ensures (eq (field (deref (var c)) n) (old (field (deref (var c)) n))))
+            (effects read_mem write_mem)
+            (body
+              (field_set c n (add (field (deref (var c)) n) (i64 1)))
+              (ret))))"""),
+
+        # 8. Extern FFI call passing (slice_as_raw_ptr (var s)) on mut_slice cannot prove s[0] == old(s[0])
+        ("g12_neg_ffi_raw_ptr", """(module "m" (ir_version 10)
+          (extern "ext:c_clobber" (c_name "c_clobber") (params (p (handle "RawBuf"))) (ret void) (effects ffi write_mem))
+          (fn "fn:f" (name "f") (vis public) (params (s (mut_slice u8))) (ret void)
+            (requires (gte (slice_len (var s)) (i64 1)))
+            (ensures (eq (slice_index (var s) (i64 0)) (old (slice_index (var s) (i64 0)))))
+            (effects ffi read_mem write_mem)
+            (body
+              (expr (call "ext:c_clobber" (slice_as_raw_ptr (var s))))
+              (ret))))"""),
+    ]
+    for name, src in g12_neg_cases:
+        assert_fail_stage(d, name, src, "vc", code="contract")
+
+    # =========================================================================
+    # G1.3: Quantified AUFBV + old(...) End-to-End Proof Showcases (HIPAA & Morphe)
+    # =========================================================================
+
+    # 1. HIPAA csv_find_token (positive)
+    src_csv_ok = """(module "hipaa_csv" (ir_version 10)
+      (fn "fn:csv_find_token" (name "csv_find_token") (vis public)
+        (params (hay (slice u8)) (tok (slice u8))) (ret i64)
+        (requires (gt (slice_len (var tok)) (i64 0)))
+        (ensures
+          (gte (var result) (i64 -1))
+          (or (lt (var result) (i64 0))
+              (and (lte (add (var result) (slice_len (var tok))) (slice_len (var hay)))
+                   (and (or (eq (var result) (i64 0))
+                            (eq (slice_index (var hay) (sub (var result) (i64 1))) (cast u8 (i32 44))))
+                        (and (or (eq (add (var result) (slice_len (var tok))) (slice_len (var hay)))
+                                 (eq (slice_index (var hay) (add (var result) (slice_len (var tok)))) (cast u8 (i32 44))))
+                             (forall (j i64) (range (i64 0) (slice_len (var tok)))
+                               (eq (slice_index (var hay) (add (var result) (var j)))
+                                   (slice_index (var tok) (var j)))))))))
+        (effects read_mem)
+        (body
+          (let hlen i64 (slice_len (var hay)))
+          (let tlen i64 (slice_len (var tok)))
+          (if (gt (var tlen) (var hlen)) (then (ret (i64 -1))))
+          (let limit i64 (sub (var hlen) (var tlen)))
+          (let pos i64 (i64 0))
+          (while (lte (var pos) (var limit))
+            (invariant (gte (var pos) (i64 0)) (lte (var pos) (add (var limit) (i64 1))))
+            (decreases (sub (add (var limit) (i64 1)) (var pos)))
+            (body
+              (let left_ok bool (or (eq (var pos) (i64 0))
+                                    (eq (slice_index (var hay) (sub (var pos) (i64 1))) (cast u8 (i32 44)))))
+              (let right_ok bool (or (eq (add (var pos) (var tlen)) (var hlen))
+                                     (eq (slice_index (var hay) (add (var pos) (var tlen))) (cast u8 (i32 44)))))
+              (if (and (var left_ok) (var right_ok))
+                (then
+                  (let j i64 (i64 0))
+                  (let matched bool (bool true))
+                  (while (and (lt (var j) (var tlen)) (var matched))
+                    (invariant
+                      (gte (var j) (i64 0))
+                      (lte (var j) (var tlen))
+                      (or (not (var matched))
+                          (forall (k i64) (range (i64 0) (var j))
+                            (eq (slice_index (var hay) (add (var pos) (var k)))
+                                (slice_index (var tok) (var k))))))
+                    (decreases (sub (var tlen) (var j)))
+                    (body
+                      (if (neq (slice_index (var hay) (add (var pos) (var j))) (slice_index (var tok) (var j)))
+                        (then (set matched (bool false))))
+                      (set j (add (var j) (i64 1)))))
+                  (if (var matched) (then (ret (var pos))))))
+              (set pos (add (var pos) (i64 1)))))
+          (ret (i64 -1)))))"""
+    assert_ok(d, "g13_csv_ok", src_csv_ok)
+
+    # 2. HIPAA csv_find_token broken (negative: removing left-boundary comma check caught by Z3)
+    src_csv_bad = src_csv_ok.replace(
+        """(let left_ok bool (or (eq (var pos) (i64 0))
+                                    (eq (slice_index (var hay) (sub (var pos) (i64 1))) (cast u8 (i32 44)))))""",
+        "(let left_ok bool (bool true))"
+    )
+    assert src_csv_bad != src_csv_ok
+    assert_fail_stage(d, "g13_csv_bad_spoof", src_csv_bad, "vc", code="contract")
+
+    # 3. HIPAA redact_range (positive)
+    src_redact_ok = """(module "hipaa_redact" (ir_version 10)
+      (fn "fn:redact_range" (name "redact_range") (vis public)
+        (params (buf (mut_slice u8)) (off i64) (n i64)) (ret void)
+        (requires
+          (gte (var off) (i64 0)) (gte (var n) (i64 0))
+          (lte (var off) (slice_len (var buf)))
+          (lte (var n) (sub (slice_len (var buf)) (var off))))
+        (ensures
+          (forall (i i64) (range (var off) (add (var off) (var n)))
+            (eq (slice_index (var buf) (var i)) (cast u8 (i32 0))))
+          (forall (i i64) (range (i64 0) (var off))
+            (eq (slice_index (var buf) (var i)) (old (slice_index (var buf) (var i)))))
+          (forall (i i64) (range (add (var off) (var n)) (slice_len (var buf)))
+            (eq (slice_index (var buf) (var i)) (old (slice_index (var buf) (var i))))))
+        (effects read_mem write_mem)
+        (body
+          (let end i64 (add (var off) (var n)))
+          (let i i64 (var off))
+          (while (lt (var i) (var end))
+            (invariant
+              (gte (var i) (var off))
+              (lte (var i) (var end))
+              (forall (k i64) (range (var off) (var i))
+                (eq (slice_index (var buf) (var k)) (cast u8 (i32 0))))
+              (forall (k i64) (range (i64 0) (var off))
+                (eq (slice_index (var buf) (var k)) (old (slice_index (var buf) (var k)))))
+              (forall (k i64) (range (var i) (slice_len (var buf)))
+                (eq (slice_index (var buf) (var k)) (old (slice_index (var buf) (var k))))))
+            (decreases (sub (var end) (var i)))
+            (body
+              (slice_set buf (var i) (cast u8 (i32 0)))
+              (set i (add (var i) (i64 1)))))
+          (ret))))"""
+    assert_ok(d, "g13_redact_ok", src_redact_ok)
+
+    # 4. HIPAA redact_range off-by-one (negative: stopping at off + n - 1 rejected by Z3)
+    src_redact_bad = """(module "hipaa_redact_bad" (ir_version 10)
+      (fn "fn:redact_range_bad" (name "redact_range_bad") (vis public)
+        (params (buf (mut_slice u8)) (off i64) (n i64)) (ret void)
+        (requires
+          (gte (var off) (i64 0)) (gt (var n) (i64 0))
+          (lte (var off) (slice_len (var buf)))
+          (lte (var n) (sub (slice_len (var buf)) (var off))))
+        (ensures
+          (forall (i i64) (range (var off) (add (var off) (var n)))
+            (eq (slice_index (var buf) (var i)) (cast u8 (i32 0)))))
+        (effects read_mem write_mem)
+        (body
+          (let end i64 (sub (add (var off) (var n)) (i64 1)))
+          (let i i64 (var off))
+          (while (lt (var i) (var end))
+            (invariant
+              (gte (var i) (var off))
+              (lte (var i) (var end))
+              (forall (k i64) (range (var off) (var i))
+                (eq (slice_index (var buf) (var k)) (cast u8 (i32 0)))))
+            (decreases (sub (var end) (var i)))
+            (body
+              (slice_set buf (var i) (cast u8 (i32 0)))
+              (set i (add (var i) (i64 1)))))
+          (ret))))"""
+    assert_fail_stage(d, "g13_redact_off_by_one", src_redact_bad, "vc", code="contract")
+
+    # 5. Interprocedural mut_slice call (redact_two positive + opaque-callee negative)
+    src_redact_two_ok = """(module "hipaa_redact_two" (ir_version 10)
+      (fn "fn:redact_range" (name "redact_range") (vis private)
+        (params (buf (mut_slice u8)) (off i64) (n i64)) (ret void)
+        (requires
+          (gte (var off) (i64 0)) (gte (var n) (i64 0))
+          (lte (var off) (slice_len (var buf)))
+          (lte (var n) (sub (slice_len (var buf)) (var off))))
+        (ensures
+          (forall (i i64) (range (var off) (add (var off) (var n)))
+            (eq (slice_index (var buf) (var i)) (cast u8 (i32 0))))
+          (forall (i i64) (range (i64 0) (var off))
+            (eq (slice_index (var buf) (var i)) (old (slice_index (var buf) (var i)))))
+          (forall (i i64) (range (add (var off) (var n)) (slice_len (var buf)))
+            (eq (slice_index (var buf) (var i)) (old (slice_index (var buf) (var i))))))
+        (effects read_mem write_mem)
+        (body
+          (let end i64 (add (var off) (var n)))
+          (let i i64 (var off))
+          (while (lt (var i) (var end))
+            (invariant
+              (gte (var i) (var off))
+              (lte (var i) (var end))
+              (forall (k i64) (range (var off) (var i))
+                (eq (slice_index (var buf) (var k)) (cast u8 (i32 0))))
+              (forall (k i64) (range (i64 0) (var off))
+                (eq (slice_index (var buf) (var k)) (old (slice_index (var buf) (var k)))))
+              (forall (k i64) (range (var i) (slice_len (var buf)))
+                (eq (slice_index (var buf) (var k)) (old (slice_index (var buf) (var k))))))
+            (decreases (sub (var end) (var i)))
+            (body
+              (slice_set buf (var i) (cast u8 (i32 0)))
+              (set i (add (var i) (i64 1)))))
+          (ret)))
+      (fn "fn:redact_two" (name "redact_two") (vis public)
+        (params (buf (mut_slice u8)) (n1 i64) (n2 i64)) (ret void)
+        (requires
+          (gte (var n1) (i64 0)) (gte (var n2) (i64 0))
+          (lte (var n1) (slice_len (var buf)))
+          (lte (var n2) (sub (slice_len (var buf)) (var n1))))
+        (ensures
+          (forall (i i64) (range (i64 0) (add (var n1) (var n2)))
+            (eq (slice_index (var buf) (var i)) (cast u8 (i32 0))))
+          (forall (i i64) (range (add (var n1) (var n2)) (slice_len (var buf)))
+            (eq (slice_index (var buf) (var i)) (old (slice_index (var buf) (var i))))))
+        (effects read_mem write_mem)
+        (body
+          (expr (call "fn:redact_range" (var buf) (i64 0) (var n1)))
+          (expr (call "fn:redact_range" (var buf) (var n1) (var n2)))
+          (ret))))"""
+    assert_ok(d, "g13_redact_two_ok", src_redact_two_ok)
+
+    src_opaque_callee_bad = """(module "opaque_mut" (ir_version 10)
+      (fn "fn:opaque_touch" (name "opaque_touch") (vis private)
+        (params (buf (mut_slice u8))) (ret void)
+        (requires (gte (slice_len (var buf)) (i64 1)))
+        (effects read_mem write_mem)
+        (body
+          (slice_set buf (i64 0) (cast u8 (i32 1)))
+          (ret)))
+      (fn "fn:caller_bad" (name "caller_bad") (vis public)
+        (params (buf (mut_slice u8))) (ret void)
+        (requires (gte (slice_len (var buf)) (i64 2)))
+        (ensures (eq (slice_index (var buf) (i64 1)) (old (slice_index (var buf) (i64 1)))))
+        (effects read_mem write_mem)
+        (body
+          (expr (call "fn:opaque_touch" (var buf)))
+          (ret))))"""
+    assert_fail_stage(d, "g13_opaque_callee_bad", src_opaque_callee_bad, "vc", code="contract")
+
+    # 6. Morphe write_morphe_header (positive + wrong-magic negative)
+    src_morphe_ok = """(module "morphe_hdr" (ir_version 10)
+      (fn "fn:write_morphe_header" (name "write_morphe_header") (vis public)
+        (params (out (mut_slice u8)) (version u32) (flags u16)) (ret void)
+        (requires (gte (slice_len (var out)) (i64 10)))
+        (ensures
+          (eq (slice_index (var out) (i64 0)) (cast u8 (i32 77)))
+          (eq (slice_index (var out) (i64 1)) (cast u8 (i32 82)))
+          (eq (slice_index (var out) (i64 2)) (cast u8 (i32 80)))
+          (eq (slice_index (var out) (i64 3)) (cast u8 (i32 72)))
+          (eq (slice_load_u32_le (var out) (i64 4)) (var version))
+          (eq (slice_load_u16_le (var out) (i64 8)) (cast u32 (var flags)))
+          (forall (i i64) (range (i64 10) (slice_len (var out)))
+            (eq (slice_index (var out) (var i)) (old (slice_index (var out) (var i))))))
+        (effects read_mem write_mem)
+        (body
+          (let magic (slice u8) (strz_as_slice (str_z "MRPH")))
+          (slice_copy (var out) (i64 0) (var magic) (i64 0) (i64 4))
+          (slice_store_u32_le out (i64 4) (var version))
+          (slice_store_u16_le out (i64 8) (var flags))
+          (ret))))"""
+    assert_ok(d, "g13_morphe_hdr_ok", src_morphe_ok)
+
+    src_morphe_bad = src_morphe_ok.replace('(str_z "MRPH")', '(str_z "MRPX")')
+    assert src_morphe_bad != src_morphe_ok
+    assert_fail_stage(d, "g13_morphe_hdr_bad_magic", src_morphe_bad, "vc", code="contract")
+
+    # 7. slice_copy (symbolic length: positive + off-by-one negative)
+    src_scopy_ok = """(module "scopy_sym" (ir_version 10)
+      (fn "fn:copy_range" (name "copy_range") (vis public)
+        (params (dst (mut_slice u8)) (doff i64) (src (slice u8)) (soff i64) (n i64)) (ret void)
+        (requires
+          (gte (var doff) (i64 0)) (gte (var soff) (i64 0)) (gte (var n) (i64 0))
+          (lte (var doff) (slice_len (var dst)))
+          (lte (var n) (sub (slice_len (var dst)) (var doff)))
+          (lte (var soff) (slice_len (var src)))
+          (lte (var n) (sub (slice_len (var src)) (var soff))))
+        (ensures
+          (forall (i i64) (range (i64 0) (var n))
+            (eq (slice_index (var dst) (add (var doff) (var i)))
+                (slice_index (var src) (add (var soff) (var i)))))
+          (forall (i i64) (range (i64 0) (var doff))
+            (eq (slice_index (var dst) (var i)) (old (slice_index (var dst) (var i)))))
+          (forall (i i64) (range (add (var doff) (var n)) (slice_len (var dst)))
+            (eq (slice_index (var dst) (var i)) (old (slice_index (var dst) (var i))))))
+        (effects read_mem write_mem)
+        (body
+          (slice_copy (var dst) (var doff) (var src) (var soff) (var n))
+          (ret))))"""
+    assert_ok(d, "g13_scopy_ok", src_scopy_ok)
+
+    src_scopy_bad = """(module "scopy_sym_bad" (ir_version 10)
+      (fn "fn:copy_range_bad" (name "copy_range_bad") (vis public)
+        (params (dst (mut_slice u8)) (doff i64) (src (slice u8)) (soff i64) (n i64)) (ret void)
+        (requires
+          (gte (var doff) (i64 0)) (gte (var soff) (i64 0)) (gte (var n) (i64 0))
+          (lt (var doff) (slice_len (var dst)))
+          (lt (var n) (sub (slice_len (var dst)) (var doff)))
+          (lt (var soff) (slice_len (var src)))
+          (lt (var n) (sub (slice_len (var src)) (var soff))))
+        (ensures
+          (forall (i i64) (range (i64 0) (add (var n) (i64 1)))
+            (eq (slice_index (var dst) (add (var doff) (var i)))
+                (slice_index (var src) (add (var soff) (var i))))))
+        (effects read_mem write_mem)
+        (body
+          (slice_copy (var dst) (var doff) (var src) (var soff) (var n))
+          (ret))))"""
+    assert_fail_stage(d, "g13_scopy_off_by_one", src_scopy_bad, "vc", code="contract")
+
+print("OK: Track G1 SMT Arrays (QF_ABV/AUFBV), forall/old, soundness guards & HIPAA/Morphe proof showcases passed")
+PY
+
 echo "SELF-HOST FIXED POINT VERIFIED: Stage-2 == Stage-3 (IR + ELF .o bit-for-bit identical)"
