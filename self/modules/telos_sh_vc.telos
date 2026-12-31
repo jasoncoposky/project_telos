@@ -95,8 +95,10 @@
                       (if (and (neq (field (deref (var env)) arr_enabled) (i32 0)) (call "aro::fn:arr_expr_has_forall" (var ws) (var ce) (i64 32)))
                         (then
                           (expr (call "fn:check_goal_expr" (var ws) (var env) (var wc) (var ce) (var code) (var line) (var col) (i64 32)))
-                          (let r (struct "smt::ExprRes") (call "vce::fn:eval_expr" (var ws) (var env) (var wc) (var ce) (i32 0) (i64 128)))
-                          (expr (call "smt::fn:pc_push" (var env) (field (var r) val_sp))))
+                          (if (lt (add (var cji) (i64 1)) (var cjn))
+                            (then
+                              (let r (struct "smt::ExprRes") (call "vce::fn:eval_expr" (var ws) (var env) (var wc) (var ce) (i32 0) (i64 128)))
+                              (expr (call "smt::fn:pc_push" (var env) (field (var r) val_sp))))))
                         (else
                           (let r (struct "smt::ExprRes") (call "vce::fn:eval_expr" (var ws) (var env) (var wc) (var ce) (i32 1) (i64 128)))
                           (expr (call "smt::fn:check_vc" (var ws) (var env) (var wc) (field (var r) val_sp) (var code) (i32 0) (var line) (var col)))
@@ -401,8 +403,7 @@
                               (expr (call "smt::fn:pc_push_guarded" (var env) (var csp) (borrow t_ex))) (expr (call "smt::fn:pc_push_guarded" (var env) (var ncsp) (borrow e_ex)))
                               (expr (call "smt::fn:merge_if_state" (var ws) (var env) (var csp) (borrow tv) (borrow ev) (borrow tf) (borrow ef)))
                               (if (neq (field (deref (var env)) arr_enabled) (i32 0))
-                                (then (let ac (struct "buf::StrSpan") (var emp)) (if (eq (var k) (call "ir::fn:st_if")) (then (set ac (var csp))))
-                                      (expr (call "arr::fn:arr_merge_if" (var env) (var ac) (var sv_l) (borrow ta) (borrow ea))))))))))
+                                (then (expr (call "arr::fn:arr_merge_if" (var env) (var csp) (var sv_l) (borrow ta) (borrow ea))))))))))
                 (else
                   (if (eq (var k) (call "ir::fn:st_while"))
                     (then

@@ -951,6 +951,23 @@
         (then
           (set rlv (call "smt::fn:decl_const" (var env) (i32 1) (call "ir::fn:ty_i64")))
           (expr (call "smt::fn:pc_nonneg" (var env) (var rlv)))))
+      (let nv_p i64 (vec_len (field (deref (var env)) vars)))
+      (let pi_h i64 (i64 0))
+      (while (lt (var pi_h) (var nv_p))
+        (invariant (gte (var pi_h) (i64 0)) (lte (var pi_h) (var nv_p)))
+        (decreases (sub (var nv_p) (var pi_h)))
+        (body
+          (if (and (lt (var pi_h) (vec_len (field (deref (var env)) vars))) (lte (var pi_h) (i64 2147483647)))
+            (then
+              (let ptk i32 (call "smt::fn:type_kind" (var ws) (field (deref (vec_borrow (field (deref (var env)) vars) (var pi_h))) tid)))
+              (if (or (eq (var ptk) (call "ir::fn:ty_mut_slice")) (eq (var ptk) (call "ir::fn:ty_mut_ref")))
+                (then
+                  (let hl i32 (i32 0))
+                  (if (eq (var ptk) (call "ir::fn:ty_mut_ref")) (then (set hl (i32 1))))
+                  (expr (call "smt::fn:havoc_slot" (var ws) (var env) (cast i32 (var pi_h)) (i32 1) (var hl)))
+                  (if (neq (field (deref (var env)) arr_enabled) (i32 0))
+                    (then (expr (call "arr::fn:arr_havoc_slot" (var env) (cast i32 (var pi_h))))))))))
+          (set pi_h (add (var pi_h) (i64 1)))))
       (expr (vec_push (field (deref (var env)) vars) (struct_init "smt::SsaVar" (var res_sp) (var rtid) (var rver) (var rlv) (i64 -1) (i32 -1))))
       (expr (vec_push (field (deref (var env)) arr_meta) (call "smt::fn:arr_meta_empty")))
       (let ens_spans (vec (struct "buf::StrSpan")) (vec_new (struct "buf::StrSpan")))

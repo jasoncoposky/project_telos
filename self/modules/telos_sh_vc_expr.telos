@@ -104,6 +104,7 @@
       (if (eq (var k) (call "ir::fn:ex_field"))
         (then
           (expr (call "fn:eval_expr" (var ws) (var env) (var wc) (field (var e) a) (var chk) (var nd)))
+          (if (neq (field (deref (var env)) in_old_eval) (i32 0)) (then (ret (call "smt::fn:fresh_res" (var ws) (var env) (var tid)))))
           (let rsl i32 (call "smt::fn:resolve_slot" (var ws) (var env) (field (var e) a) (i32 0) (i64 8)))
           (if (gte (var rsl) (i32 0))
             (then
@@ -413,12 +414,8 @@
                       (if (or (eq (field (var ae) kind) (call "ir::fn:ex_mut_ref"))
                               (or (eq (field (var ae) kind) (call "ir::fn:ex_var_addr_mut")) (eq (var atk) (call "ir::fn:ty_mut_ref"))))
                         (then (expr (vec_push (var mut_slots) (call "smt::fn:resolve_slot" (var ws) (var env) (var aeid) (i32 1) (i64 8))))))
-                      (if (and (neq (field (deref (var env)) arr_enabled) (i32 0))
-                               (or (eq (var atk) (call "ir::fn:ty_mut_slice"))
-                                   (or (eq (var atk) (call "ir::fn:ty_mut_ref"))
-                                       (or (eq (field (var ae) kind) (call "ir::fn:ex_mut_ref"))
-                                           (or (eq (field (var ae) kind) (call "ir::fn:ex_var_addr_mut")) (eq (field (var ae) kind) (call "ir::fn:ex_buf_as_mut_slice")))))))
-                        (then (expr (vec_push (var mut_aslots) (call "aro::fn:arr_resolve_mut_slot" (var ws) (var env) (var aeid) (i64 8))))))))
+                      (let mas i32 (call "aro::fn:arr_call_arg_mut_slot" (var ws) (var env) (var aeid)))
+                      (if (gte (var mas) (i32 0)) (then (expr (vec_push (var mut_aslots) (var mas)))))))
                   (set ai (add (var ai) (i64 1)))))))
           (let ret_r (struct "smt::ExprRes") (call "aro::fn:arr_attach_fresh_ret" (var ws) (var env) (call "smt::fn:fresh_res" (var ws) (var env) (var tid))))
           (let is_direct bool (and (or (eq (var k) (call "ir::fn:ex_call")) (eq (var k) (call "ir::fn:ex_spawn")))
