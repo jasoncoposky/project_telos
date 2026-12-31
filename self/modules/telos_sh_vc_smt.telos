@@ -874,12 +874,12 @@
       (if (or (lt (var off) (i64 0)) (or (lte (var ln) (i64 0)) (gt (add (var off) (var ln)) (var el)))) (then (ret)))
       (expr (vec_extend_slice (var dst) (subslice (vec_as_slice (field (deref (var env)) expr_buf)) (var off) (var ln)))) (ret)))
 
-  (fn "fn:push_logic_hdr" (name "push_logic_hdr") (export_c false) (vis private)
+  (fn "fn:push_logic_hdr" (name "push_logic_hdr") (export_c false) (vis public)
     (params (env (mut_ref (struct "VcEnv"))) (smt (mut_ref (vec u8)))) (ret void) (effects read_mem write_mem alloc)
     (body
-      (if (neq (field (deref (var env)) has_quants) (i32 0)) (then (expr (vec_extend_slice (var smt) (strz_as_slice (str_z "(set-logic AUFBV)\n")))))
-        (else (if (neq (field (deref (var env)) has_arrays) (i32 0)) (then (expr (vec_extend_slice (var smt) (strz_as_slice (str_z "(set-logic QF_ABV)\n")))))
-                (else (expr (vec_extend_slice (var smt) (strz_as_slice (str_z "(set-logic QF_BV)\n")))))))) (ret)))
+      (if (or (neq (field (deref (var env)) has_quants) (i32 0)) (neq (field (deref (var env)) has_arrays) (i32 0)))
+        (then (expr (vec_extend_slice (var smt) (strz_as_slice (str_z "(set-logic ALL)\n")))))
+        (else (expr (vec_extend_slice (var smt) (strz_as_slice (str_z "(set-logic QF_BV)\n")))))) (ret)))
 
   (fn "fn:check_vc" (name "check_vc") (export_c false) (vis public)
     (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (env (mut_ref (struct "VcEnv")))
@@ -928,7 +928,7 @@
                      (i32 0) (var code) (var is_b) (var line) (var col)) (i32 0))
             (then (ret (i32 1))))))
       (let model (vec u8) (vec_new u8))
-      (let rc i32 (call "shim::fn:sh_z3_check" (vec_as_slice (var smt)) (field (deref (var env)) timeout_ms) (borrow_mut model)))
+      (let rc i32 (call "par::fn:z3_check_vc_smart" (vec_as_slice (var smt)) (field (deref (var env)) timeout_ms) (borrow_mut model)))
       (let pm i64 (field (deref (var env)) proof_misses))
       (if (lt (var pm) (i64 9223372036854775807)) (then (field_set env proof_misses (add (var pm) (i64 1)))))
       (if (eq (var rc) (i32 0))

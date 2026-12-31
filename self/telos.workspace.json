@@ -100,6 +100,10 @@
       "path": "modules/telos_sh_vc_arr.telos"
     },
     {
+      "name": "telos_sh_vc_arr_ops",
+      "path": "modules/telos_sh_vc_arr_ops.telos"
+    },
+    {
       "name": "telos_sh_vc_expr",
       "path": "modules/telos_sh_vc_expr.telos"
     },

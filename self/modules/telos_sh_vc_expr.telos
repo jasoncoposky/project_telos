@@ -5,6 +5,7 @@
   (import "telos_sh_ir" (as "ir"))
   (import "telos_sh_vc_smt" (as "smt"))
   (import "telos_sh_vc_arr" (as "arr"))
+  (import "telos_sh_vc_arr_ops" (as "aro"))
 
   ;; ============================================================================
   ;; Recursive Expression Symbolic Evaluator (direct self-recursion)
@@ -77,24 +78,19 @@
       (if (eq (var k) (call "ir::fn:ex_vec_new"))
         (then (ret (call "smt::fn:eres" (var emp) (call "smt::fn:z64" (var env)) (var tid) (i32 0) (i64 0)))))
       (if (eq (var k) (call "ir::fn:ex_stack_buf_zero"))
-        (then (ret (call "smt::fn:eres" (var emp) (call "smt::fn:bv_lit" (var env) (i32 64) (cast u64 (field (var e) i64_val))) (var tid) (i32 0) (i64 0)))))
+        (then
+          (let zlsp (struct "buf::StrSpan") (call "smt::fn:bv_lit" (var env) (i32 64) (cast u64 (field (var e) i64_val))))
+          (if (neq (field (deref (var env)) arr_enabled) (i32 0))
+            (then (let zb i32 (call "arr::fn:arr_elem_bits" (var ws) (var tid)))
+                  (if (gt (var zb) (i32 0)) (then (ret (call "aro::fn:eres_arr" (var emp) (var zlsp) (var tid) (i32 0) (i64 0) (call "arr::fn:arr_make_zero" (var env) (var zb)) (var zb) (var emp)))))))
+          (ret (call "smt::fn:eres" (var emp) (var zlsp) (var tid) (i32 0) (i64 0)))))
 
       ;; 2. Var / Ref / MutRef / BufAsSlice
       (if (or (eq (var k) (call "ir::fn:ex_var"))
               (or (eq (var k) (call "ir::fn:ex_ref"))
                   (or (eq (var k) (call "ir::fn:ex_mut_ref"))
                       (or (eq (var k) (call "ir::fn:ex_buf_as_slice")) (eq (var k) (call "ir::fn:ex_buf_as_mut_slice"))))))
-        (then
-          (let s64 i64 (cast i64 (call "smt::fn:canon_slot" (var env) (call "smt::fn:var_lookup" (var ws) (var env) (field (var e) span)))))
-          (if (and (gte (var s64) (i64 0)) (lt (var s64) (vec_len (field (deref (var env)) vars))))
-            (then
-              (let v (struct "smt::SsaVar") (deref (vec_borrow (field (deref (var env)) vars) (var s64))))
-              (let lsp (struct "buf::StrSpan") (var emp))
-              (if (gte (field (var v) fixed_len) (i64 0))
-                (then (set lsp (call "smt::fn:bv_lit" (var env) (i32 64) (cast u64 (field (var v) fixed_len)))))
-                (else (set lsp (call "smt::fn:sym_sp" (var env) (i32 1) (field (var v) len_ver)))))
-              (ret (call "smt::fn:eres" (call "smt::fn:sym_sp" (var env) (i32 0) (field (var v) ver)) (var lsp) (var tid) (i32 0) (i64 0)))))
-          (ret (call "smt::fn:fresh_res" (var ws) (var env) (var tid)))))
+        (then (ret (call "aro::fn:arr_resolve_var" (var ws) (var env) (field (var e) span) (var tid)))))
 
       ;; 3. Deref / VecAsSlice / Field
       (if (or (eq (var k) (call "ir::fn:ex_deref"))
@@ -102,7 +98,7 @@
         (then
           (let ar (struct "smt::ExprRes") (call "fn:eval_expr" (var ws) (var env) (var wc) (field (var e) a) (var chk) (var nd)))
           (if (eq (var k) (call "ir::fn:ex_deref"))
-            (then (ret (call "smt::fn:eres" (field (var ar) val_sp) (field (var ar) len_sp) (var tid) (field (var ar) is_const) (field (var ar) const_val)))))
+            (then (ret (call "aro::fn:eres_arr" (field (var ar) val_sp) (field (var ar) len_sp) (var tid) (field (var ar) is_const) (field (var ar) const_val) (field (var ar) arr_sp) (field (var ar) arr_bits) (field (var ar) arr_off_sp)))))
           (ret (call "smt::fn:eres" (var emp) (field (var ar) len_sp) (var tid) (i32 0) (i64 0)))))
 
       (if (eq (var k) (call "ir::fn:ex_field"))
@@ -162,7 +158,8 @@
               (let gd (struct "buf::StrSpan") (field (var lr) val_sp))
               (if (eq (var op) (call "ir::fn:op_or")) (then (set gd (call "smt::fn:w1" (var env) (strz_as_slice (str_z "not")) (var gd)))))
               (let gi i64 (vec_len (field (deref (var env)) pc_spans))) (let pushed i32 (i32 0))
-              (if (gt (field (var gd) len) (i32 0)) (then (expr (call "smt::fn:pc_push" (var env) (var gd))) (set pushed (i32 1))))
+              (if (and (gt (field (var gd) len) (i32 0)) (eq (vec_len (field (deref (var env)) qvars)) (i64 0)))
+                (then (expr (call "smt::fn:pc_push" (var env) (var gd))) (set pushed (i32 1))))
               (let rhs_pc0 i64 (vec_len (field (deref (var env)) pc_spans)))
               (let rr (struct "smt::ExprRes") (call "fn:eval_expr" (var ws) (var env) (var wc) (field (var e) b) (var chk) (var nd)))
               (if (neq (var pushed) (i32 0))
@@ -193,7 +190,12 @@
             (then
               (let ae (struct "ir::IrExpr") (deref (vec_borrow (field (deref (var ws)) exprs) (var a64))))
               (if (and (eq (field (var ae) kind) (call "ir::fn:ex_str_z")) (gte (field (field (var ae) span) len) (i32 0)))
-                (then (ret (call "smt::fn:eres" (var emp) (call "smt::fn:bv_lit" (var env) (i32 64) (cast u64 (field (field (var ae) span) len))) (var tid) (i32 0) (i64 0)))))))
+                (then
+                  (let slsp (struct "buf::StrSpan") (call "smt::fn:bv_lit" (var env) (i32 64) (cast u64 (field (field (var ae) span) len))))
+                  (if (and (neq (field (deref (var env)) arr_enabled) (i32 0)) (lte (field (field (var ae) span) len) (i32 64)))
+                    (then (let sasp (struct "buf::StrSpan") (call "arr::fn:arr_make_str_lit" (var ws) (var env) (field (var ae) span)))
+                          (if (gt (field (var sasp) len) (i32 0)) (then (ret (call "aro::fn:eres_arr" (var emp) (var slsp) (var tid) (i32 0) (i64 0) (var sasp) (i32 8) (var emp)))))))
+                  (ret (call "smt::fn:eres" (var emp) (var slsp) (var tid) (i32 0) (i64 0)))))))
           (ret (call "smt::fn:fresh_res" (var ws) (var env) (var tid)))))
 
       (if (or (eq (var k) (call "ir::fn:ex_slice_index"))
@@ -203,6 +205,13 @@
           (let sr (struct "smt::ExprRes") (call "fn:eval_expr" (var ws) (var env) (var wc) (field (var e) a) (var chk) (var nd)))
           (let ir (struct "smt::ExprRes") (call "fn:eval_expr" (var ws) (var env) (var wc) (field (var e) b) (var chk) (var nd)))
           (if (neq (var chk) (i32 0)) (then (expr (call "smt::fn:check_idx_oob" (var ws) (var env) (var wc) (field (var sr) len_sp) (var ir) (var line) (var col)))))
+          (if (and (eq (var k) (call "ir::fn:ex_slice_index"))
+                   (and (neq (field (deref (var env)) arr_enabled) (i32 0))
+                        (and (gt (field (field (var sr) arr_sp) len) (i32 0)) (gt (field (var sr) arr_bits) (i32 0)))))
+            (then
+              (let idx64 (struct "buf::StrSpan") (call "aro::fn:arr_to_bv64" (var ws) (var env) (var ir)))
+              (let svsp (struct "buf::StrSpan") (call "arr::fn:arr_select_elem" (var env) (field (var sr) arr_sp) (field (var sr) arr_bits) (field (var sr) arr_off_sp) (var idx64) (call "arr::fn:arr_elem_kind" (var ws) (field (var sr) tid))))
+              (if (gt (field (var svsp) len) (i32 0)) (then (ret (call "smt::fn:eres" (var svsp) (var emp) (var tid) (i32 0) (i64 0)))))))
           (ret (call "smt::fn:fresh_res" (var ws) (var env) (var tid)))))
 
       (if (eq (var k) (call "ir::fn:ex_slice_load"))
@@ -211,6 +220,15 @@
           (let ir (struct "smt::ExprRes") (call "fn:eval_expr" (var ws) (var env) (var wc) (field (var e) b) (var chk) (var nd)))
           (if (neq (var chk) (i32 0))
             (then (expr (call "smt::fn:check_slice_range_oob" (var ws) (var env) (var wc) (field (var sr) len_sp) (var ir) (div (field (var e) i64_val) (i64 2)) (var line) (var col)))))
+          (if (and (neq (field (deref (var env)) arr_enabled) (i32 0))
+                   (and (gt (field (field (var sr) arr_sp) len) (i32 0)) (eq (field (var sr) arr_bits) (i32 8))))
+            (then
+              (let idx64 (struct "buf::StrSpan") (call "aro::fn:arr_to_bv64" (var ws) (var env) (var ir)))
+              (let wb i64 (div (field (var e) i64_val) (i64 2)))
+              (let lvsp (struct "buf::StrSpan") (call "arr::fn:arr_load_bytes" (var env) (field (var sr) arr_sp) (field (var sr) arr_off_sp) (var idx64) (var wb) (cast i32 (& (field (var e) i64_val) (i64 1)))))
+              (if (and (eq (var wb) (i64 2)) (gt (field (var lvsp) len) (i32 0)))
+                (then (set lvsp (call "smt::fn:w1" (var env) (strz_as_slice (str_z "(_ zero_extend 16)")) (var lvsp)))))
+              (if (gt (field (var lvsp) len) (i32 0)) (then (ret (call "smt::fn:eres" (var lvsp) (var emp) (var tid) (i32 0) (i64 0)))))))
           (ret (call "smt::fn:fresh_res" (var ws) (var env) (var tid)))))
 
       (if (eq (var k) (call "ir::fn:ex_subslice"))
@@ -231,6 +249,13 @@
               (let g2 (struct "buf::StrSpan") (call "smt::fn:w2" (var env) (strz_as_slice (str_z "and")) (var c3) (var c4)))
               (let gg (struct "buf::StrSpan") (call "smt::fn:w2" (var env) (strz_as_slice (str_z "and")) (var g1) (var g2)))
               (expr (call "smt::fn:check_vc" (var ws) (var env) (var wc) (var gg) (call "ir::fn:diag_slice_oob") (i32 1) (var line) (var col)))))
+          (if (and (neq (field (deref (var env)) arr_enabled) (i32 0))
+                   (and (gt (field (field (var sr) arr_sp) len) (i32 0)) (gt (field (var sr) arr_bits) (i32 0))))
+            (then
+              (let noff (struct "buf::StrSpan") (field (var sr) arr_off_sp))
+              (if (or (gt (field (var noff) len) (i32 0)) (or (eq (field (var or_r) is_const) (i32 0)) (neq (field (var or_r) const_val) (i64 0))))
+                (then (set noff (call "arr::fn:arr_eff_idx" (var env) (var noff) (call "aro::fn:arr_to_bv64" (var ws) (var env) (var or_r))))))
+              (ret (call "aro::fn:eres_arr" (var emp) (field (var lr) val_sp) (var tid) (i32 0) (i64 0) (field (var sr) arr_sp) (field (var sr) arr_bits) (var noff)))))
           (ret (call "smt::fn:eres" (var emp) (field (var lr) val_sp) (var tid) (i32 0) (i64 0)))))
 
       (if (eq (var k) (call "ir::fn:ex_vec_remove"))
@@ -344,6 +369,23 @@
           (expr (call "smt::fn:pc_push" (var env) (var cnd)))
           (ret (call "smt::fn:eres" (var rsp) (var emp) (var tid) (i32 0) (i64 0)))))
 
+      ;; 6b. Spec Quantifier (forall) & Pre-State (old)
+      (if (eq (var k) (call "ir::fn:ex_forall"))
+        (then
+          (let lo (struct "smt::ExprRes") (call "fn:eval_expr" (var ws) (var env) (var wc) (field (var e) a) (i32 0) (var nd)))
+          (let hi (struct "smt::ExprRes") (call "fn:eval_expr" (var ws) (var env) (var wc) (field (var e) b) (i32 0) (var nd)))
+          (let ql i64 (vec_len (field (deref (var env)) qvars)))
+          (let qid i32 (call "aro::fn:arr_push_qvar" (var env) (field (var e) span) (field (var lo) tid)))
+          (let pr (struct "smt::ExprRes") (call "fn:eval_expr" (var ws) (var env) (var wc) (field (var e) c) (i32 0) (var nd)))
+          (if (lte (var ql) (vec_len (field (deref (var env)) qvars))) (then (vec_truncate (field (var env) qvars) (var ql))))
+          (ret (call "smt::fn:eres" (call "arr::fn:arr_emit_forall" (var env) (var qid) (field (var lo) val_sp) (field (var hi) val_sp) (field (var pr) val_sp)) (var emp) (var tid) (i32 0) (i64 0)))))
+
+      (if (eq (var k) (call "ir::fn:ex_old"))
+        (then
+          (let po i32 (field (deref (var env)) in_old_eval)) (field_set env in_old_eval (i32 1))
+          (let or_r (struct "smt::ExprRes") (call "fn:eval_expr" (var ws) (var env) (var wc) (field (var e) a) (i32 0) (var nd)))
+          (field_set env in_old_eval (var po)) (ret (var or_r))))
+
       ;; 7. Function Call, Spawn & Indirect Call (modular contracts, self-decreases, mut_ref havoc)
       (if (or (eq (var k) (call "ir::fn:ex_call"))
               (or (eq (var k) (call "ir::fn:ex_spawn")) (eq (var k) (call "ir::fn:ex_call_indirect"))))
@@ -353,6 +395,7 @@
           (let arg_res (vec (struct "smt::ExprRes")) (vec_new (struct "smt::ExprRes")))
           (let arg_slots (vec i32) (vec_new i32))
           (let mut_slots (vec i32) (vec_new i32))
+          (let mut_aslots (vec i32) (vec_new i32))
           (let loff i64 (cast i64 (field (var e) list_off))) (let llen i64 (cast i64 (field (var e) list_len)))
           (if (and (gte (var loff) (i64 0)) (gt (var llen) (i64 0)))
             (then
@@ -366,12 +409,18 @@
                   (if (and (neq (var chk) (i32 0)) (and (gte (var a64) (i64 0)) (lt (var a64) (vec_len (field (deref (var ws)) exprs)))))
                     (then
                       (let ae (struct "ir::IrExpr") (deref (vec_borrow (field (deref (var ws)) exprs) (var a64))))
+                      (let atk i32 (call "smt::fn:type_kind" (var ws) (field (var ae) type_id)))
                       (if (or (eq (field (var ae) kind) (call "ir::fn:ex_mut_ref"))
-                              (or (eq (field (var ae) kind) (call "ir::fn:ex_var_addr_mut"))
-                                  (eq (call "smt::fn:type_kind" (var ws) (field (var ae) type_id)) (call "ir::fn:ty_mut_ref"))))
-                        (then (expr (vec_push (var mut_slots) (call "smt::fn:resolve_slot" (var ws) (var env) (var aeid) (i32 1) (i64 8))))))))
+                              (or (eq (field (var ae) kind) (call "ir::fn:ex_var_addr_mut")) (eq (var atk) (call "ir::fn:ty_mut_ref"))))
+                        (then (expr (vec_push (var mut_slots) (call "smt::fn:resolve_slot" (var ws) (var env) (var aeid) (i32 1) (i64 8))))))
+                      (if (and (neq (field (deref (var env)) arr_enabled) (i32 0))
+                               (or (eq (var atk) (call "ir::fn:ty_mut_slice"))
+                                   (or (eq (var atk) (call "ir::fn:ty_mut_ref"))
+                                       (or (eq (field (var ae) kind) (call "ir::fn:ex_mut_ref"))
+                                           (or (eq (field (var ae) kind) (call "ir::fn:ex_var_addr_mut")) (eq (field (var ae) kind) (call "ir::fn:ex_buf_as_mut_slice")))))))
+                        (then (expr (vec_push (var mut_aslots) (call "aro::fn:arr_resolve_mut_slot" (var ws) (var env) (var aeid) (i64 8))))))))
                   (set ai (add (var ai) (i64 1)))))))
-          (let ret_r (struct "smt::ExprRes") (call "smt::fn:fresh_res" (var ws) (var env) (var tid)))
+          (let ret_r (struct "smt::ExprRes") (call "aro::fn:arr_attach_fresh_ret" (var ws) (var env) (call "smt::fn:fresh_res" (var ws) (var env) (var tid))))
           (let is_direct bool (and (or (eq (var k) (call "ir::fn:ex_call")) (eq (var k) (call "ir::fn:ex_spawn")))
                                    (eq (field (var e) callee_is_extern) (i32 0))))
           (let cidx i32 (field (var e) callee_idx)) (let c64 i64 (cast i64 (var cidx)))
@@ -406,10 +455,11 @@
                               (let ar (struct "smt::ExprRes") (deref (vec_borrow (var arg_res) (var pi))))
                               (expr (call "smt::fn:push_bound_var" (var ws) (var env) (field (var pr) name) (field (var pr) type_id) (field (var ar) val_sp) (field (var ar) len_sp)))
                               (let d64 i64 (sub (vec_len (field (deref (var env)) vars)) (i64 1)))
-                              (if (and (lt (var pi) (vec_len (var arg_slots))) (and (gte (var d64) (i64 0)) (lte (var d64) (i64 2147483647))))
+                              (if (and (gte (var d64) (i64 0)) (lte (var d64) (i64 2147483647)))
                                 (then
-                                  (let src_p i32 (deref (vec_borrow (var arg_slots) (var pi))))
-                                  (expr (call "smt::fn:copy_slot_fsyms" (var env) (var src_p) (cast i32 (var d64))))))))
+                                  (if (neq (field (deref (var env)) arr_enabled) (i32 0)) (then (expr (call "aro::fn:arr_bind_from_res" (var ws) (var env) (cast i32 (var d64)) (var ar)))))
+                                  (if (lt (var pi) (vec_len (var arg_slots)))
+                                    (then (expr (call "smt::fn:copy_slot_fsyms" (var env) (deref (vec_borrow (var arg_slots) (var pi))) (cast i32 (var d64))))))))))
                           (set pi (add (var pi) (i64 1)))))))
                   (if (gt (field (var cf) req_len) (i32 0))
                     (then
@@ -446,10 +496,15 @@
                       (expr (call "smt::fn:check_vc" (var ws) (var env) (var wc) (var dok) (call "ir::fn:diag_loop_term") (i32 0) (var line) (var col)))))
                   (expr (call "arr::fn:arr_trunc_vars" (var env) (var sv_l)))
                   (if (lte (var sf_l) (vec_len (field (deref (var env)) fsyms))) (then (vec_truncate (field (var env) fsyms) (var sf_l))))))))
-          ;; 7b. Havoc mut_ref slots BEFORE assuming callee ensures (prevents vacuous ex falso)
+          ;; 7b. Havoc mut_ref & mut_slice slots BEFORE assuming callee ensures (prevents vacuous ex falso)
+          (let pre_ares (vec (struct "smt::ExprRes")) (vec_new (struct "smt::ExprRes")))
+          (if (neq (field (deref (var env)) arr_enabled) (i32 0)) (then (set pre_ares (call "aro::fn:arr_clone_eres" (borrow arg_res)))))
           (let mn i64 (vec_len (var mut_slots))) (let mi i64 (i64 0))
           (while (lt (var mi) (var mn)) (invariant (gte (var mi) (i64 0)) (lte (var mi) (var mn))) (decreases (sub (var mn) (var mi)))
             (body (expr (call "smt::fn:havoc_slot" (var ws) (var env) (deref (vec_borrow (var mut_slots) (var mi))) (i32 1) (i32 1))) (set mi (add (var mi) (i64 1)))))
+          (let man i64 (vec_len (var mut_aslots))) (let mai i64 (i64 0))
+          (while (lt (var mai) (var man)) (invariant (gte (var mai) (i64 0)) (lte (var mai) (var man))) (decreases (sub (var man) (var mai)))
+            (body (expr (call "arr::fn:arr_havoc_slot" (var env) (deref (vec_borrow (var mut_aslots) (var mai))))) (set mai (add (var mai) (i64 1)))))
           ;; 7c. Post-call: assume callee ensures with post-havoc mut_ref bindings (direct calls only)
           (if (and (and (var is_direct) (eq (var k) (call "ir::fn:ex_call")))
                    (and (gte (var c64) (i64 0)) (lt (var c64) (vec_len (field (deref (var ws)) fns)))))
@@ -482,6 +537,14 @@
                                     (else
                                       (vec_set (var arg_res) (var ui) (call "smt::fn:fresh_res" (var ws) (var env) (field (var pr) type_id)))))))))
                           (set ui (add (var ui) (i64 1)))))))
+                  (if (and (neq (var chk) (i32 0)) (neq (field (deref (var env)) arr_enabled) (i32 0)))
+                    (then (expr (call "aro::fn:arr_update_post_call_args" (var ws) (var env) (field (var cf) params_off) (field (var cf) params_len) (field (var e) list_off) (borrow pre_ares) (borrow_mut arg_res)))))
+                  (let sev (vec (struct "smt::SsaVar")) (vec_new (struct "smt::SsaVar")))
+                  (let sea (vec (struct "smt::ArrMeta")) (vec_new (struct "smt::ArrMeta")))
+                  (if (neq (field (deref (var env)) arr_enabled) (i32 0))
+                    (then (set sev (call "aro::fn:arr_clone_entry_vars" (var env)))
+                          (set sea (call "aro::fn:arr_clone_entry_meta" (var env)))
+                          (expr (call "aro::fn:arr_set_entry_from_pre" (var ws) (var env) (field (var cf) params_off) (field (var cf) params_len) (borrow pre_ares)))))
                   (let sv_l i64 (vec_len (field (deref (var env)) vars))) (let sf_l i64 (vec_len (field (deref (var env)) fsyms)))
                   (if (and (gte (var poff) (i64 0)) (gt (var plen) (i64 0)))
                     (then
@@ -495,13 +558,17 @@
                               (let ar (struct "smt::ExprRes") (deref (vec_borrow (var arg_res) (var pi))))
                               (expr (call "smt::fn:push_bound_var" (var ws) (var env) (field (var pr) name) (field (var pr) type_id) (field (var ar) val_sp) (field (var ar) len_sp)))
                               (let d64 i64 (sub (vec_len (field (deref (var env)) vars)) (i64 1)))
-                              (if (and (lt (var pi) (vec_len (var arg_slots))) (and (gte (var d64) (i64 0)) (lte (var d64) (i64 2147483647))))
+                              (if (and (gte (var d64) (i64 0)) (lte (var d64) (i64 2147483647)))
                                 (then
-                                  (let src_p i32 (deref (vec_borrow (var arg_slots) (var pi))))
-                                  (expr (call "smt::fn:copy_slot_fsyms" (var env) (var src_p) (cast i32 (var d64))))))))
+                                  (if (neq (field (deref (var env)) arr_enabled) (i32 0)) (then (expr (call "aro::fn:arr_bind_from_res" (var ws) (var env) (cast i32 (var d64)) (var ar)))))
+                                  (if (lt (var pi) (vec_len (var arg_slots)))
+                                    (then (expr (call "smt::fn:copy_slot_fsyms" (var env) (deref (vec_borrow (var arg_slots) (var pi))) (cast i32 (var d64))))))))))
                           (set pi (add (var pi) (i64 1)))))))
                   (let rsp_c (struct "buf::StrSpan") (field (deref (var env)) result_sp))
                   (expr (call "smt::fn:push_bound_var" (var ws) (var env) (var rsp_c) (var tid) (field (var ret_r) val_sp) (field (var ret_r) len_sp)))
+                  (let r64_c i64 (sub (vec_len (field (deref (var env)) vars)) (i64 1)))
+                  (if (and (neq (field (deref (var env)) arr_enabled) (i32 0)) (and (gte (var r64_c) (i64 0)) (lte (var r64_c) (i64 2147483647))))
+                    (then (expr (call "aro::fn:arr_bind_from_res" (var ws) (var env) (cast i32 (var r64_c)) (var ret_r)))))
                   (let eoff i64 (cast i64 (field (var cf) ens_off))) (let elen i64 (cast i64 (field (var cf) ens_len))) (let ei i64 (i64 0))
                   (while (lt (var ei) (var elen)) (invariant (gte (var ei) (i64 0)) (lte (var ei) (var elen))) (decreases (sub (var elen) (var ei)))
                     (body
@@ -518,6 +585,7 @@
                               (expr (call "smt::fn:pc_push" (var env) (field (var er) val_sp)))
                               (set cji (add (var cji) (i64 1)))))))
                       (set ei (add (var ei) (i64 1)))))
+                  (if (neq (field (deref (var env)) arr_enabled) (i32 0)) (then (expr (call "aro::fn:arr_restore_entry" (var env) (borrow sev) (borrow sea)))))
                   (expr (call "arr::fn:arr_trunc_vars" (var env) (var sv_l)))
                   (if (lte (var sf_l) (vec_len (field (deref (var env)) fsyms))) (then (vec_truncate (field (var env) fsyms) (var sf_l))))))))
           (ret (var ret_r))))

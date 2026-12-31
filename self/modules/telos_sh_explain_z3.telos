@@ -5,6 +5,8 @@
   (import "telos_sh_cache" (as "cache"))
   (import "telos_sh_ir" (as "ir"))
   (import "telos_sh_vc_smt" (as "smt"))
+  (import "telos_sh_vc_arr" (as "arr"))
+  (import "telos_sh_vc_arr_ops" (as "aro"))
   (import "telos_sh_vc_expr" (as "vce"))
   (import "telos_sh_eval" (as "eval"))
 
@@ -373,7 +375,7 @@
     (ret void) (effects read_mem write_mem alloc)
     (body
       (vec_clear (var smt_out))
-      (expr (call "buf::fn:buf_push_slice" (var smt_out) (strz_as_slice (str_z "(set-logic QF_BV)\n"))))
+      (expr (call "smt::fn:push_logic_hdr" (var env) (var smt_out)))
       (expr (vec_extend_slice (var smt_out) (vec_as_slice (field (deref (var env)) decls_buf))))
       (let np i64 (vec_len (field (deref (var env)) pc_spans)))
       (let i i64 (i64 0))
@@ -1098,6 +1100,11 @@
       (let tracked (vec (struct "TrackedSym")) (vec_new (struct "TrackedSym")))
 
       (expr (call "fn:declare_fn_params" (var ws) (var f) (borrow_mut env) (borrow_mut audit) (borrow_mut tracked)))
+      (if (neq (call "arr::fn:fn_needs_arr_model" (var ws) (i32 0) (var fn_idx)) (i32 0))
+        (then
+          (field_set env arr_enabled (i32 1))
+          (expr (call "aro::fn:arr_init_fn_params" (var ws) (borrow_mut env)))
+          (expr (call "arr::fn:arr_snapshot_entry" (borrow_mut env)))))
       (let atom_spans (vec (struct "buf::StrSpan")) (vec_new (struct "buf::StrSpan")))
       (let all_req_ok i32 (call "fn:eval_req_atoms" (var ws) (borrow_mut env) (borrow_mut wc) (var atom_eids) (borrow_mut atom_spans)))
 

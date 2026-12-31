@@ -461,7 +461,7 @@
         (then
           (let ctid i32 (call "tcc::fn:check_expr" (var ws) (var ctx) (var scope) (field (var s) a) (i64 128)))
           (expr (call "tce::fn:expect_kind" (var ws) (var ctx) (var ctid) (call "ir::fn:ty_bool") (var line) (var col)))
-          (field_set ctx spec_mode (i32 1))
+          (field_set ctx spec_mode (i32 2))
           (field_set ctx in_old (i32 0))
           (expr (call "fn:check_bool_expr_range" (var ws) (var ctx) (var scope) (field (var s) inv_off) (field (var s) inv_len) (var line)))
           (field_set ctx spec_mode (i32 0))

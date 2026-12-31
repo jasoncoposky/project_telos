@@ -884,7 +884,7 @@
                   (neq (call "smt::fn:type_kind" (var ws) (field (var oer) tid)) (call "smt::fn:type_kind" (var ws) (field (var mer) tid)))))
         (then (ret (var out))))
       (let smt_q (vec u8) (vec_new u8))
-      (expr (call "fn:ps" (borrow_mut smt_q) (str_z "(set-logic QF_BV)\n")))
+      (expr (call "smt::fn:push_logic_hdr" (borrow_mut env) (borrow_mut smt_q)))
       (expr (vec_extend_slice (var smt_q) (vec_as_slice (field (var env) decls_buf))))
       (let np i64 (vec_len (field (var env) pc_spans))) (let pci i64 (i64 0))
       (while (lt (var pci) (var np)) (invariant (gte (var pci) (i64 0)) (lte (var pci) (var np))) (decreases (sub (var np) (var pci)))
