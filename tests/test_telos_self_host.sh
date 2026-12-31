@@ -3300,7 +3300,10 @@ def run_verify(d, name, src, timeout=30):
     p = write_mod(d, name, src)
     r = subprocess.run([TELOS, "verify", "--input", p, "--no-cache", "--json"],
                        capture_output=True, text=True, timeout=timeout)
-    data = json.loads(r.stdout) if r.stdout.strip().startswith("{") else {}
+    try:
+        data = json.loads(r.stdout) if r.stdout.strip().startswith("{") else {}
+    except json.JSONDecodeError:
+        data = {}
     return r, data
 
 def assert_ok(d, name, src, timeout=30):
@@ -3313,11 +3316,12 @@ def assert_ok(d, name, src, timeout=30):
 def assert_fail_stage(d, name, src, stage, code=None, timeout=30):
     r, data = run_verify(d, name, src, timeout=timeout)
     diags = data.get("diagnostics", [])
-    stages = [dg.get("stage") for dg in diags]
-    codes = [dg.get("code") for dg in diags]
-    ok_stage = stage in stages and (code is None or code in codes)
-    assert r.returncode != 0 and data.get("ok") is False and ok_stage, (
-        f"[{name}] expected fail stage={stage} code={code}, rc={r.returncode}, stages={stages}, codes={codes}\n"
+    ok_stage = any(
+        dg.get("stage") == stage and (code is None or dg.get("code") == code)
+        for dg in diags
+    )
+    assert r.returncode > 0 and data.get("ok") is False and ok_stage, (
+        f"[{name}] expected fail stage={stage} code={code}, rc={r.returncode}, diags={diags}\n"
         f"stdout={r.stdout}\nstderr={r.stderr}"
     )
     return data
@@ -3373,14 +3377,17 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="t_g1_") as d:
     # Also verify round-tripped module (confirms old(param) inside while invariant IS allowed)
     assert_ok(d, "g11_rt_verify", r_sx.stdout)
 
-    # 2. Malformed parse rejections via fmt
+    # 2. Malformed parse rejections via fmt & verify --json
     for bad_name, bad_src in [
         ("g11_bad_ty", '(module "m" (ir_version 10) (fn "fn:f" (name "f") (vis public) (params (s (slice u8))) (ret void) (requires (forall (i u8) (range (i64 0) (slice_len (var s))) (bool true))) (effects) (body (ret))))'),
         ("g11_bad_in", '(module "m" (ir_version 10) (fn "fn:f" (name "f") (vis public) (params (s (slice u8))) (ret void) (requires (forall (i i64) (in (i64 0) (slice_len (var s))) (bool true))) (effects) (body (ret))))'),
     ]:
         pb = write_mod(d, bad_name, bad_src)
         rb = subprocess.run([TELOS, "fmt", "--input", pb, "--to", "json"], capture_output=True, text=True, timeout=30)
-        assert rb.returncode != 0, f"[{bad_name}] expected malformed parse rejection, got rc=0"
+        assert rb.returncode > 0 and rb.stderr.strip(), (
+            f"[{bad_name}] expected fmt parse error (rc>0 & non-empty stderr), rc={rb.returncode}, stderr={rb.stderr!r}"
+        )
+        assert_fail_stage(d, bad_name + "_verify", bad_src, "parse", code="parse_err")
 
     # 3. explain --json renders "for all i in [0, n): ..." and "old(...)" and non-tautological strength
     src_g11_exp = """(module "g11_exp" (ir_version 10)
@@ -3398,7 +3405,10 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="t_g1_") as d:
     f_exp = json.loads(rexp.stdout)["functions"][0]
     ens_text = " ".join(f_exp.get("ensures_english", []))
     assert "for all i in [0, n): buf[i] == old(buf[i])" in ens_text, f"missing forall/old rendering in explain: {f_exp}"
-    assert f_exp.get("strength") != "tautological", f"frame-preserving mut_slice falsely marked tautological: {f_exp}"
+    strength = f_exp.get("strength")
+    assert isinstance(strength, str) and strength and strength != "tautological", (
+        f"frame-preserving mut_slice invalid or tautological strength: {f_exp}"
+    )
 
     # 4. Negative typechecker rejections (rc != 0, stage == "type", code == "type_mismatch")
     tc_neg_cases = [
