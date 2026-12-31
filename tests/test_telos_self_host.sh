@@ -4173,6 +4173,14 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="t_g2_") as d:
           (ret))))"""
     assert_ok(d, "g22_hipaa_ffi_ok", src_g22_pos)
 
+    src_g22_drop_tail = src_g22_pos.replace(
+        """          (forall (i i64) (range (add (var off) (var n)) (slice_len (var buf)))
+            (eq (slice_index (var buf) (var i)) (old (slice_index (var buf) (var i))))))""",
+        ")",
+        1,
+    )
+    assert src_g22_drop_tail != src_g22_pos
+
     g22_neg_cases = [
         # 1. Caller violates extern requires
         ("g22_neg_req_viol", """(module "m" (ir_version 10)
@@ -4211,6 +4219,15 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="t_g2_") as d:
           (extern "ext:imposs_req" (c_name "imposs_req") (params (x i64)) (ret void)
             (requires (gt (var x) (i64 10)) (lt (var x) (i64 5)))
             (effects ffi)))"""),
+
+        # 5. Contradictory void-return extern ensures (0 == 1) rejected by consistency guard
+        ("g22_neg_void_false_ens", """(module "m" (ir_version 10)
+          (extern "ext:void_false" (c_name "void_false") (params (x i64)) (ret void)
+            (ensures (eq (i32 0) (i32 1)))
+            (effects ffi)))"""),
+
+        # 6. HIPAA FFI negative counterpart: dropping ext:redact_c tail old(...) frame breaks caller framing
+        ("g22_neg_hipaa_drop_tail_frame", src_g22_drop_tail),
     ]
     for name, src in g22_neg_cases:
         assert_fail_stage(d, name, src, "vc", code="contract")
@@ -4219,6 +4236,22 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="t_g2_") as d:
     # G2.3: fn_ptr Callback Contracts, Behavioral Subtyping & Termination Soundness
     # =========================================================================
     src_g23_pos = """(module "g23_cb_pos" (ir_version 10)
+      ;; Alpha-renamed C-FFI extern for array/slice forall+old behavioral subtyping (uses_arr == 1)
+      (extern "ext:redact_c" (c_name "redact_c")
+        (params (dst (mut_slice u8)) (start i64) (cnt i64)) (ret void)
+        (requires
+          (gte (var start) (i64 0)) (gte (var cnt) (i64 0))
+          (lte (var start) (slice_len (var dst)))
+          (lte (var cnt) (sub (slice_len (var dst)) (var start))))
+        (ensures
+          (forall (i i64) (range (var start) (add (var start) (var cnt)))
+            (eq (slice_index (var dst) (var i)) (cast u8 (i32 0))))
+          (forall (i i64) (range (i64 0) (var start))
+            (eq (slice_index (var dst) (var i)) (old (slice_index (var dst) (var i)))))
+          (forall (i i64) (range (add (var start) (var cnt)) (slice_len (var dst)))
+            (eq (slice_index (var dst) (var i)) (old (slice_index (var dst) (var i))))))
+        (effects ffi read_mem write_mem))
+
       ;; Dendron-style value_op_cb with non-null guard
       (fn "fn:apply_value_op" (name "apply_value_op") (vis public)
         (params
@@ -4254,7 +4287,7 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="t_g2_") as d:
           (buf (mut_slice u8)) (off i64) (n i64)
           (redact_cb (fn_ptr
             (params (b (mut_slice u8)) (s i64) (len i64)) (ret void)
-            (effects read_mem write_mem)
+            (effects ffi read_mem write_mem)
             (requires
               (gte (var s) (i64 0)) (gte (var len) (i64 0))
               (lte (var s) (slice_len (var b)))
@@ -4279,9 +4312,28 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="t_g2_") as d:
             (eq (slice_index (var buf) (var i)) (old (slice_index (var buf) (var i)))))
           (forall (i i64) (range (add (var off) (var n)) (slice_len (var buf)))
             (eq (slice_index (var buf) (var i)) (old (slice_index (var buf) (var i))))))
-        (effects read_mem write_mem)
+        (effects ffi read_mem write_mem)
         (body
           (expr (call_indirect (var redact_cb) (var buf) (var off) (var n)))
+          (ret)))
+
+      ;; Passing alpha-renamed (fn_addr "ext:redact_c") into fn:redact_via_cb exercises array/old subtyping
+      (fn "fn:pass_redact_ext" (name "pass_redact_ext") (vis public)
+        (params (buf (mut_slice u8)) (off i64) (n i64)) (ret void)
+        (requires
+          (gte (var off) (i64 0)) (gte (var n) (i64 0))
+          (lte (var off) (slice_len (var buf)))
+          (lte (var n) (sub (slice_len (var buf)) (var off))))
+        (ensures
+          (forall (i i64) (range (var off) (add (var off) (var n)))
+            (eq (slice_index (var buf) (var i)) (cast u8 (i32 0))))
+          (forall (i i64) (range (i64 0) (var off))
+            (eq (slice_index (var buf) (var i)) (old (slice_index (var buf) (var i)))))
+          (forall (i i64) (range (add (var off) (var n)) (slice_len (var buf)))
+            (eq (slice_index (var buf) (var i)) (old (slice_index (var buf) (var i))))))
+        (effects ffi read_mem write_mem)
+        (body
+          (expr (call "fn:redact_via_cb" (var buf) (var off) (var n) (fn_addr "ext:redact_c")))
           (ret))))"""
     assert_ok(d, "g23_pos_dendron_hipaa", src_g23_pos)
 
@@ -4374,6 +4426,93 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="t_g2_") as d:
             (params (cb (fn_ptr (params (x i64)) (ret i64) (effects)
               (requires (gt (var x) (i64 10)) (lt (var x) (i64 5))))))
             (ret i64) (effects) (body (ret (i64 0)))))"""),
+
+        # Negative 8: HIPAA callback negative counterpart (redact_cb drops tail old(...) framing clause)
+        ("g23_neg_cb_drop_tail_frame", """(module "m" (ir_version 10)
+          (fn "fn:redact_via_cb" (name "redact_via_cb") (vis public)
+            (params
+              (buf (mut_slice u8)) (off i64) (n i64)
+              (redact_cb (fn_ptr
+                (params (b (mut_slice u8)) (s i64) (len i64)) (ret void)
+                (effects ffi read_mem write_mem)
+                (requires
+                  (gte (var s) (i64 0)) (gte (var len) (i64 0))
+                  (lte (var s) (slice_len (var b)))
+                  (lte (var len) (sub (slice_len (var b)) (var s))))
+                (ensures
+                  (forall (i i64) (range (var s) (add (var s) (var len)))
+                    (eq (slice_index (var b) (var i)) (cast u8 (i32 0))))
+                  (forall (i i64) (range (i64 0) (var s))
+                    (eq (slice_index (var b) (var i)) (old (slice_index (var b) (var i)))))))))
+            (ret void)
+            (requires
+              (not (fn_ptr_is_null (var redact_cb)))
+              (gte (var off) (i64 0)) (gte (var n) (i64 0))
+              (lte (var off) (slice_len (var buf)))
+              (lte (var n) (sub (slice_len (var buf)) (var off))))
+            (ensures
+              (forall (i i64) (range (var off) (add (var off) (var n)))
+                (eq (slice_index (var buf) (var i)) (cast u8 (i32 0))))
+              (forall (i i64) (range (i64 0) (var off))
+                (eq (slice_index (var buf) (var i)) (old (slice_index (var buf) (var i)))))
+              (forall (i i64) (range (add (var off) (var n)) (slice_len (var buf)))
+                (eq (slice_index (var buf) (var i)) (old (slice_index (var buf) (var i))))))
+            (effects ffi read_mem write_mem)
+            (body
+              (expr (call_indirect (var redact_cb) (var buf) (var off) (var n)))
+              (ret))))"""),
+
+        # Negative 9: Array/slice forall+old behavioral subtyping rejects weak ext:redact_weak missing tail old(...) frame
+        ("g23_neg_arr_subtyping_weak_ext", """(module "m" (ir_version 10)
+          (extern "ext:redact_weak" (c_name "redact_weak")
+            (params (dst (mut_slice u8)) (start i64) (cnt i64)) (ret void)
+            (requires
+              (gte (var start) (i64 0)) (gte (var cnt) (i64 0))
+              (lte (var start) (slice_len (var dst)))
+              (lte (var cnt) (sub (slice_len (var dst)) (var start))))
+            (ensures
+              (forall (i i64) (range (var start) (add (var start) (var cnt)))
+                (eq (slice_index (var dst) (var i)) (cast u8 (i32 0))))
+              (forall (i i64) (range (i64 0) (var start))
+                (eq (slice_index (var dst) (var i)) (old (slice_index (var dst) (var i))))))
+            (effects ffi read_mem write_mem))
+          (fn "fn:redact_via_cb" (name "redact_via_cb") (vis public)
+            (params
+              (buf (mut_slice u8)) (off i64) (n i64)
+              (redact_cb (fn_ptr
+                (params (b (mut_slice u8)) (s i64) (len i64)) (ret void)
+                (effects ffi read_mem write_mem)
+                (requires
+                  (gte (var s) (i64 0)) (gte (var len) (i64 0))
+                  (lte (var s) (slice_len (var b)))
+                  (lte (var len) (sub (slice_len (var b)) (var s))))
+                (ensures
+                  (forall (i i64) (range (var s) (add (var s) (var len)))
+                    (eq (slice_index (var b) (var i)) (cast u8 (i32 0))))
+                  (forall (i i64) (range (i64 0) (var s))
+                    (eq (slice_index (var b) (var i)) (old (slice_index (var b) (var i)))))
+                  (forall (i i64) (range (add (var s) (var len)) (slice_len (var b)))
+                    (eq (slice_index (var b) (var i)) (old (slice_index (var b) (var i)))))))))
+            (ret void)
+            (requires
+              (not (fn_ptr_is_null (var redact_cb)))
+              (gte (var off) (i64 0)) (gte (var n) (i64 0))
+              (lte (var off) (slice_len (var buf)))
+              (lte (var n) (sub (slice_len (var buf)) (var off))))
+            (effects ffi read_mem write_mem)
+            (body
+              (expr (call_indirect (var redact_cb) (var buf) (var off) (var n)))
+              (ret)))
+          (fn "fn:pass_weak_ext" (name "pass_weak_ext") (vis public)
+            (params (buf (mut_slice u8)) (off i64) (n i64)) (ret void)
+            (requires
+              (gte (var off) (i64 0)) (gte (var n) (i64 0))
+              (lte (var off) (slice_len (var buf)))
+              (lte (var n) (sub (slice_len (var buf)) (var off))))
+            (effects ffi read_mem write_mem)
+            (body
+              (expr (call "fn:redact_via_cb" (var buf) (var off) (var n) (fn_addr "ext:redact_weak")))
+              (ret))))"""),
     ]
     for name, src in g23_neg_contract_cases:
         assert_fail_stage(d, name, src, "vc", code="contract")
