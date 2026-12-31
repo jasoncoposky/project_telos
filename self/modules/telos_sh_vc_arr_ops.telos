@@ -476,10 +476,12 @@
         (body (let pidx i64 (add (var poff) (var pi)))
               (if (and (lt (var pidx) (vec_len (field (deref (var ws)) params))) (lt (var pi) (vec_len (deref (var pre)))))
                 (then (let pr (struct "ir::IrParam") (deref (vec_borrow (field (deref (var ws)) params) (var pidx))))
-                      (let par (struct "smt::ExprRes") (deref (vec_borrow (deref (var pre)) (var pi))))
-                      (expr (call "smt::fn:push_bound_var" (var ws) (var env) (field (var pr) name) (field (var pr) type_id) (field (var par) val_sp) (field (var par) len_sp)))
-                      (let d64 i64 (sub (vec_len (field (deref (var env)) vars)) (i64 1)))
-                      (if (and (gte (var d64) (i64 0)) (lte (var d64) (i64 2147483647))) (then (expr (call "fn:arr_bind_from_res" (var ws) (var env) (cast i32 (var d64)) (var par)))))))
+                      (if (gt (field (field (var pr) name) len) (i32 0))
+                        (then
+                          (let par (struct "smt::ExprRes") (deref (vec_borrow (deref (var pre)) (var pi))))
+                          (expr (call "smt::fn:push_bound_var" (var ws) (var env) (field (var pr) name) (field (var pr) type_id) (field (var par) val_sp) (field (var par) len_sp)))
+                          (let d64 i64 (sub (vec_len (field (deref (var env)) vars)) (i64 1)))
+                          (if (and (gte (var d64) (i64 0)) (lte (var d64) (i64 2147483647))) (then (expr (call "fn:arr_bind_from_res" (var ws) (var env) (cast i32 (var d64)) (var par)))))))))
               (set pi (add (var pi) (i64 1)))))
       (let nv i64 (vec_len (field (deref (var env)) vars)))
       (if (gt (var nv) (var sv0))
@@ -785,4 +787,132 @@
                             (struct_init "smt::SsaVar" (field (var rv) name) (field (var rv) tid) (field (var rv) ver) (field (var rv) len_ver) (field (var rv) fixed_len) (i32 -2)))))))
                   (expr (call "smt::fn:havoc_slot" (var ws) (var env) (cast i32 (var i)) (var v) (var l)))))))
           (set i (add (var i) (i64 1))))) (ret)))
+
+  ;; ============================================================================
+  ;; Unified Call-Contract Metadata & Call-Site Param Binding (G2)
+  ;; ============================================================================
+  (struct "CallContractMeta" (vis public)
+    (field has_contract i32)
+    (field params_off i32)
+    (field params_len i32)
+    (field req_off i32)
+    (field req_len i32)
+    (field ens_off i32)
+    (field ens_len i32)
+    (field is_indirect i32))
+
+  (fn "fn:call_contract_meta" (name "call_contract_meta") (export_c false) (vis public)
+    (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (e (struct "ir::IrExpr")) (cb_tid i32))
+    (ret (struct "CallContractMeta")) (effects read_mem)
+    (body
+      (let k i32 (field (var e) kind))
+      (if (and (or (eq (var k) (call "ir::fn:ex_call")) (eq (var k) (call "ir::fn:ex_spawn")))
+               (eq (field (var e) callee_is_extern) (i32 0)))
+        (then
+          (let c64 i64 (cast i64 (field (var e) callee_idx)))
+          (if (and (gte (var c64) (i64 0)) (lt (var c64) (vec_len (field (deref (var ws)) fns))))
+            (then
+              (let cf (struct "ir::IrFn") (deref (vec_borrow (field (deref (var ws)) fns) (var c64))))
+              (ret (struct_init "CallContractMeta" (i32 1) (field (var cf) params_off) (field (var cf) params_len)
+                     (field (var cf) req_off) (field (var cf) req_len) (field (var cf) ens_off) (field (var cf) ens_len) (i32 0)))))))
+      (if (and (eq (var k) (call "ir::fn:ex_call")) (neq (field (var e) callee_is_extern) (i32 0)))
+        (then
+          (let x64 i64 (cast i64 (field (var e) callee_idx)))
+          (if (and (gte (var x64) (i64 0)) (lt (var x64) (vec_len (field (deref (var ws)) externs))))
+            (then
+              (let ex (struct "ir::IrExtern") (deref (vec_borrow (field (deref (var ws)) externs) (var x64))))
+              (let hc i32 (i32 0))
+              (if (or (gt (field (var ex) req_len) (i32 0)) (gt (field (var ex) ens_len) (i32 0))) (then (set hc (i32 1))))
+              (ret (struct_init "CallContractMeta" (var hc) (field (var ex) params_off) (field (var ex) params_len)
+                     (field (var ex) req_off) (field (var ex) req_len) (field (var ex) ens_off) (field (var ex) ens_len) (i32 0)))))))
+      (if (eq (var k) (call "ir::fn:ex_call_indirect"))
+        (then
+          (let ftid i32 (var cb_tid))
+          (if (lt (var ftid) (i32 0))
+            (then
+              (let a64 i64 (cast i64 (field (var e) a)))
+              (if (and (gte (var a64) (i64 0)) (lt (var a64) (vec_len (field (deref (var ws)) exprs))))
+                (then (set ftid (field (deref (vec_borrow (field (deref (var ws)) exprs) (var a64))) type_id))))))
+          (let t64 i64 (cast i64 (var ftid)))
+          (if (and (gte (var t64) (i64 0)) (lt (var t64) (vec_len (field (deref (var ws)) types))))
+            (then
+              (let ct (struct "ir::IrType") (deref (vec_borrow (field (deref (var ws)) types) (var t64))))
+              (if (and (eq (field (var ct) kind) (call "ir::fn:ty_fn_ptr")) (gt (field (var ct) fixed_len) (i64 0)))
+                (then
+                  (let s64 i64 (sub (field (var ct) fixed_len) (i64 1)))
+                  (if (and (gte (var s64) (i64 0)) (lt (var s64) (vec_len (field (deref (var ws)) fn_ptr_specs))))
+                    (then
+                      (let sp (struct "ir::IrFnPtrSpec") (deref (vec_borrow (field (deref (var ws)) fn_ptr_specs) (var s64))))
+                      (let hc i32 (i32 0))
+                      (if (or (gt (field (var sp) req_len) (i32 0)) (gt (field (var sp) ens_len) (i32 0))) (then (set hc (i32 1))))
+                      (ret (struct_init "CallContractMeta" (var hc) (field (var sp) params_off) (field (var sp) params_len)
+                             (field (var sp) req_off) (field (var sp) req_len) (field (var sp) ens_off) (field (var sp) ens_len) (i32 1)))))))))))
+      (ret (struct_init "CallContractMeta" (i32 0) (i32 0) (i32 0) (i32 0) (i32 0) (i32 0) (i32 0) (i32 0)))))
+
+  (fn "fn:contract_uses_arr" (name "contract_uses_arr") (export_c false) (vis public)
+    (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (req_off i32) (req_len i32) (ens_off i32) (ens_len i32))
+    (ret i32) (effects read_mem)
+    (body
+      (if (neq (call "arr::fn:expr_list_has_arr_trigger" (var ws) (var req_off) (var req_len)) (i32 0)) (then (ret (i32 1))))
+      (if (neq (call "arr::fn:expr_list_has_arr_trigger" (var ws) (var ens_off) (var ens_len)) (i32 0)) (then (ret (i32 1))))
+      (ret (i32 0))))
+
+  (fn "fn:bind_call_params" (name "bind_call_params") (export_c false) (vis public)
+    (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (env (mut_ref (struct "smt::VcEnv")))
+            (poff32 i32) (plen32 i32) (arg_res (ref (vec (struct "smt::ExprRes")))) (arg_slots (ref (vec i32))))
+    (ret void) (effects read_mem write_mem alloc)
+    (body
+      (let poff i64 (cast i64 (var poff32))) (let plen i64 (cast i64 (var plen32)))
+      (if (or (lt (var poff) (i64 0)) (lte (var plen) (i64 0))) (then (ret)))
+      (let pi i64 (i64 0))
+      (while (lt (var pi) (var plen)) (invariant (gte (var pi) (i64 0)) (lte (var pi) (var plen))) (decreases (sub (var plen) (var pi)))
+        (body
+          (let pidx i64 (add (var poff) (var pi)))
+          (if (and (lt (var pidx) (vec_len (field (deref (var ws)) params))) (lt (var pi) (vec_len (deref (var arg_res)))))
+            (then
+              (let pr (struct "ir::IrParam") (deref (vec_borrow (field (deref (var ws)) params) (var pidx))))
+              (if (gt (field (field (var pr) name) len) (i32 0))
+                (then
+                  (let ar (struct "smt::ExprRes") (deref (vec_borrow (deref (var arg_res)) (var pi))))
+                  (expr (call "smt::fn:push_bound_var" (var ws) (var env) (field (var pr) name) (field (var pr) type_id) (field (var ar) val_sp) (field (var ar) len_sp)))
+                  (let d64 i64 (sub (vec_len (field (deref (var env)) vars)) (i64 1)))
+                  (if (and (gte (var d64) (i64 0)) (lte (var d64) (i64 2147483647)))
+                    (then
+                      (if (neq (field (deref (var env)) arr_enabled) (i32 0)) (then (expr (call "fn:arr_bind_from_res" (var ws) (var env) (cast i32 (var d64)) (var ar)))))
+                      (if (lt (var pi) (vec_len (deref (var arg_slots))))
+                        (then (expr (call "smt::fn:copy_slot_fsyms" (var env) (deref (vec_borrow (deref (var arg_slots)) (var pi))) (cast i32 (var d64))))))))))))
+          (set pi (add (var pi) (i64 1)))))
+      (ret)))
+
+  (fn "fn:update_post_call_mut_refs" (name "update_post_call_mut_refs") (export_c false) (vis public)
+    (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (env (mut_ref (struct "smt::VcEnv")))
+            (poff32 i32) (plen32 i32) (loff32 i32) (arg_res (mut_ref (vec (struct "smt::ExprRes")))))
+    (ret void) (effects read_mem write_mem alloc)
+    (body
+      (let poff i64 (cast i64 (var poff32))) (let plen i64 (cast i64 (var plen32))) (let loff i64 (cast i64 (var loff32)))
+      (if (or (lt (var poff) (i64 0)) (or (lte (var plen) (i64 0)) (lt (var loff) (i64 0)))) (then (ret)))
+      (let emp (struct "buf::StrSpan") (call "buf::fn:span_empty"))
+      (let ui i64 (i64 0))
+      (while (lt (var ui) (var plen)) (invariant (gte (var ui) (i64 0)) (lte (var ui) (var plen))) (decreases (sub (var plen) (var ui)))
+        (body
+          (let pidx i64 (add (var poff) (var ui)))
+          (if (and (lt (var pidx) (vec_len (field (deref (var ws)) params))) (lt (var ui) (vec_len (var arg_res))))
+            (then
+              (let pr (struct "ir::IrParam") (deref (vec_borrow (field (deref (var ws)) params) (var pidx))))
+              (if (eq (call "smt::fn:type_kind" (var ws) (field (var pr) type_id)) (call "ir::fn:ty_mut_ref"))
+                (then
+                  (let aeid i32 (call "smt::fn:get_idx" (var ws) (add (var loff) (var ui))))
+                  (let ms64 i64 (cast i64 (call "smt::fn:resolve_slot" (var ws) (var env) (var aeid) (i32 0) (i64 8))))
+                  (if (and (gte (var ms64) (i64 0)) (lt (var ms64) (vec_len (field (deref (var env)) vars))))
+                    (then
+                      (let mv (struct "smt::SsaVar") (deref (vec_borrow (field (deref (var env)) vars) (var ms64))))
+                      (let mlsp (struct "buf::StrSpan") (var emp))
+                      (if (gte (field (var mv) fixed_len) (i64 0))
+                        (then (set mlsp (call "smt::fn:bv_lit" (var env) (i32 64) (cast u64 (field (var mv) fixed_len)))))
+                        (else (set mlsp (call "smt::fn:sym_sp" (var env) (i32 1) (field (var mv) len_ver)))))
+                      (vec_set (var arg_res) (var ui) (call "smt::fn:eres" (call "smt::fn:sym_sp" (var env) (i32 0) (field (var mv) ver)) (var mlsp) (field (var pr) type_id) (i32 0) (i64 0))))
+                    (else
+                      (vec_set (var arg_res) (var ui) (call "smt::fn:fresh_res" (var ws) (var env) (field (var pr) type_id)))))))))
+          (set ui (add (var ui) (i64 1)))))
+      (ret)))
 )

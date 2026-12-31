@@ -70,7 +70,12 @@
               (set i (add (var i) (i64 1)))))))
       (ret (i32 0))))
 
-  (fn "fn:expr_list_has_arr_trigger" (name "expr_list_has_arr_trigger") (export_c false) (vis private)
+  (fn "fn:expr_needs_arr_model" (name "expr_needs_arr_model") (export_c false) (vis public)
+    (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (eid i32))
+    (ret i32) (effects read_mem)
+    (body (ret (call "fn:expr_has_arr_trigger" (var ws) (var eid) (i64 32)))))
+
+  (fn "fn:expr_list_has_arr_trigger" (name "expr_list_has_arr_trigger") (export_c false) (vis public)
     (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (off i32) (len i32))
     (ret i32) (effects read_mem)
     (body
@@ -98,7 +103,8 @@
       (if (or (lt (var e64) (i64 0)) (gte (var e64) (vec_len (field (deref (var ws)) exprs))))
         (then (ret (i32 0))))
       (let e (struct "ir::IrExpr") (deref (vec_borrow (field (deref (var ws)) exprs) (var e64))))
-      (if (and (or (eq (field (var e) kind) (call "ir::fn:ex_call")) (eq (field (var e) kind) (call "ir::fn:ex_spawn")))
+      (let k i32 (field (var e) kind))
+      (if (and (or (eq (var k) (call "ir::fn:ex_call")) (eq (var k) (call "ir::fn:ex_spawn")))
                (eq (field (var e) callee_is_extern) (i32 0)))
         (then
           (let c64 i64 (cast i64 (field (var e) callee_idx)))
@@ -109,6 +115,35 @@
                 (then (ret (i32 1))))
               (if (neq (call "fn:expr_list_has_arr_trigger" (var ws) (field (var cf) ens_off) (field (var cf) ens_len)) (i32 0))
                 (then (ret (i32 1))))))))
+      (if (and (eq (var k) (call "ir::fn:ex_call")) (neq (field (var e) callee_is_extern) (i32 0)))
+        (then
+          (let x64 i64 (cast i64 (field (var e) callee_idx)))
+          (if (and (gte (var x64) (i64 0)) (lt (var x64) (vec_len (field (deref (var ws)) externs))))
+            (then
+              (let ex (struct "ir::IrExtern") (deref (vec_borrow (field (deref (var ws)) externs) (var x64))))
+              (if (neq (call "fn:expr_list_has_arr_trigger" (var ws) (field (var ex) req_off) (field (var ex) req_len)) (i32 0))
+                (then (ret (i32 1))))
+              (if (neq (call "fn:expr_list_has_arr_trigger" (var ws) (field (var ex) ens_off) (field (var ex) ens_len)) (i32 0))
+                (then (ret (i32 1))))))))
+      (if (eq (var k) (call "ir::fn:ex_call_indirect"))
+        (then
+          (let a64 i64 (cast i64 (field (var e) a)))
+          (if (and (gte (var a64) (i64 0)) (lt (var a64) (vec_len (field (deref (var ws)) exprs))))
+            (then
+              (let t64 i64 (cast i64 (field (deref (vec_borrow (field (deref (var ws)) exprs) (var a64))) type_id)))
+              (if (and (gte (var t64) (i64 0)) (lt (var t64) (vec_len (field (deref (var ws)) types))))
+                (then
+                  (let ct (struct "ir::IrType") (deref (vec_borrow (field (deref (var ws)) types) (var t64))))
+                  (if (and (eq (field (var ct) kind) (call "ir::fn:ty_fn_ptr")) (gt (field (var ct) fixed_len) (i64 0)))
+                    (then
+                      (let s64 i64 (sub (field (var ct) fixed_len) (i64 1)))
+                      (if (and (gte (var s64) (i64 0)) (lt (var s64) (vec_len (field (deref (var ws)) fn_ptr_specs))))
+                        (then
+                          (let sp (struct "ir::IrFnPtrSpec") (deref (vec_borrow (field (deref (var ws)) fn_ptr_specs) (var s64))))
+                          (if (neq (call "fn:expr_list_has_arr_trigger" (var ws) (field (var sp) req_off) (field (var sp) req_len)) (i32 0))
+                            (then (ret (i32 1))))
+                          (if (neq (call "fn:expr_list_has_arr_trigger" (var ws) (field (var sp) ens_off) (field (var sp) ens_len)) (i32 0))
+                            (then (ret (i32 1))))))))))))))
       (let nd i64 (sub (var depth_rem) (i64 1)))
       (if (gte (field (var e) a) (i32 0))
         (then (if (neq (call "fn:expr_scan_calls_for_arr" (var ws) (field (var e) a) (var nd)) (i32 0)) (then (ret (i32 1))))))

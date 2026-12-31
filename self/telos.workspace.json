@@ -108,6 +108,10 @@
       "path": "modules/telos_sh_vc_expr.telos"
     },
     {
+      "name": "telos_sh_vc_ffi",
+      "path": "modules/telos_sh_vc_ffi.telos"
+    },
+    {
       "name": "telos_sh_vc",
       "path": "modules/telos_sh_vc.telos"
     },
