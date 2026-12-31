@@ -469,7 +469,8 @@
                   (if (eq (vec_len (var nbuf)) (i64 0))
                     (then (expr (vec_push (var pnames) (var emp))))
                     (else
-                      (if (not (call "fn:j_is_bare_ident" (vec_as_slice (var nbuf)))) (then (ret (i32 -1))))
+                      (if (or (not (call "fn:j_is_bare_ident" (vec_as_slice (var nbuf))))
+                              (call "ir::fn:is_type_ctor_slice" (vec_as_slice (var nbuf)))) (then (ret (i32 -1))))
                       (expr (vec_push (var pnames) (call "ir::fn:ws_intern_pool" (var ws) (vec_as_slice (var nbuf)))))
                       (set has_named (i32 1))))
                   (set ni (add (var ni) (i64 1)))))))
