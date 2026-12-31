@@ -855,6 +855,8 @@
     (body
       (if (neq (call "arr::fn:expr_list_has_arr_trigger" (var ws) (var req_off) (var req_len)) (i32 0)) (then (ret (i32 1))))
       (if (neq (call "arr::fn:expr_list_has_arr_trigger" (var ws) (var ens_off) (var ens_len)) (i32 0)) (then (ret (i32 1))))
+      (if (neq (call "arr::fn:expr_list_scan_calls_for_arr" (var ws) (var req_off) (var req_len)) (i32 0)) (then (ret (i32 1))))
+      (if (neq (call "arr::fn:expr_list_scan_calls_for_arr" (var ws) (var ens_off) (var ens_len)) (i32 0)) (then (ret (i32 1))))
       (ret (i32 0))))
 
   (fn "fn:bind_call_params" (name "bind_call_params") (export_c false) (vis public)

@@ -91,20 +91,19 @@
         (decreases (sub (var l64) (var i)))
         (body
           (let eid i32 (call "smt::fn:get_idx" (var ws) (add (var o64) (var i))))
-          (if (gte (var eid) (i32 0))
-            (then
-              (let cjv (vec i32) (vec_new i32))
-              (expr (call "vce::fn:flatten_and" (var ws) (var eid) (borrow_mut cjv) (i64 64)))
-              (let cjn i64 (vec_len (var cjv))) (let cji i64 (i64 0))
-              (while (lt (var cji) (var cjn))
-                (invariant (gte (var cji) (i64 0)) (lte (var cji) (var cjn)))
-                (decreases (sub (var cjn) (var cji)))
-                (body
-                  (let ce i32 (deref (vec_borrow (var cjv) (var cji))))
-                  (let r (struct "smt::ExprRes") (call "vce::fn:eval_expr" (var ws) (var env) (var wc) (var ce) (i32 0) (i64 128)))
-                  (if (lte (field (field (var r) val_sp) len) (i32 0)) (then (ret (i32 0))))
-                  (expr (call "smt::fn:pc_push" (var env) (field (var r) val_sp)))
-                  (set cji (add (var cji) (i64 1)))))))
+          (if (lt (var eid) (i32 0)) (then (ret (i32 0))))
+          (let cjv (vec i32) (vec_new i32))
+          (expr (call "vce::fn:flatten_and" (var ws) (var eid) (borrow_mut cjv) (i64 64)))
+          (let cjn i64 (vec_len (var cjv))) (let cji i64 (i64 0))
+          (while (lt (var cji) (var cjn))
+            (invariant (gte (var cji) (i64 0)) (lte (var cji) (var cjn)))
+            (decreases (sub (var cjn) (var cji)))
+            (body
+              (let ce i32 (deref (vec_borrow (var cjv) (var cji))))
+              (let r (struct "smt::ExprRes") (call "vce::fn:eval_expr" (var ws) (var env) (var wc) (var ce) (i32 0) (i64 128)))
+              (if (lte (field (field (var r) val_sp) len) (i32 0)) (then (ret (i32 0))))
+              (expr (call "smt::fn:pc_push" (var env) (field (var r) val_sp)))
+              (set cji (add (var cji) (i64 1)))))
           (set i (add (var i) (i64 1)))))
       (ret (i32 1))))
 
@@ -122,8 +121,10 @@
         (decreases (sub (var l64) (var i)))
         (body
           (let eid i32 (call "smt::fn:get_idx" (var ws) (add (var o64) (var i))))
-          (if (gte (var eid) (i32 0))
-            (then (expr (call "fn:check_goal_expr" (var ws) (var env) (var wc) (var eid) (var code) (i32 0) (var line) (var col) (i64 32)))))
+          (if (lt (var eid) (i32 0))
+            (then (expr (call "smt::fn:emit_vc_diag" (var ws) (var env) (var code) (var line) (var col)
+                          (strz_as_slice (str_z "invalid contract clause index")))))
+            (else (expr (call "fn:check_goal_expr" (var ws) (var env) (var wc) (var eid) (var code) (i32 0) (var line) (var col) (i64 32)))))
           (set i (add (var i) (i64 1)))))
       (ret)))
 
@@ -322,7 +323,7 @@
                       (if (lt (var eidx) (vec_len (field (deref (var ws)) externs)))
                         (then
                           (let ex (struct "ir::IrExtern") (deref (vec_borrow (field (deref (var ws)) externs) (var eidx))))
-                          (if (gt (field (var ex) ens_len) (i32 0))
+                          (if (or (gt (field (var ex) req_len) (i32 0)) (gt (field (var ex) ens_len) (i32 0)))
                             (then
                               (let ok_c i64 (call "fn:check_contract_sat" (var ws) (var wc) (var mid)
                                 (field (var ex) params_off) (field (var ex) params_len) (field (var ex) ret_tid)
@@ -341,7 +342,8 @@
             (then
               (let sp (struct "ir::IrFnPtrSpec") (deref (vec_borrow (field (deref (var ws)) fn_ptr_specs) (var si))))
               (if (and (eq (field (var sp) is_synthetic) (i32 0))
-                       (and (neq (field (var sp) tc_checked) (i32 0)) (gt (field (var sp) ens_len) (i32 0))))
+                       (and (neq (field (var sp) tc_checked) (i32 0))
+                            (or (gt (field (var sp) req_len) (i32 0)) (gt (field (var sp) ens_len) (i32 0)))))
                 (then
                   (let ok_s i64 (call "fn:check_contract_sat" (var ws) (var wc) (field (var sp) mod_idx)
                     (field (var sp) params_off) (field (var sp) params_len) (field (var sp) ret_tid)

@@ -166,6 +166,24 @@
               (set i (add (var i) (i64 1)))))))
       (ret (i32 0))))
 
+  (fn "fn:expr_list_scan_calls_for_arr" (name "expr_list_scan_calls_for_arr") (export_c false) (vis public)
+    (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (off i32) (len i32))
+    (ret i32) (effects read_mem)
+    (body
+      (let o64 i64 (cast i64 (var off)))
+      (let l64 i64 (cast i64 (var len)))
+      (if (or (lt (var o64) (i64 0)) (lte (var l64) (i64 0))) (then (ret (i32 0))))
+      (let i i64 (i64 0))
+      (while (lt (var i) (var l64))
+        (invariant (gte (var i) (i64 0)) (lte (var i) (var l64)))
+        (decreases (sub (var l64) (var i)))
+        (body
+          (let eid i32 (call "smt::fn:get_idx" (var ws) (add (var o64) (var i))))
+          (if (gte (var eid) (i32 0))
+            (then (if (neq (call "fn:expr_scan_calls_for_arr" (var ws) (var eid) (i64 32)) (i32 0)) (then (ret (i32 1))))))
+          (set i (add (var i) (i64 1)))))
+      (ret (i32 0))))
+
   (fn "fn:block_needs_arr_model" (name "block_needs_arr_model") (export_c false) (vis private)
     (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (off i32) (len i32) (depth_rem i64))
     (ret i32) (effects read_mem)
