@@ -11,6 +11,7 @@
   (import "telos_sh_explain_render" (as "er"))
   (import "telos_sh_explain_z3" (as "ez3"))
   (import "telos_sh_explain_mut" (as "emut"))
+  (import "telos_sh_explain_tcb" (as "tcb"))
   (import "telos_sh_eval" (as "eval"))
 
   ;; ============================================================================
@@ -292,6 +293,8 @@
                   (vec_clear (var eff_reason))
                   (expr (call "fn:ps" (borrow_mut eff_reason) (str_z "All non-equivalent mutants killed by contracts/tests")))))))))
 
+      (let tcb_rep (struct "tcb::TcbReport") (call "tcb::fn:collect_fn_tcb" (var ws) (var fn_idx)))
+
       (if (eq (var as_markdown) (i32 0))
         (then
           (expr (call "fn:ps" (var out) (str_z "{\"module_name\":")))
@@ -340,6 +343,8 @@
           (expr (call "buf::fn:buf_push_i64_dec" (var out) (cast i64 (field (deref (var ma)) killed_test))))
           (expr (call "fn:ps" (var out) (str_z ",\"ambiguity_questions\":")))
           (expr (call "fn:emit_mut_questions_json" (var ma) (var out)))
+          (expr (call "fn:pb" (var out) (i32 44)))
+          (expr (call "tcb::fn:emit_tcb_json" (borrow tcb_rep) (var out)))
           (expr (call "fn:pb" (var out) (i32 125))))
         (else
           (expr (call "fn:ps" (var out) (str_z "## `")))
@@ -501,7 +506,8 @@
                       (expr (call "emut::fn:mut_push_sp" (var out) (var ma) (field (var q) question_text)))
                       (expr (call "fn:pb" (var out) (i32 10)))
                       (set qi (add (var qi) (i64 1)))))))
-              (expr (call "fn:pb" (var out) (i32 10)))))))
+              (expr (call "fn:pb" (var out) (i32 10)))))
+          (expr (call "tcb::fn:emit_tcb_markdown" (borrow tcb_rep) (var out)))))
       (ret)))
 
   ;; ============================================================================

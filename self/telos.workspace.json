@@ -188,6 +188,10 @@
       "path": "modules/telos_sh_explain_mut.telos"
     },
     {
+      "name": "telos_sh_explain_tcb",
+      "path": "modules/telos_sh_explain_tcb.telos"
+    },
+    {
       "name": "telos_sh_explain",
       "path": "modules/telos_sh_explain.telos"
     },
