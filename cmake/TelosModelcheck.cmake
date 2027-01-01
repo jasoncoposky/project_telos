@@ -128,9 +128,10 @@ function(telos_add_modelcheck_test)
 
     _telos_resolve_specular(_runner _jar "${ARG_DENDRON_ROOT}" "${ARG_TLA2TOOLS_JAR}")
     find_program(_telos_mc_python3 NAMES python3)
+    find_program(_telos_mc_java NAMES java)
 
-    if(NOT _runner OR NOT _telos_mc_python3)
-        set(_msg "telos_add_modelcheck_test(${ARG_NAME}): skipping modelcheck (python3='${_telos_mc_python3}', specular_run.py='${_runner}')")
+    if(NOT _runner OR NOT _telos_mc_python3 OR NOT _telos_mc_java OR NOT _jar)
+        set(_msg "telos_add_modelcheck_test(${ARG_NAME}): skipping modelcheck (python3='${_telos_mc_python3}', java='${_telos_mc_java}', specular_run.py='${_runner}', tla2tools.jar='${_jar}')")
         if(ARG_REQUIRED)
             message(FATAL_ERROR "${_msg}")
         else()

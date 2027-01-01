@@ -6,6 +6,7 @@
 #   Telos::telos                     Imported executable target for `telos`
 #   telos_add_workspace_library(...) Build a Telos workspace as a static (.a) or shared (.so) C-ABI library
 #   telos_add_workspace_executable(...) Build a Telos workspace into a standalone native executable
+#   telos_add_modelcheck_test(...)   Register a Specular TLA+ modelcheck test (via TelosModelcheck.cmake)
 
 include(CMakeParseArguments)
 
@@ -212,3 +213,7 @@ function(telos_add_workspace_executable TARGET_NAME)
 
     add_custom_target("${TARGET_NAME}" ALL DEPENDS "${ARG_OUTPUT}")
 endfunction()
+
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/TelosModelcheck.cmake")
+    include("${CMAKE_CURRENT_LIST_DIR}/TelosModelcheck.cmake")
+endif()
