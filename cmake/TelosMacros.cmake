@@ -326,3 +326,7 @@ function(telos_add_executable target_name)
 endfunction()
 
 cmake_policy(POP)
+
+if(EXISTS "${_TELOS_MACROS_DIR}/TelosModelcheck.cmake")
+    include("${_TELOS_MACROS_DIR}/TelosModelcheck.cmake")
+endif()

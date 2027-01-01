@@ -199,6 +199,7 @@ install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/stdlib/"
 install(FILES
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/TelosConfig.cmake"
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/TelosMacros.cmake"
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/TelosModelcheck.cmake"
     "${CMAKE_CURRENT_BINARY_DIR}/TelosConfigVersion.cmake"
     DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Telos"
 )
