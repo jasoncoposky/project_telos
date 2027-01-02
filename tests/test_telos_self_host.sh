@@ -2421,7 +2421,7 @@ for d in (d1, d2):
     assert d["ok"] is True
     assert d["ordered_module_names"] == ["v_ok"]
     assert d["report"]["vc_checks_passed"] >= 1 and d["report"]["vc_checks_failed"] == 0
-    assert d["module_reports"] == {"v_ok": {"ok": True, "tier": "verified_safe", "protocol": ""}}
+    assert d["module_reports"] == {"v_ok": {"ok": True, "tier": "unspecified", "protocol": ""}}
     assert d["diagnostics"] == []
     assert "vc_checks_passed" in d and "proof_cache_hits" in d
 assert d2["proof_cache_hits"] >= 1

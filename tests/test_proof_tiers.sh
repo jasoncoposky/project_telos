@@ -432,7 +432,7 @@ import json, sys
 d = json.loads(sys.argv[1])
 assert d["ok"] is True, d
 m = d["module_reports"]["leg"]
-assert m["tier"] == "verified_safe", m
+assert m["tier"] == "unspecified", m
 assert m["protocol"] == "", m
 PY
 

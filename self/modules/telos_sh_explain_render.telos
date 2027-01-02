@@ -727,9 +727,10 @@
     (params (tier i32) (out (mut_ref (vec u8))))
     (ret void) (effects read_mem write_mem alloc)
     (body
+      (if (eq (var tier) (i32 1)) (then (expr (call "fn:ps" (var out) (str_z "verified_safe"))) (ret)))
       (if (eq (var tier) (i32 2)) (then (expr (call "fn:ps" (var out) (str_z "proven_kernel"))) (ret)))
       (if (eq (var tier) (i32 3)) (then (expr (call "fn:ps" (var out) (str_z "proven_policy"))) (ret)))
-      (expr (call "fn:ps" (var out) (str_z "verified_safe")))
+      (expr (call "fn:ps" (var out) (str_z "unspecified")))
       (ret)))
 
   (fn "fn:emit_ws_verify_ok_json" (name "er_emit_ws_verify_ok_json") (export_c false) (vis public)
