@@ -17,45 +17,56 @@
 #       [TIMEOUT <seconds>]
 #       [DENDRON_ROOT <path/to/project_dendron>]
 #       [TLA2TOOLS_JAR <path/to/tla2tools.jar>]
+#       [REQUIRED]
 #   )
+#
+# When REQUIRED is omitted and a runtime prerequisite (python3, java,
+# specular_run.py, or tla2tools.jar) is missing, registers a CTest stub exiting
+# with SKIP_RETURN_CODE 77 so CTest reports "Not Run" rather than silently
+# omitting the verification gate.
 
 include_guard(GLOBAL)
 
 set(_TELOS_MODELCHECK_DIR "${CMAKE_CURRENT_LIST_DIR}")
 
 function(_telos_resolve_specular runner_out jar_out explicit_dendron_root explicit_jar)
-    set(_candidates)
-    if(explicit_dendron_root)
-        list(APPEND _candidates "${explicit_dendron_root}")
-    endif()
-    if(DEFINED DENDRON_ROOT AND NOT "${DENDRON_ROOT}" STREQUAL "")
-        list(APPEND _candidates "${DENDRON_ROOT}")
-    endif()
-    if(DEFINED DENDRON_DIR AND NOT "${DENDRON_DIR}" STREQUAL "")
-        list(APPEND _candidates "${DENDRON_DIR}")
-    endif()
-    if(DEFINED ENV{DENDRON_ROOT} AND NOT "$ENV{DENDRON_ROOT}" STREQUAL "")
-        list(APPEND _candidates "$ENV{DENDRON_ROOT}")
-    endif()
-    list(APPEND _candidates
-        "${CMAKE_CURRENT_SOURCE_DIR}/../project_dendron"
-        "${CMAKE_CURRENT_SOURCE_DIR}/../../project_dendron"
-        "${_TELOS_MODELCHECK_DIR}/../../project_dendron"
-    )
-
     set(_found_root "")
     set(_found_runner "")
-    foreach(_cand IN LISTS _candidates)
-        if(EXISTS "${_cand}/tools/specular/specular_run.py")
-            get_filename_component(_found_root "${_cand}" ABSOLUTE)
+    if(explicit_dendron_root)
+        if(EXISTS "${explicit_dendron_root}/tools/specular/specular_run.py")
+            get_filename_component(_found_root "${explicit_dendron_root}" ABSOLUTE)
             set(_found_runner "${_found_root}/tools/specular/specular_run.py")
-            break()
         endif()
-    endforeach()
+    else()
+        set(_candidates)
+        if(DEFINED DENDRON_ROOT AND NOT "${DENDRON_ROOT}" STREQUAL "")
+            list(APPEND _candidates "${DENDRON_ROOT}")
+        endif()
+        if(DEFINED DENDRON_DIR AND NOT "${DENDRON_DIR}" STREQUAL "")
+            list(APPEND _candidates "${DENDRON_DIR}")
+        endif()
+        if(DEFINED ENV{DENDRON_ROOT} AND NOT "$ENV{DENDRON_ROOT}" STREQUAL "")
+            list(APPEND _candidates "$ENV{DENDRON_ROOT}")
+        endif()
+        list(APPEND _candidates
+            "${CMAKE_CURRENT_SOURCE_DIR}/../project_dendron"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../../project_dendron"
+            "${_TELOS_MODELCHECK_DIR}/../../project_dendron"
+        )
+        foreach(_cand IN LISTS _candidates)
+            if(EXISTS "${_cand}/tools/specular/specular_run.py")
+                get_filename_component(_found_root "${_cand}" ABSOLUTE)
+                set(_found_runner "${_found_root}/tools/specular/specular_run.py")
+                break()
+            endif()
+        endforeach()
+    endif()
 
     set(_found_jar "")
-    if(explicit_jar AND EXISTS "${explicit_jar}")
-        get_filename_component(_found_jar "${explicit_jar}" ABSOLUTE)
+    if(explicit_jar)
+        if(EXISTS "${explicit_jar}")
+            get_filename_component(_found_jar "${explicit_jar}" ABSOLUTE)
+        endif()
     elseif(DEFINED TLA2TOOLS_JAR AND EXISTS "${TLA2TOOLS_JAR}")
         get_filename_component(_found_jar "${TLA2TOOLS_JAR}" ABSOLUTE)
     elseif(DEFINED ENV{TLA2TOOLS_JAR} AND EXISTS "$ENV{TLA2TOOLS_JAR}")
@@ -131,11 +142,27 @@ function(telos_add_modelcheck_test)
     find_program(_telos_mc_java NAMES java)
 
     if(NOT _runner OR NOT _telos_mc_python3 OR NOT _telos_mc_java OR NOT _jar)
-        set(_msg "telos_add_modelcheck_test(${ARG_NAME}): skipping modelcheck (python3='${_telos_mc_python3}', java='${_telos_mc_java}', specular_run.py='${_runner}', tla2tools.jar='${_jar}')")
+        set(_msg "SKIP: telos_add_modelcheck_test(${ARG_NAME}): missing prerequisite (python3='${_telos_mc_python3}', java='${_telos_mc_java}', specular_run.py='${_runner}', tla2tools.jar='${_jar}')")
         if(ARG_REQUIRED)
             message(FATAL_ERROR "${_msg}")
         else()
             message(STATUS "${_msg}")
+            add_test(NAME "${ARG_NAME}"
+                COMMAND sh -c "\"$0\" -E echo \"$1\"; exit 77"
+                        "${CMAKE_COMMAND}" "${_msg}")
+            set_tests_properties("${ARG_NAME}" PROPERTIES
+                SKIP_RETURN_CODE 77
+                LABELS "modelcheck;specular"
+            )
+            if(ARG_TRACE_SPEC AND ARG_TRACE_CFG AND ARG_TRACE_FILE)
+                add_test(NAME "${ARG_NAME}_trace"
+                    COMMAND sh -c "\"$0\" -E echo \"$1\"; exit 77"
+                            "${CMAKE_COMMAND}" "${_msg}")
+                set_tests_properties("${ARG_NAME}_trace" PROPERTIES
+                    SKIP_RETURN_CODE 77
+                    LABELS "modelcheck;specular;trace"
+                )
+            endif()
             return()
         endif()
     endif()
