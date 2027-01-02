@@ -2334,7 +2334,7 @@ for label, rep in [("ws explain", ws_rep), ("explain --input", mod_rep)]:
     assert len(rep["functions"]) == 9, f"{label}: expected 9 public fns, got {len(rep['functions'])}"
 
 req_fn_keys = {
-    "module_name", "fn_id", "fn_name", "signature_display", "is_public", "export_c",
+    "module_name", "tier", "protocol", "fn_id", "fn_name", "signature_display", "is_public", "export_c",
     "strength", "strength_reason", "requires_english", "requires_sexpr",
     "ensures_english", "ensures_sexpr", "allowed_effects", "forbidden_effects",
     "loop_summaries", "security_notes", "valid_examples", "rejected_examples",
@@ -2421,7 +2421,7 @@ for d in (d1, d2):
     assert d["ok"] is True
     assert d["ordered_module_names"] == ["v_ok"]
     assert d["report"]["vc_checks_passed"] >= 1 and d["report"]["vc_checks_failed"] == 0
-    assert d["module_reports"] == {"v_ok": {"ok": True}}
+    assert d["module_reports"] == {"v_ok": {"ok": True, "tier": "verified_safe", "protocol": ""}}
     assert d["diagnostics"] == []
     assert "vc_checks_passed" in d and "proof_cache_hits" in d
 assert d2["proof_cache_hits"] >= 1

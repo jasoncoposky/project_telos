@@ -659,6 +659,8 @@
                   (or (gt (var fn_off64) (i64 2147483647)) (gt (var gl_off64) (i64 2147483647)))))) (then (ret (i32 -1))))
 
       (let ir_ver i32 (i32 0))
+      (let tier i32 (i32 0))
+      (let protocol_path (struct "buf::StrSpan") (call "buf::fn:span_empty"))
       (let rem i64 (vec_len (var toks)))
       (while (and (gt (var rem) (i64 0)) (neq (call "lex::fn:tok_kind" (borrow toks) (var pos)) (call "lex::fn:tok_rparen")))
         (invariant (gte (var rem) (i64 0)))
@@ -679,6 +681,45 @@
                 (then (ret (call "pe::fn:add_parse_err" (var ws) (borrow toks) (borrow_mut pos) (var mod_idx) (strz_as_slice (str_z "bad ir_version"))))))
               (set ir_ver (cast i32 (var v64)))
               (expr (call "lex::fn:tok_advance" (borrow toks) (borrow_mut pos)))
+              (if (lt (call "pe::fn:expect_rparen" (var ws) (borrow toks) (borrow_mut pos) (var mod_idx)) (i32 0)) (then (ret (i32 -1))))))
+
+          (if (and (not (var matched)) (call "buf::fn:span_eq_slice" (borrow lpool) (var dsp) (strz_as_slice (str_z "tier"))))
+            (then
+              (set matched (bool true))
+              (if (or (neq (var tier) (i32 0))
+                      (neq (call "lex::fn:tok_kind" (borrow toks) (var pos)) (call "lex::fn:tok_ident")))
+                (then (ret (call "pe::fn:add_parse_err" (var ws) (borrow toks) (borrow_mut pos) (var mod_idx) (strz_as_slice (str_z "bad tier"))))))
+              (let tsp (struct "buf::StrSpan") (call "lex::fn:tok_span" (borrow toks) (var pos)))
+              (if (call "buf::fn:span_eq_slice" (borrow lpool) (var tsp) (strz_as_slice (str_z "verified_safe")))
+                (then (set tier (i32 1)))
+                (else
+                  (if (call "buf::fn:span_eq_slice" (borrow lpool) (var tsp) (strz_as_slice (str_z "proven_kernel")))
+                    (then (set tier (i32 2)))
+                    (else
+                      (if (call "buf::fn:span_eq_slice" (borrow lpool) (var tsp) (strz_as_slice (str_z "proven_policy")))
+                        (then (set tier (i32 3)))
+                        (else (ret (call "pe::fn:add_parse_err" (var ws) (borrow toks) (borrow_mut pos) (var mod_idx) (strz_as_slice (str_z "bad tier"))))))))))
+              (expr (call "lex::fn:tok_advance" (borrow toks) (borrow_mut pos)))
+              (if (lt (call "pe::fn:expect_rparen" (var ws) (borrow toks) (borrow_mut pos) (var mod_idx)) (i32 0)) (then (ret (i32 -1))))))
+
+          (if (and (not (var matched)) (call "buf::fn:span_eq_slice" (borrow lpool) (var dsp) (strz_as_slice (str_z "protocol"))))
+            (then
+              (set matched (bool true))
+              (if (or (gt (field (var protocol_path) len) (i32 0))
+                      (neq (call "lex::fn:tok_kind" (borrow toks) (var pos)) (call "lex::fn:tok_string")))
+                (then (ret (call "pe::fn:add_parse_err" (var ws) (borrow toks) (borrow_mut pos) (var mod_idx) (strz_as_slice (str_z "bad protocol"))))))
+              (let psp (struct "buf::StrSpan") (call "buf::fn:span_empty"))
+              (if (lt (call "pe::fn:take_interned" (var ws) (borrow toks) (borrow lpool) (borrow_mut pos) (var mod_idx) (call "lex::fn:tok_string") (borrow_mut psp)) (i32 0))
+                (then (ret (i32 -1))))
+              (let p_valid bool (bool false))
+              (let plen_p i64 (vec_len (field (deref (var ws)) pool)))
+              (let poff_p i64 (cast i64 (field (var psp) off)))
+              (let pln_p i64 (cast i64 (field (var psp) len)))
+              (if (and (gte (var poff_p) (i64 0)) (and (gt (var pln_p) (i64 0)) (lte (add (var poff_p) (var pln_p)) (var plen_p))))
+                (then (set p_valid (call "ir::fn:is_valid_protocol_path" (subslice (vec_as_slice (field (deref (var ws)) pool)) (var poff_p) (var pln_p))))))
+              (if (not (var p_valid))
+                (then (ret (call "pe::fn:add_parse_err" (var ws) (borrow toks) (borrow_mut pos) (var mod_idx) (strz_as_slice (str_z "bad protocol"))))))
+              (set protocol_path (var psp))
               (if (lt (call "pe::fn:expect_rparen" (var ws) (borrow toks) (borrow_mut pos) (var mod_idx)) (i32 0)) (then (ret (i32 -1))))))
 
           (if (and (not (var matched)) (call "buf::fn:span_eq_slice" (borrow lpool) (var dsp) (strz_as_slice (str_z "import"))))
@@ -731,7 +772,8 @@
           (cast i32 (var st_off64)) (cast i32 (var st_len64))
           (cast i32 (var ex_off64)) (cast i32 (var ex_len64))
           (cast i32 (var fn_off64)) (cast i32 (var fn_len64))
-          (cast i32 (var gl_off64)) (cast i32 (var gl_len64)))))
+          (cast i32 (var gl_off64)) (cast i32 (var gl_len64))
+          (var tier) (var protocol_path))))
       (ret (var mod_idx))))
 
   ;; ============================================================================

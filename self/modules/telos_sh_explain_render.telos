@@ -723,6 +723,15 @@
       (expr (call "fn:pb" (var out) (i32 93)))
       (ret)))
 
+  (fn "fn:push_tier_name" (name "er_push_tier_name") (export_c false) (vis public)
+    (params (tier i32) (out (mut_ref (vec u8))))
+    (ret void) (effects read_mem write_mem alloc)
+    (body
+      (if (eq (var tier) (i32 2)) (then (expr (call "fn:ps" (var out) (str_z "proven_kernel"))) (ret)))
+      (if (eq (var tier) (i32 3)) (then (expr (call "fn:ps" (var out) (str_z "proven_policy"))) (ret)))
+      (expr (call "fn:ps" (var out) (str_z "verified_safe")))
+      (ret)))
+
   (fn "fn:emit_ws_verify_ok_json" (name "er_emit_ws_verify_ok_json") (export_c false) (vis public)
     (params (ws (ref (struct "ir::WorkspaceIr"))) (tok (ref (struct "ir::VerifiedToken"))) (out (mut_ref (vec u8))))
     (ret void) (effects read_mem write_mem alloc)
@@ -761,8 +770,13 @@
           (if (and (gte (var m64) (i64 0)) (lt (var m64) (var nmods)))
             (then
               (if (var em) (then (expr (call "fn:pb" (var out) (i32 44)))))
-              (expr (call "fn:push_ws_json_sp" (var ws) (field (deref (vec_borrow (field (deref (var ws)) modules) (var m64))) name) (var out)))
-              (expr (call "fn:ps" (var out) (str_z ":{\"ok\":true}")))
+              (let m (struct "ir::IrModule") (deref (vec_borrow (field (deref (var ws)) modules) (var m64))))
+              (expr (call "fn:push_ws_json_sp" (var ws) (field (var m) name) (var out)))
+              (expr (call "fn:ps" (var out) (str_z ":{\"ok\":true,\"tier\":\"")))
+              (expr (call "fn:push_tier_name" (field (var m) tier) (var out)))
+              (expr (call "fn:ps" (var out) (str_z "\",\"protocol\":")))
+              (expr (call "fn:push_ws_json_sp" (var ws) (field (var m) protocol_path) (var out)))
+              (expr (call "fn:pb" (var out) (i32 125)))
               (set em (bool true))))
           (set i (add (var i) (i64 1)))))
       (expr (call "fn:ps" (var out) (str_z "},\"diagnostics\":[]}\n")))

@@ -213,6 +213,10 @@ add_test(NAME telos_stdlib_verify
     COMMAND "${TELOS_STAGE2_BIN}" ws verify --dir "${CMAKE_CURRENT_SOURCE_DIR}/stdlib"
 )
 
+add_test(NAME test_proof_tiers
+    COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_proof_tiers.sh" "${TELOS_STAGE2_BIN}"
+)
+
 add_test(NAME telos_self_host_fixed_point
     COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_telos_self_host.sh"
         "${TELOS_STAGE0_BIN}"

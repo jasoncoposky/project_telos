@@ -11,6 +11,7 @@
   (import "telos_sh_borrow" (as "bc"))
   (import "telos_sh_ct" (as "ct"))
   (import "telos_sh_vc" (as "vc"))
+  (import "telos_sh_explain" (as "expl"))
 
   ;; ============================================================================
   ;; Buffer, JSON Escaping & Path / Identifier Helpers
@@ -652,6 +653,13 @@
             (then (expr (call "cache::fn:wal_flush" (borrow_mut wc)))))
           (if (neq (var emit_stderr) (i32 0)) (then (expr (call "fn:print_diags" (borrow ws)))))
           (expr (call "fn:emit_sync_fail_json" (borrow ws) (var rebuild) (strz_as_slice (str_z "verification failed")) (var o)))
+          (ret (i32 2))))
+      (let tier_fail i32 (i32 0))
+      (set ws (call "expl::fn:enforce_module_tiers" (var ws) (var timeout_ms) (borrow_mut tier_fail)))
+      (if (neq (var tier_fail) (i32 0))
+        (then
+          (if (neq (var emit_stderr) (i32 0)) (then (expr (call "fn:print_diags" (borrow ws)))))
+          (expr (call "fn:emit_sync_fail_json" (borrow ws) (var rebuild) (strz_as_slice (str_z "tier gate failed")) (var o)))
           (ret (i32 2))))
 
       (expr (call "fn:update_ws_cache_records" (borrow ws) (vec_as_slice (var dir_norm)) (borrow_mut wc)))

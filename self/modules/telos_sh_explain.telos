@@ -299,6 +299,10 @@
         (then
           (expr (call "fn:ps" (var out) (str_z "{\"module_name\":")))
           (expr (call "er::fn:push_ws_json_sp" (var ws) (field (var m) name) (var out)))
+          (expr (call "fn:ps" (var out) (str_z ",\"tier\":\"")))
+          (expr (call "er::fn:push_tier_name" (field (var m) tier) (var out)))
+          (expr (call "fn:ps" (var out) (str_z "\",\"protocol\":")))
+          (expr (call "er::fn:push_ws_json_sp" (var ws) (field (var m) protocol_path) (var out)))
           (expr (call "fn:ps" (var out) (str_z ",\"fn_id\":")))
           (expr (call "er::fn:push_ws_json_sp" (var ws) (field (var f) id_span) (var out)))
           (expr (call "fn:ps" (var out) (str_z ",\"fn_name\":")))
@@ -356,6 +360,14 @@
           (if (var is_pub) (then (expr (call "fn:ps" (var out) (str_z "` | **Visibility:** public"))))
             (else (expr (call "fn:ps" (var out) (str_z "` | **Visibility:** private")))))
           (if (neq (field (var f) export_c) (i32 0)) (then (expr (call "fn:ps" (var out) (str_z " (`export_c`)")))))
+          (expr (call "fn:ps" (var out) (str_z "\n- **Tier:** `")))
+          (expr (call "er::fn:push_tier_name" (field (var m) tier) (var out)))
+          (expr (call "fn:pb" (var out) (i32 96)))
+          (if (gt (field (field (var m) protocol_path) len) (i32 0))
+            (then
+              (expr (call "fn:ps" (var out) (str_z " | **Protocol:** `")))
+              (expr (call "er::fn:push_ws_sp" (var ws) (field (var m) protocol_path) (var out)))
+              (expr (call "fn:pb" (var out) (i32 96)))))
           (expr (call "fn:ps" (var out) (str_z "\n- **Contract Strength:** **")))
           (expr (call "fn:push_strength_name" (var eff_s) (i32 1) (var out)))
           (expr (call "fn:ps" (var out) (str_z "** — ")))
@@ -919,6 +931,183 @@
     (body
       (ret (call "fn:run_explain_ex" (var is_dir) (var path) (var mod_filter) (var fn_filter)
         (var include_private) (var max_examples) (var max_rejected) (i32 0) (i32 0) (var as_markdown)))))
+
+  ;; ============================================================================
+  ;; Intrinsic Module Proof Tier Gate (verified_safe / proven_kernel / proven_policy)
+  ;; ============================================================================
+  (fn "fn:ws_push_sp_mut" (name "ex_ws_push_sp_mut") (export_c false) (vis private)
+    (params (ws (mut_ref (struct "ir::WorkspaceIr"))) (sp (struct "buf::StrSpan")) (out (mut_ref (vec u8))))
+    (ret void) (effects read_mem write_mem alloc)
+    (body
+      (let plen i64 (vec_len (field (deref (var ws)) pool)))
+      (let off i64 (cast i64 (field (var sp) off)))
+      (let ln i64 (cast i64 (field (var sp) len)))
+      (if (and (gte (var off) (i64 0)) (and (gt (var ln) (i64 0)) (lte (add (var off) (var ln)) (var plen))))
+        (then (expr (vec_extend_slice (var out) (subslice (vec_as_slice (field (deref (var ws)) pool)) (var off) (var ln))))))
+      (ret)))
+
+  (fn "fn:enforce_module_tiers" (name "enforce_module_tiers") (export_c false) (vis public)
+    (params (ws (struct "ir::WorkspaceIr")) (timeout_ms i32) (failed_out (mut_ref i32)))
+    (ret (struct "ir::WorkspaceIr")) (effects ffi read_mem write_mem alloc)
+    (body
+      (let eff_to i32 (var timeout_ms))
+      (if (lte (var eff_to) (i32 0)) (then (set eff_to (i32 2000))))
+      (let failed i32 (i32 0))
+      (let det (vec u8) (vec_new u8))
+      (let atom_eids (vec i32) (vec_new i32))
+      (let atom_pool (vec u8) (vec_new u8))
+      (let atom_eng (vec (struct "buf::StrSpan")) (vec_new (struct "buf::StrSpan")))
+
+      (let nto i64 (vec_len (field (var ws) topo_order)))
+      (let nmods i64 (vec_len (field (var ws) modules)))
+      (let use_topo bool (gt (var nto) (i64 0)))
+      (let n_iter i64 (var nmods))
+      (if (var use_topo) (then (set n_iter (var nto))))
+      (let k i64 (i64 0))
+      (while (lt (var k) (var n_iter))
+        (invariant (gte (var k) (i64 0)) (lte (var k) (var n_iter)))
+        (decreases (sub (var n_iter) (var k)))
+        (body
+          (let m64 i64 (var k))
+          (if (and (var use_topo) (lt (var k) (vec_len (field (var ws) topo_order))))
+            (then (set m64 (cast i64 (deref (vec_borrow (field (var ws) topo_order) (var k)))))))
+          (if (and (gte (var m64) (i64 0))
+                   (and (lt (var m64) (vec_len (field (var ws) modules)))
+                        (lte (var m64) (i64 2147483647))))
+            (then
+              (let midx i32 (cast i32 (var m64)))
+              (let m (struct "ir::IrModule") (deref (vec_borrow (field (var ws) modules) (var m64))))
+              (let tier i32 (field (var m) tier))
+              ;; Tier >= 1 (explicit verified_safe, proven_kernel, proven_policy):
+              ;; 1) Fail closed if ANY local extern lacks a non-trivial (ensures ...) contract.
+              ;; 2) Fail closed if ANY function in the module has a direct or transitive uncontracted
+              ;;    TCB dependency (imported extern or fn_ptr / call_indirect / arc_new_with_drop).
+              (if (gte (var tier) (i32 1))
+                (then
+                  (let eoff i64 (cast i64 (field (var m) externs_off)))
+                  (let elen i64 (cast i64 (field (var m) externs_len)))
+                  (if (and (gte (var eoff) (i64 0)) (gt (var elen) (i64 0)))
+                    (then
+                      (let ei i64 (i64 0))
+                      (while (lt (var ei) (var elen))
+                        (invariant (gte (var ei) (i64 0)) (lte (var ei) (var elen)))
+                        (decreases (sub (var elen) (var ei)))
+                        (body
+                          (let eidx i64 (add (var eoff) (var ei)))
+                          (if (and (gte (var eidx) (i64 0)) (lt (var eidx) (vec_len (field (var ws) externs))))
+                            (then
+                              (let ext (struct "ir::IrExtern") (deref (vec_borrow (field (var ws) externs) (var eidx))))
+                              (if (eq (call "tcb::fn:ensures_is_nontrivial" (borrow ws) (field (var ext) ens_off) (field (var ext) ens_len)) (i32 0))
+                                (then
+                                  (vec_clear (var det))
+                                  (if (gt (field (field (var ext) c_name) len) (i32 0))
+                                    (then (expr (call "fn:ws_push_sp_mut" (borrow_mut ws) (field (var ext) c_name) (borrow_mut det))))
+                                    (else (expr (call "fn:ws_push_sp_mut" (borrow_mut ws) (field (var ext) id_span) (borrow_mut det)))))
+                                  (expr (call "ir::fn:ws_add_diag" (borrow_mut ws)
+                                    (call "ir::fn:diag_stage_vc") (call "ir::fn:diag_contract")
+                                    (var midx) (field (var ext) line) (i32 1)
+                                    (strz_as_slice (str_z "tier_gate: uncontracted extern in module"))
+                                    (vec_as_slice (var det))))
+                                  (set failed (i32 1))))))
+                          (set ei (add (var ei) (i64 1)))))))
+                  ;; Transitive TCB & fn_ptr audit across ALL functions in module
+                  (let tfoff i64 (cast i64 (field (var m) fns_off)))
+                  (let tflen i64 (cast i64 (field (var m) fns_len)))
+                  (if (and (gte (var tfoff) (i64 0)) (gt (var tflen) (i64 0)))
+                    (then
+                      (let tfi i64 (i64 0))
+                      (while (lt (var tfi) (var tflen))
+                        (invariant (gte (var tfi) (i64 0)) (lte (var tfi) (var tflen)))
+                        (decreases (sub (var tflen) (var tfi)))
+                        (body
+                          (let tfidx i64 (add (var tfoff) (var tfi)))
+                          (if (and (gte (var tfidx) (i64 0))
+                                   (and (lt (var tfidx) (vec_len (field (var ws) fns)))
+                                        (lte (var tfidx) (i64 2147483647))))
+                            (then
+                              (let tf (struct "ir::IrFn") (deref (vec_borrow (field (var ws) fns) (var tfidx))))
+                              (let tcb_rep (struct "tcb::TcbReport") (call "tcb::fn:collect_fn_tcb" (borrow ws) (cast i32 (var tfidx))))
+                              (if (gt (field (var tcb_rep) uncontracted_count) (i32 0))
+                                (then
+                                  (let ne i64 (vec_len (field (var tcb_rep) entries)))
+                                  (let tci i64 (i64 0))
+                                  (while (lt (var tci) (var ne))
+                                    (invariant (gte (var tci) (i64 0)) (lte (var tci) (var ne)))
+                                    (decreases (sub (var ne) (var tci)))
+                                    (body
+                                      (let en (struct "tcb::TcbEntry") (deref (vec_borrow (field (var tcb_rep) entries) (var tci))))
+                                      (if (eq (field (var en) has_contract) (i32 0))
+                                        (then
+                                          (vec_clear (var det))
+                                          (expr (call "tcb::fn:tcb_push_sp" (borrow tcb_rep) (field (var en) symbol) (borrow_mut det)))
+                                          (if (gt (field (field (var en) via_fn) len) (i32 0))
+                                            (then
+                                              (expr (call "fn:ps" (borrow_mut det) (str_z " via ")))
+                                              (expr (call "tcb::fn:tcb_push_sp" (borrow tcb_rep) (field (var en) via_fn) (borrow_mut det)))))
+                                          (expr (call "ir::fn:ws_add_diag" (borrow_mut ws)
+                                            (call "ir::fn:diag_stage_vc") (call "ir::fn:diag_contract")
+                                            (var midx) (field (var tf) line) (i32 1)
+                                            (strz_as_slice (str_z "tier_gate: uncontracted TCB dependency"))
+                                            (vec_as_slice (var det))))
+                                          (set failed (i32 1))))
+                                      (set tci (add (var tci) (i64 1)))))))))
+                          (set tfi (add (var tfi) (i64 1)))))))))
+              ;; Tier >= 2 (proven_kernel, proven_policy):
+              ;; fail closed if ANY public function in module is not rated "strong".
+              (if (gte (var tier) (i32 2))
+                (then
+                  (let foff i64 (cast i64 (field (var m) fns_off)))
+                  (let flen i64 (cast i64 (field (var m) fns_len)))
+                  (if (and (gte (var foff) (i64 0)) (gt (var flen) (i64 0)))
+                    (then
+                      (let fi i64 (i64 0))
+                      (while (lt (var fi) (var flen))
+                        (invariant (gte (var fi) (i64 0)) (lte (var fi) (var flen)))
+                        (decreases (sub (var flen) (var fi)))
+                        (body
+                          (let fidx i64 (add (var foff) (var fi)))
+                          (if (and (gte (var fidx) (i64 0))
+                                   (and (lt (var fidx) (vec_len (field (var ws) fns)))
+                                        (lte (var fidx) (i64 2147483647))))
+                            (then
+                              (let f (struct "ir::IrFn") (deref (vec_borrow (field (var ws) fns) (var fidx))))
+                              (let is_pub bool (or (neq (field (var f) is_public) (i32 0)) (neq (field (var f) export_c) (i32 0))))
+                              (if (var is_pub)
+                                (then
+                                  (vec_clear (var atom_eids))
+                                  (let roff i64 (cast i64 (field (var f) req_off)))
+                                  (let rlen i64 (cast i64 (field (var f) req_len)))
+                                  (if (and (gte (var roff) (i64 0)) (gt (var rlen) (i64 0)))
+                                    (then
+                                      (let ri i64 (i64 0))
+                                      (while (lt (var ri) (var rlen))
+                                        (invariant (gte (var ri) (i64 0)) (lte (var ri) (var rlen)))
+                                        (decreases (sub (var rlen) (var ri)))
+                                        (body
+                                          (let reid i32 (call "ir::fn:ws_idx_at" (borrow ws) (add (var roff) (var ri))))
+                                          (if (gte (var reid) (i32 0))
+                                            (then (expr (call "vce::fn:flatten_and" (borrow_mut ws) (var reid) (borrow_mut atom_eids) (i64 64)))))
+                                          (set ri (add (var ri) (i64 1)))))))
+                                  (let audit (struct "ez3::FnZ3Audit")
+                                    (call "ez3::fn:audit_fn_z3" (borrow_mut ws) (cast i32 (var fidx)) (i32 0) (i32 0) (var eff_to)
+                                      (borrow atom_eids) (borrow atom_pool) (borrow atom_eng)))
+                                  (if (neq (field (var audit) strength) (i32 0))
+                                    (then
+                                      (vec_clear (var det))
+                                      (expr (call "fn:ws_push_sp_mut" (borrow_mut ws) (field (var f) name) (borrow_mut det)))
+                                      (expr (call "fn:ps" (borrow_mut det) (str_z " (")))
+                                      (expr (call "fn:push_strength_name" (field (var audit) strength) (i32 0) (borrow_mut det)))
+                                      (expr (call "fn:pb" (borrow_mut det) (i32 41)))
+                                      (expr (call "ir::fn:ws_add_diag" (borrow_mut ws)
+                                        (call "ir::fn:diag_stage_vc") (call "ir::fn:diag_contract")
+                                        (var midx) (field (var f) line) (i32 1)
+                                        (strz_as_slice (str_z "tier_gate: public function is not strong"))
+                                        (vec_as_slice (var det))))
+                                      (set failed (i32 1))))))))
+                          (set fi (add (var fi) (i64 1)))))))))))
+          (set k (add (var k) (i64 1)))))
+      (deref_set failed_out (var failed))
+      (ret (var ws))))
 
   ;; Thin re-exports for enriched `ws verify` JSON (used by telos_sh_main & C3B.4 MCP)
   (fn "fn:emit_ws_verify_ok_json" (name "emit_ws_verify_ok_json") (export_c false) (vis public)

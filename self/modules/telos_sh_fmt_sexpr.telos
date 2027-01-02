@@ -1012,6 +1012,19 @@
       (expr (call "fn:ps" (var out) (str_z "\n  (ir_version ")))
       (expr (call "buf::fn:buf_push_i64_dec" (var out) (var ir_ver)))
       (expr (call "fn:pb" (var out) (i32 41)))
+      (if (eq (field (var m) tier) (i32 1))
+        (then (expr (call "fn:ps" (var out) (str_z "\n  (tier verified_safe)"))))
+        (else
+          (if (eq (field (var m) tier) (i32 2))
+            (then (expr (call "fn:ps" (var out) (str_z "\n  (tier proven_kernel)"))))
+            (else
+              (if (eq (field (var m) tier) (i32 3))
+                (then (expr (call "fn:ps" (var out) (str_z "\n  (tier proven_policy)")))))))))
+      (if (gt (field (field (var m) protocol_path) len) (i32 0))
+        (then
+          (expr (call "fn:ps" (var out) (str_z "\n  (protocol ")))
+          (expr (call "fn:push_ws_quoted" (var ws) (field (var m) protocol_path) (var out)))
+          (expr (call "fn:pb" (var out) (i32 41)))))
 
       ;; imports
       (let ilen i64 (cast i64 (field (var m) imports_len)))

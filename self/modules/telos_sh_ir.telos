@@ -393,7 +393,9 @@
     (field fns_off i32)
     (field fns_len i32)
     (field globals_off i32)
-    (field globals_len i32))
+    (field globals_len i32)
+    (field tier i32)
+    (field protocol_path (struct "buf::StrSpan")))
 
   (struct "DropSite" (vis public)
     (field stmt_idx i32)
@@ -845,4 +847,26 @@
         (else))
 
       (ret (i64 0))))
+
+  ;; Validate protocol path: non-empty, no ASCII control chars (< 0x20 or 0x7f), >= 1 non-whitespace printable ASCII char
+  (fn "fn:is_valid_protocol_path" (name "ir_is_valid_protocol_path") (export_c false) (vis public)
+    (params (s (slice u8)))
+    (ret bool)
+    (effects read_mem)
+    (body
+      (let n i64 (slice_len (var s)))
+      (if (lte (var n) (i64 0)) (then (ret (bool false))))
+      (let has_non_ws bool (bool false))
+      (let i i64 (i64 0))
+      (while (lt (var i) (var n))
+        (invariant (gte (var i) (i64 0)) (lte (var i) (var n)))
+        (decreases (sub (var n) (var i)))
+        (body
+          (let c i32 (cast i32 (slice_index (var s) (var i))))
+          (if (or (lt (var c) (i32 32)) (eq (var c) (i32 127)))
+            (then (ret (bool false))))
+          (if (and (gt (var c) (i32 32)) (lt (var c) (i32 127)))
+            (then (set has_non_ws (bool true))))
+          (set i (add (var i) (i64 1)))))
+      (ret (var has_non_ws))))
 )
