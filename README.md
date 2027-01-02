@@ -32,6 +32,8 @@ Project Telos separates **intent** from **implementation**:
 
 ---
 
+> **What "verified" means here.** `telos ws verify` proves every function memory/bounds-safe and terminating. Functional correctness is proven only where a function carries `ensures` postconditions; `telos ws explain` rates each contract `strong`, `partial`, or `unconstrained`. Across the downstream stack, 13% of Telos functions are `strong` today. Stack-wide claims: [ASSURANCE.md](https://github.com/jasoncoposky/project_dendron/blob/main/docs/ASSURANCE.md).
+
 ## Ecosystem Architecture
 
 Project Telos is part of a unified zero-copy data, compute, verification, and visualization stack—with zero-breakage strangler aliases preserving legacy CMake targets and C++ namespaces:
