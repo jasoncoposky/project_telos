@@ -756,6 +756,82 @@
       (if (eq (var r) (i32 0)) (then (ret (i32 0))))
       (ret (i32 -1))))
 
+  ;; Remove pre-existing *.smt2 files and manifest.json in dir_path using openat(O_DIRECTORY) + getdents64 + unlinkat.
+  ;; Returns 0 on success, -1 on any open/read/unlink error (fail-closed).
+  (fn "fn:is_smt2_or_manifest" (name "posix_is_smt2_or_manifest") (export_c false) (vis private)
+    (params (name (slice u8))) (ret bool) (effects read_mem)
+    (body
+      (let n i64 (slice_len (var name)))
+      (if (slice_eq (var name) (strz_as_slice (str_z "manifest.json"))) (then (ret (bool true))))
+      (if (gte (var n) (i64 5))
+        (then
+          (if (slice_eq (subslice (var name) (sub (var n) (i64 5)) (i64 5)) (strz_as_slice (str_z ".smt2")))
+            (then (ret (bool true))))))
+      (ret (bool false))))
+
+  (fn "fn:posix_clean_smt2_dir" (name "posix_clean_smt2_dir") (export_c false) (vis public)
+    (params (path (slice u8))) (ret i32) (effects ffi io read_mem)
+    (body
+      (let p_addr u64 (call "fn:dup_path_cstr_raw" (var path)))
+      (if (eq (var p_addr) (u64 0)) (then (ret (i32 -1))))
+      ;; O_RDONLY | O_DIRECTORY = 65536
+      (let dfd i32 (call "fn:openat_raw" (var p_addr) (i64 65536) (i64 0)))
+      (expr (call "fn:free_u64" (var p_addr)))
+      (if (lt (var dfd) (i32 0)) (then (ret (i32 -1))))
+      (let buf_addr u64 (call "fn:raw_to_u64" (call "ext:c_malloc" (i64 8192))))
+      (if (eq (var buf_addr) (u64 0))
+        (then (expr (call "fn:sys_close" (var dfd))) (ret (i32 -1))))
+      (let rem i64 (i64 1048576))
+      (let done bool (bool false))
+      (while (and (not (var done)) (gt (var rem) (i64 0)))
+        (invariant (gte (var rem) (i64 0)) (lte (var rem) (i64 1048576)))
+        (decreases (var rem))
+        (body
+          ;; SYS_getdents64 = 217
+          (let nr i64 (call "ext:c_syscall5" (i64 217) (cast i64 (var dfd)) (call "fn:u64_to_raw" (var buf_addr)) (i64 8192) (i64 0)))
+          (if (or (lt (var nr) (i64 0)) (gt (var nr) (i64 8192)))
+            (then (expr (call "fn:free_u64" (var buf_addr))) (expr (call "fn:sys_close" (var dfd))) (ret (i32 -1))))
+          (if (eq (var nr) (i64 0))
+            (then (set done (bool true)))
+            (else
+              (let pos i64 (i64 0))
+              (while (lt (var pos) (var nr))
+                (invariant (gte (var pos) (i64 0)) (lte (var pos) (var nr)))
+                (decreases (sub (var nr) (var pos)))
+                (body
+                  (if (gt (i64 20) (sub (var nr) (var pos)))
+                    (then (expr (call "fn:free_u64" (var buf_addr))) (expr (call "fn:sys_close" (var dfd))) (ret (i32 -1))))
+                  (let lo i64 (cast i64 (call "fn:read_byte_u64" (var buf_addr) (add (var pos) (i64 16)))))
+                  (let hi i64 (cast i64 (call "fn:read_byte_u64" (var buf_addr) (add (var pos) (i64 17)))))
+                  (let rlen i64 (add (var lo) (mul (var hi) (i64 256))))
+                  (if (or (lt (var rlen) (i64 20)) (gt (var rlen) (sub (var nr) (var pos))))
+                    (then (expr (call "fn:free_u64" (var buf_addr))) (expr (call "fn:sys_close" (var dfd))) (ret (i32 -1))))
+                  (let name_off i64 (add (var pos) (i64 19)))
+                  (let max_nl i64 (sub (var rlen) (i64 19)))
+                  (let name_addr u64 (add (var buf_addr) (cast u64 (var name_off))))
+                  (let nlen i64 (i64 0))
+                  (while (and (lt (var nlen) (var max_nl))
+                              (neq (call "fn:read_byte_u64" (var name_addr) (var nlen)) (i32 0)))
+                    (invariant (gte (var nlen) (i64 0)) (lte (var nlen) (var max_nl)))
+                    (decreases (sub (var max_nl) (var nlen)))
+                    (body (set nlen (add (var nlen) (i64 1)))))
+                  (if (and (gt (var nlen) (i64 0)) (lt (var nlen) (var max_nl)))
+                    (then
+                      (if (call "fn:is_smt2_or_manifest" (raw_ptr_as_slice (call "fn:u64_to_raw" (var name_addr)) (var nlen)))
+                        (then
+                          ;; SYS_unlinkat = 263, flags = 0 (files/symlinks only; directories fail with EISDIR)
+                          (let ur i64 (call "ext:c_syscall5" (i64 263) (cast i64 (var dfd)) (call "fn:u64_to_raw" (var name_addr)) (i64 0) (i64 0)))
+                          (if (neq (var ur) (i64 0))
+                            (then
+                              (if (neq (call "fn:get_errno") (i32 2))
+                                (then (expr (call "fn:free_u64" (var buf_addr))) (expr (call "fn:sys_close" (var dfd))) (ret (i32 -1))))))))))
+                  (set pos (add (var pos) (var rlen)))))))
+          (set rem (sub (var rem) (i64 1)))))
+      (expr (call "fn:free_u64" (var buf_addr)))
+      (expr (call "fn:sys_close" (var dfd)))
+      (if (not (var done)) (then (ret (i32 -1))))
+      (ret (i32 0))))
+
   (fn "fn:posix_file_exists" (name "posix_file_exists") (export_c false) (vis public)
     (params (path (slice u8))) (ret bool) (effects ffi io read_mem)
     (body

@@ -29,7 +29,8 @@
     (params) (ret (handle "RawBuf")) (effects ffi read_mem))
 
   ;; Metadata for one deferred Z3 cache-miss VC query
-  ;; kind: 0 = check_vc (expect UNSAT rc==0), 1 = check_pc_sat (expect SAT rc==1)
+  ;; kind: 0 = check_vc (expect UNSAT rc==0), 1 = check_pc_sat (expect SAT rc==1),
+  ;;       2 = emit-only cached/sync VC (exported to --emit-smt2, skipped by par_solve_batch)
   (struct "PendingVc" (vis public)
     (field smt_off i32)
     (field smt_len i32)

@@ -42,6 +42,7 @@
     (field out_path (struct "buf::StrSpan"))
     (field mod_filter (struct "buf::StrSpan"))
     (field fn_filter (struct "buf::StrSpan"))
+    (field emit_smt2 (struct "buf::StrSpan"))
     (field link_objs (vec (struct "buf::StrSpan")))
     (field link_dirs (vec (struct "buf::StrSpan")))
     (field link_libs (vec (struct "buf::StrSpan")))
@@ -70,7 +71,7 @@
         (vec_new u8) (i32 0)
         (var emp) (var emp) (var emp) (var emp) (var emp) (var emp) (var emp)
         (var emp) (var emp) (var emp) (var emp) (var emp) (var emp) (var emp)
-        (var emp) (var emp) (var emp) (var emp)
+        (var emp) (var emp) (var emp) (var emp) (var emp)
         (vec_new (struct "buf::StrSpan"))
         (vec_new (struct "buf::StrSpan"))
         (vec_new (struct "buf::StrSpan"))
@@ -136,7 +137,7 @@
     (params (to_stderr i32)) (ret void) (effects ffi io read_mem)
     (body
       (expr (call "fn:print_stream" (var to_stderr)
-        (strz_as_slice (str_z "Usage:\n  telos-self --version | -V\n  telos-self [mcp] --stdio [--allow-unkeyed]\n  telos-self fmt --input <file|-> --to json|sexpr [--out <file>]\n  telos-self explain --input <file> [--fn <name|id>] [--include-private] [--max-examples <N>] [--max-rejected <N>] [--json|--markdown]\n  telos-self ws explain [--dir <ws>] [--module <name>] [--fn <name|id>] [--include-private] [--max-examples <N>] [--max-rejected <N>] [--json|--markdown]\n  telos-self ws init [--dir <ws>] [--name <name>]\n  telos-self ws status [--dir <ws>]\n  telos-self ws sync [--dir <ws>] [--rebuild] [--strict-overflow] [--timeout-ms <N>]\n  telos-self ws lock [--dir <ws>] [--check]\n  telos-self [ws] verify (--dir <ws> | --input <file>) [--strict-overflow] [--no-constant-time] [--no-cache] [--timeout-ms <N>] [--json]\n  telos-self [ws] test (--dir <ws> | --input <file>) [-O0|-O1|-O2|-O3] [--no-constant-time] [--no-cache] [--timeout-ms <N>] [--link-obj <p.o>] [-L <dir>] [-l <lib>]\n  telos-self [ws] build (--dir <ws> | --input <file>) [-O0|-O1|-O2|-O3] [--lto] [--cpu <name>] [--strict-overflow] [--no-constant-time] [--no-cache] [--timeout-ms <N>]\n                        [--emit-ir <p.ll>] [--emit-obj <p.o>] [--emit-lib|--emit-archive <p.a>] [--emit-shared <p.so>] [--emit-header <p.h>] [--emit-exe <p>]\n                        [--depfile <p.d>] [--entry-module <m>] [--entry-fn <f>] [--link-obj <p.o>] [-L <dir> | -L<dir>] [-l <lib> | -l<lib>]\n"))))
+        (strz_as_slice (str_z "Usage:\n  telos-self --version | -V\n  telos-self [mcp] --stdio [--allow-unkeyed]\n  telos-self fmt --input <file|-> --to json|sexpr [--out <file>]\n  telos-self explain --input <file> [--fn <name|id>] [--include-private] [--max-examples <N>] [--max-rejected <N>] [--json|--markdown]\n  telos-self ws explain [--dir <ws>] [--module <name>] [--fn <name|id>] [--include-private] [--max-examples <N>] [--max-rejected <N>] [--json|--markdown]\n  telos-self ws init [--dir <ws>] [--name <name>]\n  telos-self ws status [--dir <ws>]\n  telos-self ws sync [--dir <ws>] [--rebuild] [--strict-overflow] [--timeout-ms <N>]\n  telos-self ws lock [--dir <ws>] [--check]\n  telos-self [ws] verify (--dir <ws> | --input <file>) [--strict-overflow] [--no-constant-time] [--no-cache] [--timeout-ms <N>] [--emit-smt2 <dir>] [--json]\n  telos-self [ws] test (--dir <ws> | --input <file>) [-O0|-O1|-O2|-O3] [--no-constant-time] [--no-cache] [--timeout-ms <N>] [--emit-smt2 <dir>] [--link-obj <p.o>] [-L <dir>] [-l <lib>]\n  telos-self [ws] build (--dir <ws> | --input <file>) [-O0|-O1|-O2|-O3] [--lto] [--cpu <name>] [--strict-overflow] [--no-constant-time] [--no-cache] [--timeout-ms <N>] [--emit-smt2 <dir>]\n                        [--emit-ir <p.ll>] [--emit-obj <p.o>] [--emit-lib|--emit-archive <p.a>] [--emit-shared <p.so>] [--emit-header <p.h>] [--emit-exe <p>]\n                        [--depfile <p.d>] [--entry-module <m>] [--entry-fn <f>] [--link-obj <p.o>] [-L <dir> | -L<dir>] [-l <lib> | -l<lib>]\n"))))
       (ret)))
 
   (fn "fn:push_stage_name" (name "push_stage_name") (export_c false) (vis private)
@@ -273,6 +274,7 @@
       (if (slice_eq (var arg) (strz_as_slice (str_z "--max-examples"))) (then (ret (i32 22))))
       (if (slice_eq (var arg) (strz_as_slice (str_z "--max-rejected"))) (then (ret (i32 23))))
       (if (slice_eq (var arg) (strz_as_slice (str_z "--max-mutants"))) (then (ret (i32 24))))
+      (if (slice_eq (var arg) (strz_as_slice (str_z "--emit-smt2"))) (then (ret (i32 25))))
       (if (slice_eq (var arg) (strz_as_slice (str_z "-O0"))) (then (ret (i32 100))))
       (if (slice_eq (var arg) (strz_as_slice (str_z "-O1"))) (then (ret (i32 101))))
       (if (slice_eq (var arg) (strz_as_slice (str_z "-O2"))) (then (ret (i32 102))))
@@ -389,6 +391,12 @@
       (if (eq (var kind) (i32 15)) (then (field_set opts entry_module (var vsp)) (ret (i32 0))))
       (if (eq (var kind) (i32 16)) (then (field_set opts entry_fn (var vsp)) (ret (i32 0))))
       (if (eq (var kind) (i32 17)) (then (field_set opts ws_name (var vsp)) (ret (i32 0))))
+      (if (eq (var kind) (i32 25))
+        (then
+          (if (and (neq (var c_cmd) (i32 2)) (and (neq (var c_cmd) (i32 3)) (neq (var c_cmd) (i32 5))))
+            (then (expr (call "fn:print_err" (strz_as_slice (str_z "--emit-smt2 is only valid for verify, build, or test")))) (ret (i32 1))))
+          (field_set opts emit_smt2 (var vsp))
+          (ret (i32 0))))
       (ret (i32 1))))
 
   (fn "fn:apply_noarg_flag" (name "apply_noarg_flag") (export_c false) (vis private)
@@ -674,9 +682,10 @@
               (deref_set rc_out (i32 2))
               (ret (var ws))))))
 
+      (let emit_dir (vec u8) (call "fn:opts_copy_span" (var opts) (field (deref (var opts)) emit_smt2)))
       (let tok (struct "ir::VerifiedToken")
-        (call "vc::fn:verify_workspace_vcs_cached" (borrow_mut ws) (field (deref (var opts)) timeout_ms)
-              (field (deref (var opts)) strict_overflow) (i32 0) (var wc)))
+        (call "vc::fn:verify_workspace_vcs_emit" (borrow_mut ws) (field (deref (var opts)) timeout_ms)
+              (field (deref (var opts)) strict_overflow) (i32 0) (var wc) (vec_as_slice (var emit_dir))))
       (if (eq (field (var tok) ok) (i32 0))
         (then
           (expr (call "cache::fn:wal_flush" (var wc)))

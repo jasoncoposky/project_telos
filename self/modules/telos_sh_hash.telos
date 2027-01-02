@@ -99,7 +99,7 @@
   ;; FIPS 180-4 SHA-256 (Pure Z3-verified streaming implementation)
   ;; ============================================================================
 
-  (struct "Sha256State" (vis private)
+  (struct "Sha256State" (vis public)
     (field h0 u32)
     (field h1 u32)
     (field h2 u32)
@@ -587,6 +587,59 @@
       (let blk (stack_buf u8 64) (stack_buf_zero u8 64))
       (expr (call "fn:sha256_update" (borrow_mut st) (buf_as_mut_slice blk) (var a)))
       (expr (call "fn:sha256_update" (borrow_mut st) (buf_as_mut_slice blk) (var b)))
+      (expr (call "fn:sha256_finish_state" (borrow_mut st) (buf_as_mut_slice blk)))
+      (expr (call "fn:sha256_state_to_hex" (borrow st) (var out)))
+      (ret)))
+
+  ;; POD streaming SHA-256 hasher (zero heap allocations; 64-byte staging buffer packed in b0..b7 LE)
+  (struct "Sha256Stream" (vis public)
+    (field st (struct "Sha256State"))
+    (field b0 u64) (field b1 u64) (field b2 u64) (field b3 u64)
+    (field b4 u64) (field b5 u64) (field b6 u64) (field b7 u64))
+
+  (fn "fn:sha256_stream_new" (name "sha256_stream_new") (export_c false) (vis public)
+    (params) (ret (struct "Sha256Stream")) (effects)
+    (body
+      (ret (struct_init "Sha256Stream" (call "fn:sha256_init")
+        (u64 0) (u64 0) (u64 0) (u64 0) (u64 0) (u64 0) (u64 0) (u64 0)))))
+
+  (fn "fn:sha256_unpack_blk" (name "sha256_unpack_blk") (export_c false) (vis private)
+    (params (h (struct "Sha256Stream")) (blk (mut_slice u8)))
+    (ret void) (effects write_mem)
+    (requires (gte (slice_len (var blk)) (i64 64)))
+    (body
+      (slice_store_u64_le blk (i64 0) (field (var h) b0))
+      (slice_store_u64_le blk (i64 8) (field (var h) b1))
+      (slice_store_u64_le blk (i64 16) (field (var h) b2))
+      (slice_store_u64_le blk (i64 24) (field (var h) b3))
+      (slice_store_u64_le blk (i64 32) (field (var h) b4))
+      (slice_store_u64_le blk (i64 40) (field (var h) b5))
+      (slice_store_u64_le blk (i64 48) (field (var h) b6))
+      (slice_store_u64_le blk (i64 56) (field (var h) b7))
+      (ret)))
+
+  (fn "fn:sha256_stream_update" (name "sha256_stream_update") (export_c false) (vis public)
+    (params (h (struct "Sha256Stream")) (data (slice u8)))
+    (ret (struct "Sha256Stream")) (effects read_mem write_mem)
+    (body
+      (let st (struct "Sha256State") (field (var h) st))
+      (let blk (stack_buf u8 64) (stack_buf_zero u8 64))
+      (expr (call "fn:sha256_unpack_blk" (var h) (buf_as_mut_slice blk)))
+      (expr (call "fn:sha256_update" (borrow_mut st) (buf_as_mut_slice blk) (var data)))
+      (let bs (slice u8) (buf_as_slice blk))
+      (ret (struct_init "Sha256Stream" (var st)
+        (slice_load_u64_le (var bs) (i64 0)) (slice_load_u64_le (var bs) (i64 8))
+        (slice_load_u64_le (var bs) (i64 16)) (slice_load_u64_le (var bs) (i64 24))
+        (slice_load_u64_le (var bs) (i64 32)) (slice_load_u64_le (var bs) (i64 40))
+        (slice_load_u64_le (var bs) (i64 48)) (slice_load_u64_le (var bs) (i64 56))))))
+
+  (fn "fn:sha256_stream_finish_hex" (name "sha256_stream_finish_hex") (export_c false) (vis public)
+    (params (h (struct "Sha256Stream")) (out (mut_ref (vec u8))))
+    (ret void) (effects read_mem write_mem alloc)
+    (body
+      (let st (struct "Sha256State") (field (var h) st))
+      (let blk (stack_buf u8 64) (stack_buf_zero u8 64))
+      (expr (call "fn:sha256_unpack_blk" (var h) (buf_as_mut_slice blk)))
       (expr (call "fn:sha256_finish_state" (borrow_mut st) (buf_as_mut_slice blk)))
       (expr (call "fn:sha256_state_to_hex" (borrow st) (var out)))
       (ret)))

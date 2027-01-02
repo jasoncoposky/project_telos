@@ -167,6 +167,14 @@
     (body
       (ret (call "posix::fn:posix_append_file_slice" (var path) (var data)))))
 
+  ;; Remove pre-existing *.smt2 files and manifest.json in path; returns 0 on success, -1 on error
+  (fn "fn:sh_clean_smt2_dir" (name "sh_clean_smt2_dir") (export_c false) (vis public)
+    (params (path (slice u8)))
+    (ret i32)
+    (effects ffi io read_mem)
+    (body
+      (ret (call "posix::fn:posix_clean_smt2_dir" (var path)))))
+
   ;; Check whether a readable regular file exists at path
   (fn "fn:sh_file_exists" (name "sh_file_exists") (export_c false) (vis public)
     (params (path (slice u8)))
